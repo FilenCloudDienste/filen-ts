@@ -1,8 +1,19 @@
+import { strFromU8, unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { freshOdp } from "../core/odp/write/fresh"
+import { digestOf } from "../core/presentation/edit/changes"
 import { DATE_FIELD_TYPES } from "../core/presentation/edit/commands/headerFooter"
-import { slideRef, type ShapeNode, type SlideNode, type SlideRef, type TextBody } from "../core/presentation/model"
+import {
+	slideRef,
+	type Paragraph,
+	type Run,
+	type ShapeNode,
+	type SlideNode,
+	type SlideRef,
+	type TextBody
+} from "../core/presentation/model"
 import { odpParts } from "../dom/presentation/engine/open/odp"
+import { review } from "../dom/presentation/engine/review"
 import { FIXTURE_FIRST_SLIDE, fixtureDeck } from "./fixtures/presentation/deck"
 import { DEFAULT_MASTER, odpBytes, openOdpFixture, page, slideOf, type OdpFixture } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
@@ -224,5 +235,258 @@ describe("ODP date and time fields", () => {
 		expect(await save()).toBe(once)
 		await field(1)
 		expect((await save()).match(/<number:date-style /gu)).toHaveLength(1)
+	})
+})
+
+// What a field's element says beyond the model (its data style, what it displays, the variable it names) stays when its
+// shape's text is written again.
+describe("an ODP field's attributes", () => {
+	const DATA_STYLE =
+		'<number:date-style xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0" style:name="D4"><number:day/><number:text>. </number:text><number:month number:textual="true"/></number:date-style>'
+	const DATE = '<text:date style:data-style-name="D4" text:date-value="2020-05-01">1. May</text:date>'
+	const user = (name: string, value = "ACME"): string => `<text:user-defined text:name="${name}">${value}</text:user-defined>`
+	const page = (select: string): string => `<text:page-number text:select-page="${select}">2</text:page-number>`
+
+	type Edit = (all: readonly Paragraph[]) => readonly Paragraph[]
+
+	async function saved(d: Awaited<ReturnType<typeof driveSession>>): Promise<Uint8Array | undefined> {
+		const { result, bytes } = await d.save()
+
+		expect(result).toEqual(expect.objectContaining({ kind: "written" }))
+
+		return bytes
+	}
+
+	// The paragraphs of a text box of `paragraphs` as the last save writes them, one after each of `edits`, "undo" being
+	// that of the edit before.
+	async function written(
+		paragraphs: readonly string[],
+		edits: Edit | readonly (Edit | "undo")[],
+		date = "current-date"
+	): Promise<{ readonly paragraphs: string[]; readonly content: string }> {
+		const d = await driveSession(
+			odpBytes({
+				automatic:
+					DATA_STYLE +
+					'<style:style style:name="T1" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style>',
+				body:
+					`<presentation:date-time-decl presentation:name="dtd1" presentation:source="${date}">1. May</presentation:date-time-decl>` +
+					'<draw:page draw:name="P" draw:master-page-name="M" presentation:use-date-time-name="dtd1"><draw:frame draw:name="Body" svg:x="1cm" svg:y="1cm" svg:width="20cm" svg:height="10cm">' +
+					`<draw:text-box>${paragraphs.map(each => `<text:p>${each}</text:p>`).join("")}</draw:text-box></draw:frame></draw:page>`
+			}),
+			"odp"
+		)
+		const slide = d.session.deck.slides[0] as SlideRef
+		let bytes: Uint8Array | undefined
+
+		for (const edit of typeof edits === "function" ? [edits] : edits) {
+			await review(d.context, slide)
+
+			if (edit === "undo") {
+				await d.undo()
+				bytes = await saved(d)
+
+				continue
+			}
+
+			const shape = d.session.deck.nodes.get(slide)?.shapes.find(each => each.name === "Body") as ShapeNode
+			const body = { ...shape.text, bodyPr: shape.text?.bodyPr ?? {}, paragraphs: [...edit(shape.text?.paragraphs ?? [])] }
+
+			expect((await d.command({ family: "text", kind: "setText", target: { slide, id: shape.id }, body })).ok).toBe(true)
+
+			bytes = await saved(d)
+		}
+
+		const content = strFromU8(unzipSync(bytes as Uint8Array)["content.xml"] as Uint8Array)
+		const box = /<draw:text-box>(.*?)<\/draw:text-box>/su.exec(content)?.[1] ?? ""
+
+		return { content, paragraphs: [...box.matchAll(/<text:p\b[^>]*>(.*?)<\/text:p>/gsu)].map(match => match[1] ?? "") }
+	}
+
+	const run = (text: string): Run => ({ kind: "r", text, rPr: {} })
+	const withRuns = (paragraph: Paragraph, runs: (own: readonly Run[]) => readonly Run[]): Paragraph => ({
+		...paragraph,
+		runs: [...runs(paragraph.runs)]
+	})
+	const first =
+		(runs: (own: readonly Run[]) => readonly Run[]) =>
+		(all: readonly Paragraph[]): readonly Paragraph[] =>
+			all.map((paragraph, at) => (at === 0 ? withRuns(paragraph, runs) : paragraph))
+	const inserted = (type: string, text: string): Run => ({
+		kind: "fld",
+		type,
+		id: "{0F1E2D3C-4B5A-4697-8877-665544332211}",
+		text,
+		rPr: {}
+	})
+
+	it("stay when another paragraph is edited", async () => {
+		const source = [
+			`Printed ${DATE}`,
+			'By <text:author-name text:fixed="false">Jane Doe</text:author-name> in <text:file-name text:display="name">deck</text:file-name>',
+			`${user("Client")} and ${user("Agent")} on ${page("next")} of <text:page-count style:num-format="i">9</text:page-count>`
+		]
+		const out = await written([...source, "Edit me"], all =>
+			all.map((paragraph, at) => (at === all.length - 1 ? withRuns(paragraph, () => [run("Edited")]) : paragraph))
+		)
+
+		expect(out.paragraphs).toEqual([...source.map(each => each.replace(">9<", ">1<")), "Edited"])
+		expect(out.content).toContain('style:name="D4"')
+	})
+
+	it("stay through a second save, on a field moved to another paragraph by the first", async () => {
+		const out = await written(
+			[`${user("A")}${user("B")}<text:date officeooo:other="1" text:date-value="2020-05-01">1. May</text:date>`],
+			[
+				([paragraph]) =>
+					paragraph === undefined
+						? []
+						: [withRuns(paragraph, runs => runs.slice(0, 1)), { pPr: paragraph.pPr, runs: paragraph.runs.slice(1) }],
+				first(runs => [...runs, run("!")])
+			]
+		)
+
+		expect(out.paragraphs).toEqual([`${user("A")}!`, `${user("B")}<text:date text:date-value="2020-05-01">1. May</text:date>`])
+	})
+
+	it("stay on a field in a span or a link, past fields read as text and an annotation's", async () => {
+		const out = await written(
+			[
+				`<text:date text:fixed="true" text:date-value="1999-01-01">1. May</text:date>${user("Empty", "")}` +
+					`<office:annotation><text:p>${user("Note")}</text:p></office:annotation>` +
+					`<text:span text:style-name="T1">${DATE}</text:span><text:a xlink:type="simple" xlink:href="https://filen.io/">${user("Client")}</text:a>`
+			],
+			first(runs => [...runs, run("!")])
+		)
+
+		expect(out.paragraphs.join("")).toContain(`>${DATE}</text:span>`)
+		expect(out.paragraphs.join("")).toContain(`>${user("Client")}</text:a>`)
+		expect(out.paragraphs.join("")).not.toContain("1999-01-01")
+		expect(out.paragraphs.join("")).not.toContain('text:name="Empty"')
+	})
+
+	it("go with the fields left when others are deleted or split off", async () => {
+		const fields = `${user("A", "one")}${user("B", "two")}${page("next")}`
+		const deleted = await written(
+			[fields],
+			first(runs => [...runs.slice(1), run("!")])
+		)
+
+		expect(deleted.paragraphs).toEqual([`${user("B", "two")}${page("next")}!`])
+
+		const split = await written([fields], ([paragraph]) =>
+			paragraph === undefined
+				? []
+				: [withRuns(paragraph, runs => runs.slice(0, 1)), { pPr: paragraph.pPr, runs: paragraph.runs.slice(1) }]
+		)
+
+		expect(split.paragraphs).toEqual([user("A", "one"), `${user("B", "two")}${page("next")}`])
+	})
+
+	it.each<[string, string, (own: readonly Run[]) => readonly Run[], string]>([
+		["one of two alike, the first deleted", `${user("A")}${user("B")}`, own => own.slice(1), user("B")],
+		["one of two the same", `${user("A")}${user("A")}`, own => own.slice(1), user("A")],
+		[
+			"one put in beside another",
+			page("next"),
+			own => [inserted("slidenum", "2"), ...own],
+			`<text:page-number>2</text:page-number>${page("next")}`
+		],
+		[
+			"one put in the place of another",
+			DATE,
+			() => [inserted("datetime1", "1. May")],
+			'<text:date style:data-style-name="N1">1. May</text:date>'
+		],
+		[
+			"one put in and another deleted",
+			`${page("next")}${page("previous")}`,
+			own => [...own.slice(1), inserted("slidenum", "2")],
+			`${page("previous")}<text:page-number>2</text:page-number>`
+		],
+		[
+			"one pasted from another file",
+			page("next"),
+			own => [...own, { ...inserted("slidenum", "2"), id: `{odp-field-1 ${digestOf([["text:select-page", "previous"]])}}` }],
+			`${page("next")}<text:page-number>2</text:page-number>`
+		]
+	])("never go to another field: %s", async (_name, source, edit, want) => {
+		const out = await written(
+			[source],
+			first(own => [...edit(own), run("!")])
+		)
+
+		expect(out.paragraphs).toEqual([`${want}!`])
+	})
+
+	// Joined as the editor does it: the paragraph after loses its source.
+	const joined = (all: readonly Paragraph[]): readonly Paragraph[] =>
+		all[0] === undefined ? [] : [withRuns(all[0], own => [...own, ...all.slice(1).flatMap(each => each.runs)])]
+
+	it.each<[string, readonly string[], Edit, string]>([
+		["a page number", [page("next"), page("previous")], joined, `${page("next")}${page("previous")}`],
+		["a variable", [user("A"), user("B")], joined, `${user("A")}${user("B")}`],
+		["a variable of the same name", [user("A"), user("A")], joined, `${user("A")}${user("A")}`],
+		["a variable, the one there deleted", [user("A"), user("B")], all => first(own => own.slice(1))(joined(all)), user("B")]
+	])("go with a field joined from the paragraph after: %s", async (_name, source, edit, want) => {
+		expect((await written(source, edit)).paragraphs).toEqual([want])
+	})
+
+	it.each<[string, Edit]>([
+		["typing", first(own => [...own, run("!")])],
+		["deleting the fields", first(own => own.slice(0, 1))],
+		["deleting the paragraph", all => all.slice(1)],
+		["joining the paragraph after", joined]
+	])("stay when %s is undone after a save", async (_name, edit) => {
+		const source = [`a ${DATE}${user("A")}`, `b ${user("B")}`, "c"]
+		const out = await written(source, [edit, "undo"])
+
+		expect(out.paragraphs).toEqual(source)
+		expect(out.content).toContain('style:name="D4"')
+	})
+
+	it("stay when pasted after the save that wrote their cut", async () => {
+		let cut: readonly Run[] = []
+		const out = await written(
+			[`${DATE}${user("A")}`, "b"],
+			[
+				first(own => {
+					cut = own
+
+					return [run("a")]
+				}),
+				first(own => [...own, ...cut])
+			]
+		)
+
+		expect(out.paragraphs).toEqual([`a${DATE}${user("A")}`, "b"])
+		expect(out.content).toContain('style:name="D4"')
+	})
+
+	it("stay when typing is undone after two saves", async () => {
+		const source = [`a ${user("A")}`, `b ${user("B")}`]
+
+		expect(
+			(await written(source, [first(own => own.slice(0, 1)), first(own => [...own, run("!")]), "undo", "undo"])).paragraphs
+		).toEqual(source)
+	})
+
+	it("stay on a date beside a fixed presentation date of the same text", async () => {
+		const out = await written(
+			[`<presentation:date-time/> ${DATE}`, "Edit me"],
+			all => all.map((paragraph, at) => (at === 1 ? withRuns(paragraph, () => [run("Edited")]) : paragraph)),
+			"fixed"
+		)
+
+		expect(out.paragraphs).toEqual([`1. May ${DATE}`, "Edited"])
+	})
+
+	it("of a presentation date never go to the date it is written as", async () => {
+		const out = await written(
+			[`<presentation:date-time presentation:name="dtd1">1. May</presentation:date-time> ${DATE}`],
+			first(runs => [...runs, run("!")])
+		)
+
+		expect(out.paragraphs).toEqual([`<text:date style:data-style-name="N1">1. May</text:date> ${DATE}!`])
 	})
 })

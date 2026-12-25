@@ -657,19 +657,25 @@ function readRuns(context: OdpContext, scope: TextScope, node: number, rPr: RunP
 			case "text:line-break":
 				pushRun(cursor, { kind: "br", rPr })
 				break
-			case "text:page-number":
+			case "text:page-number": {
+				const text = document.textContent(child) || "<number>"
+
+				pushRun(cursor, { kind: "fld", type: "slidenum", id: context.fieldId(name, text, fragment.attributes(child)), text, rPr })
+				break
+			}
+			case "text:page-count": {
+				// Shown as the deck's slide count (a field, so a slide added or removed changes it).
+				const text = String(context.pageCount)
+
 				pushRun(cursor, {
 					kind: "fld",
-					type: "slidenum",
-					id: context.fieldId(),
-					text: document.textContent(child) || "<number>",
+					type: "odf:page-count",
+					id: context.fieldId(name, text, fragment.attributes(child)),
+					text,
 					rPr
 				})
 				break
-			case "text:page-count":
-				// Shown as the deck's slide count (a field, so a slide added or removed changes it).
-				pushRun(cursor, { kind: "fld", type: "odf:page-count", id: context.fieldId(), text: String(context.pageCount), rPr })
-				break
+			}
 			case "text:date":
 			case "text:time":
 			case "presentation:date-time": {
@@ -677,19 +683,23 @@ function readRuns(context: OdpContext, scope: TextScope, node: number, rPr: RunP
 				const fixedField = attributes.get("text:fixed") === "true"
 				const declared = name === "presentation:date-time" ? scope.fields?.dateTime : undefined
 
-				if (declared !== undefined && declared.fixed) pushRun(cursor, { kind: "r", text: declared.text ?? "", rPr })
+				if (declared !== undefined && declared.fixed) appendText(cursor, declared.text ?? "", rPr)
 				else if (fixedField) appendText(cursor, document.textContent(child), rPr)
-				else
+				else {
+					const text = document.textContent(child)
+
 					pushRun(cursor, {
 						kind: "fld",
 						type:
 							name === "presentation:date-time"
 								? (declared?.type ?? "datetime1")
 								: readDateField(context, fragment.scope, name, attributes.get("style:data-style-name")),
-						id: context.fieldId(),
-						text: document.textContent(child),
+						// A presentation:date-time is written as a text:date, which takes none of its attributes.
+						id: context.fieldId(name, text, name === "presentation:date-time" ? undefined : attributes),
+						text,
 						rPr
 					})
+				}
 				break
 			}
 			case "presentation:footer":
@@ -714,7 +724,13 @@ function readRuns(context: OdpContext, scope: TextScope, node: number, rPr: RunP
 					const text = document.textContent(child)
 
 					if (text !== "")
-						pushRun(cursor, { kind: "fld", type: `odf:${name.slice(name.indexOf(":") + 1)}`, id: context.fieldId(), text, rPr })
+						pushRun(cursor, {
+							kind: "fld",
+							type: `odf:${name.slice(name.indexOf(":") + 1)}`,
+							id: context.fieldId(name, text, fragment.attributes(child)),
+							text,
+							rPr
+						})
 				} else {
 					readRuns(context, scope, child, rPr, cursor, depth + 1)
 				}
@@ -847,14 +863,15 @@ export function readTextBody(
 			if (fromLevel.marL !== undefined) {
 				if (listLevel?.labelAlignment !== undefined && (margin !== undefined || first !== undefined)) {
 					pPr.marL = margin ?? 0
-					pPr.indent = bulleted ? (first ?? 0) : 0
+					pPr.indent = (bulleted ? first : pPr.indent) ?? 0
 				} else if (bulleted) {
 					pPr.marL = fromLevel.marL
 					pPr.indent = fromLevel.indent ?? 0
 				} else {
-					// A list header (no label) at its own margin, else the level's.
+					// A list header (no label) at its own margin, else the level's, its first line at its own indent (LibreOffice
+					// draws it there under either kind of level).
 					pPr.marL = pPr.marL ?? fromLevel.marL
-					pPr.indent = 0
+					pPr.indent = pPr.indent ?? 0
 				}
 			}
 

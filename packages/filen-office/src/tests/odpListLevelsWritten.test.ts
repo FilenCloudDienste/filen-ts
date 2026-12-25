@@ -1,11 +1,16 @@
 import { strFromU8, unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
+import { bytesSource, memorySink, ZipArchive } from "@filen/office/core/opc"
+import { convertPresentation } from "../core/convert/presentation/index"
+import { openPptx } from "../core/pptx/package"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import type { Paragraph, ShapeNode, SlideRef } from "../core/presentation/model"
+import { AutonumberCounters } from "../core/presentation/text/autonum"
 import { review } from "../dom/presentation/engine/review"
 import { odpBytes } from "./odpFixtures"
 import { reopened } from "./modelVsFile"
 import { driveSession } from "./odpWriteDrive"
+import { body as pptxBody, buildPptx, sp, xfrm } from "./pptxFixtures"
 
 // A bulleted list an ODP save writes anew (here every text body, after a scaled slide size change) is written in the
 // form LibreOffice Impress reads: list levels placed by text:space-before and text:min-label-width (Impress has no
@@ -390,5 +395,217 @@ describe("an ODP list naming a missing list style", () => {
 			marL: 216_000,
 			indent: -216_000
 		})
+	})
+})
+
+// A list level places its paragraphs' lines (read/text.ts), so items of one depth at different margins are written as
+// lists of their own, each with its list style, as LibreOffice's export of such a text does.
+describe("an ODP list whose items at one depth have different margins", () => {
+	const STEP = 457_200
+	const bullets = (name: string, spaces: readonly string[]): string =>
+		`<text:list-style style:name="${name}">${spaces
+			.map(
+				(space, at) =>
+					`<text:list-level-style-bullet text:level="${String(at + 1)}" text:bullet-char="●">` +
+					`<style:list-level-properties text:space-before="${space}" text:min-label-width="0.6cm"/>` +
+					'<style:text-properties fo:font-size="100%"/></text:list-level-style-bullet>'
+			)
+			.join("")}</text:list-style>`
+	const numbers = `<text:list-style style:name="N">${[1, 2]
+		.map(
+			at =>
+				`<text:list-level-style-number text:level="${String(at)}" style:num-format="1" style:num-suffix=".">` +
+				`<style:list-level-properties text:space-before="${String(at - 1)}cm" text:min-label-width="0.6cm"/>` +
+				'<style:text-properties fo:font-size="100%"/></text:list-level-style-number>'
+		)
+		.join("")}</text:list-style>`
+	const NESTED =
+		'<text:list text:style-name="L"><text:list-item><text:p>AA</text:p></text:list-item><text:list-item><text:p>BB</text:p>' +
+		"<text:list><text:list-item><text:p>sub</text:p></text:list-item></text:list></text:list-item>" +
+		"<text:list-item><text:p>CC</text:p></text:list-item></text:list>"
+
+	const shown = (shape: ShapeNode) =>
+		(shape.text?.paragraphs ?? []).map(({ pPr, runs }) => ({
+			text: runs.map(run => ("text" in run ? run.text : "")).join(""),
+			lvl: pPr.lvl ?? 0,
+			marL: pPr.marL,
+			indent: pPr.indent
+		}))
+	const labels = (shape: ShapeNode): (number | undefined)[] => {
+		const counters = new AutonumberCounters()
+
+		return (shape.text?.paragraphs ?? []).map(({ pPr: { bullet, lvl = 0 } }) =>
+			bullet?.kind === "autoNum" ? counters.next(lvl, bullet.scheme, bullet.startAt ?? 1) : undefined
+		)
+	}
+
+	async function body(bytes: Uint8Array) {
+		const d = await driveSession(bytes, "odp")
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		await review(d.context, slide)
+
+		return { d, slide, shape: () => bodyOf(d.session.deck.nodes.get(slide)?.shapes ?? []) }
+	}
+
+	// The shape's text with paragraph `at` changed by `pPr` and typed in, saved: what the session shows and what the
+	// saved file reads as.
+	async function edited(markup: string, at: number, pPr: (own: Paragraph["pPr"]) => Paragraph["pPr"]) {
+		const { d, slide, shape } = await body(
+			odpBytes({
+				automatic: bullets("L", ["0cm", "0.6cm"]) + bullets("M", ["2cm"]) + bullets("F", ["4cm"]) + numbers,
+				body:
+					'<draw:page draw:name="P" draw:master-page-name="M"><draw:frame draw:name="Body" svg:x="1cm" svg:y="1cm" svg:width="20cm" svg:height="10cm">' +
+					`<draw:text-box>${markup}</draw:text-box></draw:frame></draw:page>`
+			})
+		)
+		const text = shape().text ?? { bodyPr: {}, paragraphs: [] }
+		const paragraphs = text.paragraphs.map((paragraph, index): Paragraph =>
+			index === at ? { ...paragraph, pPr: pPr(paragraph.pPr), runs: [{ kind: "r", text: "typed", rPr: {} }] } : paragraph
+		)
+
+		expect(
+			await d.command({ family: "text", kind: "setText", target: { slide, id: shape().id }, body: { ...text, paragraphs } })
+		).toEqual(expect.objectContaining({ ok: true }))
+
+		const saved = await d.save()
+
+		expect(saved.result).toEqual(expect.objectContaining({ kind: "written" }))
+
+		const content = strFromU8(unzipSync(saved.bytes as Uint8Array)["content.xml"] as Uint8Array)
+
+		return { content, session: shape(), file: (await body(saved.bytes as Uint8Array)).shape() }
+	}
+
+	it.each([
+		["a level deeper beside a nested item (Tab)", 0, STEP, 1],
+		["a level up (Shift+Tab)", 2, -STEP, -1],
+		["a margin of its own", 1, 864_000, 0]
+	])("saves a bullet moved to %s", async (_name, at, by, levels) => {
+		const { session, file } = await edited(NESTED, at, pPr => ({
+			...pPr,
+			lvl: (pPr.lvl ?? 0) + levels,
+			marL: Math.max(0, (pPr.marL ?? 0) + by)
+		}))
+
+		const moved = shown(session)[at]
+
+		expect(moved?.text).toBe("typed")
+		expect(shown(session).some(item => item.lvl === moved?.lvl && item.marL !== moved.marL)).toBe(true)
+		expect(shown(file)).toEqual(shown(session))
+	})
+
+	// LibreOffice draws the first line of a list header, or of a paragraph after an item's first, at its own fo:text-indent
+	// (measured headless, exported to PDF: under levels of either kind, hanging and indented).
+	it.each([
+		["heading a nested list", NESTED, 2],
+		["after a nested item", NESTED.replace("<text:p>sub</text:p>", "<text:p>sub</text:p><text:p>more</text:p>"), 3]
+	])("saves a first-line indent of a paragraph without a bullet %s", async (_name, markup, at) => {
+		for (const indent of [-360_000, 180_000]) {
+			const { session, file } = await edited(markup, at, () => ({ lvl: 1, marL: 720_000, indent, bullet: { kind: "none" } }))
+
+			expect(shown(session)[at]).toEqual({ text: "typed", lvl: 1, marL: 720_000, indent })
+			expect(shown(file)).toEqual(shown(session))
+		}
+	})
+
+	it("gives a level of unbulleted paragraphs alone no margin, which LibreOffice adds to theirs", async () => {
+		const { content } = await edited(NESTED, 2, () => ({ lvl: 1, marL: 720_000, indent: 0, bullet: { kind: "none" } }))
+
+		expect(content).toMatch(
+			/<text:list-level-style-number text:level="2" style:num-format=""><style:list-level-properties text:space-before="0cm" text:min-label-width="0cm"/u
+		)
+	})
+
+	it("keeps one list where the margins agree", async () => {
+		const { content } = await edited(NESTED, 0, pPr => pPr)
+
+		expect(content.match(/<text:list text:style-name=/gu)).toHaveLength(1)
+	})
+
+	it.each([
+		["at the first level", 4],
+		["at a nested level", 2]
+	])("numbers on through items with a margin of their own %s", async (_name, at) => {
+		const item = (content: string, nested = ""): string => `<text:list-item><text:p>${content}</text:p>${nested}</text:list-item>`
+		const { content, session, file } = await edited(
+			`<text:list text:style-name="N">${item("a", `<text:list>${item("a1")}${item("a2")}${item("a3")}</text:list>`)}${item("b")}${item("c")}</text:list>`,
+			at,
+			pPr => ({ ...pPr, marL: (pPr.marL ?? 0) + STEP })
+		)
+
+		expect(shown(file)).toEqual(shown(session))
+		expect(labels(session)).toEqual([1, 1, 2, 3, 2, 3])
+		expect(labels(file)).toEqual([1, 1, 2, 3, 2, 3])
+		expect(content).not.toContain("text:start-value")
+	})
+
+	it("edits a text LibreOffice wrote with a list per margin", async () => {
+		const { session, file } = await edited(
+			["L", "M", "F", "L"]
+				.map(name => `<text:list text:style-name="${name}"><text:list-item><text:p>${name}</text:p></text:list-item></text:list>`)
+				.join(""),
+			3,
+			pPr => pPr
+		)
+
+		expect(shown(session).map(item => item.marL)).toEqual([216_000, 936_000, 1_656_000, 216_000])
+		expect(shown(file)).toEqual(shown(session))
+	})
+
+	async function converted(paragraphs: readonly string[]) {
+		const bytes = buildPptx({
+			slides: [
+				{
+					shapes: sp(
+						2,
+						"Body",
+						undefined,
+						`${xfrm(100_000, 100_000, 5_000_000, 1_000_000)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>`,
+						pptxBody(paragraphs.map(pPr => `<a:p>${pPr}<a:r><a:rPr lang="en-US"/><a:t>x</a:t></a:r></a:p>`).join(""))
+					)
+				}
+			]
+		})
+		const open = await openPptx(bytesSource(bytes))
+
+		if (open.kind !== "opened") throw new Error(open.reason)
+
+		await open.parts.parseAll()
+
+		const sink = memorySink()
+		const result = await convertPresentation(
+			open.deck,
+			{ format: "pptx", parts: open.parts, source: { archive: await ZipArchive.open(bytesSource(bytes)), package: open.parts.opc } },
+			"odp",
+			sink,
+			{}
+		)
+
+		if ("kind" in result) throw new Error(result.reason)
+
+		return { losses: result.losses, shape: (await body(sink.bytes())).shape() }
+	}
+
+	it("keeps each bullet's margin when a pptx is converted", async () => {
+		const margins = [342_900, 1_828_800, 1_080_000, 342_900]
+		const { shape, losses } = await converted(
+			margins.map(marL => `<a:pPr marL="${String(marL)}" indent="-342900"><a:buChar char="•"/></a:pPr>`)
+		)
+
+		expect(losses).toEqual([])
+		// Lengths are written in cm to a few places.
+		expect(shown(shape).map(item => Math.round((item.marL ?? 0) / 400))).toEqual(margins.map(marL => Math.round(marL / 400)))
+	})
+
+	it("keeps a pptx numbering that names 1 as its start in one list with one that names none", async () => {
+		const { shape, losses } = await converted(
+			['startAt="1"', "", 'startAt="1"'].map(
+				start => `<a:pPr marL="342900" indent="-342900"><a:buAutoNum type="arabicPeriod" ${start}/></a:pPr>`
+			)
+		)
+
+		expect(losses).toEqual([])
+		expect(labels(shape)).toEqual([1, 2, 3])
 	})
 })

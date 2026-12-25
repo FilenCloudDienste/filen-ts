@@ -1,6 +1,7 @@
 import { OdfNs, readElement } from "../../../odf/index"
 import { digestOf, sameDigest } from "../../../presentation/edit/changes"
 import { JUMP_REPLACEMENT } from "../../../presentation/edit/integrity"
+import { isRawPart } from "../../../presentation/edit/ops"
 import {
 	refused,
 	type Action,
@@ -11,25 +12,28 @@ import {
 	type Run,
 	type RunProps,
 	type SlideRef,
+	type SourceRef,
 	type TextBody
 } from "../../../presentation/model"
 import { AutonumberCounters } from "../../../presentation/text/autonum"
 import { Namespaces, NodeKind, encodeUtf8, escapeAttribute, escapeText, parseXml } from "../../../xml/index"
-import {
-	NEAR_NUMBERINGS,
-	NUMBERING_ALIASES,
-	ODF_NUMBERINGS,
-	embeddedListStyle,
-	levelProps,
-	paraPropsOf,
-	readDateField,
-	styledRunProps
-} from "../../read/text"
+import { embeddedListStyle, levelProps, paraPropsOf, readDateField, styledRunProps } from "../../read/text"
 import type { Fragment } from "../../read/context"
 import { packagePart } from "../../read/fills"
 import type { OdpEmitFamily } from "../emit"
 import { odpParagraphKey } from "../../../anim/odf"
-import { OdpStyles, cm, hexColor, paragraphAttributes, percent, runAttributes, setChild, setProperty, styleChanges } from "../styles"
+import {
+	OdpStyles,
+	attributeMarkup,
+	baseRunProps,
+	cm,
+	paragraphAttributes,
+	runAttributes,
+	setChild,
+	setProperty,
+	styleChanges
+} from "../styles"
+import { SCHEMES, UNWRITABLE, fieldElement, labelAttributes } from "../forms"
 import { isRefused } from "../../../presentation/refusal"
 import { odpScaledTextChanges } from "./design"
 
@@ -70,9 +74,14 @@ export const emitOdpText: OdpEmitFamily = {
 			fragment: context.document === undefined ? undefined : context.styles.env.fragmentOf(context.document),
 			outline: request.shape?.ph?.type === "body" && slide.kind !== "notes",
 			ids: new Set(),
+			...(shape?.src === undefined ? {} : { source: shape.src }),
 			...(given === undefined ? {} : { given }),
 			jump: target => {
-				const at = deck.slides.indexOf(slide.ref)
+				// Notes jump from the slide they are of.
+				const at =
+					slide.kind === "notes"
+						? deck.slides.findIndex(ref => deck.nodes.get(ref)?.notes === slide.ref)
+						: deck.slides.indexOf(slide.ref)
 
 				return at < 0 ? undefined : deck.slides[jumpIndex(target, at, deck.slides.length) ?? -1]
 			}
@@ -85,12 +94,14 @@ export const emitOdpText: OdpEmitFamily = {
 
 export interface TextWriteScope {
 	readonly styles: OdpStyles
-	// The source fragment the shape's paragraphs came from, when the shape has a source.
+	// The page the shape is on, when it has a source.
 	readonly fragment: Fragment | undefined
 	// An outline object: paragraphs whose bullets the model leaves to inheritance stay in an unstyled list.
 	readonly outline: boolean
 	// The slide a relative jump of the shape's slide lands on now (ODF links name pages, not "next").
 	jump?(target: "next" | "previous" | "first" | "last"): SlideRef | undefined
+	// The shape's own source element (absent: a shape an edit made): its paragraphs are the ones that keep their IDs.
+	readonly source?: SourceRef
 	// Paragraph IDs written so far (each is written once).
 	readonly ids: Set<string>
 	// The xml:id a paragraph without one of its source is given (a by-paragraph effect's target).
@@ -110,19 +121,6 @@ export function jumpIndex(
 
 const SPACE = 0x20
 const TAB = 0x09
-
-// Characters XML 1.0 cannot hold (§2.2), and line breaks inside a run (a break is a br run).
-const UNWRITABLE = {
-	test(text: string): boolean {
-		for (let k = 0; k < text.length; k++) {
-			const code = text.charCodeAt(k)
-
-			if ((code < 0x20 && code !== TAB) || code === 0xfffe || code === 0xffff) return true
-		}
-
-		return false
-	}
-}
 
 interface Cursor {
 	// The reader's state: the last character written was a collapsible space (or the paragraph has just begun).
@@ -179,21 +177,6 @@ function writeChars(cursor: Cursor, text: string, last: boolean): Refused | unde
 
 	flushSpaces()
 	flushPlain()
-
-	return undefined
-}
-
-const FIELD_ELEMENTS: Readonly<Record<string, string>> = {
-	slidenum: "text:page-number",
-	"odf:page-count": "text:page-count"
-}
-
-function fieldElement(type: string): string | undefined {
-	if (FIELD_ELEMENTS[type] !== undefined) return FIELD_ELEMENTS[type]
-	// datetime10 to datetime13 are time formats (ST_TextField); the rest, date plus time included, are dates.
-	if (/^datetime1[0-3]$/u.test(type)) return "text:time"
-	if (/^datetime(?:\d*|FigureOut)$/u.test(type)) return "text:date"
-	if (/^odf:[a-z-]+$/u.test(type)) return `text:${type.slice(4)}`
 
 	return undefined
 }
@@ -324,8 +307,7 @@ function spanStyle(scope: TextWriteScope, own: RunProps): string | Refused | und
 // maps set from the target; the source's own name when it reads back the same.
 function paragraphStyle(
 	scope: TextWriteScope,
-	source: string | undefined,
-	pPr: ParaProps,
+	paragraph: Paragraph,
 	marL: number | undefined,
 	withIndent: boolean,
 	base: RunProps,
@@ -333,6 +315,8 @@ function paragraphStyle(
 	// places the line, and LibreOffice starts the label at the indents the paragraph had).
 	sourceIndents = false
 ): string | Refused | undefined {
+	const { pPr } = paragraph
+	const source = sourceStyleOf(scope, paragraph)
 	const { indent: _indent, ...noIndent } = pPr
 	const own = paragraphAttributes(withIndent ? pPr : noIndent, marL)
 
@@ -360,6 +344,16 @@ function paragraphStyle(
 	if (own.attributes.size === 0 && text.size === 0 && own.tabs === undefined && source === undefined) return undefined
 
 	const changes = styleChanges()
+	// A style cannot take back what it inherits: with a value there the paragraph has not, the source style's other
+	// properties are written in one without a parent.
+	const apart = source !== undefined && inheritsMore(scope, source, paragraph, sourceIndents)
+
+	if (apart) {
+		const { context } = scope.styles.env
+
+		for (const [kind, { attributes }] of Object.entries(context.ownStyle("paragraph", source, scope.styles.scope)))
+			for (const [name, value] of attributes) setProperty(changes, kind, name, value)
+	}
 
 	for (const name of MODEL_PARAGRAPH_ATTRIBUTES)
 		if (!sourceIndents || (name !== "fo:margin-left" && name !== "fo:text-indent")) setProperty(changes, "paragraph", name, null)
@@ -369,34 +363,56 @@ function paragraphStyle(
 
 	setChild(changes, "paragraph", "style:tab-stops", own.tabs ?? null)
 
-	return scope.styles.derived("paragraph", source, changes)
+	return scope.styles.derived("paragraph", apart ? undefined : source, changes)
 }
 
-// The source element of a paragraph read from the shape's own fragment (-1 when it has none there).
-function sourceNode(scope: TextWriteScope, paragraph: Paragraph): number {
+// Whether the common style a paragraph's source style inherits from (or is) sets what the paragraph, or a run of it, does
+// not have (`indents`: its margin and first-line indent aside).
+function inheritsMore(scope: TextWriteScope, source: string, { pPr, runs }: Paragraph, indents: boolean): boolean {
+	const { env, scope: stream } = scope.styles
+	const own = scope.styles.style("paragraph", source)
+	const parent = own?.automatic === true ? own.parent : source
+
+	if (parent === undefined) return false
+
+	const { paragraph, text } = env.context.ownStyle("paragraph", parent, stream)
+	const lacks = (props: object, inherited: object): boolean =>
+		Object.entries(inherited).some(([key, value]) => value !== undefined && (props as Record<string, unknown>)[key] === undefined)
+	const { marL, indent, ...unindented } = paraPropsOf(paragraph)
+	const read = styledRunProps(env.context, text)
+
+	return (
+		lacks(pPr, indents ? unindented : { ...unindented, marL, indent }) ||
+		runs.some(run => run.kind !== "opaque" && lacks(run.rPr, read))
+	)
+}
+
+// The source element of a paragraph read from the page, or from markup an undo or a copy held.
+function sourceOf(scope: TextWriteScope, paragraph: Paragraph): { readonly fragment: Fragment; readonly node: number } | undefined {
 	const src = paragraph.src
-	const fragment = scope.fragment
 
-	if (src?.format !== "odp" || fragment === undefined || !fragment.holds(src)) return -1
-	if (src.node <= 0 || src.node >= fragment.document.count) return -1
+	if (src?.format !== "odp") return undefined
 
-	return src.node
+	const page = scope.fragment
+	const fragment = page?.holds(src) === true ? page : isRawPart(src.part) ? scope.styles.env.sourceFragment(src) : undefined
+
+	return fragment === undefined || src.node <= 0 || src.node >= fragment.document.count ? undefined : { fragment, node: src.node }
 }
 
 function sourceStyleOf(scope: TextWriteScope, paragraph: Paragraph): string | undefined {
-	const node = sourceNode(scope, paragraph)
+	const source = sourceOf(scope, paragraph)
 
-	return node < 0 ? undefined : scope.fragment?.attributes(node).get("text:style-name")
+	return source?.fragment.attributes(source.node).get("text:style-name")
 }
 
 // The span styles of a paragraph's source element, for runs written again that read the same as one of them (the
 // span style then keeps what the model does not carry, such as a font's pitch).
 function sourceSpanStyles(scope: TextWriteScope, paragraph: Paragraph): string[] {
-	const node = sourceNode(scope, paragraph)
-	const fragment = scope.fragment
+	const source = sourceOf(scope, paragraph)
 
-	if (node < 0 || fragment === undefined) return []
+	if (source === undefined) return []
 
+	const { fragment, node } = source
 	const out: string[] = []
 	const document = fragment.document
 	const stack = [node]
@@ -432,59 +448,26 @@ function reusedSpanStyle(scope: TextWriteScope, candidates: readonly string[], o
 	return undefined
 }
 
-// The data styles of a source paragraph's variable date and time fields by the type each reads as, in order (undefined:
-// a field without one).
-function sourceDateStyles(scope: TextWriteScope, paragraph: Paragraph): ReadonlyMap<string, readonly (string | undefined)[]> {
-	const out = new Map<string, (string | undefined)[]>()
-	const node = sourceNode(scope, paragraph)
-	const fragment = scope.fragment
+// A field's attributes: those of the element it was read from, else (a date or time) its data style.
+function fieldMarkup({ styles }: TextWriteScope, element: string, run: Extract<Run, { kind: "fld" }>): string {
+	const { context } = styles.env
+	const own = context.fieldAttributes(run.id, element, run.text)
 
-	if (node < 0 || fragment === undefined) return out
+	if (element !== "text:date" && element !== "text:time") return attributeMarkup(own ?? [])
 
-	const document = fragment.document
-	const end = document.end(node)
+	const style = own?.find(([name]) => name === "style:data-style-name")?.[1]
 
-	for (let at = node + 1; at < document.count && document.start(at) < end; at++) {
-		if (document.kind(at) !== NodeKind.Element) continue
+	if (own !== undefined && readDateField(context, styles.scope, element, style) === run.type) return attributeMarkup(own)
 
-		const name = fragment.name(at)
+	const made = styles.dataStyle(run.type)
 
-		if (name !== "text:date" && name !== "text:time") continue
-
-		const attributes = fragment.attributes(at)
-
-		if (attributes.get("text:fixed") === "true") continue
-
-		const style = attributes.get("style:data-style-name")
-		const type = readDateField(scope.styles.env.context, scope.styles.scope, name, style)
-		const styles = out.get(type)
-
-		if (styles === undefined) out.set(type, [style])
-		else styles.push(style)
-	}
-
-	return out
+	return attributeMarkup(made === undefined ? [] : [["style:data-style-name", made]])
 }
 
 function writeRuns(scope: TextWriteScope, paragraph: Paragraph, base: RunProps): string | Refused {
 	const cursor: Cursor = { space: true, out: "" }
 	const runs = paragraph.runs
 	const spans = sourceSpanStyles(scope, paragraph)
-	// The source's date and time formats, and how many fields of each type are written.
-	let formats: ReadonlyMap<string, readonly (string | undefined)[]> | undefined
-	const fields = new Map<string, number>()
-	// The data style a date or time field is written with: that of the source's field of its type at its place (the last
-	// one's past them), a new one where the source has none.
-	const dateStyle = (type: string): string | undefined => {
-		formats ??= sourceDateStyles(scope, paragraph)
-
-		const styles = formats.get(type)
-		const at = fields.get(type) ?? 0
-
-		fields.set(type, at + 1)
-
-		return styles === undefined ? scope.styles.dataStyle(type) : styles[Math.min(at, styles.length - 1)]
-	}
 	let lastText = -1
 
 	for (let k = runs.length - 1; k >= 0 && lastText < 0; k--) if (runs[k]?.kind !== "br") lastText = k
@@ -541,9 +524,7 @@ function writeRuns(scope: TextWriteScope, paragraph: Paragraph, base: RunProps):
 				if (element === undefined) return refused("unsupported", `field ${run.type}`)
 				if (UNWRITABLE.test(run.text)) return refused("unsupported", "a character text cannot hold")
 
-				const format = element === "text:date" || element === "text:time" ? dateStyle(run.type) : undefined
-
-				cursor.out += `<${element}${format === undefined ? "" : ` style:data-style-name="${escapeAttribute(format)}"`}>${escapeText(run.text)}</${element}>`
+				cursor.out += `<${element}${fieldMarkup(scope, element, run)}>${escapeText(run.text)}</${element}>`
 				cursor.space = false
 				break
 			}
@@ -555,22 +536,7 @@ function writeRuns(scope: TextWriteScope, paragraph: Paragraph, base: RunProps):
 	return cursor.out
 }
 
-// The paragraph's base run properties: its end-of-paragraph ones when every run has each of them (the reader reads
-// each run as the paragraph's properties with its span's over them: a span can change a property, never take one
-// away), else none.
-function baseRunProps(paragraph: Paragraph): RunProps {
-	const end = paragraph.endRPr ?? {}
-	const keys = Object.keys(end).filter(key => key !== "hlinkClick")
-	const covers = (rPr: RunProps): boolean => keys.every(key => (rPr as Record<string, unknown>)[key] !== undefined)
-
-	return paragraph.runs.every(run => run.kind === "opaque" || covers(run.rPr)) ? end : {}
-}
-
 // --- Lists. ---
-
-// ST_TextAutonumberScheme values ODF numbering reads back as (read/text.ts ODF_NUMBERINGS): format, prefix, suffix.
-// A scheme held only as another is refused here (the conversion writes it as that one, emit through fresh.ts).
-const SCHEMES = new Map([...ODF_NUMBERINGS].filter(([scheme]) => !NEAR_NUMBERINGS.has(scheme) && !NUMBERING_ALIASES.has(scheme)))
 
 // A picture label's size (fo:width, fo:height): LibreOffice draws a picture level without one as nothing.
 interface PictureSize {
@@ -588,10 +554,15 @@ interface LevelBullet {
 	readonly indent: number
 }
 
+// A bullet as the reader gives it: a numbering's start of 1 is none.
+function readBullet(bullet: Bullet): Bullet {
+	return bullet.kind === "autoNum" && bullet.startAt === 1 ? { kind: "autoNum", scheme: bullet.scheme } : bullet
+}
+
 function levelOf(pPr: ParaProps, image?: PictureSize): LevelBullet {
 	return {
 		...(image === undefined ? {} : { image }),
-		bullet: pPr.bullet ?? { kind: "none" },
+		bullet: readBullet(pPr.bullet ?? { kind: "none" }),
 		buClr: pPr.buClr,
 		buSz: pPr.buSz,
 		buFont: pPr.buFont,
@@ -602,27 +573,9 @@ function levelOf(pPr: ParaProps, image?: PictureSize): LevelBullet {
 
 // One list level element (§16.31–§16.33) giving `level`'s bullet and indents.
 function levelMarkup(depth: number, level: LevelBullet): string | Refused {
-	const text: string[] = []
+	const text = labelAttributes(level)
 
-	if (level.bullet.kind !== "none" && level.buClr !== undefined && level.buClr !== "text") {
-		const color = hexColor(level.buClr)
-
-		if (isRefused(color)) return color
-
-		text.push(`fo:color="${color}"`)
-	}
-
-	if (level.bullet.kind === "char" && level.buFont !== undefined && level.buFont !== "text")
-		text.push(`fo:font-family="${escapeAttribute(level.buFont.typeface)}"`)
-
-	// The label's size as its text properties' fo:font-size (§20.183), a percentage of the text's: LibreOffice Impress
-	// reads a label's size there only (it ignores text:bullet-relative-size, and draws a bullet or number without one
-	// tiny), so a label the size of its text is written 100%.
-	if (level.bullet.kind !== "none" && level.buSz !== undefined && level.buSz !== "text") {
-		if (!("pct" in level.buSz)) return refused("unsupported", "a bullet size in points")
-
-		text.push(`fo:font-size="${percent(level.buSz.pct / 1000)}"`)
-	} else if (level.bullet.kind === "char" || level.bullet.kind === "autoNum") text.push('fo:font-size="100%"')
+	if (isRefused(text)) return text
 
 	// A hanging or flush first line is placed by text:space-before and text:min-label-width (§19.880
 	// label-width-and-position, the mode LibreOffice Impress lays lists out in): the label starts at marL + indent and
@@ -681,12 +634,15 @@ export function bulletSize(size: ParaProps["buSz"]): ParaProps["buSz"] {
 	return size !== undefined && size !== "text" && "pct" in size && size.pct === 100_000 ? "text" : size
 }
 
-// A list paragraph's label fields compared with what its level gives (its indents are its own, written with it).
+// A list paragraph's label fields compared with what its level gives. Its margin is its level's (runEnd) or its own,
+// written with it.
 function matches(pPr: ParaProps, read: Partial<ParaProps>, bulleted: boolean): boolean {
 	if (!bulleted) return pPr.bullet === undefined || pPr.bullet.kind === "none"
 
 	// A number's font is the text's (ODF reads a font for bullet characters only).
-	const keys = pPr.bullet?.kind === "char" ? (["bullet", "buClr", "buSz", "buFont"] as const) : (["bullet", "buClr", "buSz"] as const)
+	const keys = pPr.bullet?.kind === "char" ? (["buClr", "buSz", "buFont"] as const) : (["buClr", "buSz"] as const)
+
+	if (pPr.bullet !== undefined && !same(readBullet(pPr.bullet), read.bullet)) return false
 
 	for (const key of keys) {
 		const value = pPr[key]
@@ -846,12 +802,12 @@ export function textMarkup(scope: TextWriteScope, body: TextBody): string | Refu
 function sourceHeader(
 	scope: TextWriteScope,
 	paragraph: Paragraph
-): { readonly list: number; readonly header: number; readonly style: string } | undefined {
-	const node = sourceNode(scope, paragraph)
-	const fragment = scope.fragment
+): { readonly fragment: Fragment; readonly header: number; readonly style: string } | undefined {
+	const source = sourceOf(scope, paragraph)
 
-	if (node < 0 || fragment === undefined) return undefined
+	if (source === undefined) return undefined
 
+	const { fragment, node } = source
 	const document = fragment.document
 	const header = document.parent(node)
 	const list = header < 0 ? -1 : document.parent(header)
@@ -863,7 +819,7 @@ function sourceHeader(
 
 	const style = fragment.attributes(list).get("text:style-name")
 
-	return style === undefined ? undefined : { list, header, style }
+	return style === undefined ? undefined : { fragment, header, style }
 }
 
 // Paragraphs without a bullet read from one source list header, written back in a list header under the source
@@ -891,7 +847,9 @@ function headerMarkup(
 	for (; next < entries.length; next++) {
 		const entry = entries[next] as Entry
 
-		if (entry.depth !== 0 || sourceHeader(scope, entry.paragraph)?.header !== header.header) break
+		const own = entry.depth === 0 ? sourceHeader(scope, entry.paragraph) : undefined
+
+		if (own?.header !== header.header || own.fragment !== header.fragment) break
 
 		const pPr = entry.paragraph.pPr
 
@@ -913,7 +871,8 @@ function headerMarkup(
 }
 
 // The IDs a source paragraph carries (§19.914 xml:id, text:id): animations and links name the paragraph by them, so
-// the paragraph written in its place keeps them (the first written from it, when an edit split it).
+// the paragraph written in its place keeps them (the first written from it, when an edit split it). A paragraph read
+// from another shape (a copy's, whose original has it still) takes none of them.
 function idsOf(scope: TextWriteScope, paragraph: Paragraph): string {
 	const given = scope.given?.get(paragraph)
 	const own = sourceIds(scope, paragraph)
@@ -930,8 +889,11 @@ function sourceIds(scope: TextWriteScope, paragraph: Paragraph): string {
 	const src = paragraph.src
 	const fragment = scope.fragment
 
-	if (src?.format !== "odp" || fragment === undefined || !fragment.holds(src)) return ""
-	if (src.node <= 0 || src.node >= fragment.document.count) return ""
+	if (src?.format !== "odp" || fragment === undefined || !fragment.holds(src) || !fragment.holds(scope.source)) return ""
+
+	const document = fragment.document
+
+	if (document.start(src.node) < document.start(scope.source.node) || document.end(src.node) > document.end(scope.source.node)) return ""
 
 	const attributes = fragment.attributes(src.node)
 	let out = ""
@@ -956,7 +918,7 @@ function paragraphMarkup(
 	sourceIndents = false
 ): string | Refused {
 	const base = baseRunProps(paragraph)
-	const style = paragraphStyle(scope, sourceStyleOf(scope, paragraph), paragraph.pPr, marL, withIndent, base, sourceIndents)
+	const style = paragraphStyle(scope, paragraph, marL, withIndent, base, sourceIndents)
 
 	if (isRefused(style)) return style
 
@@ -975,11 +937,11 @@ function paragraphMarkup(
 // written again (its sizes scaled with the text), as LibreOffice sizes an empty paragraph's line by it; the reader
 // takes no properties from it.
 function sourceEndSpan(scope: TextWriteScope, paragraph: Paragraph): string | undefined {
-	const node = sourceNode(scope, paragraph)
-	const fragment = scope.fragment
+	const source = sourceOf(scope, paragraph)
 
-	if (node < 0 || fragment === undefined) return undefined
+	if (source === undefined) return undefined
 
+	const { fragment, node } = source
 	const document = fragment.document
 	let last = -1
 
@@ -1001,7 +963,7 @@ function sourceEndSpan(scope: TextWriteScope, paragraph: Paragraph): string | un
 }
 
 // The level each depth of a run of list paragraphs gets: the first item's bullet and indents at that depth (a depth
-// only list headers use: their margin, no bullet).
+// only list headers use: none of either, as LibreOffice adds a level's margin to a header's own).
 function runLevels(scope: TextWriteScope, entries: readonly Entry[], from: number, end: number): Map<number, LevelBullet> {
 	const levels = new Map<number, LevelBullet>()
 
@@ -1015,7 +977,7 @@ function runLevels(scope: TextWriteScope, entries: readonly Entry[], from: numbe
 	for (let index = from; index < end; index++) {
 		const entry = entries[index] as Entry
 
-		if (!levels.has(entry.depth)) levels.set(entry.depth, { ...levelOf(entry.paragraph.pPr), bullet: { kind: "none" }, indent: 0 })
+		if (!levels.has(entry.depth)) levels.set(entry.depth, levelOf({}))
 	}
 
 	return levels
@@ -1028,10 +990,10 @@ function pictureSize(scope: TextWriteScope, paragraph: Paragraph, depth: number)
 
 	if (bullet?.kind !== "blip") return undefined
 
-	const node = sourceNode(scope, paragraph)
-	const fragment = scope.fragment
+	const source = sourceOf(scope, paragraph)
 
-	if (node >= 0 && fragment !== undefined) {
+	if (source !== undefined) {
+		const { fragment, node } = source
 		let list = -1
 
 		for (let at = fragment.document.parent(node); at > 0; at = fragment.document.parent(at))
@@ -1060,7 +1022,8 @@ function pictureSize(scope: TextWriteScope, paragraph: Paragraph, depth: number)
 }
 
 // The end of a run of list paragraphs one list style can give: consecutive list entries with their bullets either
-// all inherited or all given, each depth's items agreeing on bullet and indent.
+// all inherited or all given, each depth's items agreeing on bullet, indent and, where the level places their lines (a
+// hanging or flush first line, levelMarkup), margin.
 function runEnd(entries: readonly Entry[], from: number, inherited: boolean): number {
 	const seen = new Map<number, string>()
 	let end = from
@@ -1071,7 +1034,8 @@ function runEnd(entries: readonly Entry[], from: number, inherited: boolean): nu
 		if (entry.depth === 0 || (entry.paragraph.pPr.bullet === undefined) !== inherited) break
 		if (inherited || !entry.item) continue
 
-		const key = digestOf({ ...levelOf(entry.paragraph.pPr), marL: 0 })
+		const level = levelOf(entry.paragraph.pPr)
+		const key = digestOf(level.indent <= 0 ? level : { ...level, marL: 0 })
 		const held = seen.get(entry.depth)
 
 		if (held === undefined) seen.set(entry.depth, key)
