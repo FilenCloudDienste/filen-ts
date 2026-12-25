@@ -46,6 +46,7 @@ import {
 	type SlideRef,
 	slideRef
 } from "../../model"
+import { forEachShape } from "../../shapes"
 import type { ApplyContext, ApplyFamily, ApplyResult, Touch } from "../apply"
 import { findShape } from "../changes"
 import type { ChartOp, DeckOp } from "../ops"
@@ -98,6 +99,12 @@ export interface ChartRelationship {
 	readonly external: boolean
 }
 
+// An entry of an ODP chart object beside its content.xml, carried over when the chart is written into a new object.
+export interface ObjectStream {
+	readonly bytes: Uint8Array
+	readonly mediaType: string
+}
+
 export interface ChartLineage {
 	readonly format: "pptx" | "odp"
 	// The package part the chart is in (pptx: the chart part; ODP: the object's path, "Object 1"), once it has one.
@@ -105,9 +112,9 @@ export interface ChartLineage {
 	// pptx: its embedded workbook part and kind, once it has one.
 	workbookHome: string | undefined
 	workbookKind: WorkbookKind | undefined
-	// pptx: the source chart part's relationships; ODP: the object's other streams (styles.xml, meta.xml) by name.
+	// pptx: the source chart part's relationships; ODP: the object's other entries (styles.xml, its pictures) by name in it.
 	readonly rels: readonly ChartRelationship[]
-	readonly streams: ReadonlyMap<string, Uint8Array>
+	readonly streams: ReadonlyMap<string, ObjectStream>
 	// The source's workbook as read when Edit Data first replaced it: a version that keeps the source's workbook
 	// writes it back once a save wrote another into its home.
 	original: ChartWorkbook | undefined
@@ -146,7 +153,7 @@ interface SourceChart {
 	readonly document: XmlDocument
 	readonly object: Uint8Array | undefined
 	readonly rels: readonly ChartRelationship[]
-	readonly streams: ReadonlyMap<string, Uint8Array>
+	readonly streams: ReadonlyMap<string, ObjectStream>
 	readonly workbook: ChartWorkbook | undefined
 }
 
@@ -428,6 +435,14 @@ interface RelationshipLike {
 	readonly partName?: string | undefined
 }
 
+export interface ObjectEntry {
+	// Its name in the object's folder.
+	readonly name: string
+	readonly size: number
+	readonly mediaType: string
+	read(slicing?: Slicing): Promise<Uint8Array>
+}
+
 // What prepare reads the package through: the engine's parts of either format.
 export interface ChartPartSource {
 	readonly opc: {
@@ -437,6 +452,8 @@ export interface ChartPartSource {
 	}
 	// A document the deck's parts hold (ODP: a chart object's translation, "Object 1/chart.xml").
 	document?(part: string): XmlDocument | undefined
+	// ODP: the entries in an object's folder, those of one a save let go of that the session holds too.
+	objectEntries?(path: string): readonly ObjectEntry[]
 }
 
 function zipName(part: string): string {
@@ -460,8 +477,6 @@ function objectPathOf(part: string): string {
 	return path.startsWith("/") ? path.slice(1) : path
 }
 
-const ODP_OBJECT_STREAMS = ["styles.xml", "meta.xml"]
-
 function workbookType(kind: WorkbookKind): string {
 	return kind === "xlsx" ? XLSX_CONTENT_TYPE : XLS_CONTENT_TYPE
 }
@@ -481,18 +496,16 @@ async function readSource(
 
 	if (deck.format === "odp") {
 		const document = source.document?.(frame.part)
-		const path = objectPathOf(frame.part)
-		const object = await readEntry(source, `${path}/content.xml`, slicing)
+		const entries = source.objectEntries?.(objectPathOf(frame.part)) ?? []
+		const content = entries.find(entry => partKey(entry.name) === "content.xml")
 
-		if (document === undefined || object === undefined) return undefined
+		if (document === undefined || content === undefined || content.size > MAX_CHART_BYTES) return undefined
 
-		const streams = new Map<string, Uint8Array>()
+		const object = await content.read(slicing)
+		const streams = new Map<string, ObjectStream>()
 
-		for (const stream of ODP_OBJECT_STREAMS) {
-			const bytes = await readEntry(source, `${path}/${stream}`, slicing)
-
-			if (bytes !== undefined) streams.set(stream, bytes)
-		}
+		for (const entry of entries)
+			if (entry !== content) streams.set(entry.name, { bytes: await entry.read(slicing), mediaType: entry.mediaType })
 
 		const read: SourceChart = { bytes: object, document, object, rels: [], streams, workbook: undefined }
 
@@ -929,6 +942,29 @@ function frameOf(version: HeldChart): ChartFrame {
 	}
 }
 
+// The charts of shapes an undo put back as they were before an edit of them: a frame naming the package's chart names the
+// source's version once a save wrote an edit into that part (its own, or that of a copy made of it), so the next save
+// writes the source's chart again: into that part, or into one of its own where the part is another frame's.
+export function restoreCharts(deck: Deck, shapes: readonly ShapeNode[]): void {
+	const registry = registries.get(deck)
+
+	if (registry === undefined) return
+
+	forEachShape(shapes, shape => {
+		const frame = shape.frame
+
+		if (frame?.kind !== "chart" || isHeldChart(frame.part)) return
+
+		const home = deck.format === "odp" ? objectPathOf(frame.part) : frame.part
+		const lineage = registry.lineages.get(home)
+
+		if (lineage === undefined) return
+
+		for (const version of registry.held.values())
+			if (version.pristine && version.lineage === lineage && registry.holds.get(home) !== version.name) shape.frame = frameOf(version)
+	})
+}
+
 // Points the frame at `frame`; its inverse points it back at the version it named (a package chart's pristine
 // version, so an undo past a save that rewrote the chart's home shows and writes the source's chart again).
 function point(
@@ -1235,7 +1271,11 @@ function tableAlong(info: ChartInfo, cells: WorkbookCells, rows: boolean): Block
 			range.endRow !== extent.endRow ||
 			range.startCol !== (block.categories ? block.left + 1 : block.left) + index ||
 			(nameRange !== undefined && (nameRange.startRow !== block.top || nameRange.startCol !== range.startCol)) ||
-			(categoryRange !== undefined && (categoryRange.startRow !== extent.startRow || categoryRange.endRow !== extent.endRow))
+			(categoryRange !== undefined &&
+				(categoryRange.startRow !== extent.startRow ||
+					categoryRange.endRow !== extent.endRow ||
+					// Categories of its own (a scatter series' x values), which the block's would replace.
+					(block.categories && (categoryRange.startCol !== block.left || categoryRange.endCol !== block.left))))
 		)
 			return undefined
 	}

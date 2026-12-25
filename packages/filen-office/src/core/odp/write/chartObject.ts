@@ -10,8 +10,8 @@ import { MAX_CELLS, MAX_POINTS, MAX_SERIES } from "../localTable"
 // A DrawingML chart part (ECMA-376 Part 1 §21.2) as the object an ODF presentation embeds (ODF 1.3 Part 3 §11): the
 // chart as core/ods/convert/chart.ts writes one, reading a table of its own (§11.1 table:table in chart:chart) that
 // holds what the part's caches hold (c:strCache, c:numCache, §21.2.2.199, §21.2.2.120) the way LibreOffice lays one
-// out: the series' names in the first row, the categories in the first column, a column per series. A presentation
-// keeps no sheet the object could read.
+// out: the series' names in the first row, the categories in the first column, a column per series, x values of a
+// series' own (c:xVal) in a column before its values. A presentation keeps no sheet the object could read.
 
 export const LOCAL_TABLE = "local-table"
 
@@ -152,16 +152,19 @@ function cacheFormat(reader: DrawingReader, holder: number): string {
 // A cache's points by index (c:pt idx, c:v), at most MAX_POINTS; a number in a format other than General (the
 // cache's, or the point's own c:pt/@formatCode) keeps it.
 function cachePoints(reader: DrawingReader, holder: number, numeric: boolean): TableCell[] {
+	return pointsOf(reader, cacheOf(reader, holder), numeric ? cacheFormat(reader, holder) : undefined)
+}
+
+// The points of a cache, or of one level of it: numbers in `format`, texts without one.
+function pointsOf(reader: DrawingReader, cache: number, format: string | undefined): TableCell[] {
 	const out: TableCell[] = []
-	const cache = cacheOf(reader, holder)
-	const format = numeric ? cacheFormat(reader, holder) : "General"
 
 	for (const pt of reader.children(cache, D.C, "pt")) {
 		const idx = reader.number(pt, "idx", -1)
 		const text = reader.text(reader.child(pt, D.C, "v"))
 
 		if (idx < 0 || idx >= MAX_POINTS) continue
-		if (!numeric) {
+		if (format === undefined) {
 			out[idx] = text
 
 			continue
@@ -174,6 +177,62 @@ function cachePoints(reader: DrawingReader, holder: number, numeric: boolean): T
 	}
 
 	return out
+}
+
+// The characters joined category labels may take, past which only the innermost level is kept.
+const MAX_JOINED = 1_000_000
+
+// A category source's points. The levels of a multi-level one (c:multiLvlStrCache, a c:lvl each, innermost first) are
+// joined outermost first, `joined` telling so, as a table's column holds one label a point: an outer level's value
+// stands until its next one.
+function categoryPoints(reader: DrawingReader, holder: number): { readonly values: readonly TableCell[]; readonly joined: boolean } {
+	const levels = reader
+		.children(reader.child(holder, D.C, "multiLvlStrCache"), D.C, "lvl")
+		.map(level => pointsOf(reader, level, undefined))
+	const [inner, ...outer] = levels
+
+	if (inner === undefined || outer.every(level => level.length === 0))
+		return { values: cachePoints(reader, holder, reader.is(holder, D.C, "numRef")), joined: false }
+
+	const length = levels.reduce((most, level) => Math.max(most, level.length), 0)
+	const standing: TableCell[] = outer.map(() => null)
+	const values: TableCell[] = []
+	let written = 0
+
+	for (let point = 0; point < length; point++) {
+		const parts: TableCell[] = []
+
+		for (let level = outer.length - 1; level >= 0; level--) {
+			const value = outer[level]?.[point] ?? standing[level] ?? null
+
+			standing[level] = value
+			parts.push(value)
+		}
+
+		parts.push(inner[point] ?? null)
+
+		const label = parts.filter(part => part !== null && part !== "").join(" ")
+
+		written += label.length + levels.length
+		values.push(label)
+
+		if (written > MAX_JOINED) return { values: inner, joined: true }
+	}
+
+	return { values, joined: true }
+}
+
+// Whether two columns hold the same values in their first `count` rows, whatever their formats.
+function sameValues(a: readonly TableCell[], b: readonly TableCell[], count: number): boolean {
+	const plain = (cell: TableCell | undefined): string | number | null => {
+		const value = cell ?? null
+
+		return isFormatted(value) ? value.number : value
+	}
+
+	for (let row = 0; row < count; row++) if (plain(a[row]) !== plain(b[row])) return false
+
+	return true
 }
 
 // Axes whose number format is linked to the source (c:numFmt sourceLinked="1", §21.2.2.121) given the format of the
@@ -249,13 +308,24 @@ export function presentationChartObject(
 	for (let node = 0; node < document.count && series.length < MAX_SERIES; node++) if (reader.is(node, D.C, "ser")) series.push(node)
 
 	const sources = series.map(ser => {
-		const cat = reader.child(ser, D.C, "cat") >= 0 ? reader.child(ser, D.C, "cat") : reader.child(ser, D.C, "xVal")
+		const xVal = reader.child(ser, D.C, "cat") >= 0 ? -1 : reader.child(ser, D.C, "xVal")
+		const cat = xVal >= 0 ? xVal : reader.child(ser, D.C, "cat")
 		const val = reader.child(ser, D.C, "val") >= 0 ? reader.child(ser, D.C, "val") : reader.child(ser, D.C, "yVal")
 
-		return { tx: referenceOf(reader, reader.child(ser, D.C, "tx")), cat: referenceOf(reader, cat), val: referenceOf(reader, val) }
+		return {
+			tx: referenceOf(reader, reader.child(ser, D.C, "tx")),
+			cat: referenceOf(reader, cat),
+			val: referenceOf(reader, val),
+			// A scatter chart's series, and one whose x values are literals (c:xVal/c:numLit).
+			xy: xVal >= 0 || reader.child(ser, D.C, "yVal") >= 0,
+			literal: xVal >= 0 && referenceOf(reader, xVal) < 0
+		}
 	})
 	const first = sources[0]
-	const categories = first === undefined || first.cat < 0 ? [] : cachePoints(reader, first.cat, reader.is(first.cat, D.C, "numRef"))
+	// The series the table's first column is of: the first with categories, or a scatter chart's first series (one
+	// without x values reads that column, so another's never go there).
+	const base = first?.xy === true ? (first.cat >= 0 ? first : undefined) : sources.find(source => source.cat >= 0 && !source.xy)
+	const categories = base === undefined ? undefined : categoryPoints(reader, base.cat)
 	// A name of the series' own (c:tx/c:v, §21.2.2.215) goes into the table with the others, read by reference: the
 	// object then needs no name literal (LibreOffice's loext:label-string, no ODF 1.3 attribute).
 	const literals = series.map(ser => {
@@ -267,10 +337,46 @@ export function presentationChartObject(
 	const names = sources.map((source, index) =>
 		source.tx < 0 ? (literals[index]?.name ?? null) : (cachePoints(reader, source.tx, false)[0] ?? null)
 	)
-	const columns = sources.map(source => (source.val < 0 ? [] : cachePoints(reader, source.val, true)))
-	const points = Math.max(categories.length, ...columns.map(values => values.length))
+	const columns: { readonly name: TableCell; readonly values: readonly TableCell[] }[] = [
+		{ name: null, values: categories?.values ?? [] }
+	]
+	// The columns a series' x values may be found in.
+	const xColumns = base === undefined ? [] : [0]
+	let lost = categories?.joined === true
+	let xBefore = false
+	// The columns each series reads its x values (or categories) and its values from.
+	const layout = sources.map((source, index) => {
+		const values = source.val < 0 ? [] : cachePoints(reader, source.val, true)
+		let x = 0
 
-	if (series.length === 0 || (points + 1) * (series.length + 1) > MAX_CELLS) return undefined
+		if (source.xy && source.cat >= 0) {
+			xBefore = true
+
+			const own = source === base ? undefined : categoryPoints(reader, source.cat)
+
+			if (own !== undefined && own.values.length > 0) {
+				const count = Math.max(own.values.length, values.length)
+				const shared = xColumns.find(col => sameValues(columns[col]?.values ?? [], own.values, count))
+
+				x = shared ?? columns.push({ name: null, values: own.values }) - 1
+
+				if (shared === undefined) xColumns.push(x)
+				if (own.joined) lost = true
+			} else if (own !== undefined && (columns[0]?.values.length ?? 0) > 0)
+				// Blank x cells: the series takes the first column's.
+				lost = true
+		} else if (source.literal || (source.xy && xBefore))
+			// The object's series without x values takes those of one before it.
+			lost = true
+		else if (first?.xy === true && !source.xy && source.cat >= 0 && categoryPoints(reader, source.cat).values.length > 0)
+			// Bars or lines after points: the object has categories of its first plot only.
+			lost = true
+
+		return { x: column(x), y: column(columns.push({ name: names[index] ?? null, values }) - 1) }
+	})
+	const points = columns.reduce((most, { values }) => Math.max(most, values.length), 0)
+
+	if (series.length === 0 || (points + 1) * columns.length > MAX_CELLS) return undefined
 
 	// Each series reads its column of the table, every range to the longest series' last point.
 	const editor = new XmlEditor(document)
@@ -281,8 +387,11 @@ export function presentationChartObject(
 		if (f >= 0) editor.replace(f, `<${document.name(f)}>${escapeText(address)}</${document.name(f)}>`)
 	}
 
-	sources.forEach((source, index) => {
-		const col = column(index + 1)
+	layout.forEach(({ x, y: col }, index) => {
+		const source = sources[index]
+
+		if (source === undefined) return
+
 		const literal = literals[index]
 
 		if (literal !== undefined) {
@@ -295,7 +404,7 @@ export function presentationChartObject(
 		}
 
 		if (source.tx >= 0) formula(source.tx, `'${LOCAL_TABLE}'!$${col}$1`)
-		if (source.cat >= 0) formula(source.cat, `'${LOCAL_TABLE}'!$A$2:$A$${last}`)
+		if (source.cat >= 0) formula(source.cat, `'${LOCAL_TABLE}'!$${x}$2:$${x}$${last}`)
 		if (source.val >= 0) formula(source.val, `'${LOCAL_TABLE}'!$${col}$2:$${col}$${last}`)
 	})
 
@@ -303,16 +412,16 @@ export function presentationChartObject(
 	const formats = withSourceFormats(
 		rewritten,
 		drawingReader(rewritten),
-		first === undefined || first.cat < 0 ? "General" : cacheFormat(reader, first.cat),
+		base === undefined ? "General" : cacheFormat(reader, base.cat),
 		first === undefined || first.val < 0 ? "General" : cacheFormat(reader, first.val)
 	)
 	const object = chartObject(formats, theme, LOCAL_TABLE, width, height)
 
 	if (object === null) return undefined
 
-	const rows: TableCell[][] = [[null, ...names]]
+	const rows: TableCell[][] = [columns.map(({ name }) => name)]
 
-	for (let point = 0; point < points; point++) rows.push([categories[point] ?? null, ...columns.map(values => values[point] ?? null)])
+	for (let point = 0; point < points; point++) rows.push(columns.map(({ values }) => values[point] ?? null))
 
 	const at = object.content.lastIndexOf("</chart:chart>")
 
@@ -327,6 +436,6 @@ export function presentationChartObject(
 				styles.markup
 			)
 		),
-		lost: object.lost || styles.lost
+		lost: lost || object.lost || styles.lost
 	}
 }

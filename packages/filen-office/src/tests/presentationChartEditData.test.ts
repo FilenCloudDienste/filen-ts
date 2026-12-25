@@ -283,6 +283,89 @@ describe("a chart part converted to an ODP object keeps its number formats", () 
 	})
 })
 
+describe("Edit Data of a scatter chart whose series have x values of their own", () => {
+	const source = (local: string, ref: string, points: readonly (string | number)[], kind: "num" | "str" = "num"): string =>
+		`<c:${local}><c:${kind}Ref><c:f>${ref}</c:f><c:${kind}Cache><c:ptCount val="${String(points.length)}"/>${points
+			.map((value, k) => `<c:pt idx="${String(k)}"><c:v>${String(value)}</c:v></c:pt>`)
+			.join("")}</c:${kind}Cache></c:${kind}Ref></c:${local}>`
+	const line = (index: number, x: string, y: string, xs: readonly number[], ys: readonly number[]): string =>
+		`<c:ser><c:idx val="${String(index)}"/><c:order val="${String(index)}"/>${source("tx", `Sheet1!$${y}$1`, [`S${String(index + 1)}`], "str")}` +
+		`${source("xVal", `Sheet1!$${x}$2:$${x}$4`, xs)}${source("yVal", `Sheet1!$${y}$2:$${y}$4`, ys)}</c:ser>`
+	const chart = (series: string): string =>
+		`<?xml version="1.0" encoding="UTF-8"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:scatterChart><c:scatterStyle val="lineMarker"/>${series}<c:axId val="1"/><c:axId val="2"/></c:scatterChart><c:valAx><c:axId val="1"/><c:crossAx val="2"/></c:valAx><c:valAx><c:axId val="2"/><c:crossAx val="1"/></c:valAx></c:plotArea></c:chart></c:chartSpace>`
+
+	// The inserted chart's file with `name` (its chart object or part) put in its place, opened again.
+	async function replaced(format: Format, name: RegExp, content: Uint8Array): Promise<Awaited<ReturnType<typeof reopened>>> {
+		const { d } = await inserted(format, sampleScatterCells({ x: "X", y: "Y" }), "scatter")
+		const files = unzipSync(d.drive.files.get(d.drive.current) as Uint8Array)
+
+		files[Object.keys(files).find(each => name.test(each)) as string] = new Uint8Array(content)
+
+		return reopened(zipSync(files), format)
+	}
+
+	async function pointsOf(d: Drive, target: ShapeRef): Promise<(readonly [string | null, string | null])[]> {
+		return (await chartData(d.context, target)).info?.plots[0]?.series.map(series => [series.categories, series.values] as const) ?? []
+	}
+
+	it("odp: a converted chart keeps each series' x column", async () => {
+		const object = presentationChartObject(
+			parseXml(strToU8(chart(`${line(0, "A", "B", [1, 2, 3], [4, 5, 6])}${line(1, "C", "D", [10, 20, 30], [7, 8, 9])}`))),
+			drawingTheme(undefined, () => undefined),
+			"10cm",
+			"8cm"
+		)
+		const { d, target } = await replaced("odp", /^Object \d+\/content\.xml$/u, object?.content as Uint8Array)
+		const before = await pointsOf(d, target)
+
+		expect(before).toEqual([
+			["'local-table'!$A$2:$A$4", "'local-table'!$B$2:$B$4"],
+			["'local-table'!$C$2:$C$4", "'local-table'!$D$2:$D$4"]
+		])
+
+		const rows: Cell[][] = [
+			[null, "S1", null, "S2"],
+			[1, 4, 11, 7],
+			[2, 5, 22, 8],
+			[3, 6, 33, 9]
+		]
+
+		expect(await d.command(chartWorkbookOp(target, await workbook(rows)))).toMatchObject({ ok: true })
+		expect(await pointsOf(d, target)).toEqual(before)
+		expect(ranges(objectOf(await saved(d)))).toHaveLength(2)
+
+		const document = heldChart(d.session.deck, (chartShape(d, target.slide).frame as { readonly part: string }).part)?.document
+		const xVals = [...strFromU8(document?.bytes as Uint8Array).matchAll(/<c:xVal>(.*?)<\/c:xVal>/gu)].map(match =>
+			[...(match[1] as string).matchAll(/<c:v>([^<]*)<\/c:v>/gu)].map(value => value[1])
+		)
+
+		expect(xVals).toEqual([
+			["1", "2", "3"],
+			["11", "22", "33"]
+		])
+	})
+
+	it("pptx: an x column after the values is not taken for a series", async () => {
+		const { d, target } = await replaced(
+			"pptx",
+			/^ppt\/charts\/chart\d+\.xml$/u,
+			strToU8(chart(`${line(0, "A", "B", [1, 2, 3], [4, 5, 6])}${line(1, "D", "C", [10, 20, 30], [7, 8, 9])}`))
+		)
+		const rows: Cell[][] = [
+			[null, "S1", "S2", "X2"],
+			[1, 4, 7, 10],
+			[2, 5, 8, 20],
+			[3, 6, 9, 30]
+		]
+
+		expect(await d.command(chartWorkbookOp(target, await workbook(rows)))).toMatchObject({ ok: true })
+		expect(await pointsOf(d, target)).toEqual([
+			["Sheet1!$A$2:$A$4", "Sheet1!$B$2:$B$4"],
+			["Sheet1!$D$2:$D$4", "Sheet1!$C$2:$C$4"]
+		])
+	})
+})
+
 describe("an embedded .xls through Edit Data, undo and redo across saves", () => {
 	const XLS = join(CORPUS_DIR, "xls", "csvkit__test.xls")
 
