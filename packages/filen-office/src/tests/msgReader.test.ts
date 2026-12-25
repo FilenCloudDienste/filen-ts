@@ -78,6 +78,26 @@ describe("rtfBody", () => {
 		expect(rtfBody(ascii(rtf))).toEqual({ html: "<html><body>Hi été<br></body></html>", text: null })
 	})
 
+	it("decodes \\htmltag groups in the document's code page and the text outside them in the font's", () => {
+		const cyrillic =
+			"{\\rtf1\\ansi\\ansicpg1251\\fromhtml1\\deff0{\\fonttbl{\\f0\\fcharset0 Arial;}}\\f0 " +
+			"{\\*\\htmltag84 <a title=\"\\'cf{\\f0\\'f0}\\f0\\'f0\">}\\'e9{\\*\\htmltag84 </a>}}"
+		const western =
+			"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f4\\fcharset204 Arial;}}\\htmlrtf {\\f4 \\htmlrtf0 " +
+			"{\\*\\htmltag84 <img alt=\"caf\\'e9\\tab\\u8364?\">}\\'cf\\htmlrtf }\\htmlrtf0 }"
+
+		expect(rtfBody(ascii(cyrillic)).html).toBe('<a title="Прр">é</a>')
+		expect(rtfBody(ascii(western)).html).toBe('<img alt="café\t€">П')
+	})
+
+	it("keeps the tags inside a run in a symbol font", () => {
+		const rtf =
+			"{\\rtf1\\ansi\\ansicpg1252\\fromhtml1\\deff0{\\fonttbl{\\f3\\fcharset2 Symbol;}}\\f3 \\'b7{\\*\\htmltag148 <span>}" +
+			"{\\*\\htmltag156 </span>}}"
+
+		expect(rtfBody(ascii(rtf)).html).toBe("\uf0b7<span></span>")
+	})
+
 	it("reads the text of a plain RTF body", () => {
 		const rtf =
 			"{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}{\\colortbl;\\red0\\green0\\blue0;}{\\*\\generator x;}\\pard Hello\\par World\\tab a\\u8364?b}"

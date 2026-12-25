@@ -85,6 +85,8 @@ interface State {
 	suppressed: boolean
 	skipped: boolean
 	fonts: boolean
+	// Inside \*\htmltag: always in the document's code page, whatever font is current (§2.2.3.2).
+	tag: boolean
 }
 
 const STAR = 0x2a
@@ -99,7 +101,7 @@ export function rtfBody(rtf: Uint8Array): RtfBody {
 	let pieces: string[] = []
 	const fonts = new Map<number, number>()
 	const stack: State[] = []
-	let state: State = { codepage: 1252, uc: 1, suppressed: false, skipped: false, fonts: false }
+	let state: State = { codepage: 1252, uc: 1, suppressed: false, skipped: false, fonts: false, tag: false }
 	let defaultCodepage = 1252
 	let html = false
 	let groupStart = false
@@ -177,7 +179,10 @@ export function rtfBody(rtf: Uint8Array): RtfBody {
 			if (name === "fonttbl") {
 				state.fonts = true
 				state.skipped = true
-			} else if (starred ? !(html && name === "htmltag") : SKIPPED.has(name)) {
+			} else if (starred && html && name === "htmltag") {
+				state.tag = true
+				state.codepage = defaultCodepage
+			} else if (starred || SKIPPED.has(name)) {
 				state.skipped = true
 			}
 		}
@@ -217,7 +222,7 @@ export function rtfBody(rtf: Uint8Array): RtfBody {
 					if (stack.length === 1 && !shown) html = param === 1
 					break
 				case "f":
-					state.codepage = fonts.get(param) ?? defaultCodepage
+					if (!state.tag) state.codepage = fonts.get(param) ?? defaultCodepage
 					break
 				case "uc":
 					state.uc = Math.max(0, param)
