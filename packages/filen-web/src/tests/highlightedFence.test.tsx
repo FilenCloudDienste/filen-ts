@@ -271,15 +271,18 @@ describe("PreviewMarkdown fences", () => {
 			{ wrapper: queryClientWrapper(createTestQueryClient()) }
 		)
 
+		const read = (): boolean[] => [...document.querySelectorAll("code.fo-code-static")].map(code => code.querySelector("span") !== null)
+
 		await vi.waitFor(
 			() => {
-				expect(document.querySelectorAll("code.fo-code-static span").length).toBeGreaterThan(0)
+				expect(read().filter(Boolean).length).toBeGreaterThanOrEqual(17)
 			},
 			{ timeout: 10_000 }
 		)
+		// No fence past the budget follows.
 		await new Promise(resolve => setTimeout(resolve, 500))
 
-		const highlighted = [...document.querySelectorAll("code.fo-code-static")].map(code => code.querySelector("span") !== null)
+		const highlighted = read()
 
 		expect(highlighted.filter(Boolean)).toHaveLength(17)
 		expect(highlighted.slice(17)).toEqual([false, false, false])
