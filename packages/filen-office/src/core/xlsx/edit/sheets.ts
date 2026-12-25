@@ -253,7 +253,12 @@ function setActive(document: XlsxDocument, index: number): void {
 }
 
 // sheet.delete: the sheet and the parts only it reaches go; references to it become #REF!.
-export async function deleteSheet(document: XlsxDocument, sheet: SheetId, changes: SheetChangeSink): Promise<SheetHandled> {
+export async function deleteSheet(
+	document: XlsxDocument,
+	sheet: SheetId,
+	changes: SheetChangeSink,
+	build?: () => Promise<void>
+): Promise<SheetHandled> {
 	const workbook = document.workbook
 	const sheets = workbook.sheets
 	const index = sheets.findIndex(entry => entry.id === sheet)
@@ -266,11 +271,15 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 
 	if (!document.allReady) return { refused: { reason: "structureLocked", detail: "unreadSheet" } }
 
-	await engineBeforeOrder(document, changes)
-
 	const planned = await planRefEdit(workbook, { kind: "deleteSheet", sheet })
 
 	if (!planned.ok) return { refused: planned.refusal }
+
+	// Results still to be calculated are now, from the cells as they stand: those reading the sheet could not be
+	// afterwards. A build that fails leaves them missing.
+	if (document.needsPreparing(false)) await build?.().catch(() => undefined)
+
+	await engineBeforeOrder(document, changes, build)
 
 	const plan = planned.plan
 	const namesBefore = workbook.definedNames.slice()
@@ -380,7 +389,13 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 }
 
 // sheet.move: the sheet to position `to`; 3-D spans whose ends swapped are written in the new order.
-export async function moveSheet(document: XlsxDocument, sheet: SheetId, to: number, changes: SheetChangeSink): Promise<SheetHandled> {
+export async function moveSheet(
+	document: XlsxDocument,
+	sheet: SheetId,
+	to: number,
+	changes: SheetChangeSink,
+	build?: () => Promise<void>
+): Promise<SheetHandled> {
 	const workbook = document.workbook
 	const sheets = workbook.sheets
 	const index = sheets.findIndex(entry => entry.id === sheet)
@@ -394,11 +409,11 @@ export async function moveSheet(document: XlsxDocument, sheet: SheetId, to: numb
 
 	if (!document.allReady) return { refused: { reason: "structureLocked", detail: "unreadSheet" } }
 
-	await engineBeforeOrder(document, changes)
-
 	const planned = await planRefEdit(workbook, { kind: "moveSheet", sheet, to })
 
 	if (!planned.ok) return { refused: planned.refusal }
+
+	await engineBeforeOrder(document, changes, build)
 
 	const plan = planned.plan
 	const namesBefore = workbook.definedNames.slice()
@@ -542,11 +557,11 @@ export const sheetOpsFeature = defineSheetFeature<XlsxDocument>({
 	commands: {
 		"sheet.delete": {
 			info: { write: true, structure: true },
-			run: (context, command) => deleteSheet(context.doc, command.sheet, context.changes)
+			run: (context, command) => deleteSheet(context.doc, command.sheet, context.changes, context.engine)
 		},
 		"sheet.move": {
 			info: { write: true, structure: true },
-			run: (context, command) => moveSheet(context.doc, command.sheet, command.to, context.changes)
+			run: (context, command) => moveSheet(context.doc, command.sheet, command.to, context.changes, context.engine)
 		},
 		"sheet.state": {
 			info: { write: true, structure: true },

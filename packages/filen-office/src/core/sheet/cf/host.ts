@@ -6,8 +6,7 @@ import { cellKeyOf } from "../../xlsx/edit/history"
 import { EN_US_LOCALE, textNumberParser } from "../input/locale"
 import { textDateParser } from "../formula/textDates"
 import type { NumFmtLocale } from "../numfmt/locale"
-import { dateSerial, isoSerial } from "../numfmt/date"
-import { sliceClock } from "../../slicing"
+import { dateSerial, isoSerial, type DateBase } from "../numfmt/date"
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import type { FormulaHost, FormulaPosition } from "./formula/evaluate"
 import { FormulaError, Unsupported, type FormulaRef, type FormulaValue, type Scalar } from "./formula/values"
@@ -82,8 +81,8 @@ async function buildEngine(context: SheetReadContext<XlsxDocument>): Promise<voi
 
 		if (document.engine !== null || !document.allReady || document.isClosed) return
 
-		if (!document.hasMissingResults)
-			await document.buildEngineSliced(undefined, context.slicing === undefined ? document.hostClock() : sliceClock(context.slicing))
+		// Yields to the in-thread host only: in a worker (whose ready hooks yield) an edit could run beside the build.
+		if (!document.hasMissingResults) await document.buildEngineSliced(undefined, document.hostClock())
 		else await context.engine?.()
 	} catch (error) {
 		if (context.signal?.aborted !== true && !document.isClosed) engineFailures.set(document, failure)
@@ -127,7 +126,7 @@ export function slotValue(document: XlsxDocument, model: XlsxSheetModel, row: nu
 			return FormulaError.of(model.store.strings.text(value))
 		case CellKind.DATE: {
 			const text = model.store.strings.text(value)
-			const serial = isoSerial(text, document.date1904)
+			const serial = isoSerial(text, document.dateBase)
 
 			return Number.isNaN(serial) ? text : serial
 		}
@@ -141,7 +140,7 @@ export function slotValue(document: XlsxDocument, model: XlsxSheetModel, row: nu
 export function textNumbers(
 	locale: SheetLocale = EN_US_LOCALE,
 	clock: () => number = Date.now,
-	date1904 = false
+	date1904: DateBase = false
 ): (text: string) => number | null {
 	const number = textNumberParser(locale)
 	const dateTime = textDateParser(locale, clock)
@@ -181,8 +180,8 @@ export class DocumentFormulaHost implements FormulaHost {
 		this.document = document
 	}
 
-	get date1904(): boolean {
-		return this.document.date1904
+	get date1904(): DateBase {
+		return this.document.dateBase
 	}
 
 	get openDocument(): boolean {
@@ -201,7 +200,7 @@ export class DocumentFormulaHost implements FormulaHost {
 				read: textNumbers(
 					locale === undefined || shown === undefined ? locale : { ...locale, numFmt: shown },
 					() => this.clock(),
-					this.document.date1904
+					this.document.dateBase
 				)
 			}
 		}
@@ -289,7 +288,7 @@ export class DocumentFormulaHost implements FormulaHost {
 		const ms = this.clock()
 		const local = ms - new Date(ms).getTimezoneOffset() * 60_000
 
-		return dateSerial(1970, 1, 1, this.document.date1904) + local / DAY_MS
+		return dateSerial(1970, 1, 1, this.document.dateBase) + local / DAY_MS
 	}
 
 	today(): number {

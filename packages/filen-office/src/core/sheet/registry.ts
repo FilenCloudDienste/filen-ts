@@ -54,7 +54,8 @@ export interface SheetChangeSink {
 export interface SheetReadContext<D> {
 	readonly doc: D
 	readonly settings: SheetSessionSettings
-	// The in-thread host's slices: long work yields at each one (absent in a worker host).
+	// The in-thread host's slices: long work yields at each one. In a worker host only a ready hook has them (the
+	// host's turns).
 	readonly slicing: Slicing | undefined
 	readonly signal: SheetAbortSignal | undefined
 	// The session's version (SheetDocState.version) when the call runs: what a query's answer reflects.

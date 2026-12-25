@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { unzipSync, zipSync } from "fflate"
 import { CellFlag, type SheetCommand, type SheetSessionApi } from "../core/sheet/protocol"
+import type { SheetSession } from "../core/sheet/session"
 import { XlsxDocument } from "../core/xlsx/edit/document"
 import { encodeUtf8 } from "../core/xml/index"
 import { buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
@@ -52,6 +53,79 @@ describe("sheet session: sheets deleted", () => {
 
 		expect(one).toBeDefined()
 		session.close()
+	})
+
+	it("shows results the file lacks after a delete, its undo and redo as when they were calculated first", async () => {
+		const run = async (calculated: boolean): Promise<(string | undefined)[][]> => {
+			const { session, info } = await openFixture({
+				sheets: [
+					{
+						name: "One",
+						body: '<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1+Two!A1</f></c><c r="C1"><f>A1*4</f></c></row></sheetData>'
+					},
+					{ name: "Two", body: '<sheetData><row r="1"><c r="A1"><v>2</v></c><c r="B1"><f>A1*5</f></c></row></sheetData>' },
+					{ name: "Three", body: "<sheetData/>" }
+				]
+			})
+			const [one, two] = info.sheets.map(sheet => sheet.id)
+			const document = (session as unknown as SheetSession<XlsxDocument>).document
+			const states: (string | undefined)[][] = []
+			const shown = async (...sheets: number[]): Promise<void> => {
+				const tiles = await Promise.all(sheets.map(async sheet => tileTexts(await firstTile(session, sheet))))
+
+				states.push(tiles.flatMap(texts => [texts.get("0,1"), texts.get("0,2")]))
+			}
+
+			if (calculated) {
+				await session.intent()
+				await vi.waitFor(() => expect(document.engine).not.toBeNull(), { timeout: 5000 })
+			} else expect(document.engine).toBeNull()
+
+			changeOf(await session.command({ type: "sheet.delete", sheet: two! }))
+			await shown(one!)
+			changeOf(await session.undo())
+			await shown(one!, two!)
+			changeOf(await session.redo())
+			await shown(one!)
+			session.close()
+
+			return states
+		}
+		const states = await run(false)
+
+		expect(states).toEqual(await run(true))
+		expect(states[1]).toEqual(["3", "4", "10", undefined])
+	})
+
+	// SHEET() reads the sheets' order: a move builds the engine for it too.
+	it.each([
+		["delete", "A1*4", "4"],
+		["move", "A1*4+SHEET()", "5"]
+	] as const)("shows results the file lacks after a refused %s", async (type, formula, result) => {
+		const { session, info, events } = await openFixture({
+			sheets: [
+				{ name: "One", body: `<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>${formula}</f></c></row></sheetData>` },
+				{ name: "Two", body: "<sheetData/>" },
+				{ name: "Three", body: "<sheetData/>" }
+			],
+			workbookTail: '<extLst><ext uri="{X}" xmlns:x="urn:x"><x:ref>One:Two!A5</x:ref></ext></extLst>'
+		})
+		const sheet = info.sheets[2]!.id
+
+		expect(tileTexts(await firstTile(session, info.sheets[0]!.id)).get("0,1") ?? "").toBe("")
+
+		const refused = await session.command(type === "delete" ? { type: "sheet.delete", sheet } : { type: "sheet.move", sheet, to: 0 })
+
+		expect(refused.ok ? null : refused.refusal).toEqual({ reason: "structureLocked", detail: "workbook extLst" })
+		await session.intent()
+		await vi.waitFor(
+			() => {
+				const patches = events.flatMap(event => (event.type === "change" ? event.change.patches : []))
+
+				expect(patches.map(patch => tileTexts(patch).get("0,1"))).toContain(result)
+			},
+			{ timeout: 5000 }
+		)
 	})
 
 	it("duplicates the sheet an undone delete had activated, which has no sheetViews", async () => {

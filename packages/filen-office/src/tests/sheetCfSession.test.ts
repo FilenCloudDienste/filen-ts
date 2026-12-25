@@ -7,6 +7,9 @@ import {
 	type SheetStyleAppend,
 	type SheetTile
 } from "../core/sheet/protocol"
+import { bytesSource } from "../core/opc/index"
+import { openXlsxSession } from "../core/sheet/commands"
+import type { SheetSession } from "../core/sheet/session"
 import { ICON_SETS } from "../core/sheet/cf/layers"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { XlsxDocument } from "../core/xlsx/edit/document"
@@ -559,6 +562,54 @@ describe("conditional formats on tiles", () => {
 		expect([0, 1, 2, 3].map(row => looks.of(first, row, 0).fill)).toEqual([0xffc7ce, undefined, 0xffc7ce, undefined])
 		expect([0, 1, 2, 3].map(row => looks.of(first, row, 1).color)).toEqual([undefined, 0x006100, 0x006100, 0x006100])
 		session.close()
+	})
+
+	// The build runs beside the session's queue: in a worker host no edit may come between its parts.
+	it.each([
+		["at once in a worker host", "turns", false],
+		["in slices of the in-thread host", "slicing", true]
+	] as const)("builds the engine for such rules %s", async (_label, option, paused) => {
+		const rows = Array.from(
+			{ length: 2000 },
+			(_, i) => `<row r="${i + 1}"><c r="A${i + 1}"><f>${i}+1</f><v>${i + 1}</v></c></row>`
+		).join("")
+		let now = 0
+		let building = false
+		let session: SheetSession<XlsxDocument> | null = null
+		const opened = await openXlsxSession(
+			bytesSource(
+				buildFixture(
+					sheet(
+						rows,
+						'<conditionalFormatting sqref="A1:A4"><cfRule type="expression" dxfId="0" priority="1"><formula>TRUNC($A1)=$A1</formula></cfRule></conditionalFormatting>'
+					)
+				)
+			),
+			{
+				kind: "xlsx",
+				[option]: {
+					sliceMs: 1,
+					// Every check finds the slice over, the load's longer ones too.
+					now: () => (now += 16),
+					pause: () => {
+						building ||= session?.document.engineBuilding === true
+
+						return new Promise<void>(resolve => setImmediate(resolve))
+					}
+				}
+			},
+			() => undefined
+		)
+
+		if (opened.kind !== "opened") throw new Error(`expected an open, got ${opened.kind}`)
+
+		session = opened.session
+
+		const document = opened.session.document
+
+		await waitFor(() => document.engine !== null)
+		expect(building).toBe(paused)
+		opened.session.close()
 	})
 
 	// A workbook with results open calculates again (TODAY(), or one the file lacks) has its engine built by the session,

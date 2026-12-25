@@ -2,6 +2,8 @@ import { unzipSync, zipSync } from "fflate"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { decodeUtf8, encodeUtf8 } from "../core/xml/index"
 import { CellFlag, type SheetChange, type SheetTile } from "../core/sheet/protocol"
+import { openXlsxSession } from "../core/sheet/commands"
+import type { SheetSession } from "../core/sheet/session"
 import { openXlsx } from "../core/xlsx/read/index"
 import { XlsxDocument } from "../core/xlsx/edit/document"
 import { bytesSource } from "../core/opc/index"
@@ -116,6 +118,53 @@ describe("sheet session: open and tiles", () => {
 		expect(ready().find(event => event.sheet.name === "Data")).toMatchObject({ sheet: { ready: true }, layout: { protection: {} } })
 		session.close()
 	}, 20_000)
+
+	// A worker host's turns (macrotasks) and no slicing of its own: requests are heard only between them.
+	it.each([
+		["the other sheets", [20, 4000, 4000, 4000]],
+		["the rest of the active sheet", [12_000]]
+	])("answers a tile while %s are read, given a worker host's turns", async (_, sheets) => {
+		const body = (rows: number): string =>
+			`<dimension ref="A1:A${rows}"/><sheetData>${Array.from({ length: rows }, (__, i) => `<row r="${i + 1}"><c r="A${i + 1}"><v>${i}</v></c></row>`).join("")}</sheetData>`
+		const last = `S${sheets.length - 1}`
+		const order: string[] = []
+		let now = 0
+		// The tile is asked for in the load's first turn, which lasts until its answer.
+		let session: SheetSession<XlsxDocument> | null = null
+		let asked = false
+		const tiles: SheetTile[] = []
+		const opened = await openXlsxSession(
+			bytesSource(buildFixture({ sheets: sheets.map((rows, i) => ({ name: `S${i}`, body: body(rows) })) })),
+			{
+				kind: "xlsx",
+				turns: {
+					sliceMs: 8,
+					now: () => now++,
+					pause: async () => {
+						await new Promise(resolve => setImmediate(resolve))
+
+						if (session === null || asked) return
+
+						asked = true
+						tiles.push(await firstTile(session, 0))
+						order.push("tile")
+					}
+				}
+			},
+			event => {
+				if (event.type === "sheetReady") order.push(event.sheet.name)
+			}
+		)
+
+		if (opened.kind !== "opened") throw new Error(`expected an open, got ${opened.kind}`)
+
+		session = opened.session
+		await vi.waitFor(() => expect(order).toContain(last), { timeout: 5000 })
+		expect(order.indexOf("tile")).toBeGreaterThanOrEqual(0)
+		expect(order.indexOf("tile")).toBeLessThan(order.indexOf(last))
+		expect(tiles.map(tile => tileTexts(tile).get("19,0"))).toEqual(["19"])
+		session.close()
+	})
 
 	it("shows rich text with its runs, and sends the first tiles' looks with the open", async () => {
 		const { session, info } = await openFixture({

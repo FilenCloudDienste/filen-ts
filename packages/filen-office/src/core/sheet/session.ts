@@ -793,6 +793,9 @@ const GROUP_OVERFLOW: SheetRefusal = { reason: "tooLarge", detail: "history" }
 // How long the session must be idle before results the file lacks are calculated.
 const QUIET_MS = 300
 
+// How long the background load parses between two of a worker host's turns.
+const LOAD_SLICE_MS = 16
+
 function delay(ms: number): Promise<void> {
 	const timer: unknown = Reflect.get(globalThis, "setTimeout")
 
@@ -835,6 +838,9 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 	private readonly styles: RenderStyleTable
 	private readonly onEvent: (event: SheetEvent) => void
 	private readonly slicing: Slicing | undefined
+	// What the load beside the queue (loadRest, the features' ready hooks) yields at: the host's slices, or a worker
+	// host's turns, its calls answered between them.
+	private readonly loadSlicing: Slicing | undefined
 	private readonly history: StepHistory
 	private readonly held = new Set<number>()
 	// Sheets whose features' ready hooks were started.
@@ -871,6 +877,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		this.slicing = options.slicing
 		const turns = options.slicing ?? options.turns
 
+		this.loadSlicing = options.slicing ?? (turns && { sliceMs: LOAD_SLICE_MS, now: turns.now, pause: turns.pause })
 		this.yielding = turns === undefined ? undefined : { slicing: turns, waiting: () => this.queued > 1 }
 		this.history = new StepHistory(hooks.historyBytes ?? SESSION_HISTORY_BYTES, () => document.heldBytes?.() ?? NOTHING_HELD)
 		this.legacyMacroFacts = options.legacyMacroFacts
@@ -940,7 +947,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			// The active sheet first (whoever parses it: a proof may have), then its preview gives way to it.
 			if (previewed) {
 				try {
-					await this.document.ready(active, this.slicing, this.loading)
+					await this.document.ready(active, this.loadSlicing, this.loading)
 				} catch (error) {
 					// Damaged past its preview: the open fails as it would have without one, late.
 					if (!this.closed) {
@@ -967,7 +974,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 				this.onEvent({ type: "sheetReady", sheet: summary, layout: this.fullLayout(sheet) })
 			}
 
-			await this.document.readyAll(active, this.slicing, announce, this.loading)
+			await this.document.readyAll(active, this.loadSlicing, announce, this.loading)
 
 			// readyAll tells only of the sheets it parsed itself: not of one that a feature, a query or an intent had
 			// parsed by then.
@@ -1046,7 +1053,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 		this.featureLoads.add(sheet)
 
-		const context = this.readContext(this.loading, false)
+		// The first hook that needs the sheet starts its parse, which the load and the queue's calls then share.
+		const context = { ...this.readContext(this.loading, false), slicing: this.loadSlicing }
 
 		for (const [feature, ready] of this.registry.ready) {
 			;(async () => ready(context, sheet))().then(
