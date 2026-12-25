@@ -874,7 +874,8 @@ function endCell(address: string | undefined): { row: number; col: number } | nu
 }
 
 // The xdr anchor's open tag and placement of a frame (§20.5.2.2 absoluteAnchor, .24 oneCellAnchor, .33
-// twoCellAnchor), and its close tag; null without a size.
+// twoCellAnchor), and its close tag; null without a size. A turned object's box is the one before its turn in each of
+// them, where Excel's two-cell anchors turn it (drawings/turned.ts turnedInAnchor).
 export function anchorOf(
 	frame: OdfElement,
 	place: OdsChartPlace,

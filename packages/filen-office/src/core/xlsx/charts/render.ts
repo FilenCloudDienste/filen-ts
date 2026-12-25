@@ -4,7 +4,7 @@ import type { ImageResolver } from "../../drawingml/picture"
 import { D, drawingReader, type DrawingReader } from "../../drawingml/reader"
 import { NodeKind, parseXml, type XmlDocument } from "../../xml/index"
 import type { XlsxDocument } from "../edit/document"
-import { workbookDrawingTheme, type SheetDrawingData } from "../drawings/render"
+import { workbookDrawingThemes, type SheetDrawingData } from "../drawings/render"
 import { chartBook } from "./book"
 import { chartSheetNames, refreshChartCaches } from "./cache"
 import { chartNames, documentCells, readySheets } from "./cells"
@@ -63,7 +63,7 @@ export async function renderChart(
 
 			return partName === undefined ? undefined : { partName, contentType: document.workbook.parts.get(partName)?.contentType }
 		}
-		const theme = await workbookDrawingTheme(document.workbook)
+		const theme = (await workbookDrawingThemes(document.workbook)).own
 		const result = convertChart(
 			{ list: new DrawingList(), theme, images, effects: true },
 			shown.changed ? parseXml(shown.bytes) : source,
@@ -171,7 +171,7 @@ export async function nestedChartFrames(
 		}
 	}
 
-	const theme = await workbookDrawingTheme(document.workbook)
+	const theme = (await workbookDrawingThemes(document.workbook)).own
 
 	return (frameReader, node, list, matrix, width, height) => {
 		if (frameReader.local(node) !== "graphicFrame") return false

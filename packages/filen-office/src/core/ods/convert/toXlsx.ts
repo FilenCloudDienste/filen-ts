@@ -2,8 +2,9 @@ import { spliceAll } from "../../arrays"
 import { NO_MACRO_FACTS } from "../../macros/types"
 import type { SliceClock } from "../../slicing"
 import { BytePieces, OpcPackage, bytesSource, memorySink, parseRelationships, writeZip, type ByteChunks } from "../../opc/index"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../sheet/protocol"
-import { encodeUtf8, escapeAttribute, escapeText, decodeUtf8 } from "../../xml/index"
+import { quarterTurned } from "../../drawingml/unturnedBox"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetLayout } from "../../sheet/protocol"
+import { XmlEditor, encodeUtf8, escapeAttribute, escapeText, decodeUtf8, parseXml } from "../../xml/index"
 import { nativeDeflate, nativeDeflateChunks } from "../../docx/write/zip"
 import { XlsxParts } from "../../xlsx/package/parts"
 import { ChangeLog } from "../../xlsx/model/changes"
@@ -30,6 +31,11 @@ import { RenderStyleTable } from "../../sheet/session"
 import { TRANSITIONAL } from "../../xlsx/write/namespaces"
 import { cellRef, parseCellRef } from "../../xlsx/write/text"
 import { newVml, vmlBlockCount } from "../../xlsx/comments/vml"
+import { placementMarkup } from "../../xlsx/drawings/anchor"
+import { anchorBox, axisPositions, boxAnchor, turnedBox } from "../../xlsx/drawings/geometry"
+import { readDrawingPart } from "../../xlsx/drawings/read"
+import { rotationOf } from "../../xlsx/drawings/turned"
+import { childByLocal } from "../../xlsx/refs/markup"
 import { planRefEdit } from "../../xlsx/refs/plan"
 import { currentSection } from "../write/features"
 import { textSheetName } from "../../xlsx/convert/text"
@@ -848,6 +854,41 @@ function namesMacro(bytes: Uint8Array): boolean {
 	return false
 }
 
+// The sheet each drawing part shows on, for those holding an object turned in a cell.
+function turnedDrawings(source: OdsSource): Map<string, number> {
+	const out = new Map<string, number>()
+
+	for (const object of source.drawings.objects) {
+		const id = source.tables[object.table]?.id
+
+		if (object.transformed && object.place.kind === "cell" && id !== undefined) out.set(object.drawing, id)
+	}
+
+	return out
+}
+
+// A drawing part with its turned objects' two-cell anchors as Excel holds them: the box an OpenDocument sheet's anchor
+// gives an object before its turn, turned with it (unturnedBox).
+function withTurnedAnchors(bytes: Uint8Array, layout: Pick<SheetLayout, "rows" | "cols">): Uint8Array {
+	const { document, objects } = readDrawingPart(parseXml(bytes))
+	const editor = new XmlEditor(document)
+	const rows = axisPositions(layout.rows)
+	const cols = axisPositions(layout.cols)
+
+	for (const { anchor, anchorNode, content } of objects) {
+		const rotation = content < 0 ? 0 : rotationOf(document, content)
+
+		if (anchor?.mode !== "twoCell" || !quarterTurned(rotation)) continue
+
+		const placed = boxAnchor(anchor, turnedBox(anchorBox(anchor, rows, cols), rotation), rows, cols)
+
+		editor.replace(childByLocal(document, anchorNode, "from"), placementMarkup("xdr:", placed))
+		editor.remove(childByLocal(document, anchorNode, "to"))
+	}
+
+	return editor.serialize()
+}
+
 // The notes' legacy drawing (the shapes Excel shows notes in): one per sheet with notes, with its relationship.
 function noteDrawings(parts: Map<string, Uint8Array>, overrides: string[], workbook: XlsxWorkbook, sections: Map<number, string>): void {
 	// Each drawing's id blocks follow the one before's: a sheet with 1024 or more notes takes several.
@@ -1087,15 +1128,22 @@ export async function odsToXlsx(source: Uint8Array, options: SheetConvertOptions
 
 	// Each part as the renames left it (a chart's ranges follow its sheet), else as it was read. A drawing's objects
 	// lose the Basic bindings they carry for the view (their macro attributes): the workbook has no project to run them.
+	const turned = turnedDrawings(odsFacts)
+	const drawn = (name: string, bytes: Uint8Array): Uint8Array => {
+		const sheet = turned.get(name)
+
+		return withoutMacros(name, sheet === undefined ? bytes : withTurnedAnchors(bytes, probe.layout(sheet)))
+	}
+
 	for (const [name, bytes] of odsFacts.parts) {
 		const write = ods.changes.parts.get(name)
 
 		if (name === "[Content_Types].xml") synthetic = decodeUtf8(bytes)
-		else if (write === undefined) parts.set(name, withoutMacros(name, bytes))
+		else if (write === undefined) parts.set(name, drawn(name, bytes))
 		else if (write !== null) {
 			const written = await write.write(ods)
 
-			parts.set(name, withoutMacros(name, written instanceof Uint8Array ? written : await joinedBytes(written)))
+			parts.set(name, drawn(name, written instanceof Uint8Array ? written : await joinedBytes(written)))
 		}
 	}
 

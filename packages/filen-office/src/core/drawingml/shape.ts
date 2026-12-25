@@ -1160,13 +1160,15 @@ function rootFrame(width: number, height: number): Frame {
 }
 
 // Converts the content of an a:graphicData holding a picture, shape, group, locked canvas or canvas, drawn
-// into a frame of width x height EMU (wp:extent): the top-level element's xfrm is mapped onto the frame.
+// into a frame of width x height EMU (wp:extent): the top-level element's xfrm is mapped onto the frame. `turned`: the
+// frame is the element's own box turned by 90° about its centre.
 export function convertGraphic(
 	context: ShapeContext,
 	document: XmlDocument,
 	graphicData: number,
 	width: number,
-	height: number
+	height: number,
+	turned = false
 ): ShapeConversion {
 	const reader = drawingReader(document)
 	// The host draws the effects of the graphic's own element.
@@ -1181,11 +1183,14 @@ export function convertGraphic(
 		const xfrm = readXfrm(reader, reader.child(properties, D.A, "xfrm"))
 		let frame = rootFrame(width, height)
 
-		if (xfrm !== undefined && xfrm.w > 0 && xfrm.h > 0) {
-			const scaleX = width / xfrm.w
-			const scaleY = height / xfrm.h
+		if (xfrm !== undefined && (xfrm.w > 0 || xfrm.h > 0)) {
+			// A straight line has no extent on one axis, which nothing scales.
+			const scaleX = xfrm.w > 0 ? (turned ? height : width) / xfrm.w : 1
+			const scaleY = xfrm.h > 0 ? (turned ? width : height) / xfrm.h : 1
+			// From the frame's corner to the box's.
+			const inset = turned ? (xfrm.h * scaleY - xfrm.w * scaleX) / 2 : 0
 
-			frame = { ...frame, scaleX, scaleY, offsetX: -xfrm.x * scaleX, offsetY: -xfrm.y * scaleY }
+			frame = { ...frame, scaleX, scaleY, offsetX: inset - xfrm.x * scaleX, offsetY: -inset - xfrm.y * scaleY }
 		}
 
 		walker.element(reader, element, frame)

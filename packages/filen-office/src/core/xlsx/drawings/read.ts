@@ -1,3 +1,4 @@
+import { LINE_PRESETS } from "../../drawingml/geometry/linePresets"
 import { cNvPrOf, isHidden } from "../../drawingml/nonVisual"
 import { D, drawingReader, groupUris } from "../../drawingml/reader"
 import { selectAlternateContent, type XmlDocument } from "../../xml/index"
@@ -29,6 +30,8 @@ export interface DrawingObjectRecord {
 	readonly anchorNode: number
 	readonly anchor: DrawingAnchor | null
 	readonly kind: DrawingObjectKind
+	// Whether it is a line, which may have no height or width of its own (isLine).
+	readonly line: boolean
 	// The element drawn (sp, pic, grpSp, cxnSp, graphicFrame; an mc branch's), -1 for none.
 	readonly content: number
 	// Every element naming the object (the cNvPr of the content, in each branch of alternate content).
@@ -305,6 +308,57 @@ function groupMacroAreas(
 	return true
 }
 
+// The alternative text a cNvPr gives its object: its descr, falling back to its title (§20.1.2.2.8).
+export function altTextOf(document: XmlDocument, properties: number): string {
+	return document.attribute(properties, "descr") || document.attribute(properties, "title") || ""
+}
+
+// A group's children that are not members.
+const GROUP_OWN: ReadonlySet<string> = new Set(["nvGrpSpPr", "grpSpPr", "extLst"])
+
+// Whether an element is drawn as a line, or a group as lines alone: a connector, a line preset, or an outline of its own
+// without height or width.
+function isLine(document: XmlDocument, element: number, depth = 0): boolean {
+	const name = document.localName(element)
+
+	if (name === "cxnSp") return true
+
+	if (name === "grpSp") {
+		if (depth > GROUP_DEPTH) return false
+
+		let lines = false
+
+		for (const child of elements(document, element)) {
+			const local = document.localName(child)
+
+			if (GROUP_OWN.has(local)) continue
+
+			const member = local === "AlternateContent" ? drawnElement(document, child) : child
+
+			if (member < 0 || isHidden(document, member)) continue
+			if (!isLine(document, member, depth + 1)) return false
+
+			lines = true
+		}
+
+		return lines
+	}
+
+	const properties = name === "sp" ? childByLocal(document, element, "spPr") : -1
+
+	if (properties < 0) return false
+
+	const preset = childByLocal(document, properties, "prstGeom")
+
+	if (preset >= 0) return LINE_PRESETS.has(document.attribute(preset, "prst") ?? "")
+	if (childByLocal(document, properties, "custGeom") < 0) return false
+
+	const xfrm = childByLocal(document, properties, "xfrm")
+	const ext = xfrm < 0 ? -1 : childByLocal(document, xfrm, "ext")
+
+	return ext >= 0 && (numberAttribute(document, ext, "cx") === 0 || numberAttribute(document, ext, "cy") === 0)
+}
+
 // The graphicData uri of a graphic frame, "" for none.
 function graphicUri(document: XmlDocument, frame: number): { uri: string; data: number } {
 	const graphic = childByLocal(document, frame, "graphic")
@@ -436,19 +490,17 @@ export function readDrawingPart(document: XmlDocument): DrawingPartRecord {
 			if (!macroAreas.some(area => area.macro !== "")) macroAreas.length = 0
 		}
 
-		const descr = named < 0 ? "" : (document.attribute(named, "descr") ?? "")
-		const title = named < 0 ? "" : (document.attribute(named, "title") ?? "")
-
 		objects.push({
 			key: objects.length,
 			node,
 			anchorNode,
 			anchor: readAnchor(document, anchorNode),
 			kind,
+			line: content >= 0 && isLine(document, content),
 			content,
 			properties,
 			name: named < 0 ? "" : (document.attribute(named, "name") ?? ""),
-			alt: descr === "" ? title : descr,
+			alt: named < 0 ? "" : altTextOf(document, named),
 			hidden: named >= 0 && /^(1|true)$/.test(document.attribute(named, "hidden") ?? ""),
 			...(content < 0 ? { noMove: false, noResize: false } : locks(document, content)),
 			chartRelationship,

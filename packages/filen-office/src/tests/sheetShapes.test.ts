@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest"
+import { convertSheet } from "../core/ods/convert/index"
 import type { SheetSessionApi } from "../core/sheet/protocol"
 import type { SheetDrawingObject, SheetDrawings } from "../core/xlsx/drawings/feature"
+import type { SheetDrawingData } from "../core/xlsx/drawings/render"
 import { MAX_SHAPE_TEXT, SHEET_SHAPE_GALLERY, SHEET_WORDART_STYLES } from "../core/xlsx/drawings/shapes"
 import { savedBytes } from "./sheetSessionFixtures"
 import { changeOf, entries, refusalOf, settle } from "./sheetNotesFixtures"
+import { CHART_PART, KEPT, SOLD, barChart, chartFixture, openCharts } from "./sheetChartFixtures"
 import { DRAWINGS, PNG, openDrawings, withMedia } from "./sheetDrawingsFixtures"
 import { buildFixture } from "./xlsxWriteFixtures"
 import { FILEN_THEME } from "../core/templates/themes/model"
@@ -71,6 +74,61 @@ describe("sheet shapes", () => {
 		expect(xml).toContain("<a:t>Q1</a:t></a:r>")
 		expect(xml).not.toContain("editAs=")
 		session.close()
+	})
+
+	it("draws shapes, lines, text boxes and WordArt in a workbook without a theme in the default Office look, and writes no theme", async () => {
+		const { session, sheets } = await openDrawings()
+		const sheet = sheets[1] ?? 0
+		const insert = async (preset: string, text: string) => {
+			changeOf(await session.command({ type: "drawing.insertShape", sheet, placement: AT, preset: preset as "rect", text }))
+
+			const shape = last(await drawingsOf(session, sheet))
+			const rendered = await session.query("drawing.render", { sheet, key: shape.key, stamp: shape.stamp })
+
+			if (rendered?.kind !== "drawing") throw new Error(`${preset} is not drawn`)
+
+			return rendered.drawing
+		}
+		const solid = (color: string) => ({ kind: "solid", color: Number.parseInt(`${color}FF`, 16) })
+
+		const textColor = ({ texts: [text] }: SheetDrawingData) => (text?.kind === "body" ? text.paragraphs[0]?.runs[0]?.color : undefined)
+		const rect = await insert("rect", "Total")
+
+		// The colours cells take without a theme part (accent1), its text light.
+		expect(rect.paints[0]).toMatchObject(solid("4F81BD"))
+		expect(rect.strokes).toHaveLength(1)
+		expect(textColor(rect)).toBe(0xffffffff)
+
+		const line = await insert("line", "")
+
+		expect(line.itemCount).toBe(1)
+		expect(line.strokes).toHaveLength(1)
+		expect((await insert("textBox", "Note")).paints[0]).toMatchObject(solid("FFFFFF"))
+		expect(textColor(await insert("wordArt:accent1", "Title"))).toBe(0x4f81bdff)
+		expect(Object.keys(entries(await savedBytes(session))).some(name => name.includes("theme"))).toBe(false)
+		session.close()
+	})
+
+	it("keeps a chart's automatic colours in a workbook without a theme, whose shapes take the default theme's", async () => {
+		const { session, sheets } = await openCharts(chartFixture(barChart([SOLD, KEPT])))
+		const sheet = sheets[0] ?? 0
+		const chart = await session.query("chart.render", { part: CHART_PART, width: 4_000_000, height: 3_000_000 })
+		const colors = chart.kind === "drawing" ? chart.drawing.paints.map(paint => (paint.kind === "solid" ? paint.color >>> 8 : -1)) : []
+
+		expect(colors).toEqual(expect.arrayContaining([0x4472c4, 0xed7d31]))
+		expect(colors).not.toContain(0x4f81bd)
+		changeOf(await session.command({ type: "drawing.insertShape", sheet, placement: AT, preset: "rect", text: "" }))
+
+		const converted = await convertSheet(await savedBytes(session), "xlsx", "ods")
+
+		session.close()
+		if (!converted.ok) throw new Error(converted.message)
+
+		const files = entries(converted.bytes)
+		const object = Object.keys(files).find(name => /^Object[^/]*\/content\.xml$/.test(name)) ?? ""
+
+		expect(files["styles.xml"]).toContain('draw:fill-color="#4f81bd"')
+		expect(files[object]).toContain('draw:fill-color="#4472c4"')
 	})
 
 	it("inserts a text box and an arrow as Excel writes them", async () => {

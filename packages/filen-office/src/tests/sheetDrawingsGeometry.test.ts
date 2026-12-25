@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest"
 import { createGridAxis } from "../react/sheet/axis"
-import { anchorBox, anchorOf, draggedBox, mirroredHandle, otherPanes, placeOnScreen } from "../react/sheet/drawings/geometry"
+import {
+	anchorBox,
+	anchorOf,
+	collapsed,
+	draggedBox,
+	drawnBox,
+	mirroredHandle,
+	otherPanes,
+	placeOnScreen,
+	printedBox
+} from "../react/sheet/drawings/geometry"
 import { gridView } from "../react/sheet/view"
 import type { DrawingAnchor } from "../core/xlsx/drawings/anchor"
 import type { SheetAxisLayout, SheetLayout } from "../core/sheet/protocol"
@@ -41,6 +51,60 @@ describe("drawing geometry", () => {
 		expect(anchorBox(anchor, axes())).toEqual({ x: 64, y: 30, width: 132, height: 30 })
 		// At 200 % everything doubles.
 		expect(anchorBox(anchor, axes(2))).toEqual({ x: 128, y: 60, width: 264, height: 60 })
+	})
+
+	it("draws a straight line into a pixel of the side it has none of, that of 100 % when zoomed in", () => {
+		expect(drawnBox({ x: 5, y: 6, width: 100, height: 0 })).toEqual({ x: 5, y: 6, width: 100, height: 1 })
+		expect(drawnBox({ x: 5, y: 6, width: 0, height: 200 }, 2)).toEqual({ x: 5, y: 6, width: 2, height: 200 })
+		expect(drawnBox({ x: 5, y: 6, width: 0, height: 50 }, 0.5)).toEqual({ x: 5, y: 6, width: 1, height: 50 })
+		expect(drawnBox({ x: 5, y: 6, width: 100, height: 50 }, 2)).toEqual({ x: 5, y: 6, width: 100, height: 50 })
+	})
+
+	it("tells an object whose hidden rows or columns leave it a side of none from a straight line", () => {
+		const PX = 9525
+		const between = (from: readonly [number, number], to: readonly [number, number], cols = 2): DrawingAnchor => ({
+			mode: "twoCell",
+			editAs: "twoCell",
+			from: { row: from[0], col: 0, rowOff: from[1] * PX, colOff: 0 },
+			to: { row: to[0], col: cols, rowOff: to[1] * PX, colOff: 0 }
+		})
+		const isCollapsed = (anchor: DrawingAnchor): boolean => collapsed(anchor, anchorBox(anchor, axes()), axes())
+
+		// Row 2 is hidden: in it, up to the next row, into it from the far edge before, across it, and a line in it.
+		expect(isCollapsed(between([2, 2], [2, 18]))).toBe(true)
+		expect(isCollapsed(between([2, 0], [3, 0]))).toBe(true)
+		expect(isCollapsed(between([1, 20], [2, 18]))).toBe(true)
+		expect(isCollapsed(between([1, 20], [3, 0]))).toBe(true)
+		expect(isCollapsed(between([2, 5], [2, 5]))).toBe(true)
+		expect(printedBox({ anchor: between([2, 0], [3, 0]), line: true }, axes())).toBeNull()
+
+		// Straight lines on shown rows: at one marker, past a cell's edge, and on the boundary written either way.
+		expect(isCollapsed(between([4, 5], [4, 5]))).toBe(false)
+		expect(isCollapsed(between([4, 30], [4, 40]))).toBe(false)
+		expect(isCollapsed(between([4, 20], [5, 0]))).toBe(false)
+		expect(printedBox({ anchor: between([4, 5], [4, 5]), line: true }, axes())).toEqual({ x: 0, y: 65, width: 164, height: 1 })
+		// A vertical one down to a hidden row keeps its height; one with an extent of its own is not the rows'.
+		expect(isCollapsed(between([1, 0], [2, 10], 0))).toBe(false)
+		expect(isCollapsed({ mode: "oneCell", from: { row: 2, col: 0, rowOff: 0, colOff: 0 }, cx: 10 * PX, cy: 0 })).toBe(false)
+		// Partly in shown rows: drawn at what is left of it.
+		expect(printedBox({ anchor: between([1, 10], [2, 18]) }, axes())).toEqual({ x: 0, y: 30, width: 164, height: 10 })
+	})
+
+	it("prints nothing of an object without height or width, as deleted rows leave it, unless it is a line", () => {
+		const at = (col: number): DrawingAnchor => ({
+			mode: "twoCell",
+			editAs: "twoCell",
+			from: { row: 4, col: 0, rowOff: 0, colOff: 0 },
+			to: { row: 4, col, rowOff: 0, colOff: 0 }
+		})
+		const flat: DrawingAnchor = { mode: "oneCell", from: { row: 4, col: 0, rowOff: 0, colOff: 0 }, cx: 95_250, cy: 0 }
+
+		expect(printedBox({ anchor: at(2) }, axes())).toBeNull()
+		expect(printedBox({ anchor: flat }, axes())).toBeNull()
+		expect(printedBox({ anchor: at(2), line: true }, axes())).toEqual({ x: 0, y: 60, width: 164, height: 1 })
+		expect(printedBox({ anchor: flat, line: true }, axes())).toMatchObject({ width: 10, height: 1 })
+		// No length either: not a line that shows.
+		expect(printedBox({ anchor: at(0), line: true }, axes())).toBeNull()
 	})
 
 	it("ends an offset past its cell at the cell's far edge, and reaches past the axes' extent at the default size", () => {

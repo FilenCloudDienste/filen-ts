@@ -3,6 +3,7 @@ import { defineSheetFeature } from "../../sheet/registry"
 import type { XlsxDocument } from "../edit/document"
 import type { DrawingAnchor } from "./anchor"
 import { deleteObjects, drawingsRefusal, moveObject, objectStamp, setAltText } from "./edit"
+import { anchorBox, axisPositions, type AnchorBox } from "./geometry"
 import { insertImage, mediaBytes, type ImagePlacement } from "./media"
 import { insertShape, setShapeText, shapeText, type ShapePlacement, type SheetShapePreset } from "./shapes"
 import { ungroupObject } from "./ungroup"
@@ -72,6 +73,8 @@ export interface SheetDrawingObject {
 	// What it is now (objectStamp): commands name it with this.
 	readonly stamp: string
 	readonly kind: DrawingObjectKind
+	// A line, or a group of lines alone: it may have no height or width of its own. Absent for other objects.
+	readonly line?: true
 	readonly name: string
 	readonly alt: string
 	readonly hidden: boolean
@@ -121,6 +124,7 @@ export function drawingObjects(store: DrawingStore, sheet: SheetId): SheetDrawin
 			key: object.key,
 			stamp: objectStamp(drawing.document, object),
 			kind: object.kind,
+			...(object.line ? { line: true as const } : {}),
 			name: object.name,
 			alt: object.alt,
 			hidden: object.hidden,
@@ -269,7 +273,16 @@ export const drawingsFeature = defineSheetFeature<XlsxDocument>({
 				const charts =
 					object.kind === "group" ? await chartsStamp(context.doc, store, drawing.part, drawing.document, object.content) : null
 
-				if (charts === null) return await renderObject(store, drawing.part, drawing.document, object)
+				const key = `${String(request.sheet)}:${request.stamp}`
+				const box = (): AnchorBox => {
+					const layout = context.doc.layout(request.sheet)
+
+					return object.anchor === null
+						? { x: 0, y: 0, cx: 0, cy: 0 }
+						: anchorBox(object.anchor, axisPositions(layout.rows), axisPositions(layout.cols))
+				}
+
+				if (charts === null) return await renderObject(store, drawing.part, drawing.document, object, key, box)
 
 				const chartText = context.settings.chartText ?? CHART_TEXT_EN
 				const stamp = `${request.stamp}|${charts}${chartTextStamp(chartText)}`
@@ -278,7 +291,7 @@ export const drawingsFeature = defineSheetFeature<XlsxDocument>({
 
 				// The charts are read first, the walk being synchronous.
 				const frame = await nestedChartFrames(context.doc, drawing.part, drawing.document, object.content, chartText)
-				const rendered = await renderObject(store, drawing.part, drawing.document, object, frame ?? undefined)
+				const rendered = await renderObject(store, drawing.part, drawing.document, object, key, box, frame ?? undefined)
 
 				return rendered.kind === "drawing" ? { ...rendered, live: stamp } : rendered
 			}

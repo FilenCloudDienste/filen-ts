@@ -1,3 +1,4 @@
+import { unturnedBox } from "../../drawingml/unturnedBox"
 import { axisEntryAt, entriesBefore, entryCount } from "../../sheet/axisRuns"
 import { AxisFlag, SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetAxisLayout } from "../../sheet/protocol"
 import { EMU_PER_PX, type DrawingAnchor, type DrawingMarker } from "./anchor"
@@ -69,6 +70,13 @@ export function anchorBox(anchor: DrawingAnchor, rows: SheetAxisPositions, cols:
 			return { ...from, cx: Math.max(0, to.x - from.x), cy: Math.max(0, to.y - from.y) }
 		}
 	}
+}
+
+// A box and its turned-by-90° counterpart for a rotation in degrees (unturnedBox), whole EMU.
+export function turnedBox(box: AnchorBox, rotation: number): AnchorBox {
+	const { x, y, w, h } = unturnedBox(box.x, box.y, box.cx, box.cy, rotation)
+
+	return { x: Math.round(x), y: Math.round(y), cx: w, cy: h }
 }
 
 // The index whose span holds `at` (EMU, at least 0) and the offset into it: the last index starting at or before it, so

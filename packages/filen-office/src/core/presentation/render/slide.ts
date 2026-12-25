@@ -21,6 +21,7 @@ import type { DrawingTheme } from "../../drawingml/color"
 import { styleRef, type ShapeEffect } from "../../drawingml/fill"
 import { D, EMU_PER_PX, drawingReader, type DrawingReader } from "../../drawingml/reader"
 import { emitPaths, evaluateGuides, presetProgram } from "../../drawingml/geometry/evaluate"
+import { LINE_PRESETS } from "../../drawingml/geometry/linePresets"
 import { convertShapeTree, shapeGeometry, shows3D, type ShapeContext } from "../../drawingml/shape"
 import { fitTextWarp, listedStyles, readTextWarp } from "../../drawingml/warp"
 import { UNCLIPPED } from "../../drawingml/paintShared"
@@ -290,21 +291,6 @@ function writeChildren(
 		writeElement(writer, deck, services, owner, child, levels, [], xfrm, false, texts, frames, depth + 1, editable, ink)
 	}
 }
-
-// Presets drawn from the box's top-left to its bottom-right corner (ECMA-376 Part 1 §20.1.10.56 ST_ShapeType: line
-// and the connectors), whose ends the editor drags.
-const LINE_PRESETS: ReadonlySet<string> = new Set([
-	"line",
-	"straightConnector1",
-	"bentConnector2",
-	"bentConnector3",
-	"bentConnector4",
-	"bentConnector5",
-	"curvedConnector2",
-	"curvedConnector3",
-	"curvedConnector4",
-	"curvedConnector5"
-])
 
 // The text body a shape holds (textSeedOf's rule: an sp's, a table's per cell; a picture, group or other frame none).
 function bodyKindOf(shape: ShapeNode): ShapeBodyKind | undefined {

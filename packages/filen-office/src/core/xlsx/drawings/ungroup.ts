@@ -6,9 +6,10 @@ import type { XlsxDocument } from "../edit/document"
 import { childByLocal } from "../refs/markup"
 import { placementMarkup, validAnchor } from "./anchor"
 import { objectTarget } from "./edit"
-import { anchorBox, axisPositions, boxAnchor } from "./geometry"
+import { anchorBox, axisPositions, boxAnchor, turnedBox, type AnchorBox } from "./geometry"
 import { drawnElement } from "./read"
 import { DRAWING_TYPE } from "./store"
+import { turnedInAnchor, xfrmOf } from "./turned"
 import { DrawingWrites } from "./writes"
 
 // A group on a sheet taken apart (Excel's Ungroup): each member becomes an object of its own, anchored as the group is
@@ -30,14 +31,6 @@ function refused(refusal: SheetRefusal): { readonly refused: SheetRefusal } {
 }
 
 const NOT_A_GROUP: SheetRefusal = { reason: "unsupported", detail: "object" }
-
-// The xfrm of a member: its spPr's (grpSpPr's), a graphic frame's own.
-function xfrmOf(document: XmlDocument, content: number): number {
-	const local = document.localName(content)
-	const properties = local === "graphicFrame" ? content : childByLocal(document, content, local === "grpSp" ? "grpSpPr" : "spPr")
-
-	return properties < 0 ? -1 : childByLocal(document, properties, "xfrm")
-}
 
 // The cNvPr under a member's nv*Pr, -1 for none.
 function cNvPrOf(document: XmlDocument, content: number): number {
@@ -126,10 +119,17 @@ export async function ungroupObject(
 	const layout = document.layout(sheet)
 	const rows = axisPositions(layout.rows)
 	const cols = axisPositions(layout.cols)
-	// The group's frame is drawn into its anchor's box.
-	const box = anchorBox(current, rows, cols)
-	const sx = frame.cx > 0 ? box.cx / frame.cx : 1
-	const sy = frame.cy > 0 ? box.cy / frame.cy : 1
+	const turned = (box: AnchorBox, rotation: number): AnchorBox =>
+		turnedInAnchor(document.workbook, current, rotation) ? turnedBox(box, rotation) : box
+	// The group's frame is drawn into its anchor's box, its members placed in it before its turn.
+	const placedFrame = {
+		...frame,
+		...turned(anchorBox(current, rows, cols), frame.rot / 60_000),
+		chX: frame.chX ?? frame.x,
+		chY: frame.chY ?? frame.y,
+		chCx: frame.chCx ?? frame.cx,
+		chCy: frame.chCy ?? frame.cy
+	}
 	const groupName = cNvPrOf(xml, group)
 	const hidden = groupName >= 0 && /^(1|true)$/.test(xml.attribute(groupName, "hidden")?.trim() ?? "")
 	// Each new anchor declares what the group's anchor and the group declared, the group's binding winning.
@@ -164,7 +164,7 @@ export async function ungroupObject(
 		} else contents.push(member)
 
 		const edits: Splice[] = []
-		let placed: { x: number; y: number; cx: number; cy: number } | undefined
+		let placed: AnchorBox | undefined
 
 		for (const content of contents) {
 			const kind = xml.localName(content)
@@ -173,18 +173,11 @@ export async function ungroupObject(
 
 			if (own === undefined) return refused(NOT_A_GROUP)
 
-			const inParent = memberInParent(frame, own, kind === "grpSp")
-			const onSheet = {
-				...inParent,
-				x: box.x + (inParent.x - frame.x) * sx,
-				y: box.y + (inParent.y - frame.y) * sy,
-				cx: inParent.cx * sx,
-				cy: inParent.cy * sy
-			}
+			const onSheet = memberInParent(placedFrame, own, kind === "grpSp")
 
 			edits.push({ from: xml.start(xfrm), to: xml.end(xfrm), text: memberXfrmMarkup(xml, xfrm, onSheet, kind === "grpSp") })
 
-			if (content === drawn) placed = onSheet
+			if (content === drawn) placed = kind === "graphicFrame" ? onSheet : turned(onSheet, onSheet.rot / 60_000)
 			if (hidden) {
 				const named = cNvPrOf(xml, content)
 

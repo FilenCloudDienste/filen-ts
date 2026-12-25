@@ -68,6 +68,44 @@ export function anchorBox(anchor: DrawingAnchor, axes: GridAxesLike): SheetBox {
 	}
 }
 
+// The box an object is drawn into: a side it has none of (a straight line's), or less than a pixel of at 100 %, is that
+// pixel, as in the frame its drawing is laid out in; never less than one on screen.
+export function drawnBox(box: SheetBox, scale = 1): SheetBox {
+	const least = Math.max(1, scale)
+
+	return box.width >= least && box.height >= least
+		? box
+		: { ...box, width: Math.max(least, box.width), height: Math.max(least, box.height) }
+}
+
+// Whether a side of none between two markers is the hidden indices' they span, not one of its own (a straight line's:
+// both markers at one place). A side in a hidden index is hidden with it.
+function hiddenBetween(axis: GridAxis, from: number, to: number, toOffset: number): boolean {
+	return axisSize(axis, from) === 0 || to - from > 1 || (toOffset > 0 && axisSize(axis, to) === 0)
+}
+
+// Whether hidden rows or columns leave an object (`box`: its anchor's) no height or width: there is nothing to draw.
+export function collapsed(anchor: DrawingAnchor, box: SheetBox, axes: GridAxesLike): boolean {
+	if (anchor.mode !== "twoCell" || (box.width > 0 && box.height > 0)) return false
+
+	const { from, to } = anchor
+
+	return (
+		(box.width === 0 && hiddenBetween(axes.cols, from.col, to.col, to.colOff)) ||
+		(box.height === 0 && hiddenBetween(axes.rows, from.row, to.row, to.rowOff))
+	)
+}
+
+// The box an object prints in, null where there is nothing of it to draw: hidden rows or columns leave none of it, or it
+// has no height or width without being a line (deleted rows or columns leave both markers at one place, as a line's).
+export function printedBox(object: Pick<SheetDrawingObject, "anchor" | "line">, axes: GridAxesLike): SheetBox | null {
+	const { anchor, line } = object
+	const box = anchorBox(anchor, axes)
+	const flat = line === true ? box.width === 0 && box.height === 0 : box.width === 0 || box.height === 0
+
+	return flat || collapsed(anchor, box, axes) ? null : drawnBox(box, axes.scale)
+}
+
 // The index whose span holds `at` and the offset into it (EMU at 100 %), past the axis's extent too.
 function cellAt(axis: GridAxis, at: number, scale: number, limit: number): { index: number; offset: number } {
 	const position = Math.max(0, at)

@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest"
 import { DEFAULT_PAGE_SETUP, type SheetHeaderFooter, type SheetPageSetup } from "../core/sheet/print/setup"
-import type { SheetAxisLayout, SheetLayout } from "../core/sheet/protocol"
+import { AxisFlag, type SheetAxisLayout, type SheetLayout } from "../core/sheet/protocol"
+import type { SheetDrawingObject } from "../core/xlsx/drawings/feature"
 import { overPlacement } from "../react/sheet/print/printLayout"
 import { bandPictureSlot, bandVariant, pagePlacement, pageView, printSheet } from "../react/sheet/print/printPage"
+import { printRanges } from "../react/sheet/print/printRanges"
 
 // The placement and band rules the SVG print and the PDF export share: where objects and notes go on a page and its
 // clip, which header and footer a page prints, where a page's content stands on the paper.
@@ -83,6 +85,37 @@ describe("what a page draws over its cells", () => {
 			height: 20
 		})
 		expect(over.clip).toEqual({ x: 0, y: view.rows.header, width: 128, height: 200 })
+	})
+})
+
+describe("how far a sheet prints", () => {
+	it("grows the used range over a straight line, not over an object without height", () => {
+		const used = { startRow: 0, startCol: 0, endRow: 5, endCol: 0 }
+		// Rows 3 to 6 are hidden.
+		const hidden: SheetLayout = {
+			...layout(false),
+			rows: {
+				...axis(20),
+				indices: Uint32Array.of(2, 3, 4, 5),
+				sizes: Float32Array.of(20, 20, 20, 20),
+				styles: new Uint32Array(4),
+				flags: new Uint16Array(4).fill(AxisFlag.HIDDEN)
+			}
+		}
+		const between = (fromRow: number, toRow: number, line = false): SheetDrawingObject =>
+			({
+				...(line ? { line } : {}),
+				anchor: {
+					mode: "twoCell",
+					editAs: "twoCell",
+					from: { row: fromRow, col: 1, rowOff: 0, colOff: 0 },
+					to: { row: toRow, col: 3, rowOff: 0, colOff: 0 }
+				}
+			}) as unknown as SheetDrawingObject
+
+		expect(printRanges([used], used, [between(2, 6)], [], hidden)).toEqual([used])
+		expect(printRanges([used], used, [between(8, 8)], [], hidden)).toEqual([used])
+		expect(printRanges([used], used, [between(8, 8, true)], [], hidden)).toEqual([{ ...used, endRow: 8, endCol: 2 }])
 	})
 })
 

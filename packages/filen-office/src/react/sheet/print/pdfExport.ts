@@ -54,7 +54,7 @@ import {
 // The query names these modules declare (print.tiles, link.get): types only, nothing of theirs runs from here.
 import type {} from "../../../core/sheet/session"
 import type {} from "../../../core/xlsx/hyperlinks/feature"
-import { anchorBox, type SheetBox } from "../drawings/geometry"
+import { printedBox, type SheetBox } from "../drawings/geometry"
 import { SheetGridModel } from "../model"
 import { DEFAULT_POINTS, runStyle, textFont } from "../paint/text"
 import { entryInput, entryRuns, entryText } from "../tiles"
@@ -970,9 +970,9 @@ class SheetPdfExport {
 		page.rect(clip.x, clip.y, clip.width, clip.height).clip()
 
 		for (const object of sheet.objects) {
-			const box = anchorBox(object.anchor, axes)
+			const box = printedBox(object, axes)
 
-			if (!meets(box)) continue
+			if (box === null || !meets(box)) continue
 
 			const key = objectKey(sheet, object)
 			const data = await this.objectData(sheet, object, box, key)

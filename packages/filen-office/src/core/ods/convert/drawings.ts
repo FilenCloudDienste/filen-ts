@@ -325,7 +325,8 @@ export async function sheetFrames(
 	model: XlsxSheetModel,
 	view: SheetView,
 	files: PackageFiles,
-	theme: DrawingTheme,
+	// What its charts and its shapes draw from (workbookDrawingThemes).
+	themes: { readonly own: DrawingTheme; readonly shapes: DrawingTheme },
 	shapeStyles: ShapeStyles,
 	clock?: SliceClock,
 	chartText: ChartText = CHART_TEXT_EN
@@ -404,7 +405,7 @@ export async function sheetFrames(
 			const written =
 				chart === null
 					? null
-					: chartObject(chart, theme, sheet, cmLength(Math.max(0, box.cx)), cmLength(Math.max(0, box.cy)), chartText)
+					: chartObject(chart, themes.own, sheet, cmLength(Math.max(0, box.cx)), cmLength(Math.max(0, box.cy)), chartText)
 
 			if (written === null) {
 				lostCharts++
@@ -423,7 +424,7 @@ export async function sheetFrames(
 
 		// Shapes, text boxes, connectors and groups (shapes.ts), at their cell as the frames are.
 		if ((object.kind === "shape" || object.kind === "connector" || object.kind === "group") && object.content >= 0) {
-			const writer = (shapes ??= new ShapeWriter(document, drawingReader(document), theme, shapeStyles))
+			const writer = (shapes ??= new ShapeWriter(document, drawingReader(document), themes.shapes, shapeStyles))
 			const before = writer.lost
 			const covered = { x: box.x, y: box.y, cx: box.cx, cy: box.cy }
 			const own = object.anchor.mode === "twoCell" ? writer.anchored(object.content, covered) : covered

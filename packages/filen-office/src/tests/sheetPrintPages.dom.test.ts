@@ -9,7 +9,7 @@ import { layOutPrint, pageCount, printPageAt, PrintPageTooLarge, type PrintLabel
 import { clampRanges } from "../react/sheet/print/printPage"
 import { SvgCanvas } from "../react/sheet/print/svgCanvas"
 import { KEPT, SOLD, barChart, chartFixture } from "./sheetChartFixtures"
-import { DRAWINGS, PNG, bitmapEmf, withMedia } from "./sheetDrawingsFixtures"
+import { DRAWINGS, PICTURE, PNG, TEXT_BOX, bitmapEmf, withMedia, wsDr } from "./sheetDrawingsFixtures"
 import { NOTES, VML_HEAD } from "./sheetNotesFixtures"
 import { buildFixture, openFixture } from "./sheetSessionFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
@@ -409,6 +409,81 @@ describe("what a sheet's print settings change on paper", () => {
 		expect(printedPages[0]).toContain(">Hello<")
 		expect(printedPages[0]).toContain('-over"><rect')
 		expect((await pages(bytes, { draft: true }))[0]).not.toContain("<image")
+	})
+
+	it("prints a straight line a pixel thick, one along the page's first row or column too", async () => {
+		const marker = (name: string, col: number, row: number): string =>
+			`<xdr:${name}><xdr:col>${String(col)}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${String(row)}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:${name}>`
+		const line = (id: number, toCol: number, toRow: number, cx: number, cy: number): string =>
+			`<xdr:twoCellAnchor>${marker("from", 0, 0)}${marker("to", toCol, toRow)}<xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="${String(id)}" name="Line ${String(id)}"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>` +
+			`<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${String(cx)}" cy="${String(cy)}"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:ln></xdr:spPr></xdr:cxnSp><xdr:clientData/></xdr:twoCellAnchor>`
+		const drawing = { text: wsDr(line(2, 2, 0, 128 * 9525, 0), line(3, 0, 3, 0, 60 * 9525)), type: TYPES.drawing }
+		const [page = ""] = await pages(
+			buildFixture({ ...DRAWINGS, parts: { ...DRAWINGS.parts, "xl/drawings/drawing1.xml": drawing } }),
+			{}
+		)
+
+		expect(page).toMatch(/<svg[^>]* viewBox="0 0 128 1"[^>]* width="128" height="1"/)
+		expect(page).toMatch(/<svg[^>]* viewBox="0 0 1 60"[^>]* width="1" height="60"/)
+	})
+
+	it("leaves a picture in hidden rows or columns off the page", async () => {
+		const drawing = { text: wsDr(PICTURE), type: TYPES.drawing }
+		const print = async (body: string): Promise<string> => {
+			const sheets = [{ ...DRAWINGS.sheets[0], name: "One", body: `${body}<drawing r:id="rId1"/>` }]
+			const bytes = buildFixture({ ...DRAWINGS, sheets, parts: { ...DRAWINGS.parts, "xl/drawings/drawing1.xml": drawing } })
+			const out = await pages(withMedia(bytes, { "xl/media/image1.png": PNG }), {})
+
+			expect(out).toHaveLength(1)
+
+			return out[0] ?? ""
+		}
+		const cell = '<row r="1"><c r="A1"><v>1</v></c></row>'
+		const hiddenRows = [2, 3, 4, 5].map(row => `<row r="${String(row)}" hidden="1"/>`).join("")
+
+		expect(await print(`<sheetData>${cell}</sheetData>`)).toContain("<image")
+		expect(await print(`<sheetData>${cell}${hiddenRows}</sheetData>`)).not.toContain("<image")
+		expect(await print(`<cols><col min="2" max="3" width="9" hidden="1"/></cols><sheetData>${cell}</sheetData>`)).not.toContain(
+			"<image"
+		)
+	})
+
+	it("leaves a picture and a shape off the page once their rows are deleted, not a line along them", async () => {
+		const marker = (name: string, col: number, row: number): string =>
+			`<xdr:${name}><xdr:col>${String(col)}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${String(row)}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:${name}>`
+		const line =
+			`<xdr:twoCellAnchor>${marker("from", 0, 8)}${marker("to", 2, 8)}<xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="9" name="Line"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>` +
+			'<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="0"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:ln></xdr:spPr></xdr:cxnSp><xdr:clientData/></xdr:twoCellAnchor>'
+		const drawing = { text: wsDr(PICTURE.replace(' editAs="oneCell"', ""), TEXT_BOX, line), type: TYPES.drawing }
+		const { session, info } = await openFixture(
+			withMedia(buildFixture({ ...DRAWINGS, parts: { ...DRAWINGS.parts, "xl/drawings/drawing1.xml": drawing } }), {
+				"xl/media/image1.png": PNG
+			})
+		)
+		// The boxes drawn over the cells of the first page.
+		const drawn = async (): Promise<string[]> => {
+			// The drawing part lands in a few turns.
+			for (let k = 0; k < 20; k++) await new Promise(resolve => setTimeout(resolve, 0))
+
+			const model = new SheetGridModel({ source: session, edit: session, info })
+			const settings = await model.session.query("print.settings", { sheet: 0 })
+			const used = settings?.used ?? null
+
+			if (settings === null || used === null) throw new Error("no settings")
+
+			const job = await layOutPrint(model, [{ sheet: 0, name: "S", setup: settings.setup, ranges: [used], used }], MEASURE)
+			const page = (await renderPrintPage({ job, values: VALUES, id: "d" }, 0)) ?? ""
+
+			job.dispose()
+
+			return Array.from(page.matchAll(/<g transform="translate\([^)]*\)"><svg[^>]* width="([\d.]+)" height="([\d.]+)"/g), match =>
+				[match[1], match[2]].join("x")
+			)
+		}
+
+		expect(await drawn()).toEqual(["128x80", "128x40", "128x1"])
+		expect((await session.command({ type: "axis.delete", sheet: 0, axis: "rows", at: 1, count: 30 })).ok).toBe(true)
+		expect(await drawn()).toEqual(["128x1"])
 	})
 
 	it("leaves an object that fails to draw off the page, records it as failed and draws the others", async () => {

@@ -258,3 +258,72 @@ describe("a sheet's pictures in its PDF", () => {
 		opened.close()
 	})
 })
+
+describe("a sheet's pictures in hidden or deleted rows in its PDF", () => {
+	it("are not drawn, nor read", async () => {
+		const opened = await workbook(LARGE, picture(2, 1, 2, 3, 6))
+		const { session, media } = counting(opened)
+		const draw = async (): Promise<string> => {
+			const result = await exportSheetPdf(request(8, 4), { session, assets: nodeFontAssets, deterministic: true, deflate: null })
+
+			if (!result.ok) throw new Error(result.reason)
+
+			return latin1(pdfBytes(result.output.parts))
+		}
+
+		expect(await draw()).toContain("/Subtype /Image")
+
+		const read = media()
+		const hidden = await opened.command({ type: "axis.hide", sheet: 0, axis: "rows", spans: [{ start: 2, end: 5 }], hidden: true })
+
+		expect(hidden.ok).toBe(true)
+
+		const text = await draw()
+
+		expect(text).not.toContain("/Subtype /Image")
+		expect(text).not.toMatch(/\/S \/Figure/)
+		expect(media()).toBe(read)
+		opened.close()
+	})
+
+	it("are not drawn, nor read, once their rows are deleted", async () => {
+		const opened = await workbook(LARGE, picture(2, 1, 2, 3, 6))
+		const { session, media } = counting(opened)
+		const deleted = await opened.command({ type: "axis.delete", sheet: 0, axis: "rows", at: 2, count: 4 })
+
+		expect(deleted.ok).toBe(true)
+
+		const result = await exportSheetPdf(request(8, 4), { session, assets: nodeFontAssets, deterministic: true, deflate: null })
+
+		if (!result.ok) throw new Error(result.reason)
+
+		const text = latin1(pdfBytes(result.output.parts))
+
+		expect(text).not.toContain("/Subtype /Image")
+		expect(text).not.toMatch(/\/S \/Figure/)
+		expect(media()).toBe(0)
+		opened.close()
+	})
+})
+
+describe("a sheet's straight lines in its PDF", () => {
+	it("are drawn at their length, one along the page's first row too", async () => {
+		const marker = (name: string, col: number, row: number): string =>
+			`<xdr:${name}><xdr:col>${String(col)}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${String(row)}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:${name}>`
+		const line =
+			`<xdr:twoCellAnchor>${marker("from", 0, 0)}${marker("to", 2, 0)}<xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="2" name="Line"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>` +
+			'<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="0"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln w="19050"><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:ln></xdr:spPr></xdr:cxnSp><xdr:clientData/></xdr:twoCellAnchor>'
+		const session = await workbook(LARGE, line)
+		const result = await exportSheetPdf(request(5, 4), { session, assets: nodeFontAssets, deterministic: true, deflate: null })
+
+		if (!result.ok) throw new Error(result.reason)
+
+		const text = latin1(pdfBytes(result.output.parts))
+
+		expect(text).toContain("0 0 1 RG")
+		expect(text).toMatch(/0 0 m\n128 0 l/)
+		// The matrix over it keeps both axes.
+		expect(text).not.toMatch(/\n1 0 0 0 [\d.-]+ [\d.-]+ cm/)
+		session.close()
+	})
+})

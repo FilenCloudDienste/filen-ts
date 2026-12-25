@@ -1,16 +1,18 @@
 import { strFromU8, unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "../core/opc/index"
+import { convertSheet } from "../core/ods/convert/index"
 import { odsToXlsx } from "../core/ods/convert/toXlsx"
 import { openOds } from "../core/ods/open"
 import { openOdsSession } from "../core/ods/session"
 import type { SheetSessionApi } from "../core/sheet/protocol"
 import type { SheetDrawings } from "../core/xlsx/drawings/feature"
+import { anchorBox, axisPositions, type AnchorBox } from "../core/xlsx/drawings/geometry"
 import { parseXml } from "../core/xml"
 import { ODS_NS, odsBytes, table } from "./odsFixtures"
 import { IMMEDIATE } from "./sheetSessionFixtures"
 import { settle } from "./sheetNotesFixtures"
-import { PNG } from "./sheetDrawingsFixtures"
+import { PNG, openDrawings } from "./sheetDrawingsFixtures"
 import { budget, cpuMs } from "./timing"
 
 // Pictures, text boxes and shapes of an OpenDocument spreadsheet: drawn as the sheet's objects, moved, deleted and
@@ -857,6 +859,82 @@ describe("ODS sheets with objects of the file copied", () => {
 			)
 			expect((await sheetObjects(bytes, 1)).map(object => object.name)).toEqual(["Turned"])
 		}
+	})
+
+	it("draws a shape turned by a quarter alike on the sheet, in its SpreadsheetML copy and back in OpenDocument", async () => {
+		// 120 x 30 pt at (0, 10) pt in B4 (cells of 48 x 15 pt), turned clockwise about its centre; its end cell is the
+		// unturned box's.
+		const turned =
+			'<draw:custom-shape draw:z-index="0" draw:name="Turned" draw:style-name="gr1" svg:width="120pt" svg:height="30pt" ' +
+			'draw:transform="rotate (-1.5707963267949) translate (75pt -35pt)" table:end-cell-address="Data.D6" table:end-x="24pt" table:end-y="10pt">' +
+			'<draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/></draw:custom-shape>'
+		const row = (cell: string): string =>
+			`<table:table-row table:style-name="ro1"><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell><table:table-cell>${cell}</table:table-cell></table:table-row>`
+		const source = odsBytes({
+			automatic:
+				AUTOMATIC +
+				'<style:style style:name="co1" style:family="table-column"><style:table-column-properties style:column-width="48pt"/></style:style>' +
+				'<style:style style:name="ro1" style:family="table-row"><style:table-row-properties style:row-height="15pt"/></style:style>',
+			body: table(
+				"Data",
+				["", "", "", turned, "", "", "", "", ""].map(row).join(""),
+				'<table:table-column table:style-name="co1" table:number-columns-repeated="8"/>'
+			)
+		})
+		// The box its anchor gives it, and the size of the frame it is drawn in.
+		const shown = async (session: SheetSessionApi, sheet: number) => {
+			const object = await objectNamed(session, sheet, "Turned")
+			const rendered = await session.query("drawing.render", { sheet, key: object.key, stamp: object.stamp })
+			const layout = await session.layout(sheet)
+
+			if (rendered?.kind !== "drawing") throw new Error("not drawn")
+
+			session.close()
+
+			return {
+				anchor: object.anchor,
+				box: anchorBox(object.anchor, axisPositions(layout.rows), axisPositions(layout.cols)),
+				frame: [rendered.drawing.width, rendered.drawing.height]
+			}
+		}
+		const middle = ({ box }: { box: AnchorBox }) => [box.x + box.cx / 2, box.y + box.cy / 2].map(at => Math.round(at / PT))
+		const sides = ({ box }: { box: AnchorBox }) => [box.cx, box.cy].map(side => Math.round(side / PT))
+		const opened = await open(source)
+		const own = await shown(opened.session, opened.sheet)
+
+		// On the sheet its anchor holds the box it has before its turn.
+		expect(own.anchor).toMatchObject({ mode: "twoCell", from: { row: 3, col: 1, colOff: 0, rowOff: 10 * PT } })
+		expect(own.frame).toEqual([160, 40])
+		expect(sides(own)).toEqual([120, 30])
+
+		const converted = await odsToXlsx(source)
+
+		if (!converted.ok) throw new Error(converted.message)
+
+		expect(entry(converted.bytes, "xl/drawings/drawing1.xml")).toContain(
+			`<a:xfrm rot="5400000"><a:off x="0" y="0"/><a:ext cx="${String(120 * PT)}" cy="${String(30 * PT)}"/></a:xfrm>`
+		)
+
+		// The copy's holds that box turned, as Excel's do.
+		const copy = await openDrawings(converted.bytes)
+		const copied = await shown(copy.session, copy.sheets[0] ?? 0)
+
+		expect(copied.anchor.mode).toBe("twoCell")
+		expect(copied.frame).toEqual([40, 160])
+		expect(middle(copied)).toEqual(middle(own))
+		expect(sides(copied)).toEqual(sides(own).reverse())
+
+		const back = await convertSheet(converted.bytes, "xlsx", "ods")
+
+		if (!back.ok) throw new Error(back.message)
+
+		expect(entry(back.bytes, "content.xml")).toMatch(/draw:transform="rotate \(-1\.57079632679\d*\) translate/)
+
+		const last = await open(back.bytes)
+		const again = await shown(last.session, last.sheet)
+
+		expect(middle(again)).toEqual(middle(own))
+		expect(sides(again)).toEqual(sides(own))
 	})
 
 	it("refuses duplicating a sheet holding an object the drawing leaves out, which the copy would not have", async () => {

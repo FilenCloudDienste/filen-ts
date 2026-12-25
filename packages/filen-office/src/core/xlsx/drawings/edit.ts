@@ -1,18 +1,19 @@
-import { relativeTarget } from "../../opc/partNames"
+import { partKey, relativeTarget } from "../../opc/partNames"
 import type { SheetId, SheetRefusal } from "../../sheet/protocol"
 import type { SheetChangeSink, SheetHandled } from "../../sheet/registry"
 import { XmlEditor, escapeAttribute, type XmlDocument } from "../../xml/index"
 import { freePartName, partFolder } from "../comments/parts"
 import type { XlsxDocument } from "../edit/document"
-import type { XlsxSheetModel } from "../model/types"
+import type { XlsxSheetModel, XlsxWorkbookModel } from "../model/types"
 import { childByLocal } from "../refs/markup"
 import { namespacesOf, relationshipType } from "../write/namespaces"
 import { deleteChartParts } from "../charts/parts"
 import { anchorElement, placementMarkup, validAnchor, type DrawingAnchor } from "./anchor"
-import { anchorBox, axisPositions } from "./geometry"
-import type { DrawingObjectRecord } from "./read"
+import { anchorBox, axisPositions, turnedBox, type AnchorBox } from "./geometry"
+import { altTextOf, type DrawingObjectRecord } from "./read"
 import { mediaContentType } from "./mediaTypes"
 import { DRAWING_TYPE, drawingStore, type DrawingStore } from "./store"
+import { rotationOf, turnedInAnchor, xfrmOf } from "./turned"
 import { DrawingWrites } from "./writes"
 
 declare module "../../sheet/protocol" {
@@ -188,31 +189,28 @@ export function writePlacement(document: XmlDocument, editor: XmlEditor, anchorN
 }
 
 // An anchor's placement written again and the frames its content records (a:xfrm under spPr or grpSpPr, xdr:xfrm of
-// a graphic frame) set to `box`, as Excel writes them. False when the anchor has no placement to replace.
-function placeAnchor(
-	document: XmlDocument,
-	editor: XmlEditor,
-	anchorNode: number,
-	anchor: DrawingAnchor,
-	box: { x: number; y: number; cx: number; cy: number }
-): boolean {
+// a graphic frame) set to `box`, before the content's own turn, as Excel writes them. False when the anchor has no
+// placement to replace.
+function placeAnchor(workbook: XlsxWorkbookModel, editor: XmlEditor, anchorNode: number, anchor: DrawingAnchor, box: AnchorBox): boolean {
+	const document = editor.document
+
 	if (!writePlacement(document, editor, anchorNode, anchor)) return false
 
 	for (const content of contentsOf(document, anchorNode)) {
-		const local = document.localName(content)
-		const properties = local === "graphicFrame" ? content : childByLocal(document, content, local === "grpSp" ? "grpSpPr" : "spPr")
-		const xfrm = properties < 0 ? -1 : childByLocal(document, properties, "xfrm")
+		const xfrm = xfrmOf(document, content)
+		const rotation = rotationOf(document, content)
+		const own = turnedInAnchor(workbook, anchor, rotation) ? turnedBox(box, rotation) : box
 		const off = xfrm < 0 ? -1 : childByLocal(document, xfrm, "off")
 		const ext = xfrm < 0 ? -1 : childByLocal(document, xfrm, "ext")
 
 		if (off >= 0) {
-			editor.setAttribute(off, "x", String(box.x))
-			editor.setAttribute(off, "y", String(box.y))
+			editor.setAttribute(off, "x", String(own.x))
+			editor.setAttribute(off, "y", String(own.y))
 		}
 
 		if (ext >= 0) {
-			editor.setAttribute(ext, "cx", String(box.cx))
-			editor.setAttribute(ext, "cy", String(box.cy))
+			editor.setAttribute(ext, "cx", String(own.cx))
+			editor.setAttribute(ext, "cy", String(own.cy))
 		}
 	}
 
@@ -266,7 +264,7 @@ export async function moveObject(
 		return refused({ reason: "unsupported", detail: "anchor" })
 
 	for (const node of anchors)
-		if (!placeAnchor(xml, editor, node, anchor, box)) return refused({ reason: "unsupported", detail: "anchor" })
+		if (!placeAnchor(document.workbook, editor, node, anchor, box)) return refused({ reason: "unsupported", detail: "anchor" })
 
 	const writes = new DrawingWrites(document.workbook)
 
@@ -277,6 +275,19 @@ export async function moveObject(
 	tell(changes)
 
 	return writes.step(tell)
+}
+
+// Whether a relationship an edit added targets `part`: one of this session's, which no source part can name.
+function related(workbook: XlsxWorkbookModel, part: string): boolean {
+	const key = partKey(part)
+
+	for (const [source, { added }] of workbook.changes.relationships) {
+		// A removed part's relationships went with it.
+		if (workbook.changes.parts.get(source) === null) continue
+		if (added.some(relationship => relationship.partName !== undefined && partKey(relationship.partName) === key)) return true
+	}
+
+	return false
 }
 
 // Objects deleted, with the relationships only they used: a chart's parts go with its frame, and a picture this
@@ -343,8 +354,13 @@ export async function deleteObjects(
 		const kind = relationship.type.slice(relationship.type.lastIndexOf("/") + 1)
 
 		if (kind === "chart" || kind === "chartEx") await deleteChartParts(document, writes, target)
-		// A picture this session added has no other owner: it leaves the package with its last object.
-		else if (kind === "image" && document.workbook.parts.get(target) === undefined && found.store.bytes(target) !== undefined)
+		// A picture this session added leaves the package with its last object: a copy of its sheet shows the same part.
+		else if (
+			kind === "image" &&
+			document.workbook.parts.get(target) === undefined &&
+			found.store.bytes(target) !== undefined &&
+			!related(document.workbook, target)
+		)
 			writes.removePart(target, mediaContentType(target))
 	}
 
@@ -355,7 +371,7 @@ export async function deleteObjects(
 	return writes.step(tell)
 }
 
-// An object's alternative text (descr) set in every branch naming it; "" removes it.
+// An object's alternative text (descr) set in every branch naming it; "" removes it, with the title shown in its place.
 export async function setAltText(
 	document: XlsxDocument,
 	sheet: SheetId,
@@ -374,13 +390,15 @@ export async function setAltText(
 	const xml = found.document
 
 	if (object.properties.length === 0) return refused({ reason: "unsupported", detail: "object" })
-	if (object.properties.every(node => (xml.attribute(node, "descr") ?? "") === alt)) return null
+	if (object.properties.every(node => altTextOf(xml, node) === alt)) return null
 
 	const editor = new XmlEditor(xml)
 
 	for (const node of object.properties) {
-		if (alt === "") editor.removeAttribute(node, "descr")
-		else editor.setAttribute(node, "descr", alt)
+		if (alt === "") {
+			editor.removeAttribute(node, "descr")
+			editor.removeAttribute(node, "title")
+		} else editor.setAttribute(node, "descr", alt)
 	}
 
 	const writes = new DrawingWrites(document.workbook)

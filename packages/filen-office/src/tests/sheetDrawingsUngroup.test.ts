@@ -96,7 +96,18 @@ describe("ungrouping a sheet's group", () => {
 	})
 
 	it("composes a turned, mirrored group's transform into each member", async () => {
-		const { session, sheets } = await openDrawings(bytesOf(groupAnchor(' rot="5400000" flipH="1"')))
+		// Two columns by two rows about (609600, 762000), its anchor that box turned as Excel writes it: 40 px wide, 128 tall.
+		const turned = groupAnchor(' rot="5400000" flipH="1"')
+			.replace(
+				'<a:off x="0" y="0"/><a:ext cx="1219200" cy="381000"/><a:chOff',
+				'<a:off x="0" y="571500"/><a:ext cx="1219200" cy="381000"/><a:chOff'
+			)
+			.replace(
+				/<xdr:from>.*<\/xdr:to>/,
+				"<xdr:from><xdr:col>0</xdr:col><xdr:colOff>419100</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>152400</xdr:rowOff></xdr:from>" +
+					"<xdr:to><xdr:col>1</xdr:col><xdr:colOff>190500</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>38100</xdr:rowOff></xdr:to>"
+			)
+		const { session, sheets } = await openDrawings(bytesOf(turned))
 		const sheet = sheets[0] ?? 0
 		const group = objectOf(await drawingsOf(session, sheet), "Group 1")
 
@@ -105,14 +116,20 @@ describe("ungrouping a sheet's group", () => {
 		const drawings = await drawingsOf(session, sheet)
 		const drawing = entries(await savedBytes(session))["xl/drawings/drawing1.xml"] ?? ""
 
-		// A's middle (304800, 190500) mirrored about the group's (609600, 190500), then turned a quarter about it.
-		expect(drawing).toContain('<a:xfrm rot="5400000" flipH="1"><a:off x="304800" y="304800"/><a:ext cx="609600" cy="381000"/></a:xfrm>')
+		// A's middle (304800, 762000) mirrored about the group's (609600, 762000), then turned a quarter about it: the lower
+		// half of the group's anchor, A's own box turned.
+		expect(drawing).toContain('<a:xfrm rot="5400000" flipH="1"><a:off x="304800" y="876300"/><a:ext cx="609600" cy="381000"/></a:xfrm>')
 		expect(objectOf(drawings, "A").anchor).toEqual({
 			mode: "twoCell",
 			editAs: "oneCell",
-			from: { row: 1, col: 0, rowOff: 114300, colOff: 304800 },
-			to: { row: 3, col: 1, rowOff: 114300, colOff: 304800 }
+			from: { row: 4, col: 0, rowOff: 0, colOff: 419100 },
+			to: { row: 7, col: 1, rowOff: 38100, colOff: 190500 }
 		})
+
+		const a = objectOf(drawings, "A")
+		const rendered = await session.query("drawing.render", { sheet, key: a.key, stamp: a.stamp })
+
+		expect(rendered?.kind === "drawing" && [rendered.drawing.width, rendered.drawing.height]).toEqual([40, 64])
 		session.close()
 	})
 

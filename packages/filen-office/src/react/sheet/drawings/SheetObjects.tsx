@@ -42,7 +42,9 @@ import { OBJECT_INK, inkReach, inkable, overlapping, reachBox, unfilledCells, ty
 import {
 	anchorBox,
 	anchorOf,
+	collapsed,
 	draggedBox,
+	drawnBox,
 	macroAreaAt,
 	mirroredHandle,
 	nearView,
@@ -397,17 +399,21 @@ export function SheetObjects(props: SheetObjectsProps) {
 				const dragged = draft.current !== null && draft.current.key === object.key ? draft.current : null
 				const box = dragged === null ? anchorBox(object.anchor, axes) : dragged.box
 				const at = placeOnScreen(view, box)
+				// In hidden rows or columns it shows nowhere; selected or dragged, it keeps its place as one off screen does.
+				const gone = dragged === null && object.key !== selectedKey && collapsed(object.anchor, box, axes)
 				// Laid out, then mirrored for a right-to-left sheet (the drawing itself is not).
 				const mirrored = layout.rightToLeft
 				const x = mirrored ? view.width - at.box.x - at.box.width : at.box.x
 				const clipX = mirrored ? view.width - at.clip.x - at.clip.width : at.clip.x
 				const width = Math.max(0, at.box.width)
 				const height = Math.max(0, at.box.height)
+				// A line has no height (or width): it still takes a pixel, so it draws and can be pressed.
+				const shown = drawnBox(at.box, axes.scale)
 
 				// Off screen, an object's pane is hidden and left where it was: no style is written for it while it stays
 				// away, so a frame touches only the objects in view (the selected or dragged one is placed wherever it is: it
 				// keeps the keys and its menu's place).
-				const onScreen = nearView(view, at.box, 0) || dragged !== null || object.key === selectedKey
+				const onScreen = !gone && (nearView(view, at.box, 0) || dragged !== null || object.key === selectedKey)
 
 				if (onScreen) {
 					// The pane clips the object (its frame and handles too) below the headers and beside frozen panes.
@@ -419,14 +425,13 @@ export function SheetObjects(props: SheetObjectsProps) {
 						`${String(at.clip.width)}px`,
 						`${String(at.clip.height)}px`,
 						`translate(${String(x - clipX)}px, ${String(at.box.y - at.clip.y)}px)`,
-						// A line has no height (or width): it still takes a pixel, so it draws and can be pressed.
-						`${String(Math.max(1, width))}px`,
-						`${String(Math.max(1, height))}px`
+						`${String(shown.width)}px`,
+						`${String(shown.height)}px`
 					)
 				} else hideObject(pane, styles)
 
 				// The other panes of a split window that show part of it draw it too, each clipped to its pane.
-				const others = otherPanes(view, box)
+				const others = gone ? [] : otherPanes(view, box)
 				const copies = others.length === 0 ? undefined : echoElements.current.get(object.key)
 
 				if (others.length > 0) nextEchoes.set(object.key, others.length)
@@ -448,8 +453,8 @@ export function SheetObjects(props: SheetObjectsProps) {
 						`${String(part.clip.width)}px`,
 						`${String(part.clip.height)}px`,
 						`translate(${String(partX - partClipX)}px, ${String(part.box.y - part.clip.y)}px)`,
-						`${String(Math.max(1, width))}px`,
-						`${String(Math.max(1, height))}px`
+						`${String(shown.width)}px`,
+						`${String(shown.height)}px`
 					)
 				})
 				hideEchoes(object.key, others.length)
@@ -476,7 +481,7 @@ export function SheetObjects(props: SheetObjectsProps) {
 					}
 				}
 
-				below.push(box)
+				if (!gone) below.push(box)
 
 				const still = dragged === null ? box : anchorBox(object.anchor, axes)
 
@@ -518,7 +523,7 @@ export function SheetObjects(props: SheetObjectsProps) {
 					marksChanged = true
 				}
 				// Drawn once near, kept drawn.
-				if (nearView(view, at.box, DRAW_MARGIN) || shownRef.current.has(object.key)) nextNear.add(object.key)
+				if ((!gone && nearView(view, at.box, DRAW_MARGIN)) || shownRef.current.has(object.key)) nextNear.add(object.key)
 			}
 
 			// The canvases share a budget of device pixels, from the topmost picture down: first what each shows on screen
@@ -1121,8 +1126,11 @@ export function objectInView(
 	const axes = grid.axes(sheet)
 
 	if (view !== null && axes !== null) {
-		for (const object of shown)
-			if (nearView(view, placeOnScreen(view, anchorBox(object.anchor, axes)).box, 0)) return { object, onScreen: true }
+		for (const object of shown) {
+			const box = anchorBox(object.anchor, axes)
+
+			if (!collapsed(object.anchor, box, axes) && nearView(view, placeOnScreen(view, box).box, 0)) return { object, onScreen: true }
+		}
 	}
 
 	const first = shown[0]

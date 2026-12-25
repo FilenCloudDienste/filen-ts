@@ -63,7 +63,7 @@ import { sheetRef } from "../formula/toXlsx"
 import { DrawingRefused, PackageFiles, sheetFrames } from "./drawings"
 import { ShapeStyles } from "./shapes"
 import { relationshipKind } from "../../xlsx/comments/parts"
-import { workbookDrawingTheme } from "../../xlsx/drawings/render"
+import { workbookDrawingThemes } from "../../xlsx/drawings/render"
 import { SheetView } from "../write/sheet"
 import type { NewTable, TitleSpan } from "../write/table"
 import { abortClock, aborted, showsDate, type SheetConversion, type SheetConvertOptions } from "./types"
@@ -1932,7 +1932,7 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 	const newTables = new Map<number, NewTable>()
 	const files = new PackageFiles()
 	const shapeStyles = new ShapeStyles()
-	const theme = drawings.size === 0 ? null : await workbookDrawingTheme(workbook)
+	const themes = drawings.size === 0 ? null : await workbookDrawingThemes(workbook)
 	const sparklineWriter = new SparklineWriter(color => probe.styles.color(color), report)
 
 	for (const prep of sheets) {
@@ -1974,9 +1974,9 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 
 		const drawing = drawings.get(entry.id)
 		const placed =
-			drawing === undefined || theme === null
+			drawing === undefined || themes === null
 				? null
-				: await sheetFrames(workbook, drawing, entry.name, model, view, files, theme, shapeStyles, clock, options.chartText).catch(
+				: await sheetFrames(workbook, drawing, entry.name, model, view, files, themes, shapeStyles, clock, options.chartText).catch(
 						(error: unknown) => {
 							if (error instanceof DrawingRefused) return error
 

@@ -10,7 +10,7 @@ import type { SheetDrawingData } from "../../../core/xlsx/drawings/render"
 import { installedRunFonts } from "../../../core/drawingml/paintShared"
 import { drawingImages, imageMime, inlineImageUrls, paintDrawing } from "../../docx/paint/drawing"
 import { paintDrawingEffects } from "../../docx/paint/effects"
-import { anchorBox, type SheetBox } from "../drawings/geometry"
+import { printedBox, type SheetBox } from "../drawings/geometry"
 import { SheetGridModel } from "../model"
 import type { SheetGridTheme } from "../theme"
 import {
@@ -243,9 +243,9 @@ async function overMarkup(job: PrintJob, sheet: PrintJobSheet, page: PrintPage, 
 	let out = ""
 
 	for (const object of sheet.objects) {
-		const box = anchorBox(object.anchor, axes)
+		const box = printedBox(object, axes)
 
-		if (!meets(box)) continue
+		if (box === null || !meets(box)) continue
 
 		const markup = await objectMarkup(job, sheet, object, box)
 

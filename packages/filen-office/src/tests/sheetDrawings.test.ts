@@ -15,6 +15,7 @@ import {
 	PNG,
 	SVG,
 	TEXT_BOX,
+	bitmapEmf,
 	openDrawings,
 	strictOf,
 	withMedia,
@@ -257,6 +258,59 @@ describe("sheet drawings", () => {
 		session.close()
 	})
 
+	it("clears alternative text that comes from an object's title, alone or behind a description, and an undo brings it back", async () => {
+		for (const attributes of ['title="Old title"', 'descr="Now" title="Old title"', 'descr="" title="Old title"']) {
+			const box = TEXT_BOX.replace('name="TextBox 2"', `name="TextBox 2" ${attributes}`)
+			const { session, sheets } = await openDrawings(
+				buildFixture({
+					...DRAWINGS,
+					parts: { ...DRAWINGS.parts, "xl/drawings/drawing1.xml": { text: wsDr(box), type: TYPES.drawing } }
+				})
+			)
+			const sheet = sheets[0] ?? 0
+			const before = objectOf(await drawingsOf(session, sheet), "TextBox 2")
+			const alt = attributes.includes("Now") ? "Now" : "Old title"
+
+			expect(before.alt).toBe(alt)
+			// The text it shows already: nothing to change.
+			expect(await session.command({ type: "drawing.alt", sheet, key: before.key, stamp: before.stamp, alt })).toMatchObject({
+				ok: true
+			})
+			expect(objectOf(await drawingsOf(session, sheet), "TextBox 2").stamp).toBe(before.stamp)
+
+			changeOf(await session.command({ type: "drawing.alt", sheet, key: before.key, stamp: before.stamp, alt: "" }))
+			expect(objectOf(await drawingsOf(session, sheet), "TextBox 2").alt).toBe("")
+			expect(entries(await savedBytes(session))["xl/drawings/drawing1.xml"]).toContain('<xdr:cNvPr id="3" name="TextBox 2"/>')
+
+			changeOf(await session.undo())
+			expect(objectOf(await drawingsOf(session, sheet), "TextBox 2").alt).toBe(alt)
+			session.close()
+		}
+	})
+
+	it("clears alternative text in every branch of alternate content", async () => {
+		const wrapped = PICTURE.replace(/<xdr:pic>.*<\/xdr:pic>/, picture => {
+			const branch = (attributes: string): string => picture.replace(' descr="A red dot"', attributes)
+
+			return `<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><mc:Choice Requires="a14">${branch("")}</mc:Choice><mc:Fallback>${branch(' title="Old title"')}</mc:Fallback></mc:AlternateContent>`
+		})
+		const { session, sheets } = await openDrawings(
+			withMedia(
+				buildFixture({
+					...DRAWINGS,
+					parts: { ...DRAWINGS.parts, "xl/drawings/drawing1.xml": { text: wsDr(wrapped), type: TYPES.drawing } }
+				}),
+				{ "xl/media/image1.png": PNG }
+			)
+		)
+		const sheet = sheets[0] ?? 0
+		const picture = objectOf(await drawingsOf(session, sheet), "Picture 1")
+
+		changeOf(await session.command({ type: "drawing.alt", sheet, key: picture.key, stamp: picture.stamp, alt: "" }))
+		expect(entries(await savedBytes(session))["xl/drawings/drawing1.xml"]).not.toContain("Old title")
+		session.close()
+	})
+
 	it("deletes objects with the relationships only they used; a source picture's media stays", async () => {
 		const { session, sheets } = await openDrawings()
 		const sheet = sheets[0] ?? 0
@@ -430,6 +484,107 @@ describe("sheet drawings", () => {
 		expect(files["xl/media/image2.png"]).toBeUndefined()
 		expect(files["xl/drawings/_rels/drawing1.xml.rels"]).not.toContain("image2.png")
 		session.close()
+	})
+
+	describe("of a picture inserted this session on a sheet then duplicated", () => {
+		// Sheet Two holding an inserted picture (an SVG with its PNG for `svg`), and its copy.
+		async function duplicated(svg = false): Promise<{ session: SheetSessionApi; two: number; copy: number }> {
+			const { session, sheets } = await openDrawings()
+			const two = sheets[1] ?? 0
+
+			changeOf(await session.command(insertion(two, svg ? SVG : PNG, svg ? PNG : undefined)))
+
+			const copied = changeOf(await session.command({ type: "sheet.duplicate", sheet: two }))
+			const copy = copied.sheets?.find(sheet => !sheets.includes(sheet.id))?.id ?? -1
+
+			return { session, two, copy }
+		}
+
+		function insertion(sheet: number, bytes: Uint8Array, fallback?: Uint8Array): Parameters<SheetSessionApi["command"]>[0] {
+			return {
+				type: "drawing.insertImage",
+				sheet,
+				placement: { from: { row: 0, col: 0, rowOff: 0, colOff: 0 }, cx: 914400, cy: 914400 },
+				bytes,
+				...(fallback === undefined ? {} : { fallback }),
+				name: "",
+				alt: ""
+			}
+		}
+
+		async function deleteLast(session: SheetSessionApi, sheet: number): Promise<void> {
+			const object = (await drawingsOf(session, sheet))?.objects.at(-1)
+
+			if (object === undefined) throw new Error("no object")
+
+			changeOf(await session.command({ type: "drawing.delete", sheet, objects: [{ key: object.key, stamp: object.stamp }] }))
+		}
+
+		it("the other sheet keeps its picture, and the media goes with the last of the two", async () => {
+			for (const first of ["two", "copy"] as const) {
+				const opened = await duplicated()
+				const { session } = opened
+				const other = first === "two" ? opened.copy : opened.two
+
+				await deleteLast(session, opened[first])
+				expect((await session.query("drawing.media", { partName: "xl/media/image2.png" }))?.bytes).toEqual(PNG)
+				expect(entries(await savedBytes(session))["xl/media/image2.png"]).toBeDefined()
+
+				await deleteLast(session, other)
+				expect(entries(await savedBytes(session))["xl/media/image2.png"]).toBeUndefined()
+
+				changeOf(await session.undo())
+				expect((await session.query("drawing.media", { partName: "xl/media/image2.png" }))?.bytes).toEqual(PNG)
+				expect(entries(await savedBytes(session))["xl/media/image2.png"]).toBeDefined()
+
+				changeOf(await session.redo())
+				expect(entries(await savedBytes(session))["xl/media/image2.png"]).toBeUndefined()
+				session.close()
+			}
+		})
+
+		it("an SVG keeps its PNG too", async () => {
+			const { session, two, copy } = await duplicated(true)
+
+			await deleteLast(session, two)
+
+			const files = entries(await savedBytes(session))
+
+			expect(files["xl/media/image2.png"]).toBeDefined()
+			expect(files["xl/media/image3.svg"]).toBeDefined()
+
+			await deleteLast(session, copy)
+
+			const rest = entries(await savedBytes(session))
+
+			expect(rest["xl/media/image2.png"]).toBeUndefined()
+			expect(rest["xl/media/image3.svg"]).toBeUndefined()
+			session.close()
+		})
+
+		it("a picture inserted afterwards takes a name of its own", async () => {
+			const { session, two, copy } = await duplicated()
+			const other = bitmapEmf()
+
+			await deleteLast(session, two)
+			changeOf(await session.command(insertion(two, other)))
+			expect((await session.query("drawing.media", { partName: "xl/media/image2.png" }))?.bytes).toEqual(PNG)
+
+			const files = entries(await savedBytes(session))
+
+			expect(files["xl/media/image3.emf"]).toBeDefined()
+			expect((await drawingsOf(session, copy))?.objects).toHaveLength(1)
+			session.close()
+		})
+
+		it("the media goes with the copy's picture once the duplicated sheet is deleted", async () => {
+			const { session, two, copy } = await duplicated()
+
+			changeOf(await session.command({ type: "sheet.delete", sheet: two }))
+			await deleteLast(session, copy)
+			expect(entries(await savedBytes(session))["xl/media/image2.png"]).toBeUndefined()
+			session.close()
+		})
 	})
 
 	it("moves anchors with inserted rows, and the listed objects follow", async () => {

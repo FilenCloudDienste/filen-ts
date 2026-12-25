@@ -3,7 +3,7 @@ import type { SheetPageSetup } from "../../../core/sheet/print/setup"
 import type { SheetPrintNote } from "../../../core/sheet/print/xlsx"
 import type { SheetDrawingObject } from "../../../core/xlsx/drawings/feature"
 import type { GridAxis } from "../axis"
-import { anchorBox, type SheetBox } from "../drawings/geometry"
+import { printedBox, type SheetBox } from "../drawings/geometry"
 import { clampRanges, printAxis } from "./printPage"
 
 // What a sheet prints over its cells and how far: its objects and shown notes by their anchors, the used range grown
@@ -67,7 +67,9 @@ export function withObjects(
 	const axes = wholeAxes(layout)
 	let out = used
 
-	for (const box of [...objects.map(object => anchorBox(object.anchor, axes)), ...notes.map(note => noteBox(note, axes))]) {
+	for (const box of [...objects.map(object => printedBox(object, axes)), ...notes.map(note => noteBox(note, axes))]) {
+		if (box === null) continue
+
 		const endRow = axes.rows.indexAt(Math.max(0, box.y + box.height - 1))
 		const endCol = axes.cols.indexAt(Math.max(0, box.x + box.width - 1))
 

@@ -587,6 +587,34 @@ describe("pictures over the grid as they scroll", () => {
 		expect(element("Picture 1").style.transform).toBe(before)
 	}, 60_000)
 
+	it("hides an object its hidden rows leave no height, unless it is selected, and shows it with them", async () => {
+		const { model, container, select } = await shown(DRAWINGS_BYTES)
+		const hide = async (hidden: boolean): Promise<void> => {
+			await act(() => model.command({ type: "axis.hide", sheet: 0, axis: "rows", spans: [{ start: 1, end: 4 }], hidden }))
+			await flush()
+		}
+		const visibility = (name: string): string | undefined =>
+			container.querySelector<HTMLElement>(`[aria-label="${name}"]`)?.parentElement?.style.visibility
+		const key = model.layout(0)?.extensions?.drawings?.objects.find(object => object.name === "TextBox 2")?.key ?? null
+
+		expect(visibility("TextBox 2")).toBe("visible")
+		await hide(true)
+		expect(visibility("TextBox 2")).toBe("hidden")
+		// A picture that does not size with its cells keeps its height.
+		expect(visibility("Picture 1")).toBe("visible")
+		// A straight line has no height of its own and stays.
+		expect(visibility("Straight Connector 4")).toBe("visible")
+
+		select(key)
+		act(() => model.repaint())
+		await flush()
+		expect(visibility("TextBox 2")).toBe("visible")
+
+		select(null)
+		await hide(false)
+		expect(visibility("TextBox 2")).toBe("visible")
+	}, 60_000)
+
 	it("draws an object across a split window's divide in both panes, each part clipped to its pane", async () => {
 		// The upper pane shows rows 1 to 3; the lower one scrolls from row 4. Picture 1 spans rows 2 to 5.
 		const { model, scroll, container } = await shown(DRAWINGS_BYTES, {

@@ -1,4 +1,5 @@
 import { relationshipKind } from "../../docx/index"
+import { DEFAULT_THEME_STYLES } from "../../drawingml/defaultTheme"
 import { XmlError } from "../../xml/errors"
 import {
 	BytePieces,
@@ -76,20 +77,13 @@ const CONTENT_TYPES =
 	'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
 	'<Default Extension="xml" ContentType="application/xml"/></Types>'
 
-// Our own theme for a deck that brings none (an ODP source): Office font names over metric-compatible faces, as the
-// renderer substitutes them.
+// Our own theme for a deck that brings none (an ODP source).
 const DEFAULT_THEME =
 	`<a:theme xmlns:a="${URIS["a"] ?? ""}" name="Filen"><a:themeElements><a:clrScheme name="Filen">` +
 	THEME_SCHEME_SLOTS.map(slot => `<a:${slot}><a:srgbClr val="${DEFAULT_THEME_COLORS[slot]}"/></a:${slot}>`).join("") +
 	"</a:clrScheme>" +
-	'<a:fontScheme name="Filen"><a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>' +
-	'<a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme>' +
-	'<a:fmtScheme name="Filen"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill>' +
-	'<a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>' +
-	'<a:ln w="12700"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>' +
-	"<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>" +
-	'<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>' +
-	"</a:fmtScheme></a:themeElements></a:theme>"
+	DEFAULT_THEME_STYLES +
+	"</a:themeElements></a:theme>"
 
 const DEFAULT_COLOR_MAP: Required<NonNullable<SlideNode["clrMap"]>> = {
 	bg1: "lt1",
