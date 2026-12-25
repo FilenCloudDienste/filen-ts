@@ -36,9 +36,10 @@ export function equationText(omml: string, tree?: XElement): string {
 }
 
 // An equation's `text` without the white space, parentheses and row marks that set it out: the same for an equation read
-// back from a form that holds its layout otherwise (MathML has an equation array only as a matrix).
+// back from a form that holds its layout otherwise (MathML has an equation array only as a matrix). Of the two bars over
+// a base, the accent's and the overline's, it has one.
 export function equationCharacters(text: string): string {
-	return text.replace(/[\s();]+/gu, "")
+	return text.replace(/[\s();]+/gu, "").replaceAll("\u00af", "\u203e")
 }
 
 function ommlText(tree: XElement): string {

@@ -10,6 +10,7 @@ import { inspectMacros } from "../dom/macros/inspect"
 import { openInfo } from "../dom/presentation/engine"
 import { macroCryptoDeps } from "./macros/fixtures/signature"
 import { macroPptm } from "./macros/fixtures/pptm"
+import { driveSession } from "./odpWriteDrive"
 import { buildPptx, sp, xfrm } from "./pptxFixtures"
 import { openDeck, partsOf, rebaseSession, saveEdits, text } from "./pptxWriteFixtures"
 import { editDeck, editDeckOptions, editHarness, shapeById } from "./presentationEditFixtures"
@@ -122,6 +123,94 @@ describe("the deck as a macro reads it", () => {
 		const list = text((await partsOf(await saveEdits(h, 2))).get("ppt/presentation.xml"))
 
 		expect([...list.matchAll(/<p:sldId id="(\d+)"/gu)].map(match => Number(match[1]))).toEqual([262, 256, 257, 258, 259, 260])
+	})
+
+	for (const when of ["after", "during"] as const)
+		it(`writes the id a duplicated slide says after it was undone and redone ${when} a save`, async () => {
+			const d = await driveSession(editDeck(), "pptx")
+			const deck = d.session.deck
+			const ids = async (): Promise<(number | undefined)[]> =>
+				(await macroCapability.macroDeck(d.context)).map(slide => slide.slideId)
+			const listed = async (bytes: Uint8Array | undefined): Promise<number[]> =>
+				[...text((await partsOf(bytes ?? new Uint8Array())).get("ppt/presentation.xml")).matchAll(/<p:sldId id="(\d+)"/gu)].map(
+					match => Number(match[1])
+				)
+
+			await macroCapability.macroDeck(d.context)
+			expect(await d.command({ family: "slide", kind: "duplicate", slide: deck.slides[0] as SlideRef })).toMatchObject({ ok: true })
+
+			const again = async (): Promise<void> => {
+				expect(await d.undo()).toMatchObject({ ok: true })
+				expect(await d.redo()).toMatchObject({ ok: true })
+			}
+			const release = d.drive.hold()
+			const begun = d.begin()
+
+			if (when === "during") await again()
+
+			release()
+
+			const first = await begun
+
+			await first.commit()
+
+			if (when === "after") await again()
+
+			expect(await listed(first.bytes)).toEqual([256, 260, 257, 258, 259])
+
+			const said = await ids()
+			const copy = deck.slides[1] as SlideRef
+
+			expect(said).toEqual([256, 260, 257, 258, 259])
+			expect(
+				await d.command({
+					family: "shape",
+					kind: "setXfrm",
+					target: { slide: copy, id: 3 },
+					xfrm: { x: 5, y: 6, cx: 1000, cy: 500, rot: 0, flipH: false, flipV: false }
+				})
+			).toMatchObject({ ok: true })
+
+			const second = await d.save()
+
+			expect(await listed(second.bytes)).toEqual(said)
+			expect(await ids()).toEqual(said)
+		})
+
+	it("keeps the id a save wrote for a new slide deleted while that save landed, once it is back", async () => {
+		const d = await driveSession(editDeck(), "pptx")
+		const deck = d.session.deck
+		const ids = async (): Promise<(number | undefined)[]> => (await macroCapability.macroDeck(d.context)).map(slide => slide.slideId)
+		const listed = async (bytes: Uint8Array | undefined): Promise<number[]> =>
+			[...text((await partsOf(bytes ?? new Uint8Array())).get("ppt/presentation.xml")).matchAll(/<p:sldId id="(\d+)"/gu)].map(match =>
+				Number(match[1])
+			)
+		const layout = deck.layouts[0] as SlideRef
+
+		expect(await d.command({ family: "slide", kind: "add", at: 1, layout })).toMatchObject({ ok: true })
+
+		const added = deck.slides[1] as SlideRef
+		const release = d.drive.hold()
+		const begun = d.begin()
+
+		expect(await d.command({ family: "slide", kind: "delete", slides: [added] })).toMatchObject({ ok: true })
+		// Another new slide given an id while the save that lists the first one lands.
+		expect(await d.command({ family: "slide", kind: "add", at: 4, layout })).toMatchObject({ ok: true })
+		await ids()
+		release()
+
+		const first = await begun
+
+		await first.commit()
+		expect(await listed(first.bytes)).toEqual([256, 260, 257, 258, 259])
+
+		for (let step = 0; step < 2; step++) expect(await d.undo()).toMatchObject({ ok: true })
+		expect(await ids()).toEqual([256, 260, 257, 258, 259])
+		for (let round = 0; round < 3; round++) {
+			expect(await d.command({ family: "slide", kind: "hide", slides: [added], hidden: round % 2 === 0 })).toMatchObject({ ok: true })
+			expect(await listed((await d.save()).bytes)).toEqual([256, 260, 257, 258, 259])
+			expect(await ids()).toEqual([256, 260, 257, 258, 259])
+		}
 	})
 
 	it("gives a slide listed without a valid id one no other slide has", async () => {

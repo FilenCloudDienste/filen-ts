@@ -20,9 +20,8 @@ import type {
 } from "../../presentation/model"
 import { odfCustomCommands } from "../../odf/presetShapes"
 import { bulletSize, jumpIndex, paragraphNumbers } from "./emit/text"
-import { IDENTITY, canonicalBox, compose, groupAffine, lineEnds, placed, type Affine } from "./emit/shape"
+import { IDENTITY, canonicalBox, compose, fillsOpenStroke, groupAffine, hasOpenFigure, lineEnds, placed, type Affine } from "./emit/shape"
 import { connectorRoute, isStraightConnector } from "./emit/connector"
-import { hasOpenFigure } from "./emit/ink"
 import { equationCharacters } from "../../presentation/math"
 import { isRefused } from "../../presentation/refusal"
 
@@ -359,7 +358,7 @@ function shapeDiffers(expected: ShapeNode, read: ShapeNode, m: Affine, readM: Af
 		}
 		if (
 			group === "geometry"
-				? !sameGeometry(want as Geometry, read.props?.geometry, expected.ink === true)
+				? !sameGeometry(want as Geometry, read.props?.geometry, expected.ink === true && !fillsOpenStroke(expected))
 				: !same(want, inherited(group, want, read.props?.[group]))
 		)
 			return group
@@ -421,8 +420,8 @@ function inherited(group: string, want: unknown, got: unknown): unknown {
 }
 
 // An outline compared as ODF draws it: a custom one's paths are evaluated for the shape's box (its formulas may use
-// the box's size), so their commands compare, not their coordinates. An open stroke of kept ink (`ink`) holds its path
-// filled, which its draw:path never reads back as: not compared.
+// the box's size), so their commands compare, not their coordinates. An open stroke of kept ink without a fill (`ink`)
+// holds its path filled, which its draw:path never reads back as: not compared.
 function sameGeometry(want: Geometry, got: Geometry | undefined, ink: boolean): boolean {
 	if (got === undefined) return false
 	if (want.kind !== "custom" || got.kind !== "custom") return same(want, got)

@@ -420,6 +420,112 @@ describe("saving kept ink in an ODP", () => {
 		expect((await h.save()).result.kind).toBe("written")
 	})
 
+	for (const when of ["before", "after"] as const)
+		it(`reads a stroke given a fill ${when} its first save back filled, and unfilled without it`, { timeout: 60_000 }, async () => {
+			const h = await driveSession(odpBytes({ body: page('<draw:rect svg:width="1cm" svg:height="1cm"/>') }), "odp")
+			const ref = h.session.deck.slides[0]!
+			const slide = await odpParts(h.session.deck)?.slide(ref)
+
+			expect(await h.command(inkOp(STROKES, ref))).toMatchObject({ ok: true })
+			if (when === "after") expect((await h.save()).result.kind).toBe("written")
+
+			const pen = groupNamed(slide?.shapes ?? [], "Ink annotations")?.children?.[0]
+			const filled = async (): Promise<unknown> => {
+				const saved = await h.save()
+
+				expect(saved.result.kind).toBe("written")
+
+				const back = await driveSession(saved.bytes!, "odp")
+				const read = await odpParts(back.session.deck)?.slide(back.session.deck.slides[0]!)
+				const shapes = groupNamed(read?.shapes ?? [], "Ink annotations")?.children ?? []
+
+				expect(shapes).toHaveLength(2)
+				expect(shapes[0]?.xfrm).toEqual(pen!.xfrm)
+				expect(shapes[0]?.props?.ln).toMatchObject({ w: pen!.props?.ln === "none" ? 0 : pen!.props?.ln?.w })
+
+				const geometry = shapes[0]?.props?.geometry
+				const path = geometry?.kind === "custom" ? geometry.paths[0] : undefined
+
+				expect([...(path?.commands ?? [])]).not.toContain(PATH_CLOSE)
+
+				return path?.fill === "none" ? "none" : shapes[0]?.props?.fill
+			}
+			const fill = { kind: "solid", color: { kind: "srgb", rgb: "00FF00" } } as const
+			const target = { slide: ref, id: pen!.id }
+
+			expect(await h.command({ family: "shape", kind: "setProps", target, props: { fill } })).toMatchObject({ ok: true })
+			expect(await filled()).toMatchObject(fill)
+			expect(await h.command({ family: "shape", kind: "setProps", target, props: { fill: "none" } })).toMatchObject({ ok: true })
+			expect(await filled()).toBe("none")
+			expect((await h.save()).result.kind).toBe("unchanged")
+		})
+
+	for (const [how, filled] of [
+		["delete", false],
+		["ungroup", false],
+		["delete", true]
+	] as const)
+		it(
+			`saves ${filled ? "a stroke given a fill" : "the strokes"} again when an undo brings the group back after a saved ${how}`,
+			{ timeout: 60_000 },
+			async () => {
+				const h = await driveSession(odpBytes({ body: page('<draw:rect svg:width="1cm" svg:height="1cm"/>') }), "odp")
+				const ref = h.session.deck.slides[0]!
+				const slide = await odpParts(h.session.deck)?.slide(ref)
+				const saved = async (strokes: number): Promise<void> => {
+					const done = await h.save()
+
+					expect(done.result.kind).toBe("written")
+
+					const back = await driveSession(done.bytes!, "odp")
+					const read = await odpParts(back.session.deck)?.slide(back.session.deck.slides[0]!)
+					const drawn = (shapes: readonly ShapeNode[]): ShapeNode[] =>
+						shapes.flatMap(shape =>
+							shape.children !== undefined ? drawn(shape.children) : shape.xfrm === undefined ? [] : [shape]
+						)
+					const boxes = (shapes: readonly ShapeNode[]): unknown[] => drawn(shapes).map(shape => shape.xfrm)
+
+					expect(drawn(read?.shapes ?? [])).toHaveLength(strokes + 1)
+					expect(boxes(read?.shapes ?? [])).toEqual(boxes(slide?.shapes ?? []))
+				}
+
+				expect(await h.command(inkOp(STROKES, ref))).toMatchObject({ ok: true })
+
+				const group = groupNamed(slide?.shapes ?? [], "Ink annotations")!
+
+				if (filled)
+					expect(
+						await h.command({
+							family: "shape",
+							kind: "setProps",
+							target: { slide: ref, id: group.children![0]!.id },
+							props: { fill: { kind: "solid", color: { kind: "srgb", rgb: "00FF00" } } }
+						})
+					).toMatchObject({ ok: true })
+
+				await saved(2)
+				expect(
+					await h.command(
+						how === "delete"
+							? { family: "shape", kind: "delete", slide: ref, shapes: [group.id] }
+							: { family: "shape", kind: "ungroup", slide: ref, group: group.id }
+					)
+				).toMatchObject({ ok: true })
+				await saved(how === "delete" ? 0 : 2)
+				expect(await h.undo()).toMatchObject({ ok: true })
+				await saved(2)
+				expect(
+					await h.command({
+						family: "shape",
+						kind: "setAlt",
+						target: { slide: ref, id: groupNamed(slide?.shapes ?? [], "Ink annotations")!.children![1]!.id },
+						alt: { descr: "Edited" }
+					})
+				).toMatchObject({ ok: true })
+				await saved(2)
+			}
+		)
+
 	it("saves a stroke given a fill", { timeout: 60_000 }, async () => {
 		const h = await driveSession(odpBytes({ body: page('<draw:rect svg:width="1cm" svg:height="1cm"/>') }), "odp")
 		const ref = h.session.deck.slides[0]!

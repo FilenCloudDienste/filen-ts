@@ -5,6 +5,8 @@ import { review } from "../dom/presentation/engine/review"
 import { odpBytes } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
+import { danglingReferences, partsOf } from "./pptxWriteFixtures"
+import { editDeck } from "./presentationEditFixtures"
 
 // Saves the page starts back to back (a double Mod+S, an autosave meeting Mod+S), each its own save and commit as the
 // page runs them: the later one waits for the earlier to land, then saves against the file it made. No save is
@@ -255,6 +257,190 @@ describe("saves started back to back", () => {
 			await settled(d)
 			expect((await d.command({ family: "slide", kind: "move", slides: [added], to: 0 })).ok).toBe(true)
 			await settled(d)
+		})
+
+		it("pptx: a slide added, deleted while its save lands and restored, beside another new one: each keeps a part of its own", async () => {
+			const { d, layout } = await deck()
+			const shapesOf = (each: Drive): unknown[] =>
+				each.session.deck.slides.map(slide =>
+					(each.session.deck.nodes.get(slide) as SlideNode).shapes.map(shape => [shape.name, shape.hidden])
+				)
+
+			expect((await d.command({ family: "slide", kind: "add", at: 1, layout })).ok).toBe(true)
+
+			const added = d.session.deck.slides[1] as SlideRef
+			const id = ((d.session.deck.nodes.get(added) as SlideNode).shapes[0] as ShapeNode).id
+
+			expect((await d.command({ family: "shape", kind: "setHidden", slide: added, shapes: [id], hidden: true })).ok).toBe(true)
+			await savedWhile(d, async () => {
+				expect((await d.command({ family: "slide", kind: "delete", slides: [added] })).ok).toBe(true)
+			})
+			expect((await d.undo()).ok).toBe(true)
+			expect((await d.command({ family: "slide", kind: "add", at: 3, layout })).ok).toBe(true)
+			await settled(d)
+			expect((await d.command({ family: "slide", kind: "move", slides: [added], to: 0 })).ok).toBe(true)
+
+			const last = await d.save()
+
+			expect(last.result.kind).toBe("written")
+
+			const back = await driveSession(last.bytes as Uint8Array, "pptx")
+
+			for (const slide of back.session.deck.slides) await review(back.context, slide)
+
+			expect(shapesOf(back)).toEqual(shapesOf(d))
+		})
+
+		it("pptx: a copy of a slide with notes, deleted while its save lands and restored: later saves write it with its notes", async () => {
+			const d = await driveSession(editDeck(), "pptx")
+			const slide = d.session.deck.slides[0] as SlideRef
+
+			await review(d.context, slide)
+			expect((await d.command({ family: "slide", kind: "duplicate", slide })).ok).toBe(true)
+
+			const copy = d.session.deck.slides[1] as SlideRef
+
+			await savedWhile(d, async () => {
+				expect((await d.command({ family: "slide", kind: "delete", slides: [copy] })).ok).toBe(true)
+			})
+			expect((await d.undo()).ok).toBe(true)
+
+			for (let round = 0; round < 3; round++) {
+				await nudge(d, copy, 3, 12_700)
+
+				const saved = await d.save()
+
+				expect(saved.result.kind).toBe("written")
+				expect(await danglingReferences(saved.bytes as Uint8Array)).toEqual([])
+
+				const back = await driveSession(saved.bytes as Uint8Array, "pptx")
+				const notes: string[] = []
+
+				for (const each of back.session.deck.slides.slice(0, 2)) {
+					await review(back.context, each)
+
+					const ref = back.session.deck.nodes.get(each)?.notes
+
+					notes.push(
+						JSON.stringify(
+							ref === undefined
+								? undefined
+								: back.session.deck.nodes
+										.get(ref)
+										?.shapes.map(shape =>
+											shape.text?.paragraphs.map(paragraph =>
+												paragraph.runs.map(run => (run.kind === "r" ? run.text : run.kind))
+											)
+										)
+						)
+					)
+				}
+
+				expect(notes[0]).toContain("otes")
+				expect(notes[1]).toBe(notes[0])
+				expect(
+					[...(await partsOf(saved.bytes as Uint8Array)).keys()].filter(name => name.startsWith("ppt/notesSlides/notes"))
+				).toHaveLength(2)
+			}
+		})
+
+		// The notes texts of the file's slides; every notes part of it is one slide's, which it names back.
+		async function savedNotes(d: Drive): Promise<string[]> {
+			const saved = await d.save()
+
+			expect(saved.result.kind).toBe("written")
+
+			const bytes = saved.bytes as Uint8Array
+
+			expect(await danglingReferences(bytes)).toEqual([])
+
+			const back = await driveSession(bytes, "pptx")
+			const notes: string[] = []
+
+			for (const slide of back.session.deck.slides) {
+				await review(back.context, slide)
+
+				const ref = back.session.deck.nodes.get(slide)?.notes
+				const body =
+					ref === undefined ? undefined : back.session.deck.nodes.get(ref)?.shapes.find(shape => shape.ph?.type === "body")
+
+				notes.push(body?.text?.paragraphs.flatMap(({ runs }) => runs.map(run => (run.kind === "r" ? run.text : ""))).join("") ?? "")
+			}
+
+			const held = [...(await partsOf(bytes)).keys()].filter(name => /^ppt\/notesSlides\/[^/]+$/u.test(name))
+
+			expect(held).toHaveLength(notes.filter(text => text !== "").length)
+
+			return notes
+		}
+
+		async function takeNotes(d: Drive, slide: SlideRef, words: string): Promise<void> {
+			expect(
+				await d.command({
+					family: "notes",
+					kind: "setNotes",
+					slide,
+					body: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: words, rPr: {} }] }] }
+				})
+			).toMatchObject({ ok: true })
+		}
+
+		async function notesDeck(): Promise<{ d: Drive; slides: SlideRef[] }> {
+			const d = await driveSession(editDeck(), "pptx")
+			const slides = [...d.session.deck.slides]
+
+			for (const slide of slides) await review(d.context, slide)
+
+			return { d, slides }
+		}
+
+		it("pptx: notes taken back while the save that wrote them lands, then made again: later saves write them", async () => {
+			const { d, slides } = await notesDeck()
+			const slide = slides[3] as SlideRef
+
+			await takeNotes(d, slide, "First")
+			await takeNotes(d, slide, "Second")
+			await savedWhile(d, async () => {
+				for (let step = 0; step < 2; step++) expect((await d.undo()).ok).toBe(true)
+			})
+			expect((await d.redo()).ok).toBe(true)
+			expect(await savedNotes(d)).toEqual(["Notes one", "", "", "First"])
+			await takeNotes(d, slide, "Third")
+			expect(await savedNotes(d)).toEqual(["Notes one", "", "", "Third"])
+			for (let step = 0; step < 2; step++) expect((await d.undo()).ok).toBe(true)
+			expect(await savedNotes(d)).toEqual(["Notes one", "", "", ""])
+		})
+
+		it("pptx: notes saved, taken back and new ones made: the old ones leave the file", async () => {
+			const { d, slides } = await notesDeck()
+
+			await takeNotes(d, slides[2] as SlideRef, "First")
+			expect(await savedNotes(d)).toEqual(["Notes one", "", "First", ""])
+			expect((await d.undo()).ok).toBe(true)
+			await takeNotes(d, slides[2] as SlideRef, "Second")
+			expect(await savedNotes(d)).toEqual(["Notes one", "", "Second", ""])
+			await takeNotes(d, slides[2] as SlideRef, "Third")
+			expect(await savedNotes(d)).toEqual(["Notes one", "", "Third", ""])
+		})
+
+		it("pptx: a slide with new notes deleted while its save lands and restored, beside another new copy: saved with its notes", async () => {
+			const { d, slides } = await notesDeck()
+			const copied = slides[2] as SlideRef
+
+			expect((await d.command({ family: "slide", kind: "duplicate", slide: copied })).ok).toBe(true)
+
+			const copy = d.session.deck.slides[3] as SlideRef
+
+			await review(d.context, copy)
+			await takeNotes(d, copy, "Copy")
+			await savedWhile(d, async () => {
+				expect((await d.command({ family: "slide", kind: "delete", slides: [copy] })).ok).toBe(true)
+			})
+			expect((await d.undo()).ok).toBe(true)
+			expect((await d.command({ family: "slide", kind: "duplicate", slide: copied })).ok).toBe(true)
+			expect(await savedNotes(d)).toEqual(["Notes one", "", "", "", "Copy", ""])
+			await takeNotes(d, copy, "Again")
+			expect(await savedNotes(d)).toEqual(["Notes one", "", "", "", "Again", ""])
 		})
 
 		it("pptx: a slide deleted and saved, its delete undone, moved and saved, moved again and saved: no edit undone", async () => {

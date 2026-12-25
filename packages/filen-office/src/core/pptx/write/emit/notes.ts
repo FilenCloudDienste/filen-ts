@@ -3,7 +3,7 @@ import { concatBytes } from "../../../xml/bytes"
 import type { DeckChanges } from "../../../presentation/edit/apply"
 import { formerName, noteFormerName } from "../../../presentation/issuedNames"
 import { refused, type Deck, type Refused, type SlideNode, type SlideRef } from "../../../presentation/model"
-import { hasMadeNotesParts, madeNotesPart } from "../../../presentation/notes"
+import { hasMadeNotesParts, madeNotesPart, markMadeNotesPart } from "../../../presentation/notes"
 import { encodeUtf8, escapeAttribute } from "../../../xml/index"
 import { G, P_MAIN, partReader } from "../../read/xml"
 import { emitFamilyOf, emitPptx } from "../emit"
@@ -33,6 +33,8 @@ export interface ReviewSpliceInput {
 	// A slide's part as this save writes it (zip name), and its p:sldId.
 	readonly slidePart: (ref: SlideRef) => string | undefined
 	readonly slideId: (ref: SlideRef) => number | undefined
+	// The node the package's part of a name is (PptxPartIndex.refOf).
+	readonly refOf: (part: string) => SlideRef | undefined
 }
 
 // Slide-level requests of these families write no element of the slide: their parts are written by the hooks.
@@ -128,28 +130,38 @@ export async function spliceNotes(input: ReviewSpliceInput): Promise<Refused | u
 			continue
 		}
 
-		const name = zipName(notes.part)
+		let name = zipName(notes.part)
 
-		if (writer.exists(name)) {
-			// A copy of notes the session made (no source markup): the splice writer copied the part as the package holds
-			// it, which a later edit (of the original or the copy) is not in. Written from the model, as made notes are.
-			if (notes.src === undefined && writer.isAdded(name)) {
-				// Only the part this slide's copy relates as its notes is its own; one another copy took the name of is not.
-				const related = await relationOfType(writer, slidePart, NOTES_SLIDE)
+		// The package's part of these notes (the splice writer edits it), or their source markup written already.
+		if (writer.exists(name) && (notes.src !== undefined || (!writer.isAdded(name) && input.refOf(notes.part) === notes.ref))) continue
 
-				if (related === undefined || partKey(related.target) !== partKey(name))
-					return refused("failed", `The notes part ${name} is taken`)
+		const previous = await relationOfType(writer, slidePart, NOTES_SLIDE)
 
-				const bytes = modelPart(input, notes, name)
+		// The part the slide relates is its own: a copy of the source's this save made, under the notes' name or another
+		// when that was taken, or one an earlier save wrote for notes taken back while it landed and made again since.
+		// Written from the model, which later edits (of the original or the copy) are in and the part is not.
+		if (
+			previous !== undefined &&
+			writer.exists(previous.target) &&
+			(writer.isAdded(previous.target) || partKey(previous.target) === partKey(name))
+		) {
+			if (notes.src !== undefined) continue
 
-				if (!(bytes instanceof Uint8Array)) return bytes
+			const bytes = modelPart(input, notes, previous.target)
 
-				writer.replace(name, bytes)
-			}
+			if (!(bytes instanceof Uint8Array)) return bytes
 
+			writer.replace(previous.target, bytes)
 			continue
 		}
-		if (!writer.claim(name)) return refused("failed", `The notes part ${name} is taken`)
+
+		// The name may be another slide's notes', or a part's this save takes out.
+		if (!writer.claim(name)) {
+			if (notes.src !== undefined) return refused("failed", `The notes part ${name} is taken`)
+
+			name = writer.allocate("notesSlide", PART_CONTENT_TYPES.notesSlide)
+			markMadeNotesPart(deck, name)
+		}
 
 		writer.add(name, PART_CONTENT_TYPES.notesSlide, undefined)
 		await writer.loadRelationships(name)
@@ -164,11 +176,12 @@ export async function spliceNotes(input: ReviewSpliceInput): Promise<Refused | u
 		writer.relate(name, slidePart, SLIDE)
 		if (master !== undefined) writer.relate(name, zipName(master.part), NOTES_MASTER)
 
-		await writer.loadRelationships(slidePart)
+		if (previous !== undefined) {
+			;(await writer.loadRelationships(slidePart)).remove(previous.id)
 
-		const previous = await relationOfType(writer, slidePart, NOTES_SLIDE)
-
-		if (previous !== undefined) (await writer.loadRelationships(slidePart)).remove(previous.id)
+			// Notes an undo took back after a save, before these were made.
+			if (madeNotesPart(deck, previous.target) && !inUse.has(previous.target)) writer.remove(previous.target)
+		}
 
 		writer.relate(slidePart, name, NOTES_SLIDE)
 	}

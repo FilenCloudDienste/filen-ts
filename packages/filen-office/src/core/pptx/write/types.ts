@@ -114,8 +114,12 @@ export interface PptxPartIndex {
 	partOf(ref: SlideRef): string | undefined
 	refOf(part: string): SlideRef | undefined
 	readonly epoch: number
-	// Ids given to slides before a save lists them (PptxParts.assignSlideId): a new slide is written with its own.
+	// The p:sldId/@id a slide has (PptxParts.heldSlideId): one written into a new part keeps it.
+	heldSlideId?(ref: SlideRef): number | undefined
+	// Ids given to slides before a save lists them (PptxParts.assignSlideId).
 	readonly assignedSlideIds?: ReadonlyMap<SlideRef, number>
+	// The ids a save lists the slides under (PptxParts.noteWrittenSlideIds), for its rebase.
+	noteWrittenSlideIds?(ids: ReadonlyMap<SlideRef, number>): void
 }
 
 export interface PptxSource {
