@@ -862,6 +862,58 @@ describe("an array moved over cells it spilled the same values into", () => {
 					})
 })
 
+describe("what reads an array a value is typed in the way of", () => {
+	const sheets = {
+		ods: () => open(odsBytes({ body: SOURCE })),
+		xlsx: async () => {
+			const { session, info } = await openFixture({ sheets: [{ name: "One", body: "<sheetData/>" }] })
+
+			await session.intent()
+
+			return { session, sheet: info.sheets[0]?.id ?? 0 }
+		}
+	}
+	// Each reader, what it gives while the array spills and while it is blocked.
+	const readers = [
+		["=D1+1", "2", "#SPILL!"],
+		["=SUM(D1:D9)", "6", "#SPILL!"],
+		["=D2*2", "4", "14"],
+		["=COUNT(D1:D3)", "3", "1"],
+		['=SUM(INDIRECT("D1:D3"))', "6", "#SPILL!"],
+		["=IFERROR(SUM(D1:D3),99)", "6", "99"]
+	] as const
+
+	for (const kind of ["ods", "xlsx"] as const)
+		it(`calculates again as it is blocked, undone, redone and cleared (${kind})`, async () => {
+			const opened = await sheets[kind]()
+			const { session, sheet } = opened
+			// The spill range itself, which OpenFormula cannot say.
+			const list = kind === "xlsx" ? [...readers, ["=SUM(D1#)", "6", "#SPILL!"] as const] : readers
+			const shown = async (): Promise<(string | undefined)[]> => {
+				const texts = tileTexts(await firstTile(session, sheet))
+
+				return list.map((_, k) => texts.get(`20,${String(k)}`))
+			}
+			const spilled = list.map(([, value]) => value)
+			const blocked = list.map(([, , value]) => value)
+
+			expect((await session.command(set(sheet, 0, 3, "=SEQUENCE(3)"))).ok).toBe(true)
+
+			for (const [k, [formula]] of list.entries()) expect((await session.command(set(sheet, 20, k, formula))).ok).toBe(true)
+
+			expect(await shown()).toEqual(spilled)
+			expect((await session.command(set(sheet, 1, 3, "7"))).ok).toBe(true)
+			expect(await shown()).toEqual(blocked)
+			expect((await session.undo()).ok).toBe(true)
+			expect(await shown()).toEqual(spilled)
+			expect((await session.redo()).ok).toBe(true)
+			expect(await shown()).toEqual(blocked)
+			expect((await session.command(set(sheet, 1, 3, ""))).ok).toBe(true)
+			expect(await shown()).toEqual(spilled)
+			session.close()
+		})
+})
+
 describe("arrays entered here in an ODS", () => {
 	const array = (sheet: number, range: SheetRange, entry: string): SheetCommand => ({ type: "cells.array", sheet, range, entry })
 

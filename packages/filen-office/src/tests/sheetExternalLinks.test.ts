@@ -267,6 +267,35 @@ describe("a workbook linking to another", () => {
 		expect(await shownAt(session, 6)).toBe("8")
 	})
 
+	it("reads a range as the file keeps it at every calculation, whatever array arithmetic formulas do on it", async () => {
+		const { session } = await openFixture(
+			linked([
+				{ f: "SUMPRODUCT([1]Prices!B2:B3*A1)", v: 90 },
+				{ f: "SUM([1]Prices!B2:B3)+A1", v: 33 },
+				{ f: "SUMPRODUCT(([1]Prices!B2:B3=A1)*[1]Prices!B2:B3)", v: 0 },
+				{ f: 'SUMPRODUCT(([1]Prices!A2:A3="coffee")*[1]Prices!B2:B3)+A1', v: 23 },
+				{ f: 'MATCH("coffee",[1]Prices!A2:A3,0)+A1', v: 5 }
+			])
+		)
+
+		await session.intent()
+
+		for (const [input, expected] of [
+			["20", ["600", "50", "20", "40", "22"]],
+			["10", ["300", "40", "10", "30", "12"]],
+			["20", ["600", "50", "20", "40", "22"]],
+			["5", ["150", "35", "0", "25", "7"]]
+		] as const) {
+			expect((await session.command({ type: "cells.set", sheet: 0, cells: cells([[0, 0, input]]) })).ok).toBe(true)
+
+			const tile = await firstTile(session, 0)
+
+			expect([1, 2, 3, 4, 5].map(col => tileEntry(tile, 0, col)?.text)).toEqual(expected)
+		}
+
+		session.close()
+	})
+
 	it("skips the text, logical values and blanks of a single cell in SUM, COUNT and AVERAGE, as a reference", async () => {
 		const link =
 			`<externalLink xmlns="${SML}" xmlns:r="${R}"><externalBook r:id="rId1"><sheetNames><sheetName val="P"/></sheetNames>` +

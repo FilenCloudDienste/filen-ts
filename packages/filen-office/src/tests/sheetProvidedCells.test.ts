@@ -6,7 +6,12 @@ import { ProvidedSheet } from "../core/sheet/formula/providedValues"
 import { buildSteps } from "../core/sheet/formula/slicedBuild"
 import { sparseRangeThreshold } from "../core/sheet/formula/sparseRanges"
 import { drain } from "../core/slicing"
+import type { SheetSession } from "../core/sheet/session"
+import type { XlsxDocument } from "../core/xlsx/edit/document"
+import { liveHeap } from "./liveHeap"
 import { rng, type Rand } from "./mulberry32"
+import { expectCollected } from "./retained"
+import { BASIC, firstTile, openFixture } from "./sheetSessionFixtures"
 
 // Value cells held apart from the engine's graph (providedCells.ts, providedValues.ts) and the build in steps
 // (slicedBuild.ts), against the engine built and changed as HyperFormula does it with every cell a vertex: the same
@@ -579,4 +584,32 @@ describe("held value store", () => {
 		expect([0, 1, 2, 3, 4].map(col => store.raw(0, col))).toEqual(["'abc", "abc", true, "TRUE", "#DIV/0!"])
 		expect(Object.is(store.raw(0, 5), -0)).toBe(true)
 	})
+})
+
+describe("an engine let go of", () => {
+	for (const gone of ["viewOnly", "close"] as const)
+		it(`leaves none of its cells in memory (${gone})`, async () => {
+			const { session, info } = await openFixture(BASIC)
+
+			// The intent builds the engine after it answers; a call queued behind that build waits for it.
+			await session.intent()
+			await new Promise(resolve => setTimeout(resolve, 0))
+			await firstTile(session, info.sheets[0]?.id ?? 0)
+
+			const document = (): XlsxDocument => (session as unknown as SheetSession<XlsxDocument>).document
+			const graph = ((): WeakRef<object> => {
+				const inner = (document().engine as unknown as { readonly engine: HyperFormula }).engine
+
+				// What a layout, a query or an edit leaves the lookup at: the cells last read.
+				expect(providedSheet(inner.dependencyGraph.addressMapping, 0)).toBeDefined()
+
+				return new WeakRef(inner.dependencyGraph)
+			})()
+
+			session[gone]()
+			expect(document().engine).toBeNull()
+			await liveHeap()
+			expectCollected(graph)
+			session.close()
+		})
 })

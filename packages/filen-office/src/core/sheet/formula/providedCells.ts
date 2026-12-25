@@ -162,8 +162,9 @@ export function providedSheet(addressMapping: object, sheet: number): ProvidedSh
 	return cells
 }
 
-// Which sheets hold cells changed: providedSheet looks again.
-function forgetLast(): void {
+// Which sheets hold cells changed, or an engine is let go of (which lastMapping would keep whole): providedSheet looks
+// again.
+export function forgetLast(): void {
 	lastMapping = null
 	lastCells = undefined
 }

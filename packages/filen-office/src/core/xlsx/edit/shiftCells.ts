@@ -303,7 +303,7 @@ export async function shiftCells(
 	}
 	const settle = async (edit: AxisShift): Promise<void> => {
 		document.shiftShown(sheet, edit)
-		document.structureChanged()
+		document.structureChanged(true)
 		await document.loadTables()
 	}
 	const report = (sink: SheetChangeSink): void => {

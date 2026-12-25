@@ -79,6 +79,7 @@ import { DEFAULT_DIGIT_PX, colWidthToPx, defaultColPx, defaultColWidth, pxToColW
 import {
 	absoluteCell,
 	calledFunctions,
+	deadReferences,
 	engineArrayFormula,
 	engineFormula,
 	engineLacks,
@@ -95,11 +96,12 @@ import {
 	type RefArea,
 	sameSheet,
 	shownFormula,
+	singleReference,
 	wellFormedFormula
 } from "../../sheet/refs/formulaRefs"
 import { localizedInput } from "../../sheet/input/locale"
 import { sheetFunction } from "../../sheet/functions/catalogue"
-import { takesOneValue } from "../../sheet/functions/valueArguments"
+import { takesArray, takesOneValue } from "../../sheet/functions/valueArguments"
 import { volatileFormula } from "../../sheet/functions/volatile"
 import { SheetStyles } from "../../sheet/style/index"
 import type { CellWrite, SheetStore } from "../model/store"
@@ -272,7 +274,7 @@ const KNOWN_OPERATORS = /^_xlfn\.(?:SINGLE|ANCHORARRAY|LAMBDA|LET)$/i
 const dateScratch: DateParts = { year: 0, month: 0, day: 0, weekday: 0 }
 
 // A serial under a date format as it is typed: the date, its time when it has one, the time alone on the epoch
-// day; to the second.
+// day; to the second. The number itself, in the file's syntax, where there is no such date.
 export function typedSerial(serial: number, date1904: DateBase): string {
 	if (!Number.isFinite(serial) || serial < 0 || serial >= 2_958_466) return String(serial)
 
@@ -537,10 +539,11 @@ function decodeAscii(bytes: Uint8Array, from: number, to: number): string {
 
 // The tables of `before` that `after` lacks or holds in another shape, and those `after` adds (both as they are in
 // each); `moved`: whether one of the rest stands elsewhere. A table only moved (rows or columns inserted or deleted
-// beside it) is not reshaped: the engine moved what read it.
+// beside it) is not reshaped: the engine moved what read it, but for one whose cells moved alone (`shifted`: some did).
 function reshapedTables(
 	before: readonly XlsxTableRange[],
-	after: readonly XlsxTableRange[]
+	after: readonly XlsxTableRange[],
+	shifted: boolean
 ): { reshaped: XlsxTableRange[]; moved: boolean } {
 	const byName = new Map(after.map(table => [table.name, table]))
 	const kept = new Set<string>()
@@ -549,9 +552,13 @@ function reshapedTables(
 
 	for (const table of before) {
 		const other = byName.get(table.name)
+		const away = other !== undefined && (table.range.startRow !== other.range.startRow || table.range.startCol !== other.range.startCol)
+
+		moved ||= away
 
 		if (
 			other !== undefined &&
+			!(shifted && away) &&
 			table.sheet === other.sheet &&
 			table.range.endRow - table.range.startRow === other.range.endRow - other.range.startRow &&
 			table.range.endCol - table.range.startCol === other.range.endCol - other.range.startCol &&
@@ -559,10 +566,9 @@ function reshapedTables(
 			table.totalsRows === other.totalsRows &&
 			table.columns.length === other.columns.length &&
 			table.columns.every((column, at) => column === other.columns[at])
-		) {
+		)
 			kept.add(table.name)
-			moved ||= table.range.startRow !== other.range.startRow || table.range.startCol !== other.range.startCol
-		} else reshaped.push(table)
+		else reshaped.push(table)
 	}
 
 	for (const table of after) if (!kept.has(table.name)) reshaped.push(table)
@@ -676,6 +682,7 @@ export class XlsxDocument {
 			before?.dateOrder !== after?.dateOrder ||
 			before?.decimal !== after?.decimal ||
 			before?.group !== after?.group ||
+			before?.indianGrouping !== after?.indianGrouping ||
 			before?.currencies?.join("\u0000") !== after?.currencies?.join("\u0000") ||
 			this.shownLocale !== shownBefore
 		)
@@ -689,9 +696,9 @@ export class XlsxDocument {
 
 		if (this.workbook.format !== "ods" || locale?.numFmt === undefined) return settings
 
-		const { decimal, group, argument, dateOrder, currencies } = locale
+		const { numFmt: _, ...separators } = locale
 
-		return { ...settings, locale: { decimal, group, argument, dateOrder, ...(currencies !== undefined && { currencies }) } }
+		return { ...settings, locale: separators }
 	}
 
 	// What numbers and dates show in: the app's NumFmtLocale, else en-US's with the locale's separators. Built once
@@ -710,7 +717,8 @@ export class XlsxDocument {
 			palette: this.styles.palette,
 			...(shown !== undefined && { locale: shown }),
 			...(this.workbook.localeFor !== undefined && { localeFor: this.workbook.localeFor, lcidSeparators: true }),
-			...(this.workbook.standardPrecision !== undefined && { standardPrecision: this.workbook.standardPrecision })
+			...(this.workbook.standardPrecision !== undefined && { standardPrecision: this.workbook.standardPrecision }),
+			...(this.workbook.format === "ods" && { signedDates: true })
 		}
 	}
 
@@ -887,9 +895,10 @@ export class XlsxDocument {
 		if (!this.allReady) await this.readyAll(this.activeSheet(), slicing, () => undefined, signal)
 	}
 
-	// Results shown for formulas the file keeps none for move with their cells; a deleted one goes. `band`: only the
-	// cells of these columns (an edit of rows) or rows (of columns) move (cells inserted or deleted).
-	shiftShown(sheet: SheetId, edit: AxisEdit & { readonly band?: CellBand }): void {
+	// Results shown for formulas the file keeps none for move with their cells; a deleted one goes, returned by its cell
+	// (cellKeyOf) for the edit's undo (restoreShown). `band`: only the cells of these columns (an edit of rows) or rows
+	// (of columns) move (cells inserted or deleted).
+	shiftShown(sheet: SheetId, edit: AxisEdit & { readonly band?: CellBand }): ReadonlyMap<number, ShownResult> {
 		if (this.clip?.sheet === sheet) this.clipSource?.shift(edit, this.moment)
 
 		// What alone-held results read moves too: read again when next needed.
@@ -941,8 +950,9 @@ export class XlsxDocument {
 		}
 
 		const results = this.shownResults.get(sheet)
+		const deleted = new Map<number, ShownResult>()
 
-		if (results === undefined || results.size === 0) return
+		if (results === undefined || results.size === 0) return deleted
 
 		const moved = new Map<number, ShownResult>()
 
@@ -950,9 +960,17 @@ export class XlsxDocument {
 			const next = shiftedKey(key, edit)
 
 			if (next >= 0) moved.set(next, result)
+			else deleted.set(key, result)
 		}
 
 		this.shownResults.set(sheet, moved)
+
+		return deleted
+	}
+
+	// The results a deletion took (shiftShown), shown again once its cells are back.
+	restoreShown(sheet: SheetId, deleted: ReadonlyMap<number, ShownResult>): void {
+		if (deleted.size > 0) this.shownResults.set(sheet, new Map([...(this.shownResults.get(sheet) ?? []), ...deleted]))
 	}
 
 	// The first PREVIEW_ROWS rows of a sheet, read from the start of its part alone, before the whole part is
@@ -1366,11 +1384,17 @@ export class XlsxDocument {
 
 		let scoped = false
 		const shown = shownFormula(
-			legacyIntersections(text, takesOneValue, this.knownFunction, (name, sheet) => {
-				scoped ||= names.scoped && names.has(name)
+			legacyIntersections(
+				text,
+				takesOneValue,
+				this.knownFunction,
+				(name, sheet) => {
+					scoped ||= names.scoped && names.has(name)
 
-				return names.many(name, sheet ?? this.sheetName(model))
-			})
+					return names.many(name, sheet ?? this.sheetName(model))
+				},
+				takesArray
+			)
 		)
 
 		// One reading a name that may differ by sheet is read again each time.
@@ -1423,7 +1447,8 @@ export class XlsxDocument {
 		if (percent !== null) shown.input = `${localizedInput(percent, this.ownSettings.locale)}%`
 		// A number past a double types again as the error it is shown as.
 		else if (!Number.isFinite(value)) shown.input = "#NUM!"
-		else shown.input = format.isDate ? typedSerial(value, this.dateBase) : localizedInput(String(value), this.ownSettings.locale)
+		// A serial no date or time is typed for is a number too.
+		else shown.input = localizedInput(format.isDate ? typedSerial(value, this.dateBase) : String(value), this.ownSettings.locale)
 	}
 
 	// Text an OpenDocument cell holds that typed again would be no text (a number, a date, a formula): its entry
@@ -2232,8 +2257,9 @@ export class XlsxDocument {
 
 	// Whether a formula typed on a sheet, at `row`, `col`, is calculated as an array: one taking a table's column into an
 	// operation (SUM(Table1[Amount]*2)) as it would a range, or one giving an array as the engine calculates it now (a
-	// function lifted over a range: LEN(A1:A3)); the latter false without an engine to ask.
-	givesArray(sheet: SheetId, formula: string, row: number, col: number): boolean {
+	// function lifted over a range: LEN(A1:A3)); the latter false without an engine to ask. `ranged`: whether a range, a
+	// structured reference or a name of one stands in it (FormulaEngine.givesArray).
+	givesArray(sheet: SheetId, formula: string, row: number, col: number, ranged: boolean): boolean {
 		const engine = this.engine
 		const index = this.engineIndex(sheet)
 		const model = this.model(sheet)
@@ -2245,7 +2271,12 @@ export class XlsxDocument {
 
 		const text = plain === null ? null : engineArrayFormula(plain, this.nameAliases, this.lambdaNames)
 
-		return text !== null && engine.givesArray(index, text)
+		return (
+			model !== null &&
+			plain !== null &&
+			text !== null &&
+			engine.givesArray(index, text, ranged, () => this.engineOrdinary(model, plain), row, col)
+		)
 	}
 
 	// The engine a query reads (formulaPreview, tracing), built from the cells as they stand when none is: false when
@@ -2433,9 +2464,11 @@ export class XlsxDocument {
 	}
 
 	// A structure edit moved, renamed or removed what held results read (tables, names, cells): the tables are read
-	// again (loadTables) and what each held result reads is worked out again when next needed.
-	structureChanged(): void {
+	// again (loadTables) and what each held result reads is worked out again when next needed. `shifted`: cells moved
+	// without the rest of their rows or columns, which the engine is given again rather than moves.
+	structureChanged(shifted = false): void {
 		this.tables = null
+		this.cellsShifted ||= shifted
 		this.structuredCache = null
 		this.aloneInputs.clear()
 	}
@@ -2507,14 +2540,17 @@ export class XlsxDocument {
 		const before = this.resolvedTables
 
 		if (before !== null) {
-			const { reshaped, moved } = reshapedTables(before, tables)
+			const { reshaped, moved } = reshapedTables(before, tables, this.cellsShifted)
 
 			if (this.readsTables) appendAll(this.reshaped, reshaped)
+
+			this.tablesChanged ||= reshaped.length > 0 || moved
 
 			// Cells resolved against the tables as they were read them as they are.
 			if (reshaped.length === 0 && !moved) this.staleCells.clear()
 		}
 
+		this.cellsShifted = false
 		this.tables = tables
 		this.resolvedTables = tables
 	}
@@ -2560,6 +2596,10 @@ export class XlsxDocument {
 	private readsTables = false
 	// Tables that changed shape since the engine was given the formulas naming them, as before and as after.
 	private reshaped: XlsxTableRange[] = []
+	// Whether cells moved alone (structureChanged) since the tables were last read.
+	private cellsShifted = false
+	// Whether a table changed shape or place since settle last had INDIRECT read them again.
+	private tablesChanged = false
 	// Cells whose structured references were resolved against tables an edit was changing (by sheet, row *
 	// SHEET_MAX_COLS + col): given again once the tables are read, unless they read as before.
 	private staleCells = new Map<SheetId, Set<number>>()
@@ -2568,6 +2608,13 @@ export class XlsxDocument {
 	// references resolved (withoutBrackets) and positional names spelled out (positioned); null when it cannot be.
 	private enginePlain(model: XlsxSheetModel, written: string, row: number, col: number): string | null {
 		return this.positioned(model, this.withoutBrackets(model, deadReferences(written), row, col), row, col)
+	}
+
+	// An ordinary formula's text on a sheet (enginePlain) as the engine takes it.
+	private engineOrdinary(model: XlsxSheetModel, plain: string): string | null {
+		return engineOrdinaryFormula(plain, this.nameAliases, this.lambdaNames, (name, sheet) =>
+			namedRanges(this.workbook).many(name, sheet ?? this.sheetName(model))
+		)
 	}
 
 	// A formula's text with what holds a bracket as the engine can read it: its structured references (Table1[Amount],
@@ -2606,10 +2653,53 @@ export class XlsxDocument {
 		return resolved
 	}
 
-	// After an edit, its undo or redo: the tables an edit changed read again under a live engine, and the formulas
-	// whose structured references named them as they were given to it again, in parts of ENGINE_SLICE cells with
-	// evaluation held between them when the host slices. A table that only moved is left: the engine moved what read it.
+	// What the text INDIRECT is given names of the workbook's tables, for the formula at `row`, `col` of `sheet` (no cell:
+	// row -1): a table alone its data, a structured reference (Table1[Amount]) its cells, as a reference read on that
+	// sheet. Undefined where it is no such reference; null before the tables are read, and for a this-row one outside the
+	// table's rows.
+	private indirectTable(sheet: SheetId | undefined, text: string, row: number, col: number): string | null | undefined {
+		const entry = sheet === undefined ? undefined : this.entry(sheet)
+		const bracket = text.indexOf("[")
+		const name = (bracket < 0 ? text : text.slice(0, bracket)).toUpperCase()
+
+		// An OpenDocument spreadsheet has no tables.
+		if (entry === undefined || name === "" || this.workbook.format === "ods") return undefined
+
+		const tables = this.structuredTables()
+
+		if (tables === null) return null
+		if (!tables.has(name)) return undefined
+
+		const resolved = resolveStructured(bracket < 0 ? `${text}[]` : text, tables, { sheet: entry.name, row, col })
+
+		if (resolved === null) return /@|#this row/iu.test(text) ? null : undefined
+
+		return singleReference(resolved) === null ? undefined : resolved
+	}
+
+	// After an edit, its undo or redo: the tables an edit changed read again under a live engine, and what named them as
+	// they were calculated again, INDIRECT after the formulas whose structured references did.
 	async settle(changes: SheetChangeSink): Promise<void> {
+		await this.settleStructured(changes)
+
+		if (!this.tablesChanged || this.closed) return
+
+		this.tablesChanged = false
+
+		const engine = this.engine
+
+		if (engine !== null)
+			this.apply(
+				this.guarded(() => engine.tablesChanged()),
+				null,
+				changes
+			)
+	}
+
+	// The formulas whose structured references named tables an edit changed given to the engine again, in parts of
+	// ENGINE_SLICE cells with evaluation held between them when the host slices. A table that only moved is left: the
+	// engine moved what read it.
+	private async settleStructured(changes: SheetChangeSink): Promise<void> {
 		if (this.tables === null && this.engine !== null && this.resolvedTables !== null) await this.loadTables()
 
 		if (this.reshaped.length === 0 && this.staleCells.size === 0) return
@@ -3118,9 +3208,7 @@ export class XlsxDocument {
 				? null
 				: array
 					? engineArrayFormula(plain, this.nameAliases, this.lambdaNames)
-					: engineOrdinaryFormula(plain, this.nameAliases, this.lambdaNames, (name, sheet) =>
-							namedRanges(this.workbook).many(name, sheet ?? this.sheetName(model))
-						)
+					: this.engineOrdinary(model, plain)
 		const content = array && engineText !== null ? `=INDEX(${engineText.slice(1)},1,1)` : engineText
 
 		const lacks = engineLacks(
@@ -4063,7 +4151,8 @@ export class XlsxDocument {
 
 					return sheet === undefined ? null : this.cellFacts(sheet, row, col)
 				},
-				fileName: () => this.ownSettings.fileName ?? ""
+				fileName: () => this.ownSettings.fileName ?? "",
+				table: (text, index, row, col) => this.indirectTable(sheetAt(index), text, row, col)
 			}
 		)
 
@@ -4348,13 +4437,12 @@ export class XlsxDocument {
 
 		if (this.engine !== engine) return null
 
-		const results = await this.guardedSliced(() => engine.removeSheetSliced(index, clock))
-
-		if (this.engine !== engine) return null
-
+		// Before the engine recalculates, by its own new order (a failure drops both).
 		this.engineSheets.splice(index, 1)
 
-		return results
+		const results = await this.guardedSliced(() => engine.removeSheetSliced(index, clock))
+
+		return this.engine === engine ? results : null
 	}
 
 	// A worksheet put into the live engine in place, empty, where the workbook's order has it (an undone deletion, an
@@ -4368,13 +4456,13 @@ export class XlsxDocument {
 		if (this.engineIndex(sheet) >= 0) return []
 
 		const slot = this.engineSlot(sheet)
-		const results = await this.guardedSliced(() => engine.insertSheetSliced(slot, entry.name, clock))
 
-		if (this.engine !== engine) return null
-
+		// Before the engine recalculates, as removeEngineSheet.
 		this.engineSheets.splice(slot, 0, sheet)
 
-		return results
+		const results = await this.guardedSliced(() => engine.insertSheetSliced(slot, entry.name, clock))
+
+		return this.engine === engine ? results : null
 	}
 
 	// A worksheet the live engine holds moved in place to where the workbook's order now has it: 3-D spans read the
@@ -4390,13 +4478,12 @@ export class XlsxDocument {
 
 		if (to === from) return []
 
-		const results = this.guarded(() => engine.moveSheet(from, to))
-
-		if (this.engine !== engine) return null
-
+		// Before the engine recalculates, as removeEngineSheet.
 		this.engineSheets.splice(to, 0, ...this.engineSheets.splice(from, 1))
 
-		return results
+		const results = this.guarded(() => engine.moveSheet(from, to))
+
+		return this.engine === engine ? results : null
 	}
 
 	// Every cell of a worksheet holding something (a value or a formula), as the engine is given them.
@@ -5662,8 +5749,12 @@ export class XlsxDocument {
 
 			// A held result is no longer what its formula gives, or an edit closed a circle through a cell holding a
 			// result: kept, as reading the saved file here shows it, and Excel recalculates on load (logged, so an undo
-			// takes that back).
-			if (result.stale === true || (result.value === CYCLE && store.kind(slot) !== CellKind.EMPTY)) {
+			// takes that back). A held result of a cell showing nothing yet (its formula given again, which emptied it) is
+			// written to it below.
+			const empty = store.kind(slot) === CellKind.EMPTY
+			const blank = empty && this.shownResults.get(sheet)?.get(cellKeyOf(result.row, result.col)) === undefined
+
+			if ((result.stale === true && !blank) || (result.value === CYCLE && !empty)) {
 				const state = this.state(sheet, result.row, result.col)
 
 				if (state.shown?.edited === true) continue
@@ -5732,6 +5823,9 @@ export class XlsxDocument {
 			} else {
 				next = { present: true, kind: CellKind.EMPTY, value: 0, style, formula, shown: undefined }
 			}
+
+			// Excel calculates it as it loads the file.
+			if (result.stale === true && next.shown === undefined) next = { ...next, shown: { value: null, error: false, edited: true } }
 
 			this.write(sheet, result.row, result.col, next)
 			changes.content(sheet, { startRow: result.row, startCol: result.col, endRow: result.row, endCol: result.col })
@@ -6328,24 +6422,9 @@ function shiftedKey(key: number, edit: AxisEdit & { readonly band?: CellBand }):
 	return edit.axis === "rows" ? cellKeyOf(next, col) : cellKeyOf(row, next)
 }
 
-// A reference Excel writes for cells that are gone, outside string literals and quoted sheet names: into a deleted
-// sheet (#REF!$A$1, #REF!A1:B2, #REF!$A:$A), to a sheet's deleted cells (S!#REF!, 'My Sheet'!#REF!), or both
-// (#REF!#REF!). The engine cannot read it, and Excel gives the error itself for it.
-const DEAD_REFERENCE =
-	/(?:'(?:[^']|'')*'|[A-Z_\u00C0-\uFFFF][\w.\u00C0-\uFFFF]*)!#REF!(?![\w.(!$:])|"(?:[^"]|"")*"|'(?:[^']|'')*'|#REF!(?:#REF!|\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)(?![\w.(!$:])/gi
-const DEAD_ERROR = /#REF!/i
-
 // A defined name's key among XlsxDocument's positional names: its sheet (none for a workbook name) and upper-case name.
 function positionalKey(sheet: SheetId | null, upper: string): string {
 	return `${sheet === null ? "" : String(sheet)}\u0000${upper}`
-}
-
-// A formula with each reference to cells that are gone spelled as the bare #REF! the engine reads: it (what reads it, a
-// defined name's) is calculated (#REF!, or what IFERROR makes of it), not held at a result the edit made stale.
-function deadReferences(formula: string): string {
-	return DEAD_ERROR.test(formula)
-		? formula.replace(DEAD_REFERENCE, match => (match.startsWith('"') || match.endsWith("'") ? match : "#REF!"))
-		: formula
 }
 
 // Two lists of runs, each ascending and apart from the other, as one ascending list.

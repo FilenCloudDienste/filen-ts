@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { FormulaEngine } from "../core/sheet/formula/formulaEngine"
 import { FormulaTable } from "../core/xlsx/model/formulas"
+import type { SheetCommand } from "../core/sheet/protocol"
 import type { Slicing } from "../core/slicing"
 import { parts } from "./xlsxWriteFixtures"
 import { IMMEDIATE, type OpenedFixture, cells, changeOf, firstTile, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
@@ -237,6 +238,67 @@ describe("sheet session: structured references", () => {
 		session.close()
 	})
 
+	it("reads a table moved by cells inserted above it alone, undone and redone", async () => {
+		const { session, info } = await openFixture(FIXTURE)
+		const one = info.sheets[0]?.id ?? 0
+		const shown = async (): Promise<(string | undefined)[]> => {
+			const texts = tileTexts(await firstTile(session, one))
+
+			return [texts.get("0,3"), texts.get("2,1"), texts.get("3,1"), texts.get("4,1")]
+		}
+
+		await session.intent()
+		changeOf(
+			await session.command({
+				type: "cells.shift",
+				sheet: one,
+				range: { startRow: 0, startCol: 0, endRow: 0, endCol: 1 },
+				edit: "insert",
+				axis: "rows"
+			})
+		)
+		expect(await shown()).toEqual(["6", "2", "4", "6"])
+		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[4, 0, "10"]]) }))
+		expect(await shown()).toEqual(["13", "2", "4", "20"])
+		changeOf(await session.undo())
+		changeOf(await session.undo())
+		expect(await shown()).toEqual(["6", "4", "6", undefined])
+		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[1, 0, "5"]]) }))
+		expect(await shown()).toEqual(["10", "4", "6", undefined])
+		session.close()
+	})
+
+	it("reads the header a column inserted in the table is given, undone and redone", async () => {
+		const { session, info } = await openFixture(FIXTURE)
+		const one = info.sheets[0]?.id ?? 0
+		const read = async (col: number): Promise<(string | undefined)[]> => {
+			const texts = tileTexts(await firstTile(session, one))
+
+			return [6, 7, 8].map(row => texts.get(`${String(row)},${String(col)}`))
+		}
+
+		await session.intent()
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet: one,
+				cells: cells([
+					[6, 4, "=LEN($B$1)"],
+					[7, 4, '=INDIRECT("B1")&"!"'],
+					[8, 4, "=COUNTA(OFFSET($A$1,0,0,1,3))"]
+				])
+			})
+		)
+		expect(await read(4)).toEqual(["6", "Double!", "2"])
+		changeOf(await session.command({ type: "axis.insert", sheet: one, axis: "cols", at: 1, count: 1 }))
+		expect(await read(5)).toEqual(["6", "Column1!", "3"])
+		changeOf(await session.undo())
+		expect(await read(4)).toEqual(["6", "Double!", "2"])
+		changeOf(await session.redo())
+		expect(await read(5)).toEqual(["6", "Column1!", "3"])
+		session.close()
+	})
+
 	it("calculates a table whose name holds a letter outside ASCII", async () => {
 		const unicode = JSON.parse(JSON.stringify(FIXTURE).replaceAll("Rates", "Umsätze").replaceAll("Amount", "Betrag")) as typeof FIXTURE
 		const { session, info } = await openFixture(unicode)
@@ -348,6 +410,348 @@ describe("sheet session: structured references", () => {
 		})
 		session.close()
 	})
+})
+
+// The fixture with a second sheet of INDIRECT formulas naming the table, their results as the file keeps them.
+const INDIRECT = {
+	...FIXTURE,
+	sheets: [
+		...FIXTURE.sheets,
+		{
+			name: "Two",
+			body:
+				'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Amount</t></is></c>' +
+				[
+					['SUM(INDIRECT("Rates[Amount]"))', 6],
+					['SUM(INDIRECT("rates"))', 18],
+					['SUM(INDIRECT("Rates["&amp;A1&amp;"]"))', 6],
+					['ROWS(INDIRECT("Rates[#All]"))', 4],
+					["B1*2", 12],
+					['IFERROR(SUM(INDIRECT("Later")),"none")', "none"]
+				]
+					.map(([f, v], k) => {
+						const ref = `${String.fromCharCode(66 + k)}1`
+
+						return typeof v === "number"
+							? `<c r="${ref}"><f>${f}</f><v>${v}</v></c>`
+							: `<c r="${ref}" t="str"><f>${f}</f><v>${v}</v></c>`
+					})
+					.join("") +
+				"</row></sheetData>"
+		}
+	]
+}
+
+describe("sheet session: INDIRECT of tables", () => {
+	const opened = async () => {
+		const { session, info } = await openFixture(INDIRECT)
+		const [one = 0, two = 0] = info.sheets.map(sheet => sheet.id)
+
+		await session.intent()
+
+		return {
+			session,
+			one,
+			two,
+			shown: async (): Promise<(string | undefined)[]> => {
+				const texts = tileTexts(await firstTile(session, two))
+
+				return [1, 2, 3, 4, 5, 6].map(col => texts.get(`0,${String(col)}`))
+			}
+		}
+	}
+
+	it("reads a table's column, its data, and one named by a cell, and follows an edit", async () => {
+		const { session, one, shown } = await opened()
+
+		expect(await shown()).toEqual(["6", "18", "6", "4", "12", "none"])
+		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[2, 0, "10"]]) }))
+		expect(await shown()).toEqual(["14", "42", "14", "4", "28", "none"])
+
+		const sheet = parts(await savedBytes(session))["xl/worksheets/sheet2.xml"] ?? ""
+
+		expect(sheet).toContain('<f>SUM(INDIRECT("Rates[Amount]"))</f><v>14</v>')
+		session.close()
+	})
+
+	it("gives #REF! for what names no table or cells of one, and keeps to one whole reference", async () => {
+		const { session, two } = await opened()
+		const texts = [
+			"Missing",
+			"Missing[Amount]",
+			"Rates[Missing]",
+			"Rates[#Totals]",
+			"Rates[Amount]*2",
+			"Rates[Amount],Rates[Double]",
+			"[Amount]",
+			"[1]One!A1"
+		]
+
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet: two,
+				cells: cells(texts.map((text, k) => [2, k, `=SUM(INDIRECT("${text}"))`]))
+			})
+		)
+
+		const shown = tileTexts(await firstTile(session, two))
+
+		expect(texts.map((_, k) => shown.get(`2,${String(k)}`))).toEqual(texts.map(() => "#REF!"))
+		session.close()
+	})
+
+	it("reads this row's cell inside the table, in R1C1 style too", async () => {
+		const { session, one } = await opened()
+
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet: one,
+				cells: cells([
+					[2, 3, '=INDIRECT("Rates[@Amount]")*3'],
+					[3, 3, '=SUM(INDIRECT("Rates[[#This Row],[Amount]:[Double]]",FALSE))']
+				])
+			})
+		)
+
+		const shown = tileTexts(await firstTile(session, one))
+
+		expect([shown.get("2,3"), shown.get("3,3")]).toEqual(["6", "9"])
+		session.close()
+	})
+
+	it("spills a column named by a typed INDIRECT, following an edit and a resize of the table, undone and redone", async () => {
+		const { session, one, two } = await opened()
+		const shown = async (): Promise<(string | undefined)[][]> => {
+			const texts = tileTexts(await firstTile(session, two))
+
+			return [0, 1, 2].map(col => [4, 5, 6].map(row => texts.get(`${String(row)},${String(col)}`)))
+		}
+
+		changeOf(await session.command({ type: "cells.set", sheet: two, cells: cells([[2, 0, "One!A2:A4"]]) }))
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet: two,
+				cells: cells([
+					[4, 0, '=INDIRECT("Rates[Amount]")'],
+					[4, 1, '=INDIRECT("Rates[Amount]")*2'],
+					[4, 2, "=INDIRECT(A3)"],
+					[4, 3, '=INDIRECT("One!A2")']
+				])
+			})
+		)
+		expect(await shown()).toEqual([
+			["1", "2", "3"],
+			["2", "4", "6"],
+			["1", "2", "3"]
+		])
+
+		const sheet = parts(await savedBytes(session))["xl/worksheets/sheet2.xml"] ?? ""
+
+		expect(sheet).toContain('<f t="array" ref="A5:A7">INDIRECT("Rates[Amount]")</f>')
+		expect(sheet).toContain('<f>INDIRECT("One!A2")</f>')
+		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[2, 0, "10"]]) }))
+		changeOf(
+			await session.command({
+				type: "table.resize",
+				sheet: one,
+				row: 1,
+				col: 0,
+				range: { startRow: 0, startCol: 0, endRow: 2, endCol: 1 }
+			})
+		)
+
+		const resized = [
+			["1", "10", undefined],
+			["2", "20", undefined],
+			["1", "10", "3"]
+		]
+
+		expect(await shown()).toEqual(resized)
+		changeOf(await session.undo())
+		expect(await shown()).toEqual([
+			["1", "10", "3"],
+			["2", "20", "6"],
+			["1", "10", "3"]
+		])
+		changeOf(await session.redo())
+		expect(await shown()).toEqual(resized)
+		session.close()
+	})
+
+	it("reads a table made after the formula naming it, its undo and redo", async () => {
+		const { session, one, two } = await opened()
+		const total = async (): Promise<string | undefined> => tileTexts(await firstTile(session, two)).get("4,0")
+
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet: one,
+				cells: cells([
+					[8, 0, "4"],
+					[9, 0, "5"]
+				])
+			})
+		)
+		changeOf(await session.command({ type: "cells.set", sheet: two, cells: cells([[4, 0, '=SUM(INDIRECT("Table1"))']]) }))
+		expect(await total()).toBe("#REF!")
+		changeOf(
+			await session.command({
+				type: "table.create",
+				sheet: one,
+				range: { startRow: 7, startCol: 0, endRow: 9, endCol: 0 },
+				header: true
+			})
+		)
+		expect(await total()).toBe("9")
+		changeOf(await session.undo())
+		expect(await total()).toBe("#REF!")
+		changeOf(await session.redo())
+		expect(await total()).toBe("9")
+		session.close()
+	})
+
+	it("lists a table's column in a cell's dropdown", async () => {
+		const [first, second] = INDIRECT.sheets
+		const lists = ['INDIRECT("Rates[Amount]")', 'INDIRECT("Rates[" &amp; $A$1 &amp; "]")', 'INDIRECT("Rates[Double]")']
+			.map((formula, k) => `<dataValidation type="list" sqref="J${String(k + 1)}"><formula1>${formula}</formula1></dataValidation>`)
+			.join("")
+		const { session, info } = await openFixture({
+			...INDIRECT,
+			sheets: [
+				first,
+				{ ...second, body: `${second?.body ?? ""}<dataValidations count="3">${lists}</dataValidations>` }
+			] as typeof INDIRECT.sheets
+		})
+		const two = info.sheets[1]?.id ?? 0
+		const shown = (row: number) =>
+			session.query("validation.list", { sheet: two, row, col: 9 }).then(list => list?.items.map(item => item.text))
+
+		await session.intent()
+		expect(await shown(0)).toEqual(["1", "2", "3"])
+		expect(await shown(1)).toEqual(["1", "2", "3"])
+		expect(await shown(2)).toEqual(["2", "4", "6"])
+		session.close()
+	})
+
+	const edits = [
+		[
+			"cells inserted above it alone",
+			one => [
+				{
+					type: "cells.shift",
+					sheet: one,
+					range: { startRow: 0, startCol: 0, endRow: 0, endCol: 1 },
+					edit: "insert",
+					axis: "rows"
+				}
+			],
+			["6", "18", "6", "4", "12"]
+		],
+		[
+			"a row inserted above it",
+			one => [{ type: "axis.insert", sheet: one, axis: "rows", at: 0, count: 1 }],
+			["6", "18", "6", "4", "12"]
+		],
+		[
+			"a row inserted in it and filled",
+			one => [
+				{ type: "axis.insert", sheet: one, axis: "rows", at: 2, count: 1 },
+				{ type: "cells.set", sheet: one, cells: cells([[2, 0, "100"]]) }
+			],
+			["106", "118", "106", "5", "212"]
+		],
+		["a row of it deleted", one => [{ type: "axis.delete", sheet: one, axis: "rows", at: 2, count: 1 }], ["4", "12", "4", "3", "8"]],
+		[
+			"its range made smaller",
+			one => [{ type: "table.resize", sheet: one, row: 1, col: 0, range: { startRow: 0, startCol: 0, endRow: 2, endCol: 1 } }],
+			["3", "9", "3", "3", "6"]
+		],
+		["its sheet renamed", one => [{ type: "sheet.rename", sheet: one, name: "My sheet" }], ["6", "18", "6", "4", "12"]],
+		[
+			"a column inserted beside it",
+			one => [{ type: "axis.insert", sheet: one, axis: "cols", at: 0, count: 1 }],
+			["6", "18", "6", "4", "12"]
+		],
+		["it made a range", one => [{ type: "table.toRange", sheet: one, row: 1, col: 0 }], ["#REF!", "#REF!", "#REF!", "#REF!", "#REF!"]]
+	] as const satisfies readonly (readonly [string, (one: number) => SheetCommand[], readonly string[]])[]
+
+	for (const [label, commands, expected] of edits)
+		it(`reads the table where it is after ${label}, undone and redone`, async () => {
+			const { session, one, shown } = await opened()
+			const before = ["6", "18", "6", "4", "12"]
+			const list = commands(one)
+
+			for (const command of list) changeOf(await session.command(command))
+
+			expect((await shown()).slice(0, 5)).toEqual(expected)
+
+			for (let step = 0; step < list.length; step++) changeOf(await session.undo())
+
+			expect((await shown()).slice(0, 5)).toEqual(before)
+
+			for (let step = 0; step < list.length; step++) changeOf(await session.redo())
+
+			expect((await shown()).slice(0, 5)).toEqual(expected)
+			session.close()
+		})
+
+	// The sheets before the formulas' own changing in number: their own cells, where the table's are, hold other values.
+	for (const [label, order, command] of [
+		["added first", [], { type: "sheet.add", index: 0 }],
+		["added between them", [], { type: "sheet.add", index: 1 }],
+		["added last", [], { type: "sheet.add" }],
+		["deleted before them", ["Front"], "delete"],
+		["moved from before them", ["Front"], "move"]
+	] as const)
+		it(`reads the table with a sheet ${label}, undone and redone`, async () => {
+			const { session, info } = await openFixture({
+				...INDIRECT,
+				sheets: [...order.map(name => ({ name, body: "<sheetData/>" })), ...INDIRECT.sheets]
+			} as typeof INDIRECT)
+			const ids = info.sheets.map(sheet => sheet.id)
+			const [one = 0, two = 0] = ids.slice(order.length)
+			const shown = async (): Promise<(string | undefined)[]> => {
+				const texts = tileTexts(await firstTile(session, two))
+
+				return [1, 2, 3, 4, 5, 6].map(col => texts.get(`0,${String(col)}`))
+			}
+			const front = ids[0] ?? 0
+			const change: SheetCommand =
+				command === "delete"
+					? { type: "sheet.delete", sheet: front }
+					: command === "move"
+						? { type: "sheet.move", sheet: front, to: 2 }
+						: command
+
+			await session.intent()
+			changeOf(
+				await session.command({
+					type: "cells.set",
+					sheet: two,
+					cells: cells([
+						[1, 0, "1000"],
+						[2, 1, "=SHEET()"]
+					])
+				})
+			)
+
+			const before = ["6", "18", "6", "4", "12", "none"]
+
+			expect(await shown()).toEqual(before)
+			changeOf(await session.command(change))
+			expect(await shown()).toEqual(before)
+			changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[1, 0, "101"]]) }))
+			expect(await shown()).toEqual(["106", "318", "106", "4", "212", "none"])
+			changeOf(await session.undo())
+			changeOf(await session.undo())
+			expect(await shown()).toEqual(before)
+			changeOf(await session.redo())
+			expect(await shown()).toEqual(before)
+			session.close()
+		})
 })
 
 describe("a typed formula taking table columns into an operation", () => {

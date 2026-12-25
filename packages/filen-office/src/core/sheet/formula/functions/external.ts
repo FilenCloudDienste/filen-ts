@@ -23,7 +23,7 @@ export function withExternalAreas<T>(next: ExternalAreas | null, work: () => T):
 }
 
 // Each reference's values, built once: ExternalAreas bounds the cells all of them span (MAX_EXTERNAL_AREA_CELLS).
-const kept = new WeakMap<ExternalArea, SimpleRangeValue>()
+const kept = new WeakMap<ExternalArea, PluginScalar[][]>()
 
 function scalar(value: ExternalValue | undefined): PluginScalar {
 	if (value === undefined) return EmptyValue
@@ -32,7 +32,7 @@ function scalar(value: ExternalValue | undefined): PluginScalar {
 	return value
 }
 
-function areaValue(area: ExternalArea): SimpleRangeValue {
+function areaRows(area: ExternalArea): PluginScalar[][] {
 	const known = kept.get(area)
 
 	if (known !== undefined) return known
@@ -49,11 +49,9 @@ function areaValue(area: ExternalArea): SimpleRangeValue {
 
 	if (area.padded) rows[0]?.push(EmptyValue)
 
-	const value = SimpleRangeValue.onlyValues(rows)
+	kept.set(area, rows)
 
-	kept.set(area, value)
-
-	return value
+	return rows
 }
 
 export class ExternalFunctions extends SheetFunctionPlugin {
@@ -72,6 +70,7 @@ export class ExternalFunctions extends SheetFunctionPlugin {
 		if (areas === null || area === undefined) return unmodeledError()
 		if (area.single) return scalar(area.data.cells.get(area.startRow * SHEET_MAX_COLS + area.startCol))
 
-		return areaValue(area)
+		// A copy at each call: array arithmetic writes its result into the values of an operand that is no range of cells.
+		return SimpleRangeValue.onlyValues(areaRows(area).map(row => row.slice()))
 	}
 }
