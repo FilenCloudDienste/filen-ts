@@ -358,7 +358,7 @@ export const LATEX_FENCES: ReadonlyMap<string, string> = new Map([
 	["updownarrow", "↕"]
 ])
 
-const FENCE_CHARACTERS: ReadonlyMap<string, string> = new Map([
+export const FENCE_CHARACTERS: ReadonlyMap<string, string> = new Map([
 	["(", "("],
 	[")", ")"],
 	["[", "["],

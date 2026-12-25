@@ -1,6 +1,17 @@
 import { appendAll } from "../arrays"
-import { NodeKind, Namespaces, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../xml/index"
+import {
+	MC_NAMESPACE,
+	NodeKind,
+	Namespaces,
+	encodeUtf8,
+	escapeAttribute,
+	escapeText,
+	parseXml,
+	selectAlternateContent,
+	type XmlDocument
+} from "../xml/index"
 import { MATH_URIS, WORD_URIS } from "./namespaces"
+import { ACCENT_NAMES, RANGE_MARKERS, alphabet, isOn, understoodMath } from "./toLatex"
 
 // Tracked changes inside equations, as Word records them (ISO/IEC 29500-1 §17.13.5, §22.1.2.23): math runs and
 // other math objects wrapped in w:ins / w:del (CT_RunTrackChange holds m:EG_OMathMathElements), and the insertion
@@ -74,6 +85,11 @@ function attr(node: XElement, name: string): string | undefined {
 	return node.attrs.find(([key]) => key === name)?.[1]
 }
 
+// A property's value, prefixed or not.
+function valueOf(property: XElement): string | undefined {
+	return attr(property, "m:val") ?? attr(property, "val")
+}
+
 // ---- reading and writing ----------------------------------------------------------------------------------
 
 function qualified(uri: string | undefined, local: string, prefix: string, declared: Map<string, string>): string {
@@ -86,6 +102,10 @@ function qualified(uri: string | undefined, local: string, prefix: string, decla
 
 	return `${prefix}:${local}`
 }
+
+// The branch of an mc:AlternateContent that is read (null: none), kept by its element: the choice needs the
+// namespaces declared where it was read.
+const branches = new WeakMap<XElement, XElement | null>()
 
 function convert(document: XmlDocument, namespaces: Namespaces, node: number, declared: Map<string, string>): XElement {
 	const local = document.localName(node)
@@ -107,12 +127,19 @@ function convert(document: XmlDocument, namespaces: Namespaces, node: number, de
 
 	const children: XChild[] = []
 	const text = TEXT_ELEMENTS.has(name)
+	const alternate = local === "AlternateContent" && namespaces.elementUri(node) === MC_NAMESPACE
+	const selected = alternate ? selectAlternateContent(namespaces, node, understoodMath) : -1
+	let branch: XElement | null = null
 
 	for (let child = document.firstChild(node); child >= 0; child = document.nextSibling(child)) {
 		const kind = document.kinds[child]
 
 		if (kind === NodeKind.Element) {
-			children.push(convert(document, namespaces, child, declared))
+			const converted = convert(document, namespaces, child, declared)
+
+			children.push(converted)
+
+			if (child === selected) branch = converted
 		} else if (text && (kind === NodeKind.Text || kind === NodeKind.CData)) {
 			try {
 				children.push(document.text(child))
@@ -122,7 +149,11 @@ function convert(document: XmlDocument, namespaces: Namespaces, node: number, de
 		}
 	}
 
-	return element(name, attrs, children)
+	const made = element(name, attrs, children)
+
+	if (alternate) branches.set(made, branch)
+
+	return made
 }
 
 const namespaceCache = new WeakMap<XmlDocument, Namespaces>()
@@ -491,11 +522,14 @@ function resolveObject(object: XElement, select: (mark: XElement) => boolean, ac
 		: withControl(object, element("w:del", later.attrs, rPr(later)))
 }
 
+function textOf(node: XElement): string {
+	return node.children.filter(child => typeof child === "string").join("")
+}
+
 function runTextOf(run: XElement): string {
 	let text = ""
 
-	for (const child of run.children)
-		if (isElement(child) && child.name === "m:t") for (const part of child.children) if (typeof part === "string") text += part
+	for (const child of run.children) if (isElement(child) && child.name === "m:t") text += textOf(child)
 
 	return text
 }
@@ -722,6 +756,8 @@ interface Unit {
 	readonly kind: "char" | "object" | "fixed"
 	readonly text: string
 	readonly key: string
+	// A root's key with the empty degree it shows counted: a root given a degree is the same object.
+	readonly open?: string
 	readonly node: XElement
 	readonly chain: Chain
 	// Shows in the final document (no deletion of it).
@@ -735,78 +771,155 @@ interface Unit {
 const NEW_INSERTION: XElement = element("w:ins", [], [])
 const NEW_DELETION: XElement = element("w:del", [], [])
 
-// The math style of a run (what LaTeX says of it): its m:rPr.
-function runKey(run: XElement): string {
+// The look of a run as LaTeX says it (toLatex.ts), however its m:rPr spells it; one LaTeX has no command for as it
+// is. `name`: a function's name, which reads back upright.
+function runKey(run: XElement, name: boolean): string {
 	const properties = run.children.find((child): child is XElement => isElement(child) && child.name === "m:rPr")
+	const values = new Map((properties?.children ?? []).filter(isElement).map(child => [child.name, valueOf(child)] as const))
+	const [script, style] = [values.get("m:scr"), values.get("m:sty")]
+	const command = alphabet(script, style)
+	const look =
+		values.has("m:nor") && isOn(values.get("m:nor"))
+			? "text"
+			: command === null
+				? `${script ?? "roman"} ${style ?? ""}`
+				: name && command === ""
+					? "mathrm"
+					: command
+	const others = [...values].filter(([property]) => !LOOK.has(property)).map(([property, value]) => `${property}=${value ?? ""}`)
 
-	if (properties === undefined) return ""
-
-	return properties.children
-		.filter(isElement)
-		.map(child => `${child.name}=${attr(child, "m:val") ?? ""}`)
-		.sort()
-		.join(",")
+	return [look, ...others.sort()].join(",")
 }
 
-function runText(run: XElement): string {
-	let text = ""
-
-	for (const child of run.children)
-		if (isElement(child) && child.name === "m:t") for (const part of child.children) if (typeof part === "string") text += part
-
-	return text
-}
+const LOOK: ReadonlySet<string> = new Set(["m:nor", "m:scr", "m:sty"])
 
 // Properties LaTeX says of an object (defaults as written out), and its arguments' shape: two objects with the
 // same signature are the same object with other content.
-const SIGNED: ReadonlySet<string> = new Set([
-	"m:chr",
-	"m:limLoc",
-	"m:subHide",
-	"m:supHide",
-	"m:begChr",
-	"m:endChr",
-	"m:sepChr",
-	"m:type",
-	"m:degHide",
-	"m:pos"
-])
+const SIGNED: ReadonlySet<string> = new Set(["m:chr", "m:limLoc", "m:begChr", "m:endChr", "m:sepChr", "m:type", "m:pos"])
 const DEFAULTS: Readonly<Record<string, string>> = {
 	"m:d/m:begChr": "(",
 	"m:d/m:endChr": ")",
 	"m:d/m:sepChr": "|",
-	"m:acc/m:chr": "\u0302",
+	"m:acc/m:chr": "hat",
 	"m:groupChr/m:chr": "⏟",
 	"m:groupChr/m:pos": "bot",
 	"m:bar/m:pos": "bot",
 	"m:nary/m:chr": "∫",
 	"m:f/m:type": "bar"
 }
-const FLAGS: ReadonlySet<string> = new Set(["m:subHide", "m:supHide", "m:degHide"])
+// Arguments an object may hide, by the property hiding each.
+const HIDDEN_BY: Readonly<Record<string, string>> = {
+	"m:nary/m:sub": "m:subHide",
+	"m:nary/m:sup": "m:supHide",
+	"m:rad/m:deg": "m:degHide"
+}
 
-function signature(object: XElement): string {
+// Whether LaTeX says anything of an argument's content: whether collectUnits finds a live unit in it.
+function written(children: readonly XChild[]): boolean {
+	return children.some(child => {
+		if (!isElement(child)) return false
+
+		const wrapper = revisionOf(child)
+
+		if (wrapper !== undefined) return wrapper.kind === "ins" && written(child.children)
+		if (child.name === "m:r" || child.name === "w:r")
+			return child.children.some(part => isElement(part) && part.name === textName(child) && textOf(part) !== "")
+		if (OBJECTS.has(child.name)) return !controlRevisions(child).some(revision => revision.kind === "del")
+
+		return written(containerContent(child))
+	})
+}
+
+// Whether LaTeX leaves the argument `arg` of `object` out: a hidden one, and (unless `open`) a root's empty degree.
+function hidden(object: XElement, arg: XElement, open = false): boolean {
+	const by = HIDDEN_BY[`${object.name}/${arg.name}`]
+
+	if (by === undefined) return false
+
+	const property = propertiesOf(object)?.children.find((child): child is XElement => isElement(child) && child.name === by)
+
+	return (property !== undefined && isOn(valueOf(property))) || (!open && arg.name === "m:deg" && !written(arg.children))
+}
+
+// The arguments of an object LaTeX writes.
+function writtenArguments(object: XElement, open = false): XElement[] {
+	return object.children.filter((child): child is XElement => isArgument(child) && !hidden(object, child, open))
+}
+
+function signature(object: XElement, open = false): string {
 	const values: string[] = []
+	const args = writtenArguments(object, open)
 
 	for (const property of propertiesOf(object)?.children ?? []) {
 		if (!isElement(property) || !SIGNED.has(property.name)) continue
+		// A separator of one item separates nothing.
+		if (property.name === "m:sepChr" && args.length < 2) continue
 
-		let value = attr(property, "m:val") ?? ""
+		const raw = valueOf(property) ?? ""
+		const value = object.name === "m:acc" ? (ACCENT_NAMES.get(raw) ?? raw) : raw
 
-		if (FLAGS.has(property.name)) value = value === "" || value === "1" || value === "on" || value === "true" ? "1" : "0"
-		if (value === DEFAULTS[`${object.name}/${property.name}`] || (FLAGS.has(property.name) && value === "0")) continue
-
-		values.push(`${property.name}=${value}`)
+		if (value !== DEFAULTS[`${object.name}/${property.name}`]) values.push(`${property.name}=${value}`)
 	}
 
-	const shape = object.children
-		.filter(isArgument)
-		.map(arg => (arg.name === "m:mr" ? `mr${String(arg.children.filter(isArgument).length)}` : arg.name))
-		.join(",")
+	const shape = args.map(arg => (arg.name === "m:mr" ? `mr${String(arg.children.filter(isArgument).length)}` : arg.name)).join(",")
 
 	return `${object.name}|${values.sort().join(",")}|${shape}`
 }
 
-function collectUnits(children: readonly XChild[], chain: Chain, dead: boolean, own: boolean, author: string, out: Unit[]): void {
+// The text element of a run: a w:r is text (\text{}).
+function textName(run: XElement): string {
+	return run.name === "w:r" ? "w:t" : "m:t"
+}
+
+// A run as units: its characters on a run of its properties alone, anything else in it (a break, a reference) on a
+// run of its own between them. A page-break mark is a layout cache and goes.
+function runUnits(run: XElement, name: boolean, unit: Pick<Unit, "chain" | "live" | "own">, out: Unit[]): void {
+	const text = textName(run)
+	const parts = run.children.filter(isElement).filter(part => part.name !== "w:lastRenderedPageBreak")
+	const properties = parts.filter(part => part.name.endsWith("rPr"))
+	const plain = run.name === "m:r" && run.children.every(part => !isElement(part) || part.name === "m:t" || part.name.endsWith("rPr"))
+	const holder = plain
+		? run
+		: run.name === "m:r"
+			? element(run.name, run.attrs, properties)
+			: element("m:r", [], [element("m:rPr", [], [element("m:nor", [], [])]), ...properties])
+	const key = runKey(holder, name)
+
+	for (const part of parts) {
+		if (part.name === text)
+			for (const character of textOf(part)) out.push({ ...unit, kind: "char", text: character, key, node: holder })
+		else if (!part.name.endsWith("rPr"))
+			out.push({
+				...unit,
+				kind: "fixed",
+				text: "",
+				key: "",
+				node: element(run.name, run.attrs, [...properties, part]),
+				live: false,
+				own: false
+			})
+	}
+}
+
+// What an element other than a run or an object (a content control, a hyperlink, a nested equation) holds of the
+// equation, as toLatex.ts reads it.
+function containerContent(container: XElement): readonly XChild[] {
+	const branch = branches.get(container)
+	const held = branch === undefined ? container.children : (branch?.children ?? [])
+
+	return held.filter(child => isElement(child) && !child.name.endsWith("Pr") && child.name !== "w:fldData")
+}
+
+// The units of an argument's content, what LaTeX writes of it live. `name`: it is a function's name.
+function collectUnits(
+	children: readonly XChild[],
+	chain: Chain,
+	dead: boolean,
+	own: boolean,
+	author: string,
+	out: Unit[],
+	name = false
+): void {
 	for (const child of children) {
 		if (!isElement(child)) continue
 
@@ -819,15 +932,11 @@ function collectUnits(children: readonly XChild[], chain: Chain, dead: boolean, 
 				dead || wrapper.kind === "del",
 				own || (wrapper.kind === "ins" && wrapper.author === author),
 				author,
-				out
+				out,
+				name
 			)
-		} else if (
-			child.name === "m:r" &&
-			child.children.every(part => !isElement(part) || part.name === "m:t" || part.name.endsWith("rPr"))
-		) {
-			const key = runKey(child)
-
-			for (const character of runText(child)) out.push({ kind: "char", text: character, key, node: child, chain, live: !dead, own })
+		} else if (child.name === "m:r" || (child.name === "w:r" && !dead)) {
+			runUnits(child, name, { chain, live: !dead, own }, out)
 		} else if (OBJECTS.has(child.name)) {
 			const revisions = controlRevisions(child)
 			const inserted = revisions[0]?.kind === "ins" && revisions[0].author === author && !othersInside(child, author)
@@ -836,19 +945,27 @@ function collectUnits(children: readonly XChild[], chain: Chain, dead: boolean, 
 				kind: "object",
 				text: "",
 				key: signature(child),
+				...(child.name === "m:rad" ? { open: signature(child, true) } : {}),
 				node: child,
 				chain,
 				live: !dead && !revisions.some(revision => revision.kind === "del"),
 				own: (own && !othersInside(child, author)) || inserted
 			})
 		} else {
-			out.push({ kind: "fixed", text: "", key: "", node: child, chain, live: false, own: false })
+			const inner: Unit[] = []
+
+			collectUnits(containerContent(child), chain, dead, own, author, inner, name)
+
+			// A container goes with an edit of the equation (LaTeX cannot say it), unless it holds nothing LaTeX says.
+			if (inner.some(unit => unit.live)) appendAll(out, inner)
+			else out.push({ kind: "fixed", text: "", key: "", node: child, chain, live: false, own: false })
 		}
 	}
 }
 
+// Whether unit `a` of the equation is `b` of the new one.
 function same(a: Unit, b: Unit): boolean {
-	return a.kind === b.kind && a.key === b.key && a.text === b.text
+	return a.kind === b.kind && (a.key === b.key || a.open === b.key) && a.text === b.text
 }
 
 // Middles of two sequences compared in full no larger than this (cells): past it, a rewrite of a long
@@ -1018,21 +1135,84 @@ function build(pieces: readonly Piece[], depth: number, recording: Recording): X
 	return out
 }
 
-// The new content of an argument: `before`'s, changed into `after`'s with what changed recorded.
-function diffArgument(before: readonly XChild[], after: readonly XChild[], recording: Recording): XChild[] {
+// The units of an argument (its live ones too) and of its new content.
+function argumentUnits(
+	before: readonly XChild[],
+	after: readonly XChild[],
+	author: string,
+	name: boolean
+): { readonly old: readonly Unit[]; readonly live: readonly Unit[]; readonly fresh: readonly Unit[] } {
 	const old: Unit[] = []
 	const next: Unit[] = []
 
-	collectUnits(before, [], false, false, recording.author, old)
-	collectUnits(after, [], false, false, recording.author, next)
+	collectUnits(before, [], false, false, author, old, name)
+	collectUnits(after, [], false, false, author, next, name)
 
-	const live = old.filter(unit => unit.live)
-	const fresh = next.filter(unit => unit.kind !== "fixed")
+	return { old, live: old.filter(unit => unit.live), fresh: next.filter(unit => unit.kind !== "fixed") }
+}
+
+// The runs of new characters whose kept neighbour (the one before, else the one after) looks the same, their look
+// (m:rPr) spelled as that one's: they stay one run.
+function spelledRuns(
+	live: readonly Unit[],
+	fresh: readonly Unit[],
+	pairs: readonly (readonly [number, number])[]
+): ReadonlyMap<Unit, XElement> {
+	const out = new Map<Unit, XElement>()
+	const looks = (run: XElement): XElement | undefined =>
+		run.children.find((child): child is XElement => isElement(child) && child.name === "m:rPr")
+	const spell = (from: number, to: number, kept: Unit | undefined): void => {
+		if (kept?.kind !== "char") return
+
+		const look = looks(kept.node)
+		const runs = new Map<XElement, XElement>()
+
+		for (let k = from; k < to; k++) {
+			const unit = fresh[k] as Unit
+
+			if (unit.kind !== "char" || unit.key !== kept.key || out.has(unit)) continue
+
+			let run = runs.get(unit.node)
+
+			if (run === undefined) {
+				run = element(unit.node.name, unit.node.attrs, [
+					...(look === undefined ? [] : [look]),
+					...unit.node.children.filter(child => !isElement(child) || child.name !== "m:rPr")
+				])
+				runs.set(unit.node, run)
+			}
+
+			out.set(unit, run)
+		}
+	}
+
+	for (let k = 0; k <= pairs.length; k++) {
+		const [before, after] = [pairs[k - 1], pairs[k]]
+		const [from, to] = [before === undefined ? 0 : before[1] + 1, after?.[1] ?? fresh.length]
+
+		if (from === to) continue
+
+		spell(from, to, before === undefined ? undefined : live[before[0]])
+		spell(from, to, after === undefined ? undefined : live[after[0]])
+	}
+
+	return out
+}
+
+// The new content of an argument: `before`'s, changed into `after`'s with what changed recorded.
+function diffArgument(before: readonly XChild[], after: readonly XChild[], recording: Recording, name: boolean): XChild[] {
+	let { old, live, fresh } = argumentUnits(before, after, recording.author, name)
+
+	// A changed name keeps no letter of another look: it would read as several.
+	if (name && (live.length !== fresh.length || live.some((unit, k) => unit.text !== fresh[k]?.text)))
+		({ old, live, fresh } = argumentUnits(before, after, recording.author, false))
+
 	const pairs = common(live, fresh)
+	const spelled = spelledRuns(live, fresh, pairs)
 	const pieces: Piece[] = []
 	const partner = new Map(pairs)
 	// Untracked, content the edit moves (wrapped in a new object, or out of one it takes away) keeps its changes.
-	const carry = recording.track ? undefined : carrying(live, fresh, pairs, recording)
+	const carry = recording.track ? undefined : carrying(live, fresh, pairs, recording, spelled)
 	const deleted = (unit: Unit): void => {
 		if (carry !== undefined) {
 			// Deleted content inside an object taken out stays deleted where it was.
@@ -1050,11 +1230,20 @@ function diffArgument(before: readonly XChild[], after: readonly XChild[], recor
 		const carried = carry?.pieces.get(unit)
 
 		if (carried !== undefined) pieces.push(carried)
-		else if (unit.kind === "char") pieces.push({ text: unit.text, run: unit.node, chain: recording.track ? [NEW_INSERTION] : [] })
+		else if (unit.kind === "char")
+			pieces.push({ text: unit.text, run: spelled.get(unit) ?? unit.node, chain: recording.track ? [NEW_INSERTION] : [] })
 		else pieces.push({ node: recording.track ? insertedObject(unit.node, recording) : unit.node, chain: [] })
 	}
+	// Per live unit, the partner of the first one from it on that has one (past the end: all that is new).
+	const upTo = new Array<number>(live.length + 1).fill(fresh.length)
+
+	for (let k = live.length - 1; k >= 0; k--) upTo[k] = partner.get(k) ?? (upTo[k + 1] as number)
+
 	let liveAt = 0
 	let freshAt = 0
+	const insertTo = (end: number): void => {
+		while (freshAt < end) inserted(fresh[freshAt++] as Unit)
+	}
 	const emitOld = (unit: Unit): void => {
 		if (unit.kind === "char") pieces.push({ text: unit.text, run: unit.node, chain: unit.chain })
 		else pieces.push({ node: unit.node, chain: unit.chain })
@@ -1062,6 +1251,17 @@ function diffArgument(before: readonly XChild[], after: readonly XChild[], recor
 
 	for (const unit of old) {
 		if (!unit.live) {
+			// What replaces the content before a break or marker, or follows the last content, stays before it; with
+			// no content at all, inside a range starting here.
+			if (
+				unit.kind === "fixed" &&
+				(liveAt > 0
+					? liveAt === live.length || !partner.has(liveAt - 1)
+					: live.length === 0 && !(isRangeMarker(unit.node) && unit.node.name.endsWith("Start"))) &&
+				unit.chain.every(wrapper => WRAPPERS[wrapper.name] !== "del")
+			)
+				insertTo(upTo[liveAt] as number)
+
 			emitOld(unit)
 			continue
 		}
@@ -1072,19 +1272,18 @@ function diffArgument(before: readonly XChild[], after: readonly XChild[], recor
 			deleted(unit)
 		} else {
 			// What is new before the match goes before it.
-			while (freshAt < match) inserted(fresh[freshAt++] as Unit)
-
+			insertTo(match)
 			freshAt++
 
 			if (unit.kind === "object")
-				pieces.push({ node: diffObject(unit.node, fresh[match]?.node ?? unit.node, recording), chain: unit.chain })
+				pieces.push({ node: diffObject(unit.node, fresh[match]?.node ?? unit.node, recording, name), chain: unit.chain })
 			else emitOld(unit)
 		}
 
 		liveAt++
 	}
 
-	while (freshAt < fresh.length) inserted(fresh[freshAt++] as Unit)
+	insertTo(fresh.length)
 
 	return build(pieces, 0, recording)
 }
@@ -1155,7 +1354,8 @@ function carrying(
 	live: readonly Unit[],
 	fresh: readonly Unit[],
 	pairs: readonly (readonly [number, number])[],
-	recording: Recording
+	recording: Recording,
+	spelled: ReadonlyMap<Unit, XElement>
 ): { readonly pieces: ReadonlyMap<Unit, Piece>; dead(unit: Unit): Piece[] } {
 	const kept = new Set(pairs.map(([at]) => at))
 	const placed = new Set(pairs.map(([, at]) => at))
@@ -1217,7 +1417,7 @@ function carrying(
 			return { node: diffObject(source.node, unit.node, recording), chain: source.chain }
 		}
 
-		if (unit.kind === "char") return { text: unit.text, run: unit.node, chain: [] }
+		if (unit.kind === "char") return { text: unit.text, run: spelled.get(unit) ?? unit.node, chain: [] }
 
 		return { node: carriedObject(unit.node), chain: [] }
 	}
@@ -1288,16 +1488,21 @@ function insertedObject(object: XElement, recording: Recording): XElement {
 	return isElement(marked) ? marked : object
 }
 
-// The same object with each argument's content diffed (a matrix's cells, each).
-function diffObject(before: XElement, after: XElement, recording: Recording): XElement {
-	const afterArgs = after.children.filter(isArgument)
+// Objects a function's name has its limits or scripts in, the name as their base.
+const NAME_SCRIPTS: ReadonlySet<string> = new Set(["m:limLow", "m:limUpp", "m:sSub", "m:sSup", "m:sSubSup"])
+
+// The same object with each argument's content diffed (a matrix's cells, each). `name`: it is a function's name.
+function diffObject(before: XElement, after: XElement, recording: Recording, name = false): XElement {
+	const afterArgs = writtenArguments(after)
+	// A degree given to a root goes into the empty one it shows.
+	const open = before.name === "m:rad" && afterArgs.some(arg => arg.name === "m:deg")
 	let k = 0
 
 	return element(
 		before.name,
 		before.attrs,
 		before.children.map(child => {
-			if (!isArgument(child)) return child
+			if (!isArgument(child) || hidden(before, child, open)) return child
 
 			const other = afterArgs[k++]
 
@@ -1314,12 +1519,17 @@ function diffObject(before: XElement, after: XElement, recording: Recording): XE
 				)
 			}
 
-			return diffArg(child, other, recording)
+			return diffArg(
+				child,
+				other,
+				recording,
+				child.name === "m:fName" || (name && child.name === "m:e" && NAME_SCRIPTS.has(before.name))
+			)
 		})
 	)
 }
 
-function diffArg(before: XElement, after: XElement | undefined, recording: Recording): XElement {
+function diffArg(before: XElement, after: XElement | undefined, recording: Recording, name = false): XElement {
 	if (after === undefined) return before
 
 	const head = before.children.filter(child => isElement(child) && child.name === "m:argPr")
@@ -1327,7 +1537,59 @@ function diffArg(before: XElement, after: XElement | undefined, recording: Recor
 	const body = before.children.filter(child => !isElement(child) || (child.name !== "m:argPr" && child.name !== "m:ctrlPr"))
 	const fresh = after.children.filter(child => !isElement(child) || (child.name !== "m:argPr" && child.name !== "m:ctrlPr"))
 
-	return element(before.name, before.attrs, [...head, ...diffArgument(body, fresh, recording), ...tail])
+	return element(before.name, before.attrs, [...head, ...diffArgument(body, fresh, recording, name), ...tail])
+}
+
+// Whether an edited line holds nothing but range markers and breaks, inserted ones too.
+function lineEmpty(line: XElement): boolean {
+	return line.children.every(
+		child => !isElement(child) || isRangeMarker(child) || isBreak(child) || (WRAPPERS[child.name] === "ins" && lineEmpty(child))
+	)
+}
+
+// Whether a run holds nothing but breaks.
+function isBreak(node: XElement): boolean {
+	return (
+		(node.name === "m:r" || node.name === "w:r") &&
+		node.children.every(part => isElement(part) && (part.name === "w:br" || part.name === "w:cr" || part.name.endsWith("rPr")))
+	)
+}
+
+// The range markers of an empty line.
+function markersOf(line: XElement): XElement[] {
+	return line.children.filter(isElement).flatMap(child => (isRangeMarker(child) ? [child] : markersOf(child)))
+}
+
+// A line without the break at its end, which parted it from a line taken out. `free`: the break goes without a record.
+function withoutLastBreak(line: XElement, free: boolean, author: string): XElement {
+	const at = line.children.findLastIndex(child => !isRangeMarker(child))
+	const last = line.children[at]
+
+	if (!isElement(last)) return line
+
+	let left: XElement[]
+
+	if (isBreak(last)) {
+		if (!free) return line
+
+		left = []
+	} else {
+		const wrapper = revisionOf(last)
+
+		if (wrapper?.kind !== "ins") return line
+
+		const inner = withoutLastBreak(last, free || wrapper.author === author, author)
+
+		if (inner === last) return line
+
+		left = inner.children.length === 0 ? [] : [inner]
+	}
+
+	return element(line.name, line.attrs, [...line.children.slice(0, at), ...left, ...line.children.slice(at + 1)])
+}
+
+function isRangeMarker(node: XChild): boolean {
+	return isElement(node) && node.name.startsWith("w:") && RANGE_MARKERS.has(node.name.slice(2))
 }
 
 // The equation `before` changed into `after` (the new equation), the change recorded (`track`) as Word records an
@@ -1347,14 +1609,33 @@ export function diffTrees(
 	const old = lines(before)
 	const fresh = lines(after)
 	const changed: XElement[] = []
+	let gone = false
 
 	for (let k = 0; k < Math.max(old.length, fresh.length); k++) {
 		const line = old[k]
 		const other = fresh[k]
 
-		if (line === undefined && other !== undefined) changed.push(track ? insertedTree(other, insertion, stamp) : other)
-		else if (line !== undefined) changed.push(diffArg(line, other ?? element("m:oMath", [], []), recording))
+		if (line === undefined) {
+			if (other !== undefined) changed.push(track ? insertedTree(other, insertion, stamp) : other)
+
+			continue
+		}
+
+		const edited = diffArg(line, other ?? element("m:oMath", [], []), recording)
+		const last = changed[changed.length - 1]
+
+		gone = other === undefined && last !== undefined && lineEmpty(edited)
+
+		// A line taken out goes, its range markers to the end of the one before.
+		if (gone && last !== undefined)
+			changed[changed.length - 1] = element(last.name, last.attrs, [...last.children, ...markersOf(edited)])
+		else changed.push(edited)
 	}
+
+	const end = changed[changed.length - 1]
+
+	// The break before the last line goes with it.
+	if (gone && end !== undefined) changed[changed.length - 1] = withoutLastBreak(end, !track, stamp.author)
 
 	if (before.name !== "m:oMathPara") return changed[0] ?? before
 

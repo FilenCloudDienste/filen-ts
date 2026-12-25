@@ -190,6 +190,10 @@ describe("OMML to the LaTeX subset", () => {
 		// An edit keeps each run's formatting and gives new runs the first's: runs formatted alike lose nothing.
 		expect(lossy('<m:r><w:rPr><w:color w:val="FF0000"/></w:rPr><m:t>x</m:t></m:r>')).toBe(false)
 		expect(lossy(`<m:r><w:rPr><w:color w:val="FF0000"/></w:rPr><m:t>x</m:t></m:r>${R("y")}`)).toBe(true)
+		// A run's tracked formatting change is no formatting of its own.
+		expect(
+			lossy(`<m:r><w:rPr><w:rPrChange w:id="1" w:author="A"><w:rPr><w:b/></w:rPr></w:rPrChange></w:rPr><m:t>x</m:t></m:r>${R("y")}`)
+		).toBe(false)
 		// Ragged matrix rows come back padded.
 		expect(lossy("<m:m><m:mr><m:e/><m:e/></m:mr><m:mr><m:e/></m:mr></m:m>")).toBe(true)
 		expect(lossy('<m:f><m:fPr><m:type m:val="lin"/></m:fPr><m:num/><m:den/></m:f>')).toBe(true)
@@ -202,6 +206,9 @@ describe("OMML to the LaTeX subset", () => {
 		expect(lossy('<m:f><m:fPr><m:ctrlPr><w:del w:id="1" w:author="A"/></m:ctrlPr></m:fPr><m:num/><m:den/></m:f>')).toBe(false)
 		expect(lossy('<m:e><m:argPr><m:argSz m:val="-1"/></m:argPr></m:e>')).toBe(true)
 		expect(lossy('<m:r><m:rPr><m:sty m:val="bi"/></m:rPr><m:t>x</m:t></m:r>')).toBe(true)
+		// A page-break mark is no content; a bold function name reads back upright.
+		expect(lossy("<m:r><w:lastRenderedPageBreak/><m:t>x</m:t></m:r>")).toBe(false)
+		expect(lossy('<m:func><m:fName><m:r><m:rPr><m:sty m:val="b"/></m:rPr><m:t>sin</m:t></m:r></m:fName><m:e/></m:func>')).toBe(true)
 		// A name of a function in an object, its italic runs (\operatorname reads them upright).
 		expect(lossy(`<m:func><m:fName><m:bar><m:e>${R("x")}</m:e></m:bar></m:fName><m:e/></m:func>`)).toBe(true)
 		expect(
@@ -209,6 +216,46 @@ describe("OMML to the LaTeX subset", () => {
 				'<m:func><m:fName><m:bar><m:e><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>x</m:t></m:r></m:e></m:bar></m:fName><m:e/></m:func>'
 			)
 		).toBe(false)
+	})
+
+	it("gives LaTeX that reads back, with every character, for fences and separators the subset has no fence for", () => {
+		const E = (text: string): string => `<m:e>${R(text)}</m:e>`
+		const character = (local: string, value: string): string =>
+			`<m:${local} m:val="${value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;")}"/>`
+		const characters = [...Array(0x7f - 0x21).keys()].map(k => String.fromCharCode(0x21 + k))
+
+		for (const value of [...characters, " ", "||", "∣", "⟦"]) {
+			for (const local of ["begChr", "sepChr", "endChr"]) {
+				const { document, node } = parsed(
+					`<m:oMath><m:d><m:dPr>${character(local, value)}</m:dPr>${E("X")}${E("Y")}</m:d></m:oMath>`
+				)
+				const { latex, lossy } = ommlToLatex(document, node)
+				const again = parsed(omml(latex))
+				const xml = omml(latex).replace(/ xml:space="preserve"/g, "")
+				// What the equation shows: fences, separators and text, in order.
+				const property = (name: string, fallback: string): string =>
+					new RegExp(`<m:${name} m:val="([^"]*)"`).exec(xml)?.[1] ?? fallback
+				const items = [...xml.matchAll(/<m:e>(.*?)<\/m:e>/g)].map(match => (match[1] ?? "").replace(/<[^>]*>/g, ""))
+				const shows = `${property("begChr", "(")}${items.join(property("sepChr", "|"))}${property("endChr", ")")}`
+					.replace(/&lt;/g, "<")
+					.replace(/&gt;/g, ">")
+					.replace(/&quot;/g, '"')
+					.replace(/&amp;/g, "&")
+				// The subset reads < and > as angle brackets.
+				const shown = value === "<" ? "⟨" : value === ">" ? "⟩" : value
+
+				expect(shows, latex).toBe(
+					`${local === "begChr" ? shown : "("}X${local === "sepChr" ? shown : "|"}Y${local === "endChr" ? shown : ")"}`
+				)
+
+				if (shown === value) expect(ommlToLatex(again.document, again.node).latex, latex).toBe(latex)
+				if (!lossy) expect("()[]{}|/∣⟦", latex).toContain(value)
+			}
+		}
+
+		const comma = parsed(`<m:oMath><m:d><m:dPr><m:sepChr m:val=","/></m:dPr>${E("x")}${E("y")}</m:d></m:oMath>`)
+
+		expect(ommlToLatex(comma.document, comma.node)).toEqual({ latex: "\\left(x,y\\right)", lossy: true })
 	})
 
 	it("says the final equation of tracked changes: inserted content in, deleted content and objects out", () => {

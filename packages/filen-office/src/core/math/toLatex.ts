@@ -1,6 +1,7 @@
 import { MC_NAMESPACE, Namespaces, NodeKind, decodeUtf8, selectAlternateContent, type XmlDocument } from "../xml/index"
 import { MATH_URIS, WORD_URIS } from "./namespaces"
 import {
+	FENCE_CHARACTERS,
 	LATEX_ACCENTS,
 	LATEX_FENCES,
 	LATEX_FUNCTIONS,
@@ -35,7 +36,7 @@ function reverse(map: ReadonlyMap<string, string>, keep: (value: string) => bool
 const SYMBOL_NAMES = reverse(LATEX_SYMBOLS, value => value.charCodeAt(0) >= 0x80)
 const NARY_NAMES = reverse(LATEX_NARY)
 // Accent characters, with those MathML draws as one of the subset's (SPACING_ACCENTS in omml.ts).
-const ACCENT_NAMES = new Map([...reverse(LATEX_ACCENTS), ["\u0304", "bar"]])
+export const ACCENT_NAMES: ReadonlyMap<string, string> = new Map([...reverse(LATEX_ACCENTS), ["\u0304", "bar"]])
 const FUNCTION_NAMES = new Map([...LATEX_FUNCTIONS].map(([command, fn]) => [fn.name, { command, limits: fn.limits }]))
 const MATRIX_NAMES = new Map([...LATEX_MATRICES].map(([name, [open, close]]) => [`${open}\u0000${close}`, name]))
 const FENCE_NAMES = reverse(LATEX_FENCES)
@@ -54,9 +55,37 @@ const ESCAPES: ReadonlyMap<string, string> = new Map([
 ])
 // Characters the subset has no way to write in math: written as text, which changes their look.
 const TEXT_ONLY = new Set(["^", "~", "'", '"', "`"])
+// Range markers inside an equation (w:): no content of it.
+export const RANGE_MARKERS: ReadonlySet<string> = new Set([
+	"bookmarkStart",
+	"bookmarkEnd",
+	"commentRangeStart",
+	"commentRangeEnd",
+	"proofErr",
+	"permStart",
+	"permEnd"
+])
+
+// The namespaces whose mc:AlternateContent choices an equation is read with.
+export function understoodMath(uri: string): boolean {
+	return MATH_URIS.has(uri) || WORD_URIS.has(uri)
+}
+
+// The m:val of an on/off property that is there.
+export function isOn(value: string | undefined): boolean {
+	return value === undefined || value === "1" || value === "on" || value === "true"
+}
+
+// Whether \left, \middle and \right read `character` (< and > as angle brackets).
+function readsAsFence(character: string): boolean {
+	if (character === "" || FENCE_NAMES.has(character)) return true
+	if ((character.codePointAt(0) ?? 0) < 0x80) return character !== "." && FENCE_CHARACTERS.has(character)
+
+	return [...character].length === 1
+}
 
 // The alphabet command of m:scr and m:sty; null where the subset has none (lossy), "" for the default.
-function alphabet(script: string | undefined, sty: string | undefined): string | null {
+export function alphabet(script: string | undefined, sty: string | undefined): string | null {
 	switch (script) {
 		case undefined:
 		case "roman":
@@ -128,11 +157,18 @@ function base(latex: string): string {
 	return [...latex].length === 1 || /^\\[A-Za-z]+$/.test(latex) ? latex : `{${latex}}`
 }
 
+// An environment's rows; a break after the last one where it is empty, which reads as no row without it.
+function rowsLatex(rows: readonly string[]): string {
+	const latex = rows.join(" \\\\ ")
+
+	return rows.length > 1 && rows[rows.length - 1] === "" ? `${latex}\\\\ ` : latex
+}
+
 class Writer {
 	lossy = false
 	// Inside \operatorname{...}: its runs read back upright.
 	private upright = false
-	// Each math run's w:rPr as written (one string per formatting).
+	// Each math run's w:rPr content as written, but for its tracked change (one string per formatting).
 	readonly runFormats = new Set<string>()
 	private depth = 0
 	private readonly document: XmlDocument
@@ -204,11 +240,7 @@ class Writer {
 	}
 
 	private flag(properties: number, local: string): boolean {
-		if (!this.has(properties, local)) return false
-
-		const value = this.value(properties, local)
-
-		return value === undefined || value === "1" || value === "on" || value === "true"
+		return this.has(properties, local) && isOn(this.value(properties, local))
 	}
 
 	// Property children of `properties` other than `known` (and m:ctrlPr) are what the subset cannot carry.
@@ -240,11 +272,16 @@ class Writer {
 	}
 
 	// w:rPr of a math run: an edit keeps each run's and gives what is new the first run's, so runs formatted
-	// alike lose nothing; runs formatted otherwise do (see ommlToLatex). Control characters keep theirs.
+	// alike lose nothing; runs formatted otherwise do (see ommlToLatex). Control characters keep theirs. A tracked
+	// change of the formatting (w:rPrChange) stays on its runs and is no difference between them.
 	private formatting(rPr: number): void {
 		const document = this.document
+		let format = ""
 
-		this.runFormats.add(decodeUtf8(document.bytes, document.start(rPr), document.end(rPr)))
+		for (const child of this.elements(rPr))
+			if (!this.isWord(child, "rPrChange")) format += decodeUtf8(document.bytes, document.start(child), document.end(child))
+
+		this.runFormats.add(format)
 	}
 
 	// An argument (m:e, m:num...); a size change of it (m:argPr) is lossy.
@@ -284,6 +321,9 @@ class Writer {
 		const uri = this.uri(node)
 
 		if (uri !== undefined && WORD_URIS.has(uri)) {
+			// They stay with the equation's paragraph when it is written again.
+			if (RANGE_MARKERS.has(local)) return ""
+
 			// Tracked changes: LaTeX says the final equation; an edit keeps the changes (ommlTrack.ts).
 			switch (local) {
 				case "ins":
@@ -295,22 +335,13 @@ class Writer {
 				case "r":
 					this.lossy = true
 					return this.wordRun(node)
-				// Range markers stay with the equation's paragraph when it is written again.
-				case "bookmarkStart":
-				case "bookmarkEnd":
-				case "commentRangeStart":
-				case "commentRangeEnd":
-				case "proofErr":
-				case "permStart":
-				case "permEnd":
-					return ""
 			}
 		}
 
 		this.lossy = true
 
 		if (uri === MC_NAMESPACE && local === "AlternateContent") {
-			const branch = selectAlternateContent(this.namespaces, node, value => MATH_URIS.has(value) || WORD_URIS.has(value))
+			const branch = selectAlternateContent(this.namespaces, node, understoodMath)
 
 			return branch < 0 ? "" : this.content(branch, align)
 		}
@@ -349,9 +380,7 @@ class Writer {
 				this.lossy = true
 				this.otherProperties(this.child(node, "eqArrPr"), [])
 
-				return `\\begin{matrix}${this.children(node, "e")
-					.map(row => this.argument(row))
-					.join(" \\\\ ")}\\end{matrix}`
+				return `\\begin{matrix}${rowsLatex(this.children(node, "e").map(row => this.argument(row)))}\\end{matrix}`
 			case "func":
 				return this.func(node)
 			case "acc": {
@@ -416,7 +445,7 @@ class Writer {
 		return command === null || command === "" || body === "" ? body : `\\${command}{${body}}`
 	}
 
-	// A math run's text; anything else in it but its properties is lossy.
+	// A math run's text; anything else in it but its properties and page-break marks (a layout cache) is lossy.
 	private runText(node: number): string {
 		let text = ""
 		let formatted = false
@@ -427,7 +456,7 @@ class Writer {
 			} else if (this.isWord(child, "rPr")) {
 				this.formatting(child)
 				formatted = true
-			} else if (!this.isMath(child, "rPr")) {
+			} else if (!this.isMath(child, "rPr") && !this.isWord(child, "lastRenderedPageBreak")) {
 				this.lossy = true
 			}
 		}
@@ -584,14 +613,22 @@ class Writer {
 			}
 		}
 
-		const parts = [this.fence(open, "left")]
+		// A character that reads as no fence is written as one of the content, beside an empty fence.
+		const plain = (character: string): string => {
+			this.lossy = true
+
+			return this.math(character, false)
+		}
+		const parts = readsAsFence(open) ? [this.fence(open, "left")] : [this.fence("", "left"), plain(open)]
 
 		items.forEach((item, k) => {
-			if (k > 0) parts.push(this.fence(separator, "middle"))
+			if (k > 0) parts.push(readsAsFence(separator) ? this.fence(separator, "middle") : plain(separator))
 
 			parts.push(this.argument(item))
 		})
-		parts.push(this.fence(close, "right"))
+
+		if (!readsAsFence(close)) parts.push(plain(close), this.fence("", "right"))
+		else parts.push(this.fence(close, "right"))
 
 		return join(parts)
 	}
@@ -621,7 +658,7 @@ class Writer {
 
 		const rows = cells.map(row => row.map(cell => this.argument(cell)).join(" & "))
 
-		return `\\begin{${environment}}${rows.join(" \\\\ ")}\\end{${environment}}`
+		return `\\begin{${environment}}${rowsLatex(rows)}\\end{${environment}}`
 	}
 
 	private cases(node: number): string {
@@ -633,7 +670,7 @@ class Writer {
 			return this.content(row, true)
 		})
 
-		return `\\begin{cases}${rows.join(" \\\\ ")}\\end{cases}`
+		return `\\begin{cases}${rowsLatex(rows)}\\end{cases}`
 	}
 
 	private groupCharacter(node: number): string {
@@ -725,8 +762,12 @@ class Writer {
 		const properties = this.child(core, "rPr")
 		const text = this.runText(core)
 		const known = FUNCTION_NAMES.get(text)
+		const look = alphabet(undefined, this.value(properties, "sty"))
 
 		this.otherProperties(properties, ["sty"])
+
+		// A name reads back upright: a bold one loses that.
+		if (look !== "" && look !== "mathrm") this.lossy = true
 
 		if (known !== undefined && (limits === undefined || known.limits === limits)) return join([`\\${known.command}`, scripts, operand])
 

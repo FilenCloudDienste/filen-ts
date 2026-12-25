@@ -6,9 +6,11 @@ import { ObjectKind, RevisionView } from "@filen/office/core/docx"
 import { docxSchema, equationTree, selectEquation, storyReviewIndex, type DocxEditorCommand } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
-import { encodeUtf8, decodeUtf8 } from "@filen/office/core/xml"
+import { encodeUtf8, decodeUtf8, parseXml } from "@filen/office/core/xml"
 import { ReviewKind } from "../core/docx/review/index"
-import { ommlStringTree, treeChanges, treeXml, diffTrees, type XElement } from "../core/math/ommlTrack"
+import { latexToOmml } from "../core/math/latex"
+import { ommlToLatex } from "../core/math/toLatex"
+import { ommlStringTree, normalizedTree, resolveTree, treeChanges, treeXml, diffTrees, type XElement } from "../core/math/ommlTrack"
 import { openBytes } from "./docxEditFixtures"
 import { NAMESPACES, buildDocx, p } from "./docxSynthetic"
 import { SCHEMA_ARCHIVE, XMLLINT, schemaOracle } from "./fuzz/harness"
@@ -847,6 +849,353 @@ describe("a deletion nested in an insertion", () => {
 		const root = ommlStringTree(maths(editor.session.state.doc)[0]?.node.attrs["omml"] as string) as XElement
 
 		expect(treeChanges(root).map(change => `${change.kind}:${change.author}`)).toEqual(["ins:Ada", "del:Bob"])
+	})
+})
+
+// ---- an edit sees what the LaTeX says ----------------------------------------------------------------------------
+
+const MC = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:zz="urn:zz"'
+
+function latexOf(omml: string): { latex: string; lossy: boolean } {
+	const document = parseXml(
+		encodeUtf8(
+			`<root xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${omml}</root>`
+		)
+	)
+
+	return ommlToLatex(document, document.firstChildElement(document.documentElement()))
+}
+
+// Equation `before` edited to `latex` by Cy, tracked or not, as the editor writes it.
+function edit(before: string, latex: string, track: boolean): string {
+	const written = latexToOmml(latex, before.startsWith("<m:oMathPara"))
+
+	if (!written.ok) throw new Error(`${latex}: ${written.error.code}`)
+
+	const [old, next] = [ommlStringTree(before), ommlStringTree(written.omml)] as [XElement, XElement]
+
+	return treeXml(normalizedTree(diffTrees(old, next, { author: "Cy", date: "" }, "91", "92", track)))
+}
+
+const equation = (inner: string): string => `<m:oMath>${inner}</m:oMath>`
+const display = (...lines: string[]): string => `<m:oMathPara>${lines.map(equation).join("")}</m:oMathPara>`
+const styled = (properties: string, text: string): string => `<m:r><m:rPr>${properties}</m:rPr><m:t>${text}</m:t></m:r>`
+const BREAK = "<m:r><w:br/></m:r>"
+
+describe("an edit of an equation holding more than plain runs", () => {
+	const shapes: readonly (readonly [string, string])[] = [
+		["a page-break mark", "<m:r><w:lastRenderedPageBreak/><m:t>y</m:t></m:r>"],
+		["a break before text", "<m:r><w:br/><m:t>y</m:t></m:r>"],
+		["a tab after text", "<m:r><m:t>y</m:t><w:tab/></m:r>"],
+		["a content control", `<w:sdt><w:sdtPr><w:id w:val="3"/></w:sdtPr><w:sdtContent>${plainRun("y")}</w:sdtContent></w:sdt>`],
+		["a hyperlink", `<w:hyperlink w:anchor="a">${plainRun("y")}</w:hyperlink>`],
+		["a smart tag", `<w:smartTag w:element="e"><w:smartTagPr/>${plainRun("y")}</w:smartTag>`],
+		["a field", `<w:fldSimple w:instr="PAGE"><w:fldData>AA</w:fldData>${plainRun("y")}</w:fldSimple>`],
+		["a nested equation", equation(plainRun("y"))],
+		["a text run", "<w:r><w:rPr><w:b/></w:rPr><w:t>y</w:t></w:r>"],
+		[
+			"alternate content",
+			`<mc:AlternateContent ${MC}><mc:Choice Requires="zz">${plainRun("q")}</mc:Choice><mc:Fallback>${plainRun("y")}</mc:Fallback></mc:AlternateContent>`
+		]
+	]
+
+	it("says what was typed, tracked or not, on its own, in an object, and edited again", () => {
+		for (const [name, shape] of shapes) {
+			for (const wrap of [
+				(inner: string): string => equation(inner),
+				(inner: string): string => equation(`<m:f><m:num>${inner}</m:num><m:den>${plainRun("3")}</m:den></m:f>`)
+			]) {
+				const before = wrap(shape + plainRun("+1"))
+				const { latex } = latexOf(before)
+
+				expect(latex, name).toMatch(/y.*\+1/)
+
+				for (const typed of [latex.replace("+1", "+2"), latex.replace("y", "z"), latex.replace(/\\text\{y\}|y/, "")]) {
+					for (const track of [false, true]) {
+						const after = edit(before, typed, track)
+
+						expect(latexOf(after).latex, `${name}: ${typed}`).toBe(typed)
+						expect(latexOf(edit(after, latex, track)).latex, `${name}: back`).toBe(latex)
+					}
+				}
+			}
+		}
+	})
+
+	it("keeps a run's break once, where it was between its characters", () => {
+		const before = equation(`${plainRun("a=")}<m:r>${FONT}<m:t>bc</m:t><w:br/><m:t>=de</m:t></m:r>`)
+
+		expect(edit(before, "a=bx=dy", false)).toBe(
+			equation(`${plainRun("a=")}${run("b")}<m:r><m:t>x</m:t></m:r><m:r>${FONT}<w:br/></m:r>${run("=d")}<m:r><m:t>y</m:t></m:r>`)
+		)
+	})
+
+	it("drops the page-break mark, which loses nothing", () => {
+		const before = equation("<m:r><w:lastRenderedPageBreak/><m:t>x</m:t></m:r>")
+
+		expect(latexOf(before)).toEqual({ latex: "x", lossy: false })
+		expect(edit(before, "xy", false)).toBe(equation(plainRun("xy")))
+	})
+
+	it("keeps deleted content, markers and empty containers as they are", () => {
+		const kept =
+			`<w:bookmarkStart w:id="7" w:name="b"/><w:del w:id="6" ${BOB}><m:r><m:t>q</m:t><w:br/></m:r></w:del>` +
+			'<w:hyperlink w:anchor="a"/><w:bookmarkEnd w:id="7"/>'
+		const after = edit(equation(plainRun("x") + kept + plainRun("+1")), "x+2", true)
+
+		expect(latexOf(after).latex).toBe("x+2")
+		expect(after).toMatch(/<w:bookmarkStart[^>]*\/><w:del w:id="6".*?<\/w:del><w:hyperlink w:anchor="a"\/><w:bookmarkEnd/)
+	})
+
+	it("reads a root's degree as the LaTeX does, whatever holds it", () => {
+		const root = (degree: string): string => `<m:rad><m:deg>${degree}</m:deg><m:e>${plainRun("x")}</m:e></m:rad>`
+		const marker = '<w:bookmarkStart w:id="7" w:name="b"/><w:bookmarkEnd w:id="7"/>'
+		const deleted = `<w:del w:id="6" ${BOB}>${plainRun("n")}</w:del>`
+
+		for (const track of [false, true]) {
+			for (const [name, shape] of shapes) {
+				const before = equation(root(shape) + plainRun("+1"))
+				const { latex } = latexOf(before)
+
+				expect(latex, name).toMatch(/^\\sqrt\[.*y.*\]/)
+				expect(latexOf(edit(before, "\\sqrt{x}+1", track)).latex, name).toBe("\\sqrt{x}+1")
+				expect(edit(before, latex.replace("+1", "+2"), track), name).toContain(`<m:e>${plainRun("x")}</m:e>`)
+			}
+
+			// A degree given to a root that shows an empty one goes into it.
+			const added = track ? `<w:ins w:id="91" w:author="Cy">${plainRun("3")}</w:ins>` : plainRun("3")
+
+			expect(edit(equation(root(deleted)), "\\sqrt[3]{x}", track)).toBe(equation(root(deleted + added)))
+			expect(latexOf(edit(equation(root(marker)), "\\sqrt[3]{x}", track)).latex).toBe("\\sqrt[3]{x}")
+			expect(edit(equation(root(marker)), "\\sqrt[3]{x}", track)).toContain("<w:bookmarkStart")
+			expect(edit(equation(root(deleted)), "\\sqrt{xy}", track)).toContain(`<m:deg>${deleted}</m:deg>`)
+			expect(
+				latexOf(
+					edit(equation(root(plainRun("n")).replace("<m:deg>", "<m:radPr><m:degHide/></m:radPr><m:deg>")), "\\sqrt[3]{x}", track)
+				).latex
+			).toBe("\\sqrt[3]{x}")
+		}
+	})
+
+	it("saves the edit", async () => {
+		const [, page] = shapes[0] as readonly [string, string]
+		const [, control] = shapes[3] as readonly [string, string]
+
+		for (const track of [false, true]) {
+			const opened = await pagedEditor(docx(p("T") + `<w:p>${equation(page + control + plainRun("+1"))}</w:p>`))
+			const editor = opened.editor
+
+			if (track) tracked(editor, "Cy")
+
+			selectEquation(editor.session, maths(editor.session.state.doc)[0]?.pos ?? -1)
+			expect(await run_(editor, { type: "equation.edit", latex: "yy+2" })).toBe(true)
+
+			const xml = await documentXml(await saved(editor, opened))
+
+			expect(latexOf(xml.slice(xml.indexOf("<m:oMath>"), xml.indexOf("</w:p>", xml.indexOf("<m:oMath>")))).latex).toBe("yy+2")
+		}
+	})
+})
+
+describe("an edit of an equation whose markup spells the same LaTeX otherwise", () => {
+	const name = (inner: string): string => `<m:func><m:fName>${inner}</m:fName><m:e>${plainRun("x")}</m:e></m:func>`
+
+	it("records nothing where nothing changed", () => {
+		for (const inner of [
+			`<m:acc><m:accPr><m:chr m:val="\u0304"/></m:accPr><m:e>${plainRun("x")}</m:e></m:acc>`,
+			styled('<m:sty m:val="i"/>', "AB"),
+			styled('<m:scr m:val="roman"/>', "AB"),
+			styled('<m:scr m:val="roman"/><m:sty m:val="p"/>', "AB"),
+			...["double-struck", "script", "fraktur", "monospace"].flatMap(script => [
+				styled(`<m:scr m:val="${script}"/>`, "R"),
+				styled(`<m:scr m:val="${script}"/><m:sty m:val="i"/>`, "R")
+			]),
+			styled('<m:scr m:val="monospace"/><m:sty m:val="b"/>', "R"),
+			styled('<m:nor/><m:sty m:val="p"/>', "if"),
+			styled('<m:nor m:val="1"/>', "if"),
+			styled('<m:nor m:val="0"/>', "x"),
+			`<m:rad><m:deg/><m:e>${plainRun("x")}</m:e></m:rad>`,
+			`<m:rad><m:radPr><m:degHide m:val="on"/></m:radPr><m:deg>${plainRun("n")}</m:deg><m:e>${plainRun("x")}</m:e></m:rad>`,
+			`<m:rad><m:radPr><m:degHide/></m:radPr><m:e>${plainRun("x")}</m:e></m:rad>`,
+			`<m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sup>${plainRun("n")}</m:sup><m:e>${plainRun("x")}</m:e></m:nary>`,
+			`<m:d><m:dPr><m:sepChr m:val=","/></m:dPr><m:e>${plainRun("x")}</m:e></m:d>`,
+			name(plainRun("sin")),
+			name(`<m:sSup><m:e>${plainRun("sin")}</m:e><m:sup>${plainRun("2")}</m:sup></m:sSup>`),
+			name(`<m:limLow><m:e>${plainRun("max")}</m:e><m:lim>${plainRun("k")}</m:lim></m:limLow>`),
+			name(plainRun("foo")),
+			// A last row still empty.
+			`<m:d><m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr><m:e><m:eqArr><m:e>${plainRun("a")}</m:e><m:e/></m:eqArr></m:e></m:d>`,
+			`<m:m><m:mr><m:e>${plainRun("a")}</m:e></m:mr><m:mr><m:e/></m:mr></m:m>`,
+			"<m:m><m:mr><m:e/><m:e/></m:mr><m:mr><m:e/><m:e/></m:mr></m:m>"
+		]) {
+			const before = equation(inner + plainRun("+1"))
+			const { latex, lossy } = latexOf(before)
+
+			expect(lossy, inner).toBe(false)
+			expect(edit(before, latex, true), inner).toBe(before)
+			expect(edit(before, latex, false), inner).toBe(before)
+			expect(edit(before, latex.replace("+1", "+2"), true), inner).toBe(
+				equation(
+					`${inner}${plainRun("+")}<w:del w:id="92" w:author="Cy">${plainRun("1")}</w:del><w:ins w:id="91" w:author="Cy">${plainRun("2")}</w:ins>`
+				)
+			)
+		}
+	})
+
+	it("replaces a changed function name whole, whatever its run says of its look", () => {
+		for (const look of [plainRun("sin"), styled('<m:sty m:val="i"/>', "sin"), styled('<m:sty m:val="p"/>', "sin")]) {
+			for (const [before, typed] of [
+				[name(look), "\\cos x"],
+				[name(look), "\\sinh x"],
+				[name(`<m:sSup><m:e>${look}</m:e><m:sup>${plainRun("2")}</m:sup></m:sSup>`), "\\cos^2 x"]
+			] as const) {
+				const untracked = edit(equation(before), typed, false)
+
+				expect(latexOf(untracked), look).toEqual({ latex: typed, lossy: false })
+				expect(untracked.match(/<m:fName>.*<\/m:fName>/)?.[0].match(/<m:t>[a-z]+<\/m:t>/g), look).toHaveLength(1)
+
+				const accepted = resolveTree(ommlStringTree(edit(equation(before), typed, true)) as XElement, () => true, true) as XElement
+
+				expect(latexOf(treeXml(accepted)), look).toEqual({ latex: typed, lossy: false })
+			}
+		}
+	})
+
+	it("spells the look of new characters as the ones beside them do", () => {
+		for (const [look, before, typed] of [
+			['<m:scr m:val="double-struck"/>', "AB", "\\mathbb{ACB}"],
+			['<m:scr m:val="fraktur"/>', "AB", "\\mathfrak{ACB}"],
+			['<m:sty m:val="i"/>', "AB", "ACB"],
+			['<m:nor/><m:sty m:val="p"/>', "AB", "\\text{ACB}"]
+		] as const) {
+			expect(edit(equation(styled(look, before)), typed, false)).toBe(equation(styled(look, "ACB")))
+			expect(edit(equation(styled(look, before)), typed, true)).toBe(
+				equation(`${styled(look, "A")}<w:ins w:id="91" w:author="Cy">${styled(look, "C")}</w:ins>${styled(look, "B")}`)
+			)
+		}
+	})
+
+	it("records a change of the look", () => {
+		for (const [before, latex] of [
+			[plainRun("x"), "\\mathbf{x}"],
+			[styled('<m:sty m:val="p"/>', "x"), "x"],
+			[styled('<m:scr m:val="double-struck"/>', "x"), "\\mathcal{x}"],
+			[styled("<m:nor/>", "x"), "\\mathrm{x}"]
+		] as const)
+			expect(treeChanges(ommlStringTree(edit(equation(before), latex, true)) as XElement).map(change => change.kind)).toEqual([
+				"del",
+				"ins"
+			])
+	})
+})
+
+describe("an edit beside a line break or the end of a line", () => {
+	it("keeps new text on the side of the text it replaces or follows", () => {
+		const lines = display(plainRun("a=b") + BREAK, plainRun("c=d"))
+
+		for (const track of [false, true]) {
+			const sides = (before: string, latex: string): string[] =>
+				edit(before, latex, track)
+					.split(BREAK)
+					.map(side => side.replace(/<w:del .*?<\/w:del>/g, "").replace(/<[^>]*>/g, ""))
+
+			expect(sides(lines, "a=e \\\\ c=d")).toEqual(["a=e", "c=d"])
+			expect(sides(lines, "a=b+1 \\\\ c=d")).toEqual(["a=b+1", "c=d"])
+			expect(sides(lines, "y \\\\ c=d")).toEqual(["y", "c=d"])
+			expect(sides(equation(plainRun("a=b") + BREAK + plainRun("=c")), "a=d=c")).toEqual(["a=d", "=c"])
+			expect(sides(equation(plainRun("a=b") + BREAK + plainRun("=c")), "a=b=d")).toEqual(["a=b", "=d"])
+			expect(sides(equation(plainRun("a") + BREAK + plainRun("b") + BREAK + plainRun("c")), "xyc")).toEqual(["xy", "", "c"])
+
+			// A line with no content of its own: cleared, typed blank, or all of it deleted.
+			const cleared = edit(lines, " \\\\ c=d", track)
+
+			expect(sides(cleared, "y \\\\ c=d")).toEqual(["y", "c=d"])
+			expect(sides(display(BREAK, plainRun("c=d")), "y \\\\ c=d")).toEqual(["y", "c=d"])
+			expect(sides(display(plainRun("a") + BREAK, BREAK, plainRun("c")), "a \\\\ b \\\\ c")).toEqual(["a", "b", "c"])
+			expect(sides(display(`<w:del w:id="6" ${BOB}>${plainRun("a=b")}</w:del>${BREAK}`, plainRun("c=d")), "y \\\\ c=d")).toEqual([
+				"y",
+				"c=d"
+			])
+		}
+	})
+
+	it("keeps new text inside the range that ends after what it replaces", () => {
+		const range = `<w:commentRangeStart w:id="4"/>${plainRun("b")}<w:commentRangeEnd w:id="4"/>`
+
+		expect(edit(equation(plainRun("a") + range), "ac", false)).toBe(
+			equation(`${plainRun("a")}<w:commentRangeStart w:id="4"/>${plainRun("c")}<w:commentRangeEnd w:id="4"/>`)
+		)
+
+		const deleted = `<w:del w:id="6" ${BOB}>${plainRun("b")}</w:del>`
+
+		expect(edit(equation(range.replace(plainRun("b"), deleted)), "c", false)).toBe(
+			equation(`<w:commentRangeStart w:id="4"/>${deleted}${plainRun("c")}<w:commentRangeEnd w:id="4"/>`)
+		)
+	})
+})
+
+describe("an edit that takes lines out of a display", () => {
+	const [a, b, c] = [plainRun("a"), plainRun("b"), plainRun("c")]
+
+	it("leaves no empty line, untracked or of the author's own insertion", () => {
+		expect(edit(display(a, b), "a", false)).toBe(display(a))
+		expect(edit(display(a, b, c), "a", false)).toBe(display(a))
+		expect(edit(display(a, b, c), "a \\\\ c", false)).toBe(display(a, c))
+		expect(edit(display(a, `<w:ins w:id="5" w:author="Cy">${b}</w:ins>`), "a", true)).toBe(display(a))
+		expect(edit(display(a, b + BREAK, c), "a", false)).toBe(display(a))
+	})
+
+	it("keeps the line while its deletion is recorded, and lines typed empty", () => {
+		expect(edit(display(a, b), "a", true)).toBe(display(a, `<w:del w:id="92" w:author="Cy">${b}</w:del>`))
+		expect(edit(display(a, `<w:del w:id="6" ${BOB}>${b}</w:del>`), "a", false)).toBe(display(a, `<w:del w:id="6" ${BOB}>${b}</w:del>`))
+		expect(edit(display(a, b), "a \\\\ ", false)).toBe("<m:oMathPara><m:oMath>" + a + "</m:oMath><m:oMath/></m:oMathPara>")
+	})
+
+	it("keeps the range markers of the line on the one before, and what else it held where it is", () => {
+		const [open, close] = ['<w:bookmarkStart w:id="7" w:name="b"/>', '<w:bookmarkEnd w:id="7"/>']
+
+		expect(edit(display(a, open + b, c + close), "a", false)).toBe(display(a + open + close))
+
+		const note = '<m:r><w:footnoteReference w:id="2"/></m:r>'
+
+		expect(edit(display(a, b + note), "a", false)).toBe(display(a, note))
+	})
+
+	it("takes a line out whose break or markers another change inserted", () => {
+		const close = '<w:bookmarkEnd w:id="7"/>'
+		const insertion = (author: string, inner: string): string => `<w:ins w:id="5" w:author="${author}">${inner}</w:ins>`
+
+		for (const [author, track] of [
+			["Bob", false],
+			["Cy", true]
+		] as const) {
+			expect(edit(display(a, insertion(author, b + BREAK)), "a", track)).toBe(display(a))
+			expect(edit(display(a, insertion(author, b + close + BREAK)), "a", track)).toBe(display(a + close))
+		}
+
+		expect(edit(display(a, insertion("Bob", b + `<w:del w:id="6" ${BOB}>${c}</w:del>`)), "a", false)).toBe(
+			display(a, insertion("Bob", `<w:del w:id="6" ${BOB}>${c}</w:del>`))
+		)
+	})
+
+	it("takes the break before the last line out with it", () => {
+		const close = '<w:bookmarkEnd w:id="7"/>'
+		const insertion = (author: string, inner: string): string => `<w:ins w:id="5" w:author="${author}">${inner}</w:ins>`
+
+		expect(edit(display(a + BREAK, b), "a", false)).toBe(display(a))
+		expect(edit(display(a + BREAK, b + BREAK, c), "a", false)).toBe(display(a))
+		expect(edit(display(a + BREAK, b + BREAK, c), "a \\\\ b", false)).toBe(display(a + BREAK, b))
+		expect(edit(display(a + BREAK + close, b), "a", false)).toBe(display(a + close))
+		expect(edit(display(a + BREAK, b + close), "a", false)).toBe(display(a + close))
+		expect(edit(display(a + insertion("Bob", BREAK), b), "a", false)).toBe(display(a))
+		expect(edit(display(insertion("Cy", a + BREAK), insertion("Cy", b)), "a", true)).toBe(display(insertion("Cy", a)))
+
+		// A break stays while a line follows it, and one that is not the author's to take without a record.
+		const recorded = `<w:del w:id="6" ${BOB}>${c}</w:del>`
+
+		expect(edit(display(a + BREAK, b), "a", true)).toBe(display(a + BREAK, `<w:del w:id="92" w:author="Cy">${b}</w:del>`))
+		expect(edit(display(a + BREAK, b, recorded), "a", false)).toBe(display(a + BREAK, recorded))
+		expect(edit(display(a + BREAK, insertion("Cy", b)), "a", true)).toBe(display(a + BREAK))
 	})
 })
 
