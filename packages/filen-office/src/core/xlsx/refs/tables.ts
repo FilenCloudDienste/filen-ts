@@ -6,7 +6,7 @@ import { refuse } from "./catalogue"
 import { childByLocal, childElements, editMarkup, type RefJob } from "./markup"
 import { autoFilter, sortState } from "./sections"
 import { formatRef, parseRef } from "./sqref"
-import type { TableEdit } from "./structured"
+import { columnKey, type TableEdit } from "./structured"
 
 // Tables (ECMA-376 Part 1 §18.5): the range, its autofilter and sort state, and the columns. Rows inserted inside
 // a table grow it, as Excel does; columns inserted inside it become new table columns named "ColumnN" (the first
@@ -182,7 +182,7 @@ export function shiftTable(table: TableInfo, shift: AxisShift): TableShift {
 
 export function tableEdit(shift: TableShift): TableEdit | null {
 	if (shift.ref === null) return { deleted: true }
-	if (shift.removed.length > 0) return { deleted: false, columns: new Set(shift.removed.map(column => column.name.toUpperCase())) }
+	if (shift.removed.length > 0) return { deleted: false, columns: new Set(shift.removed.map(column => columnKey(column.name))) }
 
 	return null
 }

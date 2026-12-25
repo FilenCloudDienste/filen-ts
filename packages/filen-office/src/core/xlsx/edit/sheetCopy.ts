@@ -29,6 +29,7 @@ import { idBlocks } from "../comments/vml"
 import { XlsxSheet } from "../read/index"
 import { RefRefused } from "../refs/catalogue"
 import { FormulaShift } from "../refs/formulas"
+import { childByLocal, childElements } from "../refs/markup"
 import { rewriteChart } from "../refs/parts"
 import { lastSegment, nameWithFormula } from "../refs/plan"
 import { renameSheetInSparklines } from "../refs/sections"
@@ -193,6 +194,7 @@ interface PartOp {
 	readonly bytes: Uint8Array
 	// The part it was cloned from.
 	readonly origin: string
+	readonly table: boolean
 }
 
 interface RelationshipOp {
@@ -317,7 +319,7 @@ async function clonePart(context: CopyContext, name: string, kind: string): Prom
 		markup = renameTable(context, markup)
 	}
 
-	plan.parts.push({ name: cloned, contentType, bytes: encodeUtf8(markup), origin: name })
+	plan.parts.push({ name: cloned, contentType, bytes: encodeUtf8(markup), origin: name, table: kind === "table" })
 
 	return cloned
 }
@@ -400,8 +402,33 @@ function renameTable(context: CopyContext, markup: string): string {
 
 	if (document.attribute(root, "name") !== undefined) editor.setAttribute(root, "name", next)
 
-	// Its own formulas that name it (calculated and totals) follow it.
-	return renameTables(decodeUtf8(editor.serialize()), new Map([[name.toUpperCase(), next]]))
+	return decodeUtf8(editor.serialize())
+}
+
+// A copied table's own formulas (calculated and totals) naming the copy's tables, `names` as renameTables takes them.
+function renameTableFormulas(bytes: Uint8Array, names: ReadonlyMap<string, string>): Uint8Array {
+	const document = parseXml(bytes)
+	const editor = new XmlEditor(document)
+	const columns = childByLocal(document, document.documentElement(), "tableColumns")
+	let changed = false
+
+	for (const column of columns < 0 ? [] : childElements(document, columns)) {
+		for (const node of childElements(document, column)) {
+			const local = document.localName(node)
+
+			if (local !== "calculatedColumnFormula" && local !== "totalsRowFormula") continue
+
+			const text = document.textContent(node)
+			const formula = renameTables(text, names)
+
+			if (formula === text) continue
+
+			editor.setText(node, formula)
+			changed = true
+		}
+	}
+
+	return changed ? editor.serialize() : bytes
 }
 
 // The workbook's highest table id and legacy drawing block and its table names, so the copy's are new: the
@@ -529,6 +556,11 @@ export async function duplicateSheet(
 
 			relationships.push({ source: part, type: relationship.type, target: relativeTarget(part, target), external: false })
 		}
+
+		// Every table of the copy has its name now: their formulas may name each other.
+		plan.parts.forEach((op, k) => {
+			if (op.table) plan.parts[k] = { ...op, bytes: renameTableFormulas(op.bytes, renamedTables) }
+		})
 	} catch (error) {
 		if (error instanceof CopyRefused) return refused(error.detail)
 		// A part another edit wrote, which the copy cannot read as it now is.
@@ -657,10 +689,7 @@ export async function duplicateSheet(
 			const own = OWN_SHEET_SECTIONS.has(section)
 			const markup =
 				own && !state.ownsSection(marked?.get(section))
-					? model.sections
-							.filter(candidate => candidate.name === section)
-							.map(candidate => decodeUtf8(candidate.bytes ?? new Uint8Array(0)))
-							.join("")
+					? decodeUtf8(model.sections.findLast(candidate => candidate.name === section)?.bytes ?? new Uint8Array(0))
 					: state.sectionMarkup(model, section).join("")
 			let next = freshUids(remapIds(markup, ids, prefixes), uids)
 

@@ -331,6 +331,125 @@ describe("sheet session: duplicated sheets edited again", () => {
 		session.close()
 	})
 
+	it("names the copy's table after escaped column names and string literals, and leaves another workbook's", async () => {
+		const own = "T[[#This Row],['#Items]]*T[[#This Row],[Price]]"
+		const linked = "SUM([1]!T[Price])+SUM(T[Price])"
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>#Items</t></is></c><c r="B1" t="inlineStr"><is><t>Price</t></is></c><c r="C1" t="inlineStr"><is><t>Total</t></is></c><c r="D1" t="inlineStr"><is><t>Label</t></is></c></row>' +
+						`<row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>10</v></c><c r="C2"><f>${own}</f><v>20</v></c><c r="D2" t="str"><f>"["&amp;T[[#This Row],[Price]]</f><v>[10</v></c>` +
+						`<c r="F2"><f>SUM(T['#Items])*SUM(T[Price])</f><v>20</v></c><c r="G2"><f>${linked}</f><v>42</v></c></row></sheetData>` +
+						'<tableParts count="1"><tablePart r:id="rId1"/></tableParts>',
+					rels: relationship("rId1", "table", "../tables/table1.xml")
+				}
+			],
+			parts: {
+				"xl/tables/table1.xml": {
+					text:
+						'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="A1:D2">' +
+						'<autoFilter ref="A1:D2"/><tableColumns count="4"><tableColumn id="1" name="#Items"/><tableColumn id="2" name="Price"/>' +
+						`<tableColumn id="3" name="Total"><calculatedColumnFormula>${own.replaceAll("'", "&apos;")}</calculatedColumnFormula></tableColumn>` +
+						'<tableColumn id="4" name="Label"><calculatedColumnFormula>&quot;[&quot;&amp;T[[#This Row],[Price]]</calculatedColumnFormula>' +
+						"<totalsRowFormula>SUM(T[Price])</totalsRowFormula></tableColumn></tableColumns></table>",
+					type: TYPES.table
+				}
+			}
+		})
+		const change = changeOf(await session.command({ type: "sheet.duplicate", sheet: info.sheets[0]!.id }))
+		const copy = change.sheets?.[1]?.id ?? -1
+
+		changeOf(await session.command({ type: "cells.set", sheet: copy, cells: cells([[1, 1, "100"]]) }))
+		expect(tileEntry(await firstTile(session, copy), 1, 2)?.text).toBe("200")
+		expect(tileEntry(await firstTile(session, copy), 1, 5)?.text).toBe("200")
+
+		const files = parts(await savedBytes(session))
+		const sheet = files[sheetPartOf(files, "One (2)")] ?? ""
+		const table = files["xl/tables/table2.xml"] ?? ""
+
+		expect(sheet).toContain("<f>SUM(T_2['#Items])*SUM(T_2[Price])</f>")
+		expect(sheet).toContain("<f>SUM([1]!T[Price])+SUM(T_2[Price])</f>")
+		expect(table).toContain("<calculatedColumnFormula>T_2[[#This Row],['#Items]]*T_2[[#This Row],[Price]]</calculatedColumnFormula>")
+		expect(table).toMatch(
+			/<calculatedColumnFormula>(?:"|&quot;)\[(?:"|&quot;)&amp;T_2\[\[#This Row\],\[Price\]\]<\/calculatedColumnFormula>/
+		)
+		expect(table).toContain("<totalsRowFormula>SUM(T_2[Price])</totalsRowFormula>")
+		session.close()
+	})
+
+	for (const order of [
+		["orders", "rates"],
+		["rates", "orders"]
+	] as const)
+		it(`names the copies of other tables of the sheet in a copied table's formulas, ${order[0]} first`, async () => {
+			const rated = "Orders[[#This Row],[Qty]]*SUM(Rates[Rate])"
+			const text = (ref: string, value: string): string => `<c r="${ref}" t="inlineStr"><is><t>${value}</t></is></c>`
+			const head =
+				'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+			const { session, info } = await openFixture({
+				sheets: [
+					{
+						name: "One",
+						body:
+							`<sheetData><row r="1">${text("A1", "Qty")}${text("B1", "Total")}${text("D1", "Rate")}</row>` +
+							`<row r="2"><c r="A2"><v>2</v></c><c r="B2"><f>${rated}</f><v>6</v></c><c r="D2"><v>3</v></c></row></sheetData>` +
+							'<tableParts count="2"><tablePart r:id="rId1"/><tablePart r:id="rId2"/></tableParts>',
+						rels: order.map((name, k) => relationship(`rId${String(k + 1)}`, "table", `../tables/${name}.xml`)).join("")
+					}
+				],
+				parts: {
+					"xl/tables/orders.xml": {
+						text:
+							`${head}id="1" name="Orders" displayName="Orders" ref="A1:B2"><autoFilter ref="A1:B2"/><tableColumns count="2"><tableColumn id="1" name="Qty"/>` +
+							`<tableColumn id="2" name="Total"><calculatedColumnFormula>${rated}</calculatedColumnFormula><totalsRowFormula>SUM(Orders[Total])/SUM(Rates[Rate])</totalsRowFormula></tableColumn></tableColumns></table>`,
+						type: TYPES.table
+					},
+					"xl/tables/rates.xml": {
+						text: `${head}id="2" name="Rates" displayName="Rates" ref="D1:D2"><autoFilter ref="D1:D2"/><tableColumns count="1"><tableColumn id="1" name="Rate"/></tableColumns></table>`,
+						type: TYPES.table
+					}
+				}
+			})
+			const change = changeOf(await session.command({ type: "sheet.duplicate", sheet: info.sheets[0]!.id }))
+			const copy = change.sheets?.[1]?.id ?? -1
+
+			changeOf(
+				await session.command({
+					type: "table.resize",
+					sheet: copy,
+					row: 0,
+					col: 0,
+					range: { startRow: 0, startCol: 0, endRow: 2, endCol: 1 }
+				})
+			)
+			changeOf(
+				await session.command({
+					type: "cells.set",
+					sheet: copy,
+					cells: cells([
+						[2, 0, "4"],
+						[1, 3, "100"]
+					])
+				})
+			)
+
+			const tile = await firstTile(session, copy)
+
+			expect(tileEntry(tile, 1, 1)?.text).toBe("200")
+			expect(tileEntry(tile, 2, 1)?.text).toBe("400")
+
+			const saved = parts(await savedBytes(session))
+			const table = Object.values(saved).find(part => part.includes('displayName="Orders_2"')) ?? ""
+
+			expect(table).toContain(
+				"<calculatedColumnFormula>Orders_2[[#This Row],[Qty]]*SUM(Rates_2[Rate])</calculatedColumnFormula><totalsRowFormula>SUM(Orders_2[Total])/SUM(Rates_2[Rate])</totalsRowFormula>"
+			)
+			expect(saved["xl/tables/orders.xml"]).toContain(`<calculatedColumnFormula>${rated}</calculatedColumnFormula>`)
+			session.close()
+		})
+
 	it("never gives a copied table a name another table of the copy keeps", async () => {
 		const table = (id: number, name: string, ref: string, column: string): string =>
 			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
