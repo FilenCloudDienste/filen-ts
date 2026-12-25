@@ -1,7 +1,9 @@
+import { FORMULA_MEDIA_TYPE } from "../convert/text/odtMath"
 import { flatBasicParts } from "../macros/basic/flat"
 import { readManifest, writeManifest, type ManifestEntryInit } from "../odf/manifest"
 import { OdfNs, odfPrefixOf } from "../odf/namespaces"
 import { bytesSource, memorySink, type ByteSource } from "../opc/io"
+import { mathmlContent } from "../math/mathml"
 import { MEDIA_LIMITS } from "../opc/mediaPolicy"
 import { BytePieces } from "../opc/pieces"
 import { ZipArchive, type ZipEntry, type ZipLimits } from "../opc/zipReader"
@@ -16,8 +18,9 @@ import { sliceClock, type SliceClock, type Slicing } from "../slicing"
 
 // Flat XML OpenDocument presentations (.fodp; ODF 1.3 Part 3 §2.1.2, office:document): one XML document holding what
 // a package splits into content.xml, styles.xml, meta.xml and settings.xml, its pictures inline as office:binary-data
-// (§10.4.5) and its embedded objects as nested office:document elements. The reader and writer work on packages, so a
-// flat file is read as the package it describes and a saved package is written back as one flat document.
+// (§10.4.5) and its embedded objects as nested office:document elements, a formula as its math:math (§10.4.6.2). The
+// reader and writer work on packages, so a flat file is read as the package it describes and a saved package is written
+// back as one flat document.
 
 const PRESENTATION = "application/vnd.oasis.opendocument.presentation"
 const PRESENTATION_TEMPLATE = "application/vnd.oasis.opendocument.presentation-template"
@@ -115,9 +118,13 @@ function qualified(prefix: string, local: string): string {
 	return prefix === "" ? local : `${prefix}:${local}`
 }
 
-// The namespace `node`'s prefix is bound to where it stands (its own declaration or an ancestor's), else in `inherited`.
-function namespaceOf(document: XmlDocument, node: number, inherited: readonly { name: string; value: string }[] = []): string | undefined {
-	const prefix = document.prefix(node)
+// The namespace `prefix` is bound to at `node` (its own declaration or an ancestor's), else in `inherited`.
+function boundNamespace(
+	document: XmlDocument,
+	node: number,
+	prefix: string,
+	inherited: readonly { name: string; value: string }[] = []
+): string | undefined {
 	const declaration = prefix === "" ? "xmlns" : `xmlns:${prefix}`
 
 	for (let at = node; at >= 0 && document.kind(at) === NodeKind.Element; at = document.parent(at)) {
@@ -127,6 +134,10 @@ function namespaceOf(document: XmlDocument, node: number, inherited: readonly { 
 	}
 
 	return inherited.find(each => each.name === declaration)?.value
+}
+
+function namespaceOf(document: XmlDocument, node: number, inherited?: readonly { name: string; value: string }[]): string | undefined {
+	return boundNamespace(document, node, document.prefix(node), inherited)
 }
 
 // Whether `node` is an element office:binary-data may stand in for a stream in: its local name and its namespace.
@@ -139,6 +150,23 @@ function isBinaryParent(document: XmlDocument, node: number, inherited?: readonl
 // Whether `node` is a draw:object (an embedded object's frame).
 function isObject(document: XmlDocument, node: number, inherited?: readonly { name: string; value: string }[]): boolean {
 	return document.localName(node) === "object" && namespaceOf(document, node, inherited) === OdfNs.draw
+}
+
+// The child of `node` that holds a stream or an embedded object inline: office:binary-data where one may stand, a
+// draw:object's office:document or math:math; -1 without one. LibreOffice writes the object's text (loext:p) before it.
+function inlinePayload(document: XmlDocument, node: number, inherited: readonly { name: string; value: string }[]): number {
+	const object = isObject(document, node, inherited)
+
+	if (!object && !isBinaryParent(document, node, inherited)) return -1
+
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+		const local = document.localName(child)
+
+		if (object ? local !== "document" && local !== "math" : local !== "binary-data") continue
+		if (namespaceOf(document, child, inherited) === (local === "math" ? OdfNs.math : OdfNs.office)) return child
+	}
+
+	return -1
 }
 
 function childElements(document: XmlDocument, element: number): number[] {
@@ -443,9 +471,11 @@ class Unflattening {
 	readonly manifest: ManifestEntryInit[] = []
 	private pictures = 0
 	private objects = 0
+	// Whether an object's parent (its draw:frame) holds a picture inline, by the parent.
+	private readonly pictured = new Map<number, boolean>()
 
 	readonly document: XmlDocument
-	// Gives the host a turn between the inline streams decoded.
+	// Gives the host a turn between the inline streams and objects read.
 	private readonly clock: SliceClock | undefined
 
 	constructor(document: XmlDocument, clock: SliceClock | undefined) {
@@ -483,7 +513,7 @@ class Unflattening {
 		for (const child of childElements(document, root))
 			if (document.prefix(child) === office) children.set(document.localName(child), child)
 
-		const context = { office, xlink, directory, namespaces, depth }
+		const context = { xlink, directory, namespaces, depth }
 		const automatic = children.get("automatic-styles")
 		const styles = children.get("styles")
 		const masters = children.get("master-styles")
@@ -615,12 +645,11 @@ class Unflattening {
 	}
 
 	// `element` copied as it is, but for a stream inline as office:binary-data (stored as a package stream the element
-	// links) and an embedded object's nested office:document (split into its own directory).
+	// links) and an embedded object's nested office:document or math:math (split into its own directory).
 	private async copy(
 		out: Chunks,
 		element: number,
 		context: {
-			readonly office: string
 			readonly xlink: string
 			readonly directory: string
 			readonly namespaces: readonly { name: string; value: string }[]
@@ -636,29 +665,46 @@ class Unflattening {
 		for (let node = element + 1; node < document.count && document.start(node) < end; node++) {
 			if (document.kind(node) !== NodeKind.Element || document.start(node) < skip) continue
 
-			const first = document.firstChildElement(node)
+			const payload = inlinePayload(document, node, context.namespaces)
 
-			if (first < 0 || document.prefix(first) !== context.office) continue
+			if (payload < 0) continue
 
-			const inner = document.localName(first)
+			if (this.clock?.due === true) await this.clock.pause()
+
+			const kind = document.localName(payload)
+			const formula = kind === "math" ? this.formula(payload) : undefined
+
+			// A formula's base size is in its object's settings.xml, which a flat file does not hold: one stating no size
+			// stays inline as it is, shown by its picture, which has it.
+			if (
+				formula !== undefined &&
+				this.hasReplacement(node, context.namespaces) &&
+				mathmlContent(parseXml(formula))?.size === undefined
+			) {
+				skip = document.end(payload)
+				continue
+			}
+
 			let href: string
 
-			if (inner === "binary-data" && isBinaryParent(document, node, context.namespaces)) {
-				if (this.clock?.due === true) await this.clock.pause()
-
-				const data = decodeBase64Bytes(bytes, document.contentStart(first), document.contentEnd(first))
+			if (kind === "binary-data") {
+				const data = decodeBase64Bytes(bytes, document.contentStart(payload), document.contentEnd(payload))
 
 				if (data === null) throw new PresentationError("malformed", "office:binary-data that is not base64")
 
 				href = this.stream(data, document.localName(node) === "object-ole", context.directory)
-			} else if (inner === "document" && isObject(document, node, context.namespaces)) {
+			} else {
 				if (context.depth >= MAX_DEPTH) throw new PresentationError("tooDeep", "Embedded objects nested too deep")
 
 				const directory = `${context.directory}Object ${String(++this.objects)}/`
 
-				await this.split(first, directory, context.namespaces, context.depth + 1)
+				if (formula !== undefined) {
+					this.manifest.push({ fullPath: directory, mediaType: FORMULA_MEDIA_TYPE })
+					this.add(`${directory}content.xml`, formula, "text/xml")
+				} else await this.split(payload, directory, context.namespaces, context.depth + 1)
+
 				href = `./${directory.slice(context.directory.length, -1)}`
-			} else continue
+			}
 
 			const links = XLINK_ATTRIBUTES.map(local => qualified(context.xlink, local))
 			const tag = startTag(document, node, name => links.includes(name), undefined, false).slice(0, -1)
@@ -666,12 +712,59 @@ class Unflattening {
 			out.text(
 				`${tag} ${links[0] ?? ""}="${escapeAttribute(href)}" ${links[1] ?? ""}="simple" ${links[2] ?? ""}="embed" ${links[3] ?? ""}="onLoad">`
 			)
-			out.push(bytes.subarray(document.openEnd(node), document.start(first)))
-			at = document.end(first)
+			out.push(bytes.subarray(document.openEnd(node), document.start(payload)))
+			at = document.end(payload)
 			skip = at
 		}
 
 		out.push(bytes.subarray(at, end))
+	}
+
+	// Whether the draw:frame `node` is in holds a picture inline: what stands in for its object.
+	private hasReplacement(node: number, inherited: readonly { name: string; value: string }[]): boolean {
+		const document = this.document
+		const frame = document.parent(node)
+		let pictured = this.pictured.get(frame)
+
+		if (pictured === undefined) {
+			pictured = childElements(document, frame).some(
+				each => document.localName(each) === "image" && inlinePayload(document, each, inherited) >= 0
+			)
+			this.pictured.set(frame, pictured)
+		}
+
+		return pictured
+	}
+
+	// A formula's math:math as its object's content.xml, with the namespace declarations it uses from its ancestors.
+	private formula(root: number): Uint8Array {
+		const document = this.document
+		const end = document.end(root)
+		const prefixes = new Set<string>()
+		const out = new Chunks()
+
+		for (let node = root; node < document.count && document.start(node) < end; node++) {
+			if (document.kind(node) !== NodeKind.Element) continue
+
+			prefixes.add(document.prefix(node))
+
+			for (const attribute of document.attributes(node)) if (attribute.name.includes(":")) prefixes.add(prefixOf(attribute.name))
+		}
+
+		const name = `<${document.name(root)}`
+
+		out.text(DECLARATION + name)
+
+		for (const prefix of prefixes) {
+			const declaration = prefix === "" ? "xmlns" : `xmlns:${prefix}`
+			const namespace = document.attribute(root, declaration) === undefined ? boundNamespace(document, root, prefix) : undefined
+
+			if (namespace !== undefined) out.text(` ${declaration}="${escapeAttribute(namespace)}"`)
+		}
+
+		out.push(document.raw(root).subarray(encodeUtf8(name).length))
+
+		return out.join()
 	}
 
 	private stream(data: Uint8Array, ole: boolean, directory: string): string {
@@ -792,7 +885,7 @@ function packagePath(
 }
 
 // The content of `element` with what it links from the package inline (a stream as office:binary-data, an object as
-// its office:document) and, on the styles side, the automatic styles renamed apart from content.xml's.
+// its office:document or math:math) and, on the styles side, the automatic styles renamed apart from content.xml's.
 async function inlineInto(
 	out: Chunks,
 	flattening: Flattening,
@@ -867,17 +960,30 @@ async function inlineInto(
 	out.push(bytes.subarray(at, end))
 }
 
-// The package's document under `directory` as one office:document element.
+// The package's document under `directory` as one office:document element, a formula object as its math:math. Throws
+// unsupported for an object whose content.xml is neither.
 async function flattenDocument(out: Chunks, flattening: Flattening, directory: string, depth: number): Promise<void> {
 	const content = await xmlOf(flattening, `${directory}content.xml`)
 
 	if (content === undefined) throw new PresentationError("malformed", `${directory}content.xml is missing`)
 
+	const contentRoot = content.documentElement()
+	const namespace = namespaceOf(content, contentRoot)
+	const local = content.localName(contentRoot)
+
+	if (directory !== "" && namespace === OdfNs.math && local === "math") {
+		out.push(content.raw(contentRoot))
+
+		return
+	}
+
+	if (namespace !== OdfNs.office || local !== "document-content")
+		throw new PresentationError("unsupported", `A flat document cannot hold ${directory}content.xml (${content.name(contentRoot)})`)
+
 	const styles = await xmlOf(flattening, `${directory}styles.xml`)
 	const meta = await xmlOf(flattening, `${directory}meta.xml`)
 	const settings = await xmlOf(flattening, `${directory}settings.xml`)
 	const parts = [content, styles, meta, settings].filter(part => part !== undefined)
-	const contentRoot = content.documentElement()
 	const office = content.prefix(contentRoot)
 	const attributes = new Map<string, string>()
 
@@ -1119,8 +1225,9 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 
 // A saved package (a .odp zip) as one flat XML document (.fodp). Throws PresentationError (unsupported) for what
 // a flat document cannot hold: a package stream an element links that office:binary-data cannot stand in for (a
-// sound or video), or an encrypted package; tooLarge for a document past `maxBytes` (FLAT_MAX_BYTES, what an open
-// reads). `slicing` gives the host a turn between the reads, parses and pictures.
+// sound or video), an object that is neither an ODF document nor a formula, or an encrypted package; tooLarge for a
+// document past `maxBytes` (FLAT_MAX_BYTES, what an open reads). `slicing` gives the host a turn between the reads,
+// parses and pictures.
 export async function flattenOdp(
 	zip: Uint8Array | ByteSource,
 	options: { readonly limits?: Partial<ZipLimits>; readonly slicing?: Slicing; readonly maxBytes?: number } = {}

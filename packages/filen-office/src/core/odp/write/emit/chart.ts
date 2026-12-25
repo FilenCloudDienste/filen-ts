@@ -11,6 +11,7 @@ import {
 import type { ByteChunks } from "../../../opc/index"
 import { formerName, isIssuedName, noteFormerName } from "../../../presentation/issuedNames"
 import type { OdpParts } from "../../read/document"
+import { packagePart } from "../../read/fills"
 import { refused, type FrameRef, type Refused, type ShapeNode } from "../../../presentation/model"
 import { decodeUtf8, escapeAttribute } from "../../../xml/index"
 import type { OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
@@ -39,9 +40,14 @@ function hasEntry(styles: OdpStylesApi, path: string): boolean {
 	return styles.hasEntry?.(path) ?? false
 }
 
+// The entries that make the name "Object N" taken: an object's directory, or the OLE object that is a stream by it.
+function objectEntries(path: string): readonly string[] {
+	return [path, `${path}/`, `${path}/content.xml`]
+}
+
 // Whether "Object N" is taken: the package has it, or a package of the session had it (never handed to another chart).
 function objectTaken(styles: OdpStylesApi, context: OdpEmitContext, path: string): boolean {
-	return [`${path}/content.xml`, `${path}/`].some(name => hasEntry(styles, name) || isIssuedName(context.deck, name))
+	return objectEntries(path).some(name => hasEntry(styles, name) || isIssuedName(context.deck, name))
 }
 
 // A new "Object N": the first name the package has not and no package of the session had; undefined past MAX_OBJECTS.
@@ -61,14 +67,15 @@ export function isChartObject(parts: OdpParts, path: string): boolean {
 // object of a duplicated page's frame, so an edit of either chart leaves the other. The copy's name is the one a save
 // of the session gave it before (`key`: the copy's page and the object it copies): taken again while the package has
 // no object by it, or kept as it is when the package's object by it holds the same entries (a state saved again
-// writes the same bytes). Its entries are read when the zip is written.
+// writes the same bytes). Its entries are read when the zip is written; one a save let go of (an undo put its frame
+// back) is copied from what the session holds of it.
 export function copyObject(context: OdpEmitContext, parts: OdpParts, from: string, key: string): string | Refused {
 	const styles = context.styles
 	const archive = parts.odf.archive
 	const inner = archive.entries.filter(entry => entry.name.startsWith(`${from}/`) && !entry.name.endsWith("/"))
 	const own = formerName(context.deck, `object ${key}`)
 
-	if (own !== undefined && hasEntry(styles, `${own}/content.xml`)) {
+	if (own !== undefined && inner.length > 0 && hasEntry(styles, `${own}/content.xml`)) {
 		const held = new Map(archive.entries.map(entry => [entry.name, entry]))
 		const same = inner.every(entry => {
 			const copy = held.get(`${own}/${entry.name.slice(from.length + 1)}`)
@@ -79,8 +86,7 @@ export function copyObject(context: OdpEmitContext, parts: OdpParts, from: strin
 		if (same) return own
 	}
 
-	const path =
-		own !== undefined && !hasEntry(styles, `${own}/content.xml`) && !hasEntry(styles, `${own}/`) ? own : freeObjectPath(styles, context)
+	const path = own !== undefined && !objectEntries(own).some(name => hasEntry(styles, name)) ? own : freeObjectPath(styles, context)
 
 	if (path === undefined) return refused("tooLarge", "no free object name")
 
@@ -99,6 +105,10 @@ export function copyObject(context: OdpEmitContext, parts: OdpParts, from: strin
 			crc32: entry.crc32
 		})
 	}
+
+	if (inner.length === 0)
+		for (const { name, bytes, mediaType } of parts.heldEntries(from))
+			styles.addEntry(`${path}/${name.slice(from.length + 1)}`, bytes, mediaType === "" ? "text/xml" : mediaType)
 
 	return path
 }
@@ -144,7 +154,8 @@ function objectOf(styles: OdpStylesApi, context: OdpEmitContext, version: HeldCh
 	styles.addEntry(`${path}/content.xml`, object, "text/xml")
 	noteChartWrite(context.deck, object, version.name, "object", owner)
 
-	for (const [stream, bytes] of version.lineage.streams) styles.addEntry(`${path}/${stream}`, bytes, "text/xml")
+	for (const [stream, { bytes, mediaType }] of version.lineage.streams)
+		styles.addEntry(`${path}/${stream}`, bytes, mediaType === "" ? "text/xml" : mediaType)
 
 	held.set(`${owner}\u0000${version.name}`, path)
 
@@ -159,21 +170,24 @@ export function objectXml(path: string): string {
 function emitFrame(context: OdpEmitContext, shape: ShapeNode, request: Parameters<OdpEmitFamily["emit"]>[0]): EmitResult {
 	const frame = shape.frame as ChartFrame
 
-	if (!isHeldChart(frame.part)) return emitOdpShape.emit(request, context)
 	if (!(context.styles instanceof OdpStyles)) return refused("failed", "the save's styles")
-
-	const version = heldChart(context.deck, frame.part)
-
-	if (version === undefined) return refused("stale", `the chart version ${frame.part} is not held`)
-
-	const path = objectOf(context.styles, context, version, chartOwner(request.slide.ref, shape.id))
-
-	if (typeof path !== "string") return path
 
 	const styles = context.styles
 	const fragment = familyFragment(styles, context, shape)
 	const writer = new OdpShapeWriter(context, fragment, request.slide, () => undefined)
 	const node = writer.sourceNode(shape)
+
+	// The shape family patches a frame's source and hands a frame without one back here.
+	if (!isHeldChart(frame.part))
+		return node === undefined ? refused("stale", `the chart ${frame.part} without its frame`) : emitOdpShape.emit(request, context)
+
+	const version = heldChart(context.deck, frame.part)
+
+	if (version === undefined) return refused("stale", `the chart version ${frame.part} is not held`)
+
+	const path = objectOf(styles, context, version, chartOwner(request.slide.ref, shape.id))
+
+	if (typeof path !== "string") return path
 
 	if (node === undefined || fragment === undefined) {
 		if (shape.xfrm === undefined) return refused("unsupported", "a new chart without a box")
@@ -198,7 +212,7 @@ function emitFrame(context: OdpEmitContext, shape: ShapeNode, request: Parameter
 
 	if (object < 0) return refused("malformed", "a chart frame without its draw:object")
 
-	const pieces = writer.element(shape, IDENTITY, { xfrm: true, alt: true, name: true, hidden: true }, true)
+	const pieces = writer.element(shape, IDENTITY, { xfrm: true, alt: true, name: true, hidden: true, actions: true }, true)
 
 	if (isRefused(pieces)) return pieces
 
@@ -206,6 +220,15 @@ function emitFrame(context: OdpEmitContext, shape: ShapeNode, request: Parameter
 	const same = href.replace(/^\.\//u, "").replace(/\/$/u, "") === path
 	const out: EmitPiece[] = []
 	let replaced = false
+	// The replacement picture of an object a save let go of went with it.
+	const lost = (node: number): boolean => {
+		const picture =
+			!same && node >= 0 && fragment.name(node) === "draw:image"
+				? packagePart(fragment.attributes(node).get("xlink:href"))
+				: undefined
+
+		return picture !== undefined && !styles.env.inFile(picture)
+	}
 
 	// The frame is handed to the shape writer as markup: its kept children are their source bytes.
 	const text = (piece: EmitPiece): string =>
@@ -221,7 +244,7 @@ function emitFrame(context: OdpEmitContext, shape: ShapeNode, request: Parameter
 		if (hole === object) {
 			out.push(same ? text(piece) : declared(objectXml(path), fragment.namespaces.inScope(object)))
 			replaced = true
-		} else {
+		} else if (!lost(hole)) {
 			out.push(text(piece))
 		}
 	}

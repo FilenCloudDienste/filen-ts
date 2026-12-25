@@ -1,11 +1,14 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { flattenOdp, isFlatOdf, unflattenOdp } from "../core/odp/flat"
 import { ODP_MACROS_PART, openOdp } from "../core/odp/read/document"
 import { bytesSource, ZipArchive } from "../core/opc/index"
 import { registerInsertedMedia } from "../core/presentation/edit/apply/media"
+import { insertChartOp, sampleChartCells } from "../core/presentation/edit/commands/chart"
+import { insertEquationOp } from "../core/presentation/edit/commands/insert"
 import type { DeckOp, FileLike, InsertedMedia } from "../core/presentation/edit/ops"
+import { bodyEquation, latexEquation, withEquation, type MathRun } from "../core/presentation/math"
 import { PresentationError, type ShapeNode, type SlideNode } from "../core/presentation/model"
-import { decodeUtf8 } from "../core/xml/index"
+import { decodeUtf8, XmlDocument } from "../core/xml/index"
 import { mediaCapability } from "../dom/presentation/engine/media"
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { setDeckPassword } from "../dom/presentation/engine/password"
@@ -66,6 +69,34 @@ const CHART_OBJECT =
 // An OLE object's storage inline: named as embedded objects are, never an object directory's name.
 const OLE_OBJECT =
 	'<draw:frame draw:name="Ole" svg:x="10cm" svg:y="5cm" svg:width="4cm" svg:height="3cm"><draw:object-ole><office:binary-data>0M8R4KGxGuE=</office:binary-data></draw:object-ole></draw:frame>'
+
+// A formula as LibreOffice writes one flat: the object's text, then its MathML itself.
+const MATHML = "http://www.w3.org/1998/Math/MathML"
+const FORMULA_TYPE = "application/vnd.oasis.opendocument.formula"
+
+function formulaObject(math: string): string {
+	return `<draw:frame draw:name="Formula" svg:x="1cm" svg:y="12cm" svg:width="4cm" svg:height="2cm"><draw:object><loext:p/>${math}</draw:object></draw:frame>`
+}
+
+const FORMULA = `<math xmlns="${MATHML}" display="block"><semantics><mfrac><mn>1</mn><mn>2</mn></mfrac></semantics></math>`
+
+function equationsOf(node: SlideNode): readonly string[] {
+	return node.shapes.flatMap(shape => (shape.text === undefined ? [] : (bodyEquation(shape.text)?.equation.text ?? [])))
+}
+
+function equation(latex: string, replacing?: MathRun): MathRun {
+	const read = latexEquation(latex, true, replacing)
+
+	return read.ok ? read.run : never()
+}
+
+async function firstSlide(flat: Uint8Array | undefined): Promise<SlideNode> {
+	const opened = await openOdp(bytesSource(await unflattenOdp(flat ?? never())))
+
+	if (opened.kind !== "opened") throw new Error(opened.reason)
+
+	return opened.parts.slide(opened.deck.slides[0] ?? never())
+}
 
 async function entries(zip: Uint8Array): Promise<Map<string, string>> {
 	const archive = await ZipArchive.open(bytesSource(zip))
@@ -214,6 +245,127 @@ describe("flat ODF presentations", () => {
 		expect(flat).toContain('<chart:chart chart:class="chart:bar"/>')
 		expect(flat).toContain("<draw:object-ole><office:binary-data>0M8R4KGxGuE=</office:binary-data></draw:object-ole>")
 		expect(flat).not.toContain("Object 1")
+	})
+
+	it("finds an embedded object's payload behind the object's text, which LibreOffice writes first", async () => {
+		const deck = flatDeck({
+			object:
+				CHART_OBJECT.replace("<draw:object>", "<draw:object><loext:p/>") +
+				OLE_OBJECT.replace("<draw:object-ole>", "<draw:object-ole><loext:p/>") +
+				formulaObject(FORMULA)
+		})
+		const zip = await unflattenOdp(deck)
+		const parts = await entries(zip)
+		const manifest = parts.get("META-INF/manifest.xml") ?? ""
+
+		expect(parts.get("Object 1/content.xml")).toContain("<chart:chart")
+		expect(parts.has("Object 2")).toBe(true)
+		expect(parts.get("Object 3/content.xml")).toBe(`<?xml version="1.0" encoding="UTF-8"?>\n${FORMULA}`)
+		expect(parts.has("Object 3/styles.xml")).toBe(false)
+		expect(manifest).toContain(`manifest:full-path="Object 3/" manifest:media-type="${FORMULA_TYPE}"`)
+		expect(parts.get("content.xml")).toMatch(/<draw:object xlink:href="\.\/Object 3"[^>]*><loext:p\/><\/draw:object>/u)
+
+		const slide = await firstSlide(deck)
+
+		expect(named(slide, "Chart").frame?.kind).toBe("chart")
+		expect(named(slide, "Ole").frame).toMatchObject({ kind: "ole", part: "/Object 2" })
+		expect(named(slide, "Formula")).toMatchObject({ kind: "sp", txBox: true })
+		expect(equationsOf(slide)).toEqual(["(1)/(2)"])
+
+		const flat = await flattenOdp(zip)
+		const markup = text(flat)
+
+		expect(markup).toMatch(/<draw:object><office:document [^>]*>.*<chart:chart .*<\/office:document><loext:p\/><\/draw:object>/u)
+		expect(markup).toContain("<draw:object-ole><office:binary-data>0M8R4KGxGuE=</office:binary-data><loext:p/></draw:object-ole>")
+		expect(markup).toContain(`<draw:object>${FORMULA}<loext:p/></draw:object>`)
+
+		const again = await entries(await unflattenOdp(flat))
+
+		for (const name of ["content.xml", "Object 1/content.xml", "Object 2", "Object 3/content.xml", "META-INF/manifest.xml"])
+			expect(again.get(name)).toBe(parts.get(name))
+	})
+
+	it("carries the namespace declarations a formula's MathML uses from its ancestors into its part", async () => {
+		const math = "<math:math><math:mfrac><math:mn>1</math:mn><math:mn>2</math:mn></math:mfrac></math:math>"
+		const deck = new TextEncoder().encode(
+			text(flatDeck({ object: formulaObject(math) })).replace("<office:document ", `<office:document xmlns:math="${MATHML}" `)
+		)
+		const declared = math.replace("<math:math>", `<math:math xmlns:math="${MATHML}">`)
+		const zip = await unflattenOdp(deck)
+
+		expect((await entries(zip)).get("Object 1/content.xml")).toBe(`<?xml version="1.0" encoding="UTF-8"?>\n${declared}`)
+		expect(equationsOf(await firstSlide(deck))).toEqual(["(1)/(2)"])
+		expect(text(await flattenOdp(zip))).toContain(`<draw:object>${declared}<loext:p/></draw:object>`)
+	})
+
+	it("keeps a formula that states no size as its picture, and reads one that does at its size", async () => {
+		const pictured = (math: string): string =>
+			formulaObject(math).replace(
+				"</draw:frame>",
+				`<draw:image><office:binary-data>${PNG_BASE64}</office:binary-data></draw:image></draw:frame>`
+			)
+		// A flat file has no place for a formula's base size (its object's settings.xml).
+		const unsized = await unflattenOdp(flatDeck({ object: pictured(FORMULA) }))
+
+		expect([...(await entries(unsized)).keys()].some(name => name.startsWith("Object"))).toBe(false)
+		expect(named(await firstSlide(flatDeck({ object: pictured(FORMULA) })), "Formula").frame).toMatchObject({
+			kind: "ole",
+			preview: "/Pictures/image2.png"
+		})
+		expect(text(await flattenOdp(unsized))).toContain(`<draw:object><loext:p/>${FORMULA}</draw:object>`)
+
+		const sized = FORMULA.replace("<mfrac>", '<mstyle mathsize="40pt"><mfrac>').replace("</mfrac>", "</mfrac></mstyle>")
+		const formula = named(await firstSlide(flatDeck({ object: pictured(sized) })), "Formula")
+
+		expect(formula.text?.paragraphs[0]?.runs[0]).toMatchObject({ kind: "math", rPr: { sz: 4000 } })
+	})
+
+	it("reads a frame of many formulas looking at its children once, giving the host turns, and leaves a kept formula whole", async () => {
+		const count = 400
+		const picture = `<draw:image><office:binary-data>${PNG_BASE64}</office:binary-data></draw:image>`
+		const inner = `<draw:frame><draw:object>${FORMULA}</draw:object>${picture}</draw:frame>`
+		const kept = FORMULA.replace("</semantics>", `<annotation-xml>${inner}</annotation-xml></semantics>`)
+		const object = `<draw:frame svg:width="4cm" svg:height="2cm">${`<draw:object>${kept}</draw:object>`.repeat(count)}${picture}</draw:frame>`
+		const steps = vi.spyOn(XmlDocument.prototype, "nextSiblingElement")
+		let pauses = 0
+		let zip: Uint8Array
+		let walked: number
+
+		try {
+			zip = await unflattenOdp(flatDeck({ object }), {
+				pause: () => {
+					pauses++
+
+					return Promise.resolve()
+				},
+				sliceMs: 0,
+				now: () => 0
+			})
+			walked = steps.mock.calls.length
+		} finally {
+			steps.mockRestore()
+		}
+
+		// A few steps for each formula; the frame's children listed again for each of them would be 160,000.
+		expect(walked).toBeLessThan(count * 40)
+		expect(pauses).toBeGreaterThanOrEqual(count)
+		expect((await entries(zip)).get("content.xml")?.split(`<draw:object>${kept}</draw:object>`)).toHaveLength(count + 1)
+	})
+
+	it("refuses to write flat an object that is neither a document nor a formula, and keeps one inline as it is", async () => {
+		const zip = odpBytes({
+			extra: [{ name: "Object 1/content.xml", data: new TextEncoder().encode('<x xmlns="urn:example:x"/>'), mediaType: "text/xml" }],
+			body: '<draw:page draw:name="One" draw:master-page-name="M"><draw:frame svg:width="4cm" svg:height="3cm"><draw:object xlink:href="./Object 1"/></draw:frame></draw:page>'
+		})
+
+		await expect(flattenOdp(zip)).rejects.toMatchObject({ reason: "unsupported" })
+
+		// An element named document that is not ODF's is no embedded document.
+		const inline = `<draw:object><document xmlns="${MATHML}" display="block" mimetype="${FORMULA_TYPE}"><automatic-styles></automatic-styles></document></draw:object>`
+		const kept = await unflattenOdp(flatDeck({ object: `<draw:frame svg:width="4cm" svg:height="3cm">${inline}</draw:frame>` }))
+
+		expect([...(await entries(kept)).keys()].some(name => name.startsWith("Object"))).toBe(false)
+		expect(text(await flattenOdp(kept))).toContain(inline)
 	})
 
 	it("refuses a flat document of another kind", async () => {
@@ -429,6 +581,73 @@ describe("flat ODF presentations", () => {
 
 		expect(named(slide, "Box").xfrm?.y).toBe(5 * CM)
 		expect(named(slide, "Picture").kind).toBe("pic")
+	})
+
+	it("saves inserted and edited equations as formulas, again after the save's rebase", async () => {
+		const d = await driveSession(flatDeck({ object: formulaObject(FORMULA) }))
+		const deck = d.session.deck
+		const ref = deck.slides[0] ?? never()
+
+		expect(await d.command(insertEquationOp(deck, ref, 0, equation("\\sqrt{2}")))).toMatchObject({ ok: true })
+
+		const first = await d.save()
+
+		expect(first.result.kind).toBe("written")
+		expect(text(first.bytes)).toMatch(
+			new RegExp(`<draw:object><math xmlns="${MATHML}" display="block">.*?<msqrt>.*?</math></draw:object>`, "u")
+		)
+		expect(text(first.bytes)).toContain(FORMULA)
+		expect(equationsOf(await firstSlide(first.bytes))).toEqual(["(1)/(2)", "√(2)"])
+
+		const formula = named(await (odpParts(deck) ?? never()).slide(ref), "Formula")
+		const body = formula.text ?? never()
+		const at = bodyEquation(body) ?? never()
+
+		expect(
+			await d.command({
+				family: "text",
+				kind: "setText",
+				target: { slide: ref, id: formula.id },
+				body: withEquation(body, at, equation("\\frac{1}{3}", at.equation))
+			})
+		).toMatchObject({ ok: true })
+
+		const second = await d.save()
+
+		expect(second.result.kind).toBe("written")
+		expect(text(second.bytes)).not.toContain("<document")
+		expect(equationsOf(await firstSlide(second.bytes))).toEqual(["(1)/(3)", "√(2)"])
+
+		// The payload of a save read back and written again is the same.
+		const bytes = second.bytes ?? never()
+
+		expect(text(await flattenOdp(await unflattenOdp(bytes)))).toBe(text(bytes))
+	})
+
+	it("gives an inserted equation or chart no name an OLE stream of the deck has", async () => {
+		const ole = OLE_OBJECT.replace("<draw:object-ole>", "<draw:object-ole><loext:p/>")
+		const d = await driveSession(flatDeck({ object: ole }))
+		const deck = d.session.deck
+		const ref = deck.slides[0] ?? never()
+		const cells = sampleChartCells({ categories: ["A", "B"], series: ["North"] })
+		let bytes: Uint8Array | undefined
+
+		for (const op of [insertEquationOp(deck, ref, 0, equation("\\sqrt{2}")), insertChartOp(deck, ref, 0, "column", cells)]) {
+			expect(await d.command(op)).toMatchObject({ ok: true })
+
+			const saved = await d.save()
+
+			expect(saved.result.kind).toBe("written")
+			expect(text(saved.bytes)).toMatch(/<draw:object-ole><office:binary-data>0M8R4KGxGuE=<\/office:binary-data>/u)
+			expect(named(await firstSlide(saved.bytes), "Ole").frame?.kind).toBe("ole")
+
+			bytes = saved.bytes
+		}
+
+		const slide = await firstSlide(bytes)
+
+		expect(equationsOf(slide)).toEqual(["√(2)"])
+		expect(slide.shapes.filter(shape => shape.frame?.kind === "chart")).toHaveLength(1)
 	})
 
 	it("refuses a video, an audio clip or a transition sound up front, so every save of the flat deck still writes", async () => {
