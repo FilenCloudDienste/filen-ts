@@ -6,6 +6,7 @@ import { OdfStyleSheet } from "../../odf/styles"
 import { sliceClock } from "../../slicing"
 import { RtfAborted, turn, type RtfJob } from "../../rtf/turns"
 import { assertWellFormed, assertWellFormedSliced, decodeUtf8, encodeUtf8, parseXml, type Slicing, type XmlDocument } from "../../xml/index"
+import { isEmptyRegion, NO_REGION } from "../pages"
 import { translateOdt } from "../translate"
 import { OdtWriteRefusal } from "./emit"
 import { blankStory, Meaning, type TableMeanings } from "./meaning"
@@ -102,7 +103,12 @@ async function meaningOf(
 			if (known !== undefined) return known
 
 			const document = storyDocument(id)
-			const text = document === undefined ? "?" : digestOf(meaning.story(document, document.documentElement()).join("\u0002"))
+			const text =
+				document === undefined
+					? "?"
+					: isEmptyRegion(document)
+						? NO_REGION
+						: digestOf(meaning.story(document, document.documentElement()).join("\u0002"))
 
 			stories.set(id, text)
 
@@ -114,7 +120,8 @@ async function meaningOf(
 			if (known !== undefined) return known
 
 			const document = storyDocument(id)
-			const blank = document !== undefined && blankStory(document)
+			// One a page style does not have (NO_REGION) is none on even pages too.
+			const blank = document !== undefined && !isEmptyRegion(document) && blankStory(document)
 
 			blanks.set(id, blank)
 

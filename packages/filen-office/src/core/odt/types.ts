@@ -111,9 +111,14 @@ export interface OdtTranslation {
 	// The JPEGs read past their first bytes for their own size that gave none (header too far in, stream cut short).
 	readonly unsizedPictures?: ReadonlySet<string>
 	// Each section (each w:sectPr, in order) by the master page and page layout it was read from.
-	// Each section's page style (its first page's follower, when the first is a first page), page layout, and the
-	// master page it starts with.
-	readonly sections: readonly { readonly master: string; readonly layout: string | undefined; readonly start?: string }[]
+	// Each section's page style (its first page's follower, when the first is a first page), page layout, the
+	// master page it starts with, and whether its columns are a text:section's, not its page layout's.
+	readonly sections: readonly {
+		readonly master: string
+		readonly layout: string | undefined
+		readonly start?: string
+		readonly columned: boolean
+	}[]
 	// The translator's state past the body's last block (Translator.blockState).
 	readonly endState?: string | undefined
 	// The space above and below (twips) of each table of the body that has some, by its index among the body's blocks:

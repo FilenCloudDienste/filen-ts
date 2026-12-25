@@ -3,9 +3,10 @@ import { describe, expect, it } from "vitest"
 import type { DocxEditorCommand } from "@filen/office/core/docx/edit"
 import { bytesSource } from "@filen/office/core/opc"
 import { decodeUtf8 } from "@filen/office/core/xml"
-import { translateOdt } from "../core/odt/index"
-import { odtBytes, type OdtParts } from "./odtFixtures"
-import { editOdt, enterStory, firstText, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
+import { buildDocxModel } from "../core/docx/index"
+import { openOdtAsDocx, translateOdt } from "../core/odt/index"
+import { odtBytes, partText, translated, type OdtParts } from "./odtFixtures"
+import { editOdt, enterStory, firstText, paragraphAt, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
 import { PNG } from "./rtfWriteFixtures"
 
 // Edits in the stories besides the body: headers and footers (styles.xml, with its own styles, lists and tracked
@@ -115,6 +116,273 @@ describe("links and pictures in headers, footers and notes", () => {
 		expect(content).not.toContain("https://header.example/")
 		expect(styles).toContain("https://header.example/")
 		expect(styles).not.toContain("https://body.example/")
+	})
+})
+
+describe("the links and pictures headers, footers, notes and comments have", () => {
+	const LOGO =
+		'<draw:frame draw:name="Logo" text:anchor-type="as-char" svg:width="1cm" svg:height="1cm"><draw:image xlink:href="Pictures/logo.png"/></draw:frame>'
+	const linked = (target: string, words = "old words"): string =>
+		`<text:a xlink:type="simple" xlink:href="https://${target}.example/">${words}</text:a>`
+	const noted = (kind: string): string => note(kind).replace("Note of some words", `Note ${linked(kind)} ${LOGO}`)
+	const COMMENT = `<office:annotation><dc:creator>Ann</dc:creator><text:p>${linked("comment")}</text:p></office:annotation>`
+	const RICH: OdtParts = {
+		styles: STYLES,
+		stylesAutomatic: LAYOUT,
+		masters: `${pages({ header: `<text:p>Head ${linked("header")} ${LOGO}</text:p>`, footer: `<text:p>Foot ${linked("footer")}</text:p>` })}<style:master-page style:name="Plain" style:page-layout-name="pm1"/>`,
+		automatic: '<style:style style:name="P2" style:family="paragraph" style:master-page-name="Plain"/>',
+		// The first section's header is translated in the middle of the body, before the link of the paragraph that ends it.
+		body: `<text:p>Body ${LOGO}${noted("footnote")}${linked("body")}</text:p><text:p text:style-name="P2">Later ${linked("later")}${noted("endnote")}${COMMENT}${linked("last")}</text:p>`,
+		extra: [{ name: "Pictures/logo.png", data: PNG }]
+	}
+
+	it("resolve in their own parts, with the document's own left in its", async () => {
+		const opened = await openOdtAsDocx(bytesSource(odtBytes(RICH)))
+
+		if (!opened.ok) throw new Error(opened.message)
+
+		const model = await buildDocxModel(opened.package)
+		const named = await Promise.all(
+			model.parts.map(async (part, index) => {
+				const markup = decodeUtf8(await opened.package.opc.read(part.name))
+				const relationships = await opened.package.relationships(part.name)
+				const target = (id: string): string | undefined => relationships.all.find(item => item.id === id)?.target
+
+				return {
+					name: part.name,
+					links: [...markup.matchAll(/<w:hyperlink r:id="([^"]*)"/gu)].map(match => target(match[1] ?? "")),
+					pictures: [...markup.matchAll(/r:embed="([^"]*)"/gu)].map(match => model.mediaRef(index, match[1] ?? "")?.partName)
+				}
+			})
+		)
+		const parts = new Map(named.map(part => [part.name.replace(/^.*\//u, ""), part]))
+		const media = "word/media/image1.png"
+
+		expect(parts.get("document.xml")).toMatchObject({
+			links: ["https://body.example/", "https://later.example/", "https://last.example/"],
+			pictures: [media]
+		})
+		expect(parts.get("header1.xml")).toMatchObject({ links: ["https://header.example/"], pictures: [media] })
+		expect(parts.get("footer2.xml")).toMatchObject({ links: ["https://footer.example/"], pictures: [] })
+		expect(parts.get("footnotes.xml")).toMatchObject({ links: ["https://footnote.example/"], pictures: [media] })
+		expect(parts.get("endnotes.xml")).toMatchObject({ links: ["https://endnote.example/"], pictures: [media] })
+		expect(parts.get("comments.xml")).toMatchObject({ links: ["https://comment.example/"] })
+
+		// Each part's own hold only what it names; the document's hold every part's, and the parts themselves.
+		const translation = await translated(RICH)
+		const ids = (name: string): string[] => [...partText(translation, name).matchAll(/ Id="(rId\d+)"/gu)].map(match => match[1] ?? "")
+		const own = ["header1", "footer2", "footnotes", "endnotes", "comments"].flatMap(name => ids(`word/_rels/${name}.xml.rels`))
+
+		expect(new Set(own).size).toBe(own.length)
+		expect(own).toHaveLength(8)
+		expect(ids("word/_rels/document.xml.rels")).toEqual(expect.arrayContaining(own))
+		expect(partText(translation, "word/_rels/header1.xml.rels")).not.toContain("header1.xml")
+	})
+
+	it.each(["header", "footer", "footnote", "endnote"])("stay as they are in a %s typed in", async kind => {
+		const e = await editOdt(odtBytes(RICH))
+
+		enterStory(e, kind)
+		select(e, 0)
+		e.editor.dispatch(e.editor.state.tr.insertText("New "))
+
+		const { content, styles } = await written(e)
+
+		for (const target of ["header", "footer"]) expect(styles).toContain(linked(target))
+		for (const target of ["body", "later", "last", "footnote", "endnote", "comment"]) expect(content).toContain(linked(target))
+
+		expect(styles).toContain(LOGO)
+		expect(content.split('xlink:href="Pictures/logo.png"')).toHaveLength(4)
+		expect(kind === "header" || kind === "footer" ? styles : content).toContain("New ")
+	})
+
+	it("are taken out of a header with their text, its picture's entry kept for the body's", async () => {
+		const e = await editOdt(odtBytes(RICH))
+
+		enterStory(e, "header")
+
+		const doc = e.editor.state.doc
+
+		e.editor.dispatch(e.editor.state.tr.delete(firstText(doc) + 2, (doc.firstChild?.nodeSize ?? 0) - 1))
+
+		const { bytes, styles, content } = await written(e)
+		const reopened = await translateOdt(bytesSource(bytes))
+
+		if (!reopened.ok) throw new Error(reopened.message)
+
+		expect(styles).not.toContain("https://header.example/")
+		expect(styles).not.toContain("Pictures/logo.png")
+		expect(styles).toContain(linked("footer"))
+		expect(content).toContain(LOGO)
+		expect([...reopened.translation.media.values()]).toEqual(["Pictures/logo.png"])
+		expect(reopened.translation.parts.has("word/_rels/header1.xml.rels")).toBe(false)
+	})
+})
+
+describe("a page style without a header after one with it", () => {
+	const PLAIN: Partial<OdtParts> = {
+		masters: `${pages({})}<style:master-page style:name="Plain" style:page-layout-name="pm1"/>`,
+		automatic: '<style:style style:name="P2" style:family="paragraph" style:master-page-name="Plain"/>',
+		body: '<text:p>Body of some words</text:p><text:p text:style-name="P2">More words</text:p><text:p>The end</text:p>'
+	}
+
+	it("stays without one through edits of the body and of the first one's header", async () => {
+		const e = await editOdt(document({}, PLAIN))
+
+		select(e, 0)
+		e.editor.dispatch(e.editor.state.tr.insertText("New "))
+		enterStory(e, "header")
+		select(e, 0)
+		e.editor.dispatch(e.editor.state.tr.insertText("Other "))
+
+		const { content, styles } = await written(e)
+
+		expect(content).toContain("New Body of some words")
+		expect(styles).toContain("Other Head of some words")
+		expect(styles).toContain('<style:master-page style:name="Plain" style:page-layout-name="pm1"/>')
+	})
+
+	it("refuses text typed in the empty one, and never drops it", async () => {
+		const e = await editOdt(document({}, PLAIN))
+		const { editor } = e
+		const blank = editor.edits.model.stories.findIndex(
+			(story, index) => story.kind === "header" && editor.enterStory(index, -1) && editor.state.doc.textContent === ""
+		)
+
+		expect(blank).toBeGreaterThanOrEqual(0)
+		editor.dispatch(editor.state.tr.insertText("Typed", 1))
+		await expect(written(e)).rejects.toThrow("the sections read differently")
+	})
+
+	// The body's paragraph at `index` with the caret in it.
+	const caretIn = (e: OdtEditing, index: number): void => {
+		e.session.dispatch(e.session.state.tr.setSelection(TextSelection.create(e.session.state.doc, paragraphAt(e, index) + 1)))
+	}
+
+	it.each([
+		["last", PLAIN.body ?? ""],
+		["between two with it", `${PLAIN.body ?? ""}<text:p text:style-name="P1">Last words</text:p>`]
+	])("stays without one on even pages when those get their own (%s)", async (_name, body) => {
+		const e = await editOdt(
+			document(
+				{},
+				{
+					...PLAIN,
+					automatic: `${PLAIN.automatic ?? ""}<style:style style:name="P1" style:family="paragraph" style:master-page-name="Standard"/>`,
+					body
+				}
+			)
+		)
+
+		caretIn(e, 0)
+		expect(await e.editor.execute({ type: "header.differentOddEven" })).toBe(true)
+
+		const { styles } = await written(e)
+
+		expect(styles).toContain("<style:header-left")
+		expect(styles).toContain('<style:master-page style:name="Plain" style:page-layout-name="pm1"/>')
+	})
+
+	it.each(["header.edit", "footer.edit"] as const)("is saved with an empty one of an even page alone, as %s adds it", async type => {
+		const even = type === "header.edit" ? "footer" : "header"
+		const e = await editOdt(
+			document(
+				{},
+				{
+					masters:
+						'<style:master-page style:name="Standard" style:page-layout-name="pm1"/>' +
+						'<style:master-page style:name="First" style:page-layout-name="pm1" style:next-style-name="Standard"/>' +
+						`<style:master-page style:name="Sided" style:page-layout-name="pm1"><style:${even}><text:p>Right</text:p></style:${even}><style:${even}-left><text:p>Left</text:p></style:${even}-left></style:master-page>`,
+					automatic:
+						'<style:style style:name="P1" style:family="paragraph" style:master-page-name="First"/>' +
+						'<style:style style:name="P2" style:family="paragraph" style:master-page-name="Sided"/>' +
+						'<style:style style:name="P3" style:family="paragraph"><style:paragraph-properties fo:break-before="page"/></style:style>',
+					body: '<text:p text:style-name="P1">One</text:p><text:p text:style-name="P3">Two</text:p><text:p text:style-name="P2">Last</text:p>'
+				}
+			)
+		)
+
+		caretIn(e, 1)
+		expect(await e.editor.execute({ type })).toBe(true)
+		expect(e.editor.state.doc.textContent).toBe("")
+		e.session.dispatch(e.session.state.tr.insertText("New ", paragraphAt(e, 1) + 1))
+
+		expect((await written(e)).content).toContain(">New Two</text:p>")
+	})
+
+	it("loses the break between them where even pages have their own", async () => {
+		const e = await editOdt(
+			document(
+				{},
+				{
+					...PLAIN,
+					masters: (PLAIN.masters ?? "").replace(
+						"</style:header>",
+						"$&<style:header-left><text:p>Even</text:p></style:header-left>"
+					)
+				}
+			)
+		)
+
+		caretIn(e, 0)
+		expect(await e.editor.execute({ type: "section.deleteBreak" })).toBe(true)
+
+		const { bytes } = await written(e)
+		const reopened = await translateOdt(bytesSource(bytes))
+
+		if (!reopened.ok) throw new Error(reopened.message)
+
+		expect(partText(reopened.translation, "word/document.xml").match(/<w:sectPr/gu)).toHaveLength(1)
+		expect([...reopened.translation.parts.keys()].filter(name => /^word\/(?:header|footer)\d/u.test(name))).toEqual([])
+	})
+})
+
+describe("text typed in", () => {
+	const type = async (parts: Partial<OdtParts>, words: string): Promise<Written & { readonly locked: number }> => {
+		const e = await editOdt(document({}, parts))
+		let at = -1
+
+		e.editor.state.doc.descendants((node, pos) => {
+			if (node.isText && node.text === words) at = pos
+		})
+		e.editor.dispatch(e.editor.state.tr.insertText("New ", at))
+
+		return { ...(await written(e)), locked: e.locked }
+	}
+
+	it.each(["One", "Two", "Last"])("a chapter starting a first page anew is saved (%s)", async words => {
+		const { bytes, content, locked } = await type(
+			{
+				masters: `${pages({})}<style:master-page style:name="First" style:page-layout-name="pm1" style:next-style-name="Standard"/>`,
+				automatic: '<style:style style:name="P1" style:family="paragraph" style:master-page-name="First"/>',
+				body: '<text:p text:style-name="P1">One</text:p><text:p text:style-name="P1">Two</text:p><text:p>Last</text:p>'
+			},
+			words
+		)
+
+		expect(locked).toBe(0)
+		expect(content).toContain(`New ${words}`)
+
+		const reopened = await translateOdt(bytesSource(bytes))
+
+		if (!reopened.ok) throw new Error(reopened.message)
+
+		expect(partText(reopened.translation, "word/document.xml").match(/<w:titlePg\/>/gu)).toHaveLength(2)
+	})
+
+	it.each(["Alpha", "Beta", "After"])("a columned section the document starts with, or one after it, is saved (%s)", async words => {
+		const { content, locked } = await type(
+			{
+				automatic:
+					'<style:style style:name="Sect1" style:family="section"><style:section-properties><style:columns fo:column-count="2" fo:column-gap="1cm"/></style:section-properties></style:style>',
+				body: '<text:section text:style-name="Sect1" text:name="s1"><text:p>Alpha</text:p></text:section><text:section text:style-name="Sect1" text:name="s2"><text:p>Beta</text:p></text:section><text:p>After</text:p>'
+			},
+			words
+		)
+
+		expect(locked).toBe(0)
+		expect(content).toContain(`<text:p>New ${words}</text:p>`)
+		expect(content.match(/<text:section /gu)).toHaveLength(2)
 	})
 })
 

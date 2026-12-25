@@ -3,7 +3,8 @@ import { bytesSource } from "@filen/office/core/opc"
 import { openOdtAsDocx, translateOdt } from "../core/odt/index"
 import { imageKind } from "../core/odt/frames"
 import { decodeUtf8, encodeUtf8 } from "../core/xml/index"
-import { documentXml, odtBytes, partText, translated, type OdtParts } from "./odtFixtures"
+import { pageLines } from "./layoutFixtures"
+import { documentXml, odtBytes, odtLayout, partText, translated, type OdtParts } from "./odtFixtures"
 import { png } from "./security/generate"
 import { buildZip } from "./zipBuilder"
 
@@ -206,6 +207,260 @@ describe("ODT text and paragraphs", () => {
 		expect(opened.package.mainPart).toBe("word/document.xml")
 		expect(await opened.package.opc.read("word/media/image1.png")).toEqual(image)
 		expect(opened.translation.parts.get("word/media/image1.png")).not.toBeInstanceOf(Uint8Array)
+	})
+})
+
+// Page and line positions below are LibreOffice's PDF export's of the same documents (A4, 2 cm margins).
+describe("ODT page styles as sections", () => {
+	const layout = (name: string, regions = "", content = ""): string =>
+		`<style:page-layout style:name="${name}"><style:page-layout-properties fo:page-width="21cm" fo:page-height="29.7cm" fo:margin-top="2cm" fo:margin-bottom="2cm" fo:margin-left="2cm" fo:margin-right="2cm">${content}</style:page-layout-properties>${regions}</style:page-layout>`
+	const REGIONS =
+		'<style:header-style><style:header-footer-properties fo:min-height="1cm" fo:margin-bottom="0.5cm"/></style:header-style><style:footer-style><style:header-footer-properties fo:min-height="1cm" fo:margin-top="0.5cm"/></style:footer-style>'
+	const master = (name: string, layoutName: string, content = "", next = ""): string =>
+		`<style:master-page style:name="${name}" style:page-layout-name="${layoutName}"${next === "" ? "" : ` style:next-style-name="${next}"`}>${content}</style:master-page>`
+	const header = (words: string): string => `<style:header><text:p>${words}</text:p></style:header>`
+	const footer = (words: string): string => `<style:footer><text:p>${words}</text:p></style:footer>`
+	// A paragraph style on a master page, its page numbers starting at `page`.
+	const on = (name: string, masterName: string, page = ""): string =>
+		`<style:style style:name="${name}" style:family="paragraph" style:master-page-name="${masterName}">${page === "" ? "" : `<style:paragraph-properties style:page-number="${page}"/>`}</style:style>`
+	const broken = '<style:style style:name="B" style:family="paragraph"><style:paragraph-properties fo:break-before="page"/></style:style>'
+	const p = (words: string, style = ""): string => `<text:p${style === "" ? "" : ` text:style-name="${style}"`}>${words}</text:p>`
+	const sectionStyle = (columns: string): string =>
+		`<style:style style:name="Sect1" style:family="section"><style:section-properties>${columns}</style:section-properties></style:style>`
+	const TWO = '<style:columns fo:column-count="2" fo:column-gap="1cm"/>'
+	const section = (name: string, content: string): string =>
+		`<text:section text:style-name="Sect1" text:name="${name}">${content}</text:section>`
+	const sectPrs = (xml: string): string[] => [...xml.matchAll(/<w:sectPr>.*?<\/w:sectPr>/g)].map(match => match[0])
+
+	interface Shown {
+		// Each page's lines, header and footer lines with them.
+		readonly pages: readonly (readonly string[])[]
+		readonly top: (words: string) => number
+		readonly xml: string
+		readonly sections: Awaited<ReturnType<typeof translated>>["sections"]
+	}
+
+	async function shown(parts: OdtParts): Promise<Shown> {
+		const { layout: laidOut, translation } = await odtLayout(odtBytes(parts))
+		const lines = laidOut.pages.map((_, index) => pageLines(laidOut, index))
+
+		return {
+			pages: lines.map(page => page.map(line => line.text)),
+			top: words => lines.flat().find(line => line.text === words)?.top ?? Number.NaN,
+			xml: partText(translation, "word/document.xml"),
+			sections: translation.sections
+		}
+	}
+
+	const words = (pages: readonly (readonly string[])[]): string[] =>
+		pages.map(page =>
+			page
+				.filter(line => line !== "")
+				.sort()
+				.join("|")
+		)
+
+	describe("a page style without the header or footer of the one before it", () => {
+		const later = (plain: string): OdtParts => ({
+			stylesAutomatic: layout("pm1", REGIONS) + layout("pm2"),
+			masters: master("Standard", "pm1", header("RUNNING") + footer("FOOT")) + master("Plain", "pm2", plain),
+			automatic: on("P2", "Plain"),
+			body: p("with") + p("without", "P2")
+		})
+
+		it.each([
+			["none", ""],
+			["hidden ones", '<style:header style:display="false"><text:p>OFF</text:p></style:header>']
+		])("shows none and starts the body at the margin (%s)", async (_, plain) => {
+			const { pages, top } = await shown(later(plain))
+			const alone = await shown({ stylesAutomatic: layout("pm1"), body: p("without") })
+
+			expect(words(pages)).toEqual(["FOOT|RUNNING|with", "without"])
+			expect(Math.abs(top("without") - alone.top("without"))).toBeLessThan(0.2)
+		})
+
+		it("shows none on its even pages either", async () => {
+			const parts = later("")
+			const { pages } = await shown({
+				...parts,
+				masters:
+					master("Standard", "pm1", `${header("ODD")}<style:header-left><text:p>EVEN</text:p></style:header-left>`) +
+					master("Plain", "pm2")
+			})
+
+			expect(words(pages)).toEqual(["ODD|with", "without"])
+		})
+
+		it("leaves out only what an earlier section named", async () => {
+			const parts = later("")
+			const xml = await documentXml({ ...parts, masters: master("Standard", "pm1", header("RUNNING")) + master("Plain", "pm2") })
+
+			expect(sectPrs(xml)[1]).toMatch(/<w:headerReference w:type="default"/u)
+			expect(xml).not.toContain("w:footerReference")
+		})
+	})
+
+	describe("a first page style named again", () => {
+		const CHAPTERS: OdtParts = {
+			stylesAutomatic: layout("pm1", REGIONS),
+			masters: master("Standard", "pm1", header("RUNNING")) + master("First", "pm1", header("COVER"), "Standard"),
+			automatic: on("P1", "First") + broken,
+			body: p("One", "P1") + p("one b", "B") + p("Two", "P1") + p("two b", "B")
+		}
+
+		it("starts a new first page", async () => {
+			const { pages, xml } = await shown(CHAPTERS)
+
+			expect(words(pages)).toEqual(["COVER|One", "RUNNING|one b", "COVER|Two", "RUNNING|two b"])
+			expect(sectPrs(xml).map(sectPr => sectPr.includes("<w:titlePg/>"))).toEqual([true, true])
+			expect(xml).not.toMatch(/<w:pageBreakBefore\/>(?:(?!<\/w:p>).)*Two/u)
+		})
+
+		it("starts one at a table that names it", async () => {
+			const { pages } = await shown({
+				...CHAPTERS,
+				automatic: `${CHAPTERS.automatic ?? ""}<style:style style:name="T" style:family="table" style:master-page-name="First"><style:table-properties style:width="10cm"/></style:style>`,
+				body: `${p("One", "P1")}${p("one b", "B")}<table:table table:style-name="T"><table:table-column/><table:table-row><table:table-cell>${p("Cell")}</table:table-cell></table:table-row></table:table>${p("two b", "B")}`
+			})
+
+			expect(words(pages)).toEqual(["COVER|One", "RUNNING|one b", "COVER|Cell", "RUNNING|two b"])
+		})
+
+		it("keeps the columns of the section it is in", async () => {
+			const { pages, sections, xml } = await shown({
+				...CHAPTERS,
+				automatic: `${CHAPTERS.automatic ?? ""}${sectionStyle(TWO)}`,
+				body: p("One", "P1") + section("s1", p("inside") + p("Two", "P1") + p("two b")) + p("after")
+			})
+
+			expect(words(pages)).toEqual(["COVER|One|inside", "COVER|Two|after|two b"])
+			expect(sectPrs(xml).map(sectPr => sectPr.includes('<w:cols w:num="2"'))).toEqual([false, true, true, false])
+			expect(sections.map(item => item.columned)).toEqual([false, true, true, false])
+		})
+
+		it("stays a page break for a page style with a first-page header but no next style", async () => {
+			const { pages, xml } = await shown({
+				...CHAPTERS,
+				masters: master("First", "pm1", `${header("RUNNING")}<style:header-first><text:p>COVER</text:p></style:header-first>`)
+			})
+
+			expect(words(pages)).toEqual(["COVER|One", "RUNNING|one b", "RUNNING|Two", "RUNNING|two b"])
+			expect(sectPrs(xml)).toHaveLength(1)
+		})
+	})
+
+	describe("a columned section before any block of its page section", () => {
+		const columned = (body: string, automatic = ""): OdtParts => ({
+			stylesAutomatic: layout("pm1") + layout("pm2", REGIONS),
+			masters: master("Standard", "pm1") + master("Other", "pm2", header("OTHER")),
+			automatic: sectionStyle(TWO) + on("P1", "Standard") + on("P2", "Other") + automatic,
+			body
+		})
+
+		it("adds no paragraph at the start of the document or after another section", async () => {
+			const { pages, sections, xml } = await shown(columned(section("s1", p("ALPHA")) + section("s2", p("BETA")) + p("GAMMA")))
+
+			expect(pages).toEqual([["ALPHA", "BETA", "GAMMA"]])
+			expect(sectPrs(xml).map(sectPr => sectPr.includes('<w:cols w:num="2"'))).toEqual([true, true, false])
+			expect(sections.map(item => item.columned)).toEqual([true, true, false])
+		})
+
+		it("adds none for a section within a section", async () => {
+			const { pages, sections } = await shown(columned(section("s1", section("s2", p("ALPHA")) + p("BETA")) + p("GAMMA")))
+
+			expect(pages).toEqual([["ALPHA", "BETA", "GAMMA"]])
+			expect(sections.map(item => item.columned)).toEqual([true, true, false])
+		})
+
+		it.each([
+			["the current page style", "P1", ["ALPHA|GAMMA"], ""],
+			["another page style", "P2", ["ALPHA|GAMMA|OTHER"], ""],
+			["a page number to start at", "P3", ["ALPHA|GAMMA"], '<w:pgNumType w:start="4"/>']
+		])("starts the document on page 1 where its first paragraph names %s", async (_, style, expected, numbering) => {
+			const { pages, xml } = await shown(columned(section("s1", p("ALPHA", style)) + p("GAMMA"), on("P3", "Standard", "4")))
+
+			expect(words(pages)).toEqual(expected)
+			expect(sectPrs(xml)[0]).toContain('<w:cols w:num="2"')
+			expect(sectPrs(xml)[0]).toContain(numbering)
+			expect(xml).not.toContain("<w:pageBreakBefore/>")
+			expect(xml.match(/<w:p>/gu)).toHaveLength(2)
+		})
+
+		it("takes the page colour of the page style the document starts on", async () => {
+			const xml = await documentXml({
+				...columned(section("s1", p("ALPHA", "P2"))),
+				stylesAutomatic: `${layout("pm1")}${layout("pm2").replace("fo:page-width", 'fo:background-color="#ffee00" fo:page-width')}`
+			})
+
+			expect(xml).toContain('<w:background w:color="FFEE00"/>')
+		})
+
+		it.each([
+			["in the section", p("BEFORE") + section("s1", p("ALPHA", "P1")) + p("GAMMA"), ["BEFORE", "ALPHA|GAMMA"], [false, true, false]],
+			[
+				"after the section",
+				p("BEFORE") + section("s1", p("ALPHA")) + p("GAMMA", "P1"),
+				["ALPHA|BEFORE", "GAMMA"],
+				[false, true, false]
+			]
+		])("keeps the page break of a paragraph naming its page style %s", async (_, body, expected, columnsOf) => {
+			const { pages, sections } = await shown(columned(body))
+
+			expect(words(pages)).toEqual(expected)
+			expect(pages.flat()).not.toContain("")
+			expect(sections.map(item => item.columned)).toEqual(columnsOf)
+		})
+	})
+
+	describe("columns whose gap is in their indents", () => {
+		const column = (weight: number, start: string, end: string): string =>
+			`<style:column style:rel-width="${weight}*" fo:start-indent="${start}" fo:end-indent="${end}"/>`
+		const TABLE =
+			'<table:table table:style-name="T"><table:table-column/><table:table-row><table:table-cell><text:p>x</text:p></table:table-cell></table:table-row></table:table>'
+		const HALF = '<style:style style:name="T" style:family="table"><style:table-properties style:rel-width="100%"/></style:style>'
+		const widths = (xml: string): number[] => [...xml.matchAll(/<w:col w:w="(\d+)"/gu)].map(match => Number(match[1]))
+		const cols = (xml: string): string | undefined => /<w:cols .*?(?:<\/w:cols>|\/>)/u.exec(xml)?.[0]
+
+		const xmlOf = (attributes: string, columns: string): Promise<string> =>
+			documentXml({
+				automatic: sectionStyle(`<style:columns ${attributes}>${columns}</style:columns>`) + HALF,
+				body: p("a") + section("s1", TABLE + p("b")) + p("c")
+			})
+
+		it("keep it where they are alike", async () => {
+			const xml = await xmlOf('fo:column-count="2"', column(4819, "0cm", "1cm") + column(4819, "1cm", "0cm"))
+
+			expect(cols(xml)).toBe('<w:cols w:num="2" w:space="1134"/>')
+			expect(xml).toContain('<w:tblW w:w="4252" w:type="dxa"/>')
+		})
+
+		it("keep it where their shares are a unit apart, the gap in the indents or declared", async () => {
+			for (const [attributes, start, end] of [
+				['fo:column-count="2"', "0cm", "1cm"],
+				['fo:column-count="2" fo:column-gap="2cm"', "0cm", "0cm"]
+			] as const) {
+				const xml = await xmlOf(attributes, column(32767, start, end) + column(32768, end, start))
+
+				expect(cols(xml)).toBe('<w:cols w:num="2" w:space="1134"/>')
+				expect(xml).toContain('<w:tblW w:w="4252" w:type="dxa"/>')
+			}
+		})
+
+		it("are written each where equal shares leave the middle one narrower", async () => {
+			const xml = await xmlOf(
+				'fo:column-count="3"',
+				column(100, "0cm", "0.5cm") + column(100, "0.5cm", "0.5cm") + column(100, "0.5cm", "0cm")
+			)
+
+			expect(cols(xml)).toContain('w:equalWidth="0"')
+			expect(widths(xml)).toEqual([2929, 2646, 2929])
+		})
+
+		it("give way to a column gap given", async () => {
+			const xml = await xmlOf('fo:column-count="2" fo:column-gap="1cm"', column(100, "0cm", "1cm") + column(100, "1cm", "0cm"))
+
+			expect(cols(xml)).toBe('<w:cols w:num="2" w:space="567"/>')
+		})
 	})
 })
 

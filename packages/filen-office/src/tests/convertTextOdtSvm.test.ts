@@ -14,10 +14,15 @@ function frame(href: string): string {
 	return `<draw:frame text:anchor-type="as-char" svg:width="4cm" svg:height="3cm"><draw:image xlink:href="${href}"/></draw:frame>`
 }
 
-async function converted(body: string, styles?: string): Promise<{ parts: Map<string, string>; lossy: { kind: string; count: number }[] }> {
+async function converted(
+	body: string,
+	styles?: string,
+	masters?: string
+): Promise<{ parts: Map<string, string>; lossy: { kind: string; count: number }[] }> {
 	const source = odtBytes({
 		body,
 		...(styles === undefined ? {} : { styles }),
+		...(masters === undefined ? {} : { masters }),
 		extra: [
 			{ name: "Pictures/a.svm", data: SVM },
 			{ name: "Pictures/b.png", data: PNG }
@@ -51,6 +56,29 @@ describe("ODT → DOCX StarView metafile pictures", () => {
 		expect(document.match(/<a:blip\b/gu)?.length).toBe(3)
 		expect(document.match(/<a:blip\b[^>]*r:embed=/gu)?.length).toBe(1)
 		expect(lossy).toContainEqual({ kind: "unsupportedImage", count: 2 })
+	})
+
+	it("leaves one in a header or a note out of both parts' relationships, whose other pictures stay", async () => {
+		const pictures = `<text:p>${frame("Pictures/a.svm")}${frame("Pictures/b.png")}</text:p>`
+		const { parts, lossy } = await converted(
+			`<text:p>Body<text:note text:id="n" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body>${pictures}</text:note-body></text:note></text:p>`,
+			undefined,
+			`<style:master-page style:name="Standard" style:page-layout-name="pm1"><style:header>${pictures}</style:header></style:master-page>`
+		)
+
+		expect([...parts.keys()].filter(name => /\.svm$/iu.test(name))).toEqual([])
+		expect([...parts.keys()].filter(name => name.endsWith(".png"))).toHaveLength(1)
+		expect(parts.get("word/_rels/document.xml.rels")).not.toMatch(/\.svm"/u)
+		expect(lossy).toContainEqual({ kind: "unsupportedImage", count: 2 })
+
+		for (const name of ["header1", "footnotes"]) {
+			const rels = parts.get(`word/_rels/${name}.xml.rels`) ?? ""
+			const embedded = [...(parts.get(`word/${name}.xml`) ?? "").matchAll(/<a:blip\b[^>]*r:embed="([^"]+)"/gu)].map(match => match[1])
+
+			expect(embedded).toHaveLength(1)
+			expect(rels.match(/<Relationship /gu)).toHaveLength(1)
+			expect(rels).toMatch(new RegExp(`Id="${embedded[0] ?? ""}"[^>]*\\.png"`, "u"))
+		}
 	})
 
 	it("leaves a picture bullet of one out, its levels showing their bullet character", async () => {

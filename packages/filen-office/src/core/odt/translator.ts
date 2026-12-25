@@ -412,8 +412,13 @@ export class Translator implements PropsSink {
 	namespaces!: Namespaces
 	scope: StyleScope = "content"
 
-	// Relationships of word/document.xml beyond the fixed ones, media to copy, and the story parts.
+	// Relationships beyond the document's fixed ones: every part's, which word/document.xml names, and those of each
+	// story part by its name in word/. An id is the same in both.
 	readonly relationships: string[] = []
+	readonly storyRelationships = new Map<string, string[]>()
+	// The story part being translated; undefined: the body.
+	private storyPart: string | undefined = undefined
+	// The story parts.
 	readonly footnotes = new PartWriter()
 	readonly endnotes = new PartWriter()
 	readonly comments = new PartWriter()
@@ -545,10 +550,16 @@ export class Translator implements PropsSink {
 
 	relationship(type: string, target: string, external: boolean): string {
 		const id = `rId${this.nextRelationship++}`
+		const markup = `<Relationship Id="${id}" Type="${REL}${type}" Target="${esc(target)}"${external ? ' TargetMode="External"' : ""}/>`
 
-		this.relationships.push(
-			`<Relationship Id="${id}" Type="${REL}${type}" Target="${esc(target)}"${external ? ' TargetMode="External"' : ""}/>`
-		)
+		this.relationships.push(markup)
+
+		if (this.storyPart !== undefined) {
+			const own = this.storyRelationships.get(this.storyPart)
+
+			if (own === undefined) this.storyRelationships.set(this.storyPart, [markup])
+			else own.push(markup)
+		}
 
 		return id
 	}
@@ -587,9 +598,10 @@ export class Translator implements PropsSink {
 
 	// A header or footer, translated where a page style first takes it, which can be in the middle of a body block: what
 	// that block has open (frames waiting for its paragraph, its offsets in content.xml, a tracked change, a page break
-	// or a table's space below) stays the body's.
-	regionBlocks(container: number, flow: Flow): void {
+	// or a table's space below) stays the body's. `part`: the part it is, by its name in word/.
+	regionBlocks(container: number, flow: Flow, part: string): void {
 		const saved = {
+			story: this.storyPart,
 			blockBase: this.blockBase,
 			insertion: this.insertion,
 			formatChange: this.formatChange,
@@ -599,6 +611,7 @@ export class Translator implements PropsSink {
 		}
 		const anchors = this.pendingAnchors.splice(0)
 
+		this.storyPart = part
 		this.blockBase = undefined
 		this.insertion = undefined
 		this.formatChange = undefined
@@ -614,6 +627,7 @@ export class Translator implements PropsSink {
 		}
 
 		appendAll(this.pendingAnchors, anchors)
+		this.storyPart = saved.story
 		this.blockBase = saved.blockBase
 		this.insertion = saved.insertion
 		this.formatChange = saved.formatChange
@@ -1691,7 +1705,7 @@ export class Translator implements PropsSink {
 
 		const flow = new MarkupFlow()
 
-		if (body >= 0) this.apart(() => this.storyBlocks(body, flow))
+		if (body >= 0) this.apart(`${tag}s.xml`, () => this.storyBlocks(body, flow))
 
 		const first = flow.blocks.find((block): block is ParagraphBlock => block.kind === "p")
 		const reference = `<w:r><w:rPr>${style}</w:rPr>${custom ? `<w:t xml:space="preserve">${escText(label)}</w:t>` : `<w:${tag}Ref/>`}</w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>`
@@ -1713,7 +1727,7 @@ export class Translator implements PropsSink {
 
 		this.openAnnotations = new Map()
 
-		this.apart(() => {
+		this.apart("comments.xml", () => {
 			for (let child = this.document.firstChildElement(node); child >= 0; child = this.document.nextSiblingElement(child)) {
 				const name = this.name(child)
 
@@ -1745,12 +1759,15 @@ export class Translator implements PropsSink {
 	}
 
 	// A note's or a comment's own text, translated where its anchor is: a tracked change around the anchor holds the
-	// anchor, not that text (a deletion's text is w:delText, a w:del's alone), and one in that text ends there.
-	private apart(translate: () => void): void {
+	// anchor, not that text (a deletion's text is w:delText, a w:del's alone), and one in that text ends there. `part`:
+	// the part it goes into, by its name in word/.
+	private apart(part: string, translate: () => void): void {
+		const story = this.storyPart
 		const deleting = this.deleting
 		const insertion = this.insertion
 		const format = this.formatChange
 
+		this.storyPart = part
 		this.deleting = false
 		this.insertion = undefined
 		this.formatChange = undefined
@@ -1758,6 +1775,7 @@ export class Translator implements PropsSink {
 		try {
 			translate()
 		} finally {
+			this.storyPart = story
 			this.deleting = deleting
 			this.insertion = insertion
 			this.formatChange = format

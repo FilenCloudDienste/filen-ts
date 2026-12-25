@@ -758,6 +758,12 @@ export function commentsExtended(
 	return `${XML_DECLARATION}<w15:commentsEx xmlns:w15="${W15_NS}">${entries}</w15:commentsEx>`
 }
 
+function relationshipsPart(relationships: readonly string[]): Uint8Array {
+	return encodeUtf8(
+		`${XML_DECLARATION}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${relationships.join("")}</Relationships>`
+	)
+}
+
 function assemble(
 	odf: OdfPackage,
 	translator: Translator,
@@ -796,12 +802,7 @@ function assemble(
 		const numberingRelationships = translator.lists.numberingRelationships()
 
 		if (numberingRelationships.length > 0) {
-			parts.set(
-				"word/_rels/numbering.xml.rels",
-				encodeUtf8(
-					`${XML_DECLARATION}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${numberingRelationships.join("")}</Relationships>`
-				)
-			)
+			parts.set("word/_rels/numbering.xml.rels", relationshipsPart(numberingRelationships))
 		}
 	}
 
@@ -898,12 +899,10 @@ function assemble(
 	}
 
 	parts.set("word/document.xml", body.writer.bytes())
-	parts.set(
-		"word/_rels/document.xml.rels",
-		encodeUtf8(
-			`${XML_DECLARATION}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${relationships.join("")}${translator.relationships.join("")}</Relationships>`
-		)
-	)
+	parts.set("word/_rels/document.xml.rels", relationshipsPart([...relationships, ...translator.relationships]))
+
+	for (const [name, own] of translator.storyRelationships) parts.set(`word/_rels/${name}.rels`, relationshipsPart(own))
+
 	// The title as the package's core properties (ECMA-376 Part 2 §11): what the PDF export and a .docx copy show.
 	if (title !== undefined) {
 		parts.set(

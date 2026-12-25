@@ -12,7 +12,7 @@ import { NUMBER_FORMATS } from "./numberFormats"
 import { border, color, layoutRtl } from "./props"
 import type { Translator } from "./translator"
 import type { OdtLossyReason, OdtOrigin } from "./types"
-import { encodeUtf8 } from "../xml/index"
+import { decodeUtf8, encodeUtf8, type XmlDocument } from "../xml/index"
 import { PART_NAMESPACES, PartWriter, twips, XML_DECLARATION } from "./wml"
 
 // Master pages as sections. A paragraph or table whose style names a master page starts a new page in that
@@ -185,6 +185,72 @@ function lineNumbering(sheet: OdfStyleSheet): { readonly xml: string; readonly l
 	}
 }
 
+// Column widths and gaps this close (points) are the same: lengths written in inches or centimetres round apart.
+const COLUMN_TOLERANCE = 0.1
+
+interface Columns {
+	readonly count: number
+	// The gap between columns alike; undefined: `each` says how wide each is and the space after it.
+	readonly gap: number | undefined
+	readonly each: readonly { readonly width: number; readonly space: number }[]
+	// What the columns' gaps take of the width.
+	readonly spaces: number
+}
+
+// style:columns in a text area `width` points wide. Each style:column's share of it (style:rel-width) holds its start
+// and end indents, which make the gaps where fo:column-gap gives none.
+function columnsOf(columns: OdfElement | undefined, width: number): Columns {
+	const count = Math.max(1, Math.min(45, Number(columns?.attributes.get("fo:column-count") ?? "1") || 1))
+	const declared = parseLength(columns?.attributes.get("fo:column-gap"))
+	const items = columns?.children.filter(child => child.name === "style:column") ?? []
+
+	if (count === 1 || items.length !== count) return { count, gap: declared ?? 0, each: [], spaces: (declared ?? 0) * (count - 1) }
+
+	const indent = (k: number, side: "start" | "end"): number => parseLength(items[k]?.attributes.get(`fo:${side}-indent`)) ?? 0
+	const given = items.map(column => Number((column.attributes.get("style:rel-width") ?? "").replace("*", "")) || 0)
+	const weights = given.some(weight => weight > 0) ? given : given.map(() => 1)
+	const total = weights.reduce((sum, weight) => sum + weight, 0)
+	const each = weights.map((weight, k) => ({
+		width: (width * weight) / total - indent(k, "start") - indent(k, "end"),
+		space: k + 1 < count ? indent(k, "end") + indent(k + 1, "start") : 0
+	}))
+	const gap = each[0]?.space ?? 0
+	// Whatever their shares: LibreOffice writes two halves as 32767* and 32768*.
+	const alike = each.every(
+		(column, k) =>
+			Math.abs(column.width - (each[0]?.width ?? 0)) <= COLUMN_TOLERANCE &&
+			(k + 1 === count || Math.abs(column.space - gap) <= COLUMN_TOLERANCE)
+	)
+
+	if (declared !== undefined)
+		return {
+			count,
+			gap: alike || weights.every(weight => weight === weights[0]) ? declared : undefined,
+			each,
+			spaces: declared * (count - 1)
+		}
+
+	return {
+		count,
+		gap: alike ? gap : undefined,
+		each,
+		spaces: weights.reduce((sum, _, k) => sum + indent(k, "start") + indent(k, "end"), 0)
+	}
+}
+
+// An empty header or footer (Pages.emptyRegion): it shows nothing and takes no room.
+const EMPTY_REGION = blockXml(spacerParagraph(0))
+
+// What one reads as in the proof of a save: the same as none.
+export const NO_REGION = "none"
+
+// Whether a header or footer part is one.
+export function isEmptyRegion(document: XmlDocument): boolean {
+	const root = document.documentElement()
+
+	return decodeUtf8(document.bytes.subarray(document.contentStart(root), document.contentEnd(root))) === EMPTY_REGION
+}
+
 function geometryKey(layout: OdfPageLayout | undefined): string {
 	const properties = layout?.properties
 
@@ -198,12 +264,23 @@ export class Pages {
 	body: BodyFlow | undefined = undefined
 	private state: SectionState | undefined = undefined
 	private readonly saved: SectionState[] = []
+	// The body's blocks when the current section started; -1 for one that began before them (resume).
+	private sectionStart = 0
+	// The header and footer references sections named so far ("header:default"), which a later one leaving them out would
+	// take over (ECMA-376 Part 1 §17.10.5).
+	private readonly referenced = new Set<string>()
 	private readonly regionParts = new Map<string, string | undefined>()
 	readonly parts = new Map<string, Uint8Array>()
 	readonly contentTypes: string[] = []
 	readonly origins: OdtOrigin[] = []
-	// Each section's master page and page layout, in the order their sectPr come.
-	readonly sections: { readonly master: string; readonly layout: string | undefined; readonly start: string }[] = []
+	// Each section's master page and page layout, in the order their sectPr come; `columned`: its columns are a
+	// text:section's.
+	readonly sections: {
+		readonly master: string
+		readonly layout: string | undefined
+		readonly start: string
+		readonly columned: boolean
+	}[] = []
 	readonly evenAndOdd: boolean
 	// Pages mirror their margins (style:page-usage "mirrored"): w:mirrorMargins. `mirrorMixed`: only
 	// some page styles do, which WordprocessingML (all pages or none) cannot hold.
@@ -283,9 +360,16 @@ export class Pages {
 		return fill
 	}
 
-	// The master page the next block is on when nothing but it is set (no columns open); undefined otherwise.
+	// Whether the current section holds no block yet.
+	private get empty(): boolean {
+		return this.body?.count === this.sectionStart
+	}
+
+	// The master page the next block is on when nothing but it is set (no columns open, not the first block of its
+	// section); undefined otherwise.
 	plainMaster(): string | undefined {
 		if (this.state === undefined) return this.firstMaster
+		if (this.empty) return undefined
 
 		return this.state.columns === undefined && this.saved.length === 0 ? this.state.master : undefined
 	}
@@ -293,6 +377,7 @@ export class Pages {
 	// Continues on master page `master` (a run of blocks translated on its own, from where the document had it).
 	resume(master: string): void {
 		this.firstStart ??= master
+		this.sectionStart = -1
 		this.state = { master, columns: undefined, type: "nextPage", pageStart: undefined }
 	}
 
@@ -326,29 +411,52 @@ export class Pages {
 			return true
 		}
 
-		if (master === this.state.master && restart === undefined) return false
+		const { columns, pageStart } = this.state
+
+		// The first block of its section: the section takes the page style, on a page of its own.
+		if (this.empty) {
+			if (this.body?.count === 0) this.firstStart = master
+
+			this.state = { master, columns, type: "nextPage", pageStart: restart ?? pageStart }
+
+			return true
+		}
+
+		// On the pages of a master with a follower the page style is the follower's by now: naming it starts a new first page.
+		if (
+			master === this.state.master &&
+			restart === undefined &&
+			this.follower(this.translator.sheet.masterPages.get(master)) === undefined
+		)
+			return false
 
 		this.close()
-		this.state = { master, columns: undefined, type: "nextPage", pageStart: restart }
+		this.state = { master, columns, type: "nextPage", pageStart: restart }
 
 		return true
 	}
 
 	openColumns(columns: OdfElement | undefined): void {
-		this.begin()
-
-		const state = this.current
-
-		this.close()
-		this.saved.push(state)
-		this.state = { master: state.master, columns, type: "continuous", pageStart: undefined }
+		this.saved.push(this.current)
+		this.changeColumns(columns)
 	}
 
 	closeColumns(): void {
-		const state = this.saved.pop() ?? this.current
+		this.changeColumns((this.saved.pop() ?? this.current).columns)
+	}
+
+	// The next block is in a section with `columns`, on the page it is on.
+	private changeColumns(columns: OdfElement | undefined): void {
+		const state = this.current
+
+		if (this.empty) {
+			this.state = { ...state, columns }
+
+			return
+		}
 
 		this.close()
-		this.state = { master: this.current.master, columns: state.columns, type: "continuous", pageStart: undefined }
+		this.state = { master: state.master, columns, type: "continuous", pageStart: undefined }
 	}
 
 	private get current(): SectionState {
@@ -359,6 +467,7 @@ export class Pages {
 
 	private close(): void {
 		this.body?.closeSection(this.sectPr(this.current))
+		this.sectionStart = this.body?.count ?? 0
 	}
 
 	finalSectPr(): string {
@@ -380,17 +489,11 @@ export class Pages {
 	get textWidth(): number {
 		const state = this.current
 		const master = this.translator.sheet.masterPages.get(state.master)
-		const main = this.follower(master) ?? master
-		const properties = this.layout(main)?.properties
-		const width =
-			length(properties, "fo:page-width", A4.width) -
-			length(properties, "fo:margin-left", A4.margin) -
-			length(properties, "fo:margin-right", A4.margin)
-		const columns = state.columns ?? properties?.children.find(child => child.name === "style:columns")
-		const count = Math.max(1, Number(columns?.attributes.get("fo:column-count") ?? "1") || 1)
-		const gap = parseLength(columns?.attributes.get("fo:column-gap")) ?? 0
+		const properties = this.layout(this.follower(master) ?? master)?.properties
+		const width = this.textWidthOfPage()
+		const { count, spaces } = columnsOf(state.columns ?? properties?.children.find(child => child.name === "style:columns"), width)
 
-		return Math.max(1, (width - gap * (count - 1)) / count)
+		return Math.max(1, (width - spaces) / count)
 	}
 
 	// The master page the first page's next-style-name leads to, when it is another.
@@ -405,7 +508,12 @@ export class Pages {
 		const main = follower ?? master
 		const layout = this.layout(main)
 
-		this.sections.push({ master: main?.name ?? state.master, layout: layout?.name, start: state.master })
+		this.sections.push({
+			master: main?.name ?? state.master,
+			layout: layout?.name,
+			start: state.master,
+			columned: state.columns !== undefined
+		})
 		const properties = layout?.properties
 
 		// One page colour holds for the whole document.
@@ -433,7 +541,14 @@ export class Pages {
 		const titlePage =
 			follower !== undefined || this.region(master, "header-first") !== undefined || this.region(master, "footer-first") !== undefined
 		const reference = (tag: "header" | "footer", type: string, part: string | undefined): void => {
-			if (part !== undefined) references += `<w:${tag}Reference w:type="${type}" r:id="${part}"/>`
+			const key = `${tag}:${type}`
+			// One this page style does not have is empty where an earlier section's would show.
+			const shown = part ?? (this.referenced.has(key) ? this.emptyRegion(tag) : undefined)
+
+			if (shown === undefined) return
+
+			this.referenced.add(key)
+			references += `<w:${tag}Reference w:type="${type}" r:id="${shown}"/>`
 		}
 
 		for (const tag of ["header", "footer"] as const) {
@@ -443,12 +558,11 @@ export class Pages {
 
 			if (this.evenAndOdd) reference(tag, "even", this.region(main, `${tag}-left`) ?? main_)
 
-			const first =
-				follower !== undefined
-					? (this.region(master, `${tag}-first`) ?? this.region(master, tag) ?? this.emptyRegion(tag))
-					: (this.region(master, `${tag}-first`) ?? (titlePage ? main_ : undefined))
+			if (!titlePage) continue
 
-			reference(tag, "first", first)
+			const first = this.region(master, `${tag}-first`)
+
+			reference(tag, "first", first ?? (follower === undefined ? main_ : (this.region(master, tag) ?? this.emptyRegion(tag))))
 		}
 
 		const pageWidth = length(properties, "fo:page-width", A4.width)
@@ -485,36 +599,17 @@ export class Pages {
 	}
 
 	private columnsXml(columns: OdfElement | undefined): string {
-		const count = Math.max(1, Math.min(45, Number(columns?.attributes.get("fo:column-count") ?? "1") || 1))
+		const { count, gap, each } = columnsOf(columns, this.textWidthOfPage())
 
 		if (columns === undefined || count <= 1) return ""
 
-		const gap = parseLength(columns.attributes.get("fo:column-gap")) ?? 0
 		const separator = columns.children.some(
 			child => child.name === "style:column-sep" && (child.attributes.get("style:style") ?? "solid") !== "none"
 		)
-		const widths = columns.children.filter(child => child.name === "style:column")
-		const weights = widths.map(column => Number((column.attributes.get("style:rel-width") ?? "").replace("*", "")) || 0)
-		const equal = widths.length !== count || weights.every(weight => weight === weights[0])
 
-		if (equal) return `<w:cols w:num="${count}" w:space="${twips(gap)}"${separator ? ' w:sep="1"' : ""}/>`
+		if (gap !== undefined) return `<w:cols w:num="${count}" w:space="${twips(gap)}"${separator ? ' w:sep="1"' : ""}/>`
 
-		// Unequal columns: rel-widths share the text width; each column's start and end indents form the gaps.
-		const total = weights.reduce((sum, weight) => sum + weight, 0) || 1
-		const width = this.textWidthOfPage()
-		let xml = `<w:cols w:num="${count}" w:equalWidth="0"${separator ? ' w:sep="1"' : ""}>`
-
-		for (let k = 0; k < widths.length; k++) {
-			const column = widths[k]
-			const start = parseLength(column?.attributes.get("fo:start-indent")) ?? 0
-			const end = parseLength(column?.attributes.get("fo:end-indent")) ?? 0
-			const nextStart = parseLength(widths[k + 1]?.attributes.get("fo:start-indent")) ?? 0
-			const share = (width * (weights[k] ?? 0)) / total
-
-			xml += `<w:col w:w="${twips(Math.max(1, share - start - end))}" w:space="${twips(k + 1 < widths.length ? end + nextStart : 0)}"/>`
-		}
-
-		return `${xml}</w:cols>`
+		return `<w:cols w:num="${count}" w:equalWidth="0"${separator ? ' w:sep="1"' : ""}>${each.map(({ width, space }) => `<w:col w:w="${twips(Math.max(1, width))}" w:space="${twips(space)}"/>`).join("")}</w:cols>`
 	}
 
 	private textWidthOfPage(): number {
@@ -577,12 +672,13 @@ export class Pages {
 			// A header or footer runs in its own master page's direction.
 			translator.direction = layoutRtl(layout)
 
+			const name = `${header ? "header" : "footer"}${this.nextPart++}.xml`
 			const flow = new MarkupFlow()
 			const lossyBefore = new Set(translator.blockLossy)
 
 			translator.blockLossy.clear()
 			translator.widths.push(this.textWidthOfMaster(master))
-			translator.regionBlocks(region.node, flow)
+			translator.regionBlocks(region.node, flow, name)
 			translator.widths.pop()
 
 			const lossy = translator.takeLossy()
@@ -601,7 +697,6 @@ export class Pages {
 			if (!flow.endsWithParagraph) flow.add(paragraph("", "", ""))
 
 			const tag = header ? "hdr" : "ftr"
-			const name = `${header ? "header" : "footer"}${this.nextPart++}.xml`
 			const markup = `${spacer !== undefined && !header ? blockXml(spacer) : ""}${flow.xml()}`
 
 			this.parts.set(`word/${name}`, encodeUtf8(`${XML_DECLARATION}<w:${tag} ${PART_NAMESPACES}>${markup}</w:${tag}>`))
@@ -635,7 +730,8 @@ export class Pages {
 		)
 	}
 
-	// An empty header or footer: the first page of a first-page chain whose first master has none.
+	// A header or footer that shows nothing and takes no room: the one of a first page or a later section whose page
+	// style has none.
 	private emptyRegion(tag: "header" | "footer"): string {
 		const key = `\u0000empty\u0000${tag}`
 		const known = this.regionParts.get(key)
@@ -645,7 +741,7 @@ export class Pages {
 		const name = `${tag}${this.nextPart++}.xml`
 		const root = tag === "header" ? "hdr" : "ftr"
 
-		this.parts.set(`word/${name}`, encodeUtf8(`${XML_DECLARATION}<w:${root} ${PART_NAMESPACES}><w:p/></w:${root}>`))
+		this.parts.set(`word/${name}`, encodeUtf8(`${XML_DECLARATION}<w:${root} ${PART_NAMESPACES}>${EMPTY_REGION}</w:${root}>`))
 		this.contentTypes.push(
 			`<Override PartName="/word/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${tag}+xml"/>`
 		)
