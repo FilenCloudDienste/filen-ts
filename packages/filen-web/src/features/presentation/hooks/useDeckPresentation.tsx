@@ -207,9 +207,13 @@ export function useDeckPresentation({
 				}
 
 				return
-			case "slide":
-				go(deck.slides.findIndex(slide => slide.ref === target.slide))
+			case "slide": {
+				const at = deck.slides.findIndex(slide => slide.ref === target.slide)
+
+				// A deleted slide, still named by a locked shape of a layout or by an ODP master: the next one, as for the jumps a delete rewrites.
+				go(at < 0 ? index + 1 : at)
 				return
+			}
 			case "customShow": {
 				const first = deck.info?.customShows.find(show => show.id === target.id)?.slides[0]
 

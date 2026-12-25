@@ -1,4 +1,5 @@
 import { colorXml, effectListXml, fillXml, geometryXml, lineXml } from "../../../presentation/render/markup"
+import { JUMP_REPLACEMENT } from "../../../presentation/edit/integrity"
 import { isRawPart } from "../../../presentation/edit/ops"
 import { isRefused } from "../../../presentation/refusal"
 import { imageId } from "./picture"
@@ -438,7 +439,7 @@ const SHOW_JUMPS: Readonly<Record<Extract<Action, { kind: "internal" }>["jump"],
 }
 
 // a:hlinkClick / a:hlinkHover / a:hlinkMouseOver of an action; undefined when the model cannot write it (a refused
-// action is only ever kept as its source; a jump to a slide without a part).
+// action is only ever kept as its source; spliced into the deck's own file, a jump to a slide without a part).
 export function actionXml(context: EmitContext, tag: string, action: Action): string | undefined {
 	const open = actionOpen(context, tag, action)
 
@@ -456,6 +457,12 @@ function actionOpen(context: EmitContext, tag: string, action: Action): string |
 			return `<${tag} r:id=""${attr("action", `ppaction://hlinkshowjump?jump=${SHOW_JUMPS[action.jump]}`)}`
 		case "slide": {
 			const part = context.slidePart?.(action.slide)
+
+			// A slide gone from the deck (deleted, still named by an ODP master or a locked shape): written from the model, the
+			// jump goes to the next one, as a delete turns the jumps to it. Not spliced into the deck's own file: the model
+			// would still say otherwise.
+			if (part === undefined && context.slidePart !== undefined && !splicing(context))
+				return actionOpen(context, tag, JUMP_REPLACEMENT)
 
 			return part === undefined
 				? undefined

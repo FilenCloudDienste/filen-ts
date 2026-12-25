@@ -2240,8 +2240,9 @@ function listenerMarkup(action: Action, styles: OdpStyles): string | Refused {
 		case "slide": {
 			const name = styles.env.pageName(action.slide)
 
+			// A slide gone from the deck (deleted after the shape was copied): the next one, as a delete turns the jumps to it.
 			return name === undefined
-				? refused("notFound", "the slide an action jumps to")
+				? `${head} presentation:action="${JUMPS["next"] ?? ""}"/>`
 				: `${head} presentation:action="show" xlink:href="#${escapeAttribute(name.replace(/%/gu, "%25"))}" xlink:type="simple"/>`
 		}
 		case "url":

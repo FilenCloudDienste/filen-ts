@@ -1,5 +1,6 @@
 import { OdfNs, readElement } from "../../../odf/index"
 import { digestOf, sameDigest } from "../../../presentation/edit/changes"
+import { JUMP_REPLACEMENT } from "../../../presentation/edit/integrity"
 import {
 	refused,
 	type Action,
@@ -225,7 +226,8 @@ function hrefOf(action: Action, scope: TextWriteScope): string | Refused {
 		case "slide": {
 			const name = scope.styles.env.pageName(action.slide)
 
-			return name === undefined ? refused("notFound", "the slide a link jumps to") : `#${name.replace(/%/gu, "%25")}`
+			// A slide gone from the deck (deleted after the text was copied): the next one, as a delete turns the jumps to it.
+			return name === undefined ? hrefOf(JUMP_REPLACEMENT, scope) : `#${name.replace(/%/gu, "%25")}`
 		}
 		case "internal": {
 			// A text link names a page: a relative jump is written to the page it lands on now. One that lands past the

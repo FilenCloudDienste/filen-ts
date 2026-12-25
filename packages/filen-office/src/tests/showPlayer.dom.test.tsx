@@ -808,6 +808,15 @@ describe("SlideShow", () => {
 		expect(show.onSlide).toHaveBeenLastCalledWith(3)
 	})
 
+	it("goes to the next slide on a jump to a slide the deck no longer has", async () => {
+		const policy: PresentationActionPolicy = { link: { allow: () => true, open: vi.fn() } }
+		const show = await mount(new Map([[slides[0]!.ref, { actions: { 2: { kind: "slide", slide: slideRef(999) } } }]]), { policy })
+
+		act(() => host.querySelector<HTMLButtonElement>('[data-fo-action="slide"]')?.click())
+		await settle(1000)
+		expect(show.onSlide).toHaveBeenLastCalledWith(1)
+	})
+
 	it("keeps the stage focused when a hotspot is pressed, so Space goes on with the show", async () => {
 		const b = new TimingBuilder()
 		const timing = b.root([b.mainSeq([]), b.interactive(2, [b.flyIn(3, "clickEffect", 400)])])

@@ -31,6 +31,8 @@ function bigDeck(count: number): { deck: Deck; context: SlideSourceReading } {
 
 	const deck = {
 		slides: [...refs],
+		masters: [],
+		layouts: [],
 		nodes: new Map(refs.map((ref, k) => [ref, node(ref, k + 1)])),
 		sections: [],
 		customShows: [],

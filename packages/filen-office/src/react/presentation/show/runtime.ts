@@ -918,7 +918,9 @@ export class ShowPlayer implements ShowController {
 
 				const index = this.props.slides.findIndex(slide => slide.ref === target.slide)
 
+				// A deleted slide, still named by a locked shape of a layout or by an ODP master: the next one, as for the jumps a delete rewrites.
 				if (index >= 0) this.goto(index)
+				else this.forward()
 
 				return
 			}

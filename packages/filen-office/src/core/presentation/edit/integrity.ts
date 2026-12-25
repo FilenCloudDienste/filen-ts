@@ -154,8 +154,17 @@ export interface JumpRewrite {
 // After a delete, a jump to a removed slide goes to the next slide (and is reported).
 export const JUMP_REPLACEMENT: Action = { kind: "internal", jump: "next" }
 
-function jumpsIn(shapes: readonly ShapeNode[], slide: SlideRef, targets: ReadonlySet<SlideRef>, out: JumpRewrite[]): void {
+// `writable`: only the shapes a save writes (none a lock keeps).
+function jumpsIn(
+	shapes: readonly ShapeNode[],
+	slide: SlideRef,
+	targets: ReadonlySet<SlideRef>,
+	out: JumpRewrite[],
+	writable = false
+): void {
 	for (const shape of shapes) {
+		if (writable && shape.lock !== undefined) continue
+
 		for (const trigger of ["click", "hover"] as const) {
 			const action = shape.actions?.[trigger]
 
@@ -197,11 +206,12 @@ function jumpsIn(shapes: readonly ShapeNode[], slide: SlideRef, targets: Readonl
 			})
 		}
 
-		if (shape.children !== undefined) jumpsIn(shape.children, slide, targets, out)
+		if (shape.children !== undefined) jumpsIn(shape.children, slide, targets, out, writable)
 	}
 }
 
-// The jumps to `targets` in the deck's parsed slides (other than the targets).
+// The jumps to `targets` in the deck's parsed slides (other than the targets) and, but for an ODP deck's, its layouts
+// and masters. A locked shape of those keeps its jump: it is no reason to refuse the delete.
 export function jumpsTo(deck: Deck, targets: ReadonlySet<SlideRef>): JumpRewrite[] {
 	const out: JumpRewrite[] = []
 
@@ -212,6 +222,13 @@ export function jumpsTo(deck: Deck, targets: ReadonlySet<SlideRef>): JumpRewrite
 
 		if (node !== undefined) jumpsIn(node.shapes, ref, targets, out)
 	}
+
+	if (deck.format !== "odp")
+		for (const ref of [...deck.masters, ...deck.layouts]) {
+			const node = deck.nodes.get(ref)
+
+			if (node !== undefined) jumpsIn(node.shapes, ref, targets, out, true)
+		}
 
 	return out
 }

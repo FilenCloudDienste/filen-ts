@@ -25,13 +25,28 @@ export interface PresentationActionPolicy {
 	readonly confirm?: (host: string, href: string, open: () => void) => void
 	readonly navigate?: (jump: PresentationJump) => void
 	readonly refused?: (notice: Extract<PresentationNotice, { kind: "refusedAction" }>) => void
-	// Internal text-run links (an anchor in the deck).
+	// Internal text-run links that are no jump (anchorJump).
 	readonly anchor?: (anchor: string) => void
 	// Plays the shape's own media (ppaction://media); absent: the action is inert.
 	readonly media?: (request: PresentationMediaRequest) => void
 	// A click action that names a macro (ppaction://macro), where macros are enabled for the deck; absent: the action
 	// stays refused. Only a click reaches it: a hover never does.
 	readonly macro?: (request: PresentationMacroRequest) => void
+}
+
+const JUMPS: ReadonlySet<string> = new Set(["next", "previous", "first", "last", "end", "lastViewed"])
+
+// The jump a text link's anchor names, as the text layout writes it (text/body.ts linkTarget): "slide:<ref>",
+// "jump:<name>" or "show:<id>:<1 when it returns>".
+function anchorJump(anchor: string): PresentationJump | undefined {
+	const [kind, value = "", returns] = anchor.split(":")
+
+	if (kind === "jump") return JUMPS.has(value) ? ({ kind: "internal", jump: value } as PresentationJump) : undefined
+	if ((kind !== "slide" && kind !== "show") || !/^\d+$/u.test(value)) return undefined
+
+	return kind === "slide"
+		? { kind: "slide", slide: Number(value) as SlideRef }
+		: { kind: "customShow", id: Number(value), returnAfter: returns === "1" }
 }
 
 export interface PresentationMacroRequest {
@@ -171,7 +186,10 @@ export function presentationActions(policy: PresentationActionPolicy): Presentat
 
 			if (link.kind === "external") return url(link.href, link.tooltip, trigger)
 
-			policy.anchor?.(link.anchor)
+			const jump = anchorJump(link.anchor)
+
+			if (jump === undefined) policy.anchor?.(link.anchor)
+			else policy.navigate?.(jump)
 
 			return "navigated"
 		}

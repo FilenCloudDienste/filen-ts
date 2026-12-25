@@ -500,81 +500,86 @@ describe("saves started back to back", () => {
 
 		// An edit burst with saves among it, each sent without waiting for the one before, 5 ms apart (a fix-check trace
 		// on a five-slide deck): a slide deleted, saved, restored by an undo and saved again, with moves around it.
-		// Slide refs as the deck hands them out (plain numbers in the trace).
-		const BURST = [
-			{ t: "op", op: { family: "slide", kind: "duplicate", slide: 4 } },
-			{ t: "op", op: { family: "slide", kind: "hide", slides: [1073741824], hidden: true } },
-			{
-				t: "op",
-				op: {
-					family: "shape",
-					kind: "setXfrm",
-					target: { slide: 6, id: 2 },
-					xfrm: { x: 112700, y: 100000, cx: 3000000, cy: 500000, rot: 0, flipH: false, flipV: false }
-				}
-			},
-			{
-				t: "op",
-				op: {
-					family: "shape",
-					kind: "setXfrm",
-					target: { slide: 6, id: 2 },
-					xfrm: { x: 125400, y: 100000, cx: 3000000, cy: 500000, rot: 0, flipH: false, flipV: false }
-				}
-			},
-			{ t: "op", op: { family: "slide", kind: "delete", slides: [4] } },
-			{ t: "save" },
-			{ t: "undo" },
-			{ t: "op", op: { family: "slide", kind: "add", at: 2, layout: 2 } },
-			{ t: "redo" },
-			{
-				t: "op",
-				op: {
-					family: "text",
-					kind: "setText",
-					target: { slide: 7, id: 2 },
-					body: { bodyPr: {}, lstStyle: { levels: [] }, paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "T10", rPr: {} }] }] }
-				}
-			},
-			{
-				t: "op",
-				op: {
-					family: "shape",
-					kind: "setXfrm",
-					target: { slide: 8, id: 2 },
-					xfrm: { x: 112700, y: 100000, cx: 3000000, cy: 500000, rot: 0, flipH: false, flipV: false }
-				}
-			},
-			{ t: "save" },
-			{ t: "op", op: { family: "slide", kind: "move", slides: [1073741824], to: 2 } },
-			{
-				t: "op",
-				op: {
-					family: "shape",
-					kind: "setXfrm",
-					target: { slide: 4, id: 2 },
-					xfrm: { x: 112700, y: 100000, cx: 3000000, cy: 500000, rot: 0, flipH: false, flipV: false }
-				}
-			},
-			{ t: "op", op: { family: "slide", kind: "add", at: 7, layout: 2 } },
-			{ t: "save" },
-			{ t: "save" },
-			{ t: "op", op: { family: "slide", kind: "move", slides: [5], to: 2 } },
-			{ t: "op", op: { family: "slide", kind: "duplicate", slide: 7 } },
-			{ t: "op", op: { family: "slide", kind: "delete", slides: [7] } },
-			{ t: "redo" },
-			{
-				t: "op",
-				op: {
-					family: "text",
-					kind: "setText",
-					target: { slide: 1073741825, id: 2 },
-					body: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "T22", rPr: {} }] }] }
-				}
-			},
-			{ t: "redo" },
-			{ t: "op", op: { family: "slide", kind: "delete", slides: [8] } }
-		] as unknown as readonly ({ readonly t: "op"; readonly op: DeckOp } | { readonly t: "save" | "undo" | "redo" })[]
+		// Its slides and first layout as the opened deck lists them; the slides added after are numbered by the editor.
+		const burstOf = ([one, two, three, four, five]: readonly SlideRef[], layout: SlideRef | undefined) =>
+			[
+				{ t: "op", op: { family: "slide", kind: "duplicate", slide: one } },
+				{ t: "op", op: { family: "slide", kind: "hide", slides: [1073741824], hidden: true } },
+				{
+					t: "op",
+					op: {
+						family: "shape",
+						kind: "setXfrm",
+						target: { slide: three, id: 2 },
+						xfrm: { x: 112700, y: 100000, cx: 3000000, cy: 500000, rot: 0, flipH: false, flipV: false }
+					}
+				},
+				{
+					t: "op",
+					op: {
+						family: "shape",
+						kind: "setXfrm",
+						target: { slide: three, id: 2 },
+						xfrm: { x: 125400, y: 100000, cx: 3000000, cy: 500000, rot: 0, flipH: false, flipV: false }
+					}
+				},
+				{ t: "op", op: { family: "slide", kind: "delete", slides: [one] } },
+				{ t: "save" },
+				{ t: "undo" },
+				{ t: "op", op: { family: "slide", kind: "add", at: 2, layout } },
+				{ t: "redo" },
+				{
+					t: "op",
+					op: {
+						family: "text",
+						kind: "setText",
+						target: { slide: four, id: 2 },
+						body: {
+							bodyPr: {},
+							lstStyle: { levels: [] },
+							paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "T10", rPr: {} }] }]
+						}
+					}
+				},
+				{
+					t: "op",
+					op: {
+						family: "shape",
+						kind: "setXfrm",
+						target: { slide: five, id: 2 },
+						xfrm: { x: 112700, y: 100000, cx: 3000000, cy: 500000, rot: 0, flipH: false, flipV: false }
+					}
+				},
+				{ t: "save" },
+				{ t: "op", op: { family: "slide", kind: "move", slides: [1073741824], to: 2 } },
+				{
+					t: "op",
+					op: {
+						family: "shape",
+						kind: "setXfrm",
+						target: { slide: one, id: 2 },
+						xfrm: { x: 112700, y: 100000, cx: 3000000, cy: 500000, rot: 0, flipH: false, flipV: false }
+					}
+				},
+				{ t: "op", op: { family: "slide", kind: "add", at: 7, layout } },
+				{ t: "save" },
+				{ t: "save" },
+				{ t: "op", op: { family: "slide", kind: "move", slides: [two], to: 2 } },
+				{ t: "op", op: { family: "slide", kind: "duplicate", slide: four } },
+				{ t: "op", op: { family: "slide", kind: "delete", slides: [four] } },
+				{ t: "redo" },
+				{
+					t: "op",
+					op: {
+						family: "text",
+						kind: "setText",
+						target: { slide: 1073741825, id: 2 },
+						body: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "T22", rPr: {} }] }] }
+					}
+				},
+				{ t: "redo" },
+				{ t: "op", op: { family: "slide", kind: "delete", slides: [five] } }
+			] as unknown as readonly ({ readonly t: "op"; readonly op: DeckOp } | { readonly t: "save" | "undo" | "redo" })[]
 
 		it("pptx: a burst of edits with saves among it, 5 ms apart, three times: every save writes, no edit undone", async () => {
 			for (let run = 0; run < 3; run++) {
@@ -591,7 +596,7 @@ describe("saves started back to back", () => {
 
 				const answers: Promise<string>[] = []
 
-				for (const action of BURST) {
+				for (const action of burstOf(d.session.deck.slides, d.session.deck.layouts[0])) {
 					if (action.t === "save")
 						answers.push(
 							d.begin().then(async begun => {

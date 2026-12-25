@@ -172,6 +172,23 @@ describe("presentation link policy", () => {
 		expect(p.anchor).toHaveBeenCalledWith("slide12")
 	})
 
+	it("follows a text link's jump as a shape's", () => {
+		const p = policy()
+		const jumps = [
+			["slide:12", { kind: "slide", slide: slideRef(12) }],
+			["jump:next", { kind: "internal", jump: "next" }],
+			["show:3:1", { kind: "customShow", id: 3, returnAfter: true }],
+			["show:3:0", { kind: "customShow", id: 3, returnAfter: false }]
+		] as const
+
+		for (const [anchor, jump] of jumps) {
+			expect(p.activator.link({ kind: "internal", anchor, tooltip: undefined }, CLICK)).toBe("navigated")
+			expect(p.navigate).toHaveBeenLastCalledWith(jump)
+		}
+
+		expect(p.anchor).not.toHaveBeenCalled()
+	})
+
 	it("accepts absolute http, https and mailto URLs only", () => {
 		expect(isPresentationUrl("https://a.example")).toBe(true)
 		expect(isPresentationUrl("mailto:x@y.z")).toBe(true)

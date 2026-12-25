@@ -1120,6 +1120,18 @@ export class PptxParts {
 
 		this.deck = deck
 
+		// Listed first: a master's or layout's action may jump to a slide.
+		const bySlideId = new Map<number, SlideRef>()
+
+		for (const slide of read.slides) {
+			if (!this.opc.has(slide.part)) continue
+
+			const ref = this.list("slide", slide.part, slide.id)
+
+			deck.slides.push(ref)
+			bySlideId.set(slide.id, ref)
+		}
+
 		// Masters, their layouts (in each master's sldLayoutIdLst order) and themes: parsed now, they are what every
 		// slide inherits from and what "change layout" lists.
 		for (const master of read.masters) {
@@ -1161,17 +1173,6 @@ export class PptxParts {
 		if (read.handoutMaster !== undefined && this.opc.has(read.handoutMaster)) {
 			deck.handoutMaster = this.list("handoutMaster", read.handoutMaster)
 			await this.parse(deck.handoutMaster, "handoutMaster", read.handoutMaster)
-		}
-
-		const bySlideId = new Map<number, SlideRef>()
-
-		for (const slide of read.slides) {
-			if (!this.opc.has(slide.part)) continue
-
-			const ref = this.list("slide", slide.part, slide.id)
-
-			deck.slides.push(ref)
-			bySlideId.set(slide.id, ref)
 		}
 
 		// Each slide's relationships and hidden flag, read slides at a time (independent reads, each a round trip
