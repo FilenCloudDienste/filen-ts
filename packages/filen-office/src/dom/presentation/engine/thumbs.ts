@@ -1,4 +1,4 @@
-import { sliceClock } from "../../../core/slicing"
+import { sliceClock, type Slicing } from "../../../core/slicing"
 import { PresentationError, type Deck, type SlideNode, type SlideRef } from "../../../core/presentation/model"
 import type { SlideRender } from "../../../core/presentation/output"
 import { slideShowsNumber } from "../../../core/presentation/slideNumbers"
@@ -6,7 +6,7 @@ import type { CallContext, EngineSession, ThumbsCapability } from "../engine"
 import type { BitmapLike } from "../protocol"
 import { presentationRealm, type RasterImage } from "../services"
 import { DecodedPictures, MAX_THUMB_WIDTH, MIN_THUMB_WIDTH, ThumbnailCache, rasterizeSlide, type RasterizedSlide } from "../thumbs"
-import { readPart, renderSlideFor } from "./view"
+import { readPart, renderSlideFor, viewParts, type ViewParts } from "./view"
 
 // Thumbnails for the rail and the slide sorter: each asked slide rendered, drawn on a canvas at the width asked and
 // sent as a bitmap through "thumbs" events, a few at a time, in the order asked (the page asks the visible window
@@ -95,9 +95,10 @@ export function sessionPictures(session: EngineSession): DecodedPictures {
 interface Pending {
 	readonly slide: SlideRef
 	revision: number
-	// The slide's revision with its layout's and master's (thumbStamp): what its cached raster is kept under.
+	// The slide's revision with those of its layout, master and theme (thumbStamp): what its cached raster is kept under.
 	readonly stamp: string
-	// What the stamp was made of (undefined when the slide was not parsed after its render).
+	// What the stamp was made of; undefined when an edit landed while the slide was rendered: the raster may show the
+	// slide before it.
 	readonly source: StampSource | undefined
 	readonly cached: RasterImage | undefined
 	readonly raster: Promise<RasterizedSlide | undefined> | undefined
@@ -107,10 +108,10 @@ function stampSourceOf(deck: Deck, node: SlideNode): StampSource {
 	return { revision: node.revision, parent: node.parent, numbered: slideShowsNumber(deck, node) }
 }
 
-// A slide's revision with those of the levels it is drawn on (the levels are never let go of): an edit of its layout
-// or master changes its picture without touching the slide. A slide that paints its number adds it: a reorder
-// changes its picture without touching it either.
-function thumbStamp(deck: Deck, ref: SlideRef, source: StampSource, places: () => ReadonlyMap<SlideRef, number>): string {
+// A slide's revision with those of the levels it is drawn on (the levels are never let go of) and of their themes: an
+// edit of its layout, master or theme changes its picture without touching the slide. A slide that paints its number
+// adds it: a reorder changes its picture without touching it either.
+function thumbStamp(deck: Deck, ref: SlideRef, source: StampSource, placeOf: (ref: SlideRef) => number): string {
 	let stamp = String(source.revision)
 
 	for (let parent = source.parent; parent !== undefined;) {
@@ -118,13 +119,30 @@ function thumbStamp(deck: Deck, ref: SlideRef, source: StampSource, places: () =
 
 		if (level === undefined) break
 
-		stamp += `.${String(level.revision)}`
+		stamp += `.${String(level.revision)}:${String(level.theme?.revision ?? "")}`
 		parent = level.parent
 	}
 
-	if (source.numbered) stamp += `#${String(deck.firstSlideNumber + (places().get(ref) ?? 0))}`
+	if (source.numbered) stamp += `#${String(deck.firstSlideNumber + placeOf(ref))}`
 
 	return stamp
+}
+
+// The stamp of a parsed slide as it is now.
+export function thumbStampOf(deck: Deck, node: SlideNode): string {
+	return thumbStamp(deck, node.ref, stampSourceOf(deck, node), ref => deck.slides.indexOf(ref))
+}
+
+// Slide, layout and master.
+const MAX_LEVELS = 3
+
+// `ref` parsed with the levels it is drawn on, all of which its stamp counts.
+export async function parsedForStamp(parts: ViewParts, ref: SlideRef, slicing: Slicing): Promise<SlideNode> {
+	const node = await parts.slide(ref, slicing)
+
+	for (let at = node, depth = 0; at.parent !== undefined && depth < MAX_LEVELS; depth++) at = await parts.slide(at.parent, slicing)
+
+	return node
 }
 
 export function thumbsCapabilityOf(
@@ -149,18 +167,21 @@ export function thumbsCapabilityOf(
 			const cache = sessionThumbnails(session)
 			const sources = stampSourcesOf(session)
 			const pictures = sessionPictures(session)
-			// Each slide's index, made once a numbered slide needs it.
-			let indices: Map<SlideRef, number> | undefined
-			const places = (): ReadonlyMap<SlideRef, number> => {
-				indices ??= new Map(deck.slides.map((ref, index) => [ref, index]))
+			// Each slide's index, made once a numbered slide needs it and again after a reorder.
+			let placed: { readonly slides: readonly SlideRef[]; readonly indices: ReadonlyMap<SlideRef, number> } | undefined
+			const placeOf = (slide: SlideRef): number => {
+				if (placed?.slides !== deck.slides)
+					placed = { slides: deck.slides, indices: new Map(deck.slides.map((ref, index) => [ref, index])) }
 
-				return indices
+				return placed.indices.get(slide) ?? 0
 			}
 			const clock = sliceClock(context.slicing)
 			const ahead: Pending[] = []
 			let batch: { slide: SlideRef; revision: number; bitmap: BitmapLike }[] = []
 			const flush = (): void => {
 				if (batch.length === 0) return
+				// The abort is already answered: nothing follows it.
+				if (signal.aborted) throw new PresentationError("aborted", "thumbnails")
 
 				session.emit({ type: "thumbs", items: batch })
 				batch = []
@@ -179,15 +200,19 @@ export function thumbsCapabilityOf(
 					if (raster === undefined) throw new PresentationError("tooLarge", "thumbnail canvas")
 
 					cache.invalidate(next.slide, next.stamp)
-					cache.put(ThumbnailCache.key(next.slide, next.stamp, width), raster.bitmap)
 
-					if (next.source === undefined) sources.delete(next.slide)
-					else sources.set(next.slide, next.source)
-
-					image = raster.bitmap
+					if (next.source === undefined) {
+						// Sent as it is, never kept, so the next request draws the slide anew.
+						sources.delete(next.slide)
+						batch.push({ slide: next.slide, revision: next.revision, bitmap: raster.bitmap })
+					} else {
+						sources.set(next.slide, next.source)
+						cache.put(ThumbnailCache.key(next.slide, next.stamp, width), raster.bitmap)
+						image = raster.bitmap
+					}
 				}
 
-				const copy = await realm.canvas.copy(image)
+				const copy = image === undefined ? undefined : await realm.canvas.copy(image)
 
 				if (copy !== undefined) batch.push({ slide: next.slide, revision: next.revision, bitmap: copy })
 				if (batch.length >= BATCH) flush()
@@ -201,7 +226,7 @@ export function thumbsCapabilityOf(
 					const node = deck.nodes.get(ref)
 					// A slide let go of: what its node was when its thumbnail was kept.
 					const kept = node === undefined ? sources.get(ref) : stampSourceOf(deck, node)
-					const stamp = kept === undefined ? undefined : thumbStamp(deck, ref, kept, places)
+					const stamp = kept === undefined ? undefined : thumbStamp(deck, ref, kept, placeOf)
 					const key = stamp === undefined ? undefined : ThumbnailCache.key(ref, stamp, width)
 					const cached: RasterImage | undefined = key === undefined ? undefined : cache.get(key)
 
@@ -215,15 +240,21 @@ export function thumbsCapabilityOf(
 							raster: undefined
 						})
 					} else {
+						// The deck's current ones: a save's commit replaces them.
+						const parts = viewParts(deck)
+						// Parsed before its render, so an edit landing in it shows against this stamp.
+						const parsed = parts === undefined ? node : await parsedForStamp(parts, ref, context.slicing)
+						const before = parsed === undefined ? undefined : thumbStamp(deck, ref, stampSourceOf(deck, parsed), placeOf)
 						const slide = await render(context, ref)
 						const rendered = deck.nodes.get(ref)
 						const source = rendered === undefined ? undefined : stampSourceOf(deck, rendered)
+						const drawn = source === undefined ? String(slide.revision) : thumbStamp(deck, ref, source, placeOf)
 
 						ahead.push({
 							slide: ref,
 							revision: slide.revision,
-							stamp: source === undefined ? String(slide.revision) : thumbStamp(deck, ref, source, places),
-							source,
+							stamp: drawn,
+							source: drawn === before ? source : undefined,
 							cached: undefined,
 							raster: rasterizeSlide(slide, {
 								canvas: realm.canvas,
@@ -248,6 +279,8 @@ export function thumbsCapabilityOf(
 
 					await finish()
 				}
+
+				flush()
 			} catch (error) {
 				for (const item of batch) item.bitmap.close()
 
@@ -263,8 +296,6 @@ export function thumbsCapabilityOf(
 
 				throw error
 			}
-
-			flush()
 		}
 	}
 }

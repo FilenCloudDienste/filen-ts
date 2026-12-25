@@ -7,7 +7,9 @@ import type { Effect, FillProps, ShapeNode } from "../core/presentation/model"
 import { effectsXml, fillXml } from "../core/presentation/render/markup"
 import { renderSlide } from "../core/presentation/render/slide"
 import type { SlideLayer } from "../core/presentation/output"
-import { outerEffectsBox } from "../dom/presentation/thumbs"
+import { planShowLayers } from "../dom/presentation/engine/show"
+import { outerEffectsBox, paintSlideCanvas } from "../dom/presentation/thumbs"
+import { RecordingCanvas } from "./presentationCanvasRecorder"
 import { parseXml, type XmlDocument } from "../core/xml/index"
 import { SLIDE, SLIDE_PART, THEME, THEME_PART, deckOf, renderServices, xfrm } from "./fixtures/presentation/renderDeck"
 
@@ -109,6 +111,54 @@ describe("outer shadows of a turned slide shape", () => {
 
 		expect(plain?.drawing.shadows[0]?.matrix).toBeUndefined()
 		expect(skewed?.drawing.shadows[0]?.matrix).toBeDefined()
+	})
+})
+
+describe("the reflection of a turned slide shape", () => {
+	const reflection: Effect = { kind: "reflection", blurRad: 0, stA: 50000, endA: 0, endPos: 100000, dist: 10 * EMU, dir: 5400000 }
+	const slide = { width: 1000, height: 1000 }
+	const placed = async (rot: number) => {
+		const shape = { ...shadowed(rot * 60000, reflection), xfrm: xfrm(400 * EMU, 400 * EMU, 200 * EMU, 100 * EMU, { rot: rot * 60000 }) }
+		const fixture = renderServices({ parts: { [THEME_PART]: THEME } })
+		const deck = deckOf([], [], [shape])
+		const render = await renderSlide(deck, SLIDE, fixture.services, SLICING)
+		const node = deck.nodes.get(SLIDE)
+		const layer = render.layers[0]
+
+		if (node === undefined || layer === undefined) throw new Error("no layer")
+
+		return { render, node, layer }
+	}
+
+	// The 200 x 100 shape about (500, 450), its copy 10 px past its own bottom edge.
+	it.each([
+		[0, [400, 510, 600, 610]],
+		[90, [340, 350, 440, 550]],
+		[180, [400, 290, 600, 390]],
+		[270, [560, 350, 660, 550]]
+	])("lies past its own bottom edge at %i degrees: painted, in the box a PDF draws and in its show layer", async (rot, copy) => {
+		const { render, node, layer } = await placed(rot)
+		const ctx = new RecordingCanvas(1000, 1000)
+
+		paintSlideCanvas(ctx, { ...render, layers: [layer] }, 1, { image: () => undefined })
+
+		const [mirrored] = ctx.ops("fill").filter(call => call.alpha < 1)
+		const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = mirrored?.transform ?? []
+		const xs = [0, 200].flatMap(x => [0, 100].map(y => a * x + c * y + e))
+		const ys = [0, 200].flatMap(x => [0, 100].map(y => b * x + d * y + f))
+
+		expect(round([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)])).toEqual(copy)
+
+		const box = outerEffectsBox(layer, slide)
+		const [x0 = 0, y0 = 0, x1 = 0, y1 = 0] = copy
+
+		// Its stroke slack, 4 px, around it.
+		expect(round([box?.x ?? 0, box?.y ?? 0, box?.width ?? 0, box?.height ?? 0])).toEqual([x0 - 4, y0 - 4, x1 - x0 + 8, y1 - y0 + 8])
+
+		const [, shown] = planShowLayers(render, node, { shapes: [2], dpr: 1 }, { w: 1000, h: 1000 })
+		const [left = 0, top = 0, right = 0, bottom = 0] = shown?.bounds ?? []
+
+		expect([left <= x0, top <= y0, right >= x1, bottom >= y1]).toEqual([true, true, true, true])
 	})
 })
 

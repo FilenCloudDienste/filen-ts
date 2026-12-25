@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from "vitest"
+import { mathLayout } from "../core/docx/layout/math"
 import type { MathElement } from "../core/math/index"
 import { latexEquation, ommlMathTree } from "../core/presentation/math"
 import type { SlideRender, TextPage } from "../core/presentation/output"
@@ -78,5 +79,38 @@ describe("equations painted", () => {
 		expect(hidden.calls.filter(call => call.op === "fillText").map(call => call.args[0])).not.toEqual(
 			expect.arrayContaining(["1", "2"])
 		)
+	})
+
+	it("draws each token where the layout put it, though the italic letters are narrower than the upright ones it measured", () => {
+		// 16 px a character upright, 14 px italic, as a serif with a real italic face measures.
+		class Serif extends RecordingCanvas {
+			override measureText(text: string): { readonly width: number } {
+				return { width: [...text].length * (this.font.startsWith("italic ") ? 14 : 16) }
+			}
+		}
+
+		const base = equationPage("FF0000")
+		const math = { tree: tree("a+b+c+d"), size: 32, color: "FF0000", display: true }
+		const { box, items } = mathLayout(math.tree, math.size, math.display, token => [...token].length * 16)
+		const ctx = new Serif(400, 108)
+		const text = {
+			...base,
+			page: { ...base.page, objectFloats: Float32Array.from([0, 0, box.width, box.ascent + box.descent]) },
+			maths: [math]
+		}
+
+		paintSlideCanvas(ctx, render(text), 1, { image: () => undefined })
+
+		const laid = items.flatMap(item => (item.kind === "text" ? [[item.text, item.x] as const] : []))
+		const calls = ctx.calls.filter(call => call.op === "fillText").slice(-laid.length)
+		const start = (calls[0]?.transform[4] ?? 0) + (calls[0]?.transform[0] ?? 0) * Number(calls[0]?.args[1])
+
+		expect(calls.map(call => call.args[0])).toEqual(laid.map(([token]) => token))
+
+		for (const [k, call] of calls.entries()) {
+			const drawn = (call.transform[4] ?? 0) + (call.transform[0] ?? 0) * Number(call.args[1])
+
+			expect(drawn - start, String(call.args[0])).toBeCloseTo((laid[k]?.[1] ?? Number.NaN) - (laid[0]?.[1] ?? 0), 3)
+		}
 	})
 })

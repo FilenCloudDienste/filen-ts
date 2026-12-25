@@ -406,6 +406,60 @@ describe("thumbnails capability", () => {
 		expect(Bitmap.made).toBe(Bitmap.closed)
 	})
 
+	it("draws a slide anew that was edited while its thumbnail was, or whose layout or theme was", async () => {
+		installPresentationRealm({ text: undefined as never, canvas: realm().canvas })
+
+		for (const edited of ["slide", "layout", "theme"] as const) {
+			const open = session()
+			const deck = open.session.deck
+			const [ref] = deck.slides
+			const node = ref === undefined ? undefined : deck.nodes.get(ref)
+			const layout = deck.nodes.get(node?.parent ?? slideRef(0))
+			const level = { slide: node, layout, theme: deck.nodes.get(layout?.parent ?? slideRef(0))?.theme }[edited]
+
+			if (ref === undefined || level === undefined) throw new Error("no slide")
+
+			let rendered = 0
+			const capability = thumbsCapabilityOf(
+				async (call, asked) => {
+					const drawn = await render(call, asked)
+
+					// Lands during the first render, whose picture is of the revision before it.
+					if (rendered++ === 0) level.revision++
+
+					return drawn
+				},
+				() => Promise.resolve(null)
+			)
+			const asked = async (): Promise<number[]> => {
+				open.events.length = 0
+				await capability.thumbnails(context(open.session), [ref], 192)
+
+				return open.events.flatMap(event =>
+					event.type === "thumbs"
+						? event.items.map(item => {
+								item.bitmap.close()
+
+								return item.revision
+							})
+						: []
+				)
+			}
+			const first = await asked()
+			const second = await asked()
+
+			expect([first.length, second]).toEqual([1, [node?.revision]])
+			expect(rendered).toBe(2)
+
+			// The picture of the slide as it is now is kept.
+			expect(await asked()).toEqual(second)
+			expect(rendered).toBe(2)
+
+			open.close()
+			expect(Bitmap.made).toBe(Bitmap.closed)
+		}
+	})
+
 	it("refuses widths out of range, unknown slides and a realm without a canvas, typed", async () => {
 		const open = session()
 		const capability = thumbsCapabilityOf(render, () => Promise.resolve(null))
@@ -438,6 +492,53 @@ describe("thumbnails capability", () => {
 
 		await expect(aborting.thumbnails({ ...call, signal }, open.session.deck.slides, 192)).rejects.toMatchObject({ reason: "aborted" })
 		expect(open.events).toHaveLength(0)
+
+		open.close()
+		expect(Bitmap.made).toBe(Bitmap.closed)
+	})
+
+	it("sends nothing once aborted, a group of thumbnails being filled at that moment included", async () => {
+		const open = session()
+		const signal = { aborted: false, onAbort: () => undefined }
+		const { canvas } = realm()
+		let copies = 0
+
+		installPresentationRealm({
+			text: undefined as never,
+			canvas: {
+				...canvas,
+				copy: image => {
+					// The last copy of a full group, and the last one of the call.
+					if (++copies === stopAt) signal.aborted = true
+
+					return canvas.copy(image)
+				}
+			}
+		})
+
+		const [first, second, third] = open.session.deck.slides as [SlideRef, SlideRef, SlideRef]
+		let stopAt = 0
+
+		for (const [at, sent] of [
+			[4, 0],
+			[6, 1]
+		] as const) {
+			open.events.length = 0
+			signal.aborted = false
+			copies = 0
+			stopAt = at
+
+			await expect(
+				thumbsCapabilityOf(render, () => Promise.resolve(null)).thumbnails(
+					{ ...context(open.session), signal },
+					[first, second, third, first, second, third],
+					192
+				)
+			).rejects.toMatchObject({ reason: "aborted" })
+			expect(open.events).toHaveLength(sent)
+
+			for (const item of open.events.flatMap(event => (event.type === "thumbs" ? event.items : []))) item.bitmap.close()
+		}
 
 		open.close()
 		expect(Bitmap.made).toBe(Bitmap.closed)

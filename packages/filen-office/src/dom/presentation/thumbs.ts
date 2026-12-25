@@ -18,6 +18,7 @@ import {
 	type UndrawnEffect
 } from "../../core/drawingml/canvasEffects"
 import { EMU_PER_PX, IDENTITY, multiply, type DrawingData, type DrawingImage } from "../../core/drawingml/index"
+import { invert } from "../../core/drawingml/paintShared"
 import type { Box } from "../../core/presentation/pages"
 import type { RenderEffects, SlideLayer, SlideRender, TextPage } from "../../core/presentation/output"
 import { MATH_OBJECT, PICTURE_BULLET_OBJECT, bulletImage } from "../../core/presentation/text/page"
@@ -102,26 +103,42 @@ function slideOffset(matrix: Matrix, dx: number, dy: number): [number, number] {
 	return [a * dx + c * dy, b * dx + d * dy]
 }
 
-// Draws what a layer's outer effects add under it (paintOuterEffects): `paint` draws the layer under an extra slide-px
-// matrix, as `silhouettes` where only its shadow lands. A shadow's offset is in the layer's drawing space (`matrix`
-// takes it to the slide), as the SVG compositor filters the drawing; a reflection mirrors the layer about its bottom
-// edge (`bottom`, slide y).
-function paintEffects(
+// The slide-px matrix a layer's reflection is drawn under: mirrored about its drawing's bottom edge, `distance` (drawing
+// px) below it, in the drawing's own space, as the SVG compositor mirrors it (a turned shape's turns with it).
+export function reflectionMatrix(layer: Pick<EffectsLayer, "drawing" | "matrix">, distance: number): Matrix {
+	const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = layer.matrix
+	const height = layer.drawing.height
+	const inverse = invert([a, b, c, d, e, f])
+
+	// A layer seen edge on: about the slide y of its bottom edge.
+	if (inverse === null) return [1, 0, 0, -1, 0, 2 * (f + d * height) + distance]
+
+	return multiply(multiply(layer.matrix, [1, 0, 0, -1, 0, 2 * height + distance]), inverse)
+}
+
+// Further than any layer of a slide reaches (slide px): copies drawn this far left cast only their shadows onto a canvas.
+export function awayFrom(slide: { readonly width: number; readonly height: number }): number {
+	return Math.max(slide.width, slide.height, 1) * 4
+}
+
+// Draws what a layer's outer `effects` add under it (paintOuterEffects): `paint` draws the layer under an extra slide-px
+// matrix, as `silhouettes` where only its shadow lands (`away` slide px to the left). A shadow's offset is in the
+// layer's drawing space, as the SVG compositor filters the drawing.
+export function paintLayerEffects(
 	ctx: Canvas2DLike<RasterImage>,
+	layer: Pick<EffectsLayer, "drawing" | "matrix">,
 	effects: RenderEffects,
 	scale: number,
-	paint: (extra: Matrix, silhouettes: boolean) => void,
-	undrawn: Map<UndrawnEffect, number>,
-	bottom: number,
 	away: number,
-	matrix: Matrix
+	paint: (extra: Matrix, silhouettes: boolean) => void,
+	undrawn: Map<UndrawnEffect, number> = new Map()
 ): void {
 	paintOuterEffects(
 		ctx,
 		effects,
 		{
 			offset: (dx, dy) => {
-				const [x, y] = slideOffset(matrix, dx, dy)
+				const [x, y] = slideOffset(layer.matrix, dx, dy)
 
 				return [x * scale, y * scale]
 			},
@@ -133,7 +150,7 @@ function paintEffects(
 			mirrored: (distance, alpha) => {
 				ctx.save()
 				ctx.globalAlpha *= alpha
-				paint([1, 0, 0, -1, 0, 2 * bottom + distance], false)
+				paint(reflectionMatrix(layer, distance), false)
 				ctx.restore()
 			}
 		},
@@ -152,8 +169,7 @@ export function paintSlideCanvas(
 ): Map<UndrawnEffect, number> {
 	const undrawn = new Map<UndrawnEffect, number>()
 	const base = [scale, 0, 0, scale, -origin.x * scale, -origin.y * scale]
-	// Further than any layer reaches: copies drawn this far left cast only their shadows onto the canvas.
-	const away = Math.max(render.background.width, render.background.height, 1) * 4
+	const away = awayFrom(render.background)
 
 	paintDrawingCanvas(ctx, render.background, base, images)
 
@@ -168,15 +184,14 @@ export function paintSlideCanvas(
 		const effects = layer.effects ?? []
 
 		if (effects.length > 0)
-			paintEffects(
+			paintLayerEffects(
 				ctx,
+				layer,
 				effects,
 				scale,
-				(extra, silhouettes) => paint(extra, layer.effectsOnText === true, layer.drawing, silhouettes),
-				undrawn,
-				layerBottom(layer),
 				away,
-				layer.matrix
+				(extra, silhouettes) => paint(extra, layer.effectsOnText === true, layer.drawing, silhouettes),
+				undrawn
 			)
 
 		paint([1, 0, 0, 1, 0, 0])
@@ -227,22 +242,11 @@ export function paintLayerText(
 
 // Intersects the clip with a layer's text clip (SlideLayer.textClip, TextPage px under `matrix`); the caller saves and
 // restores the state around it.
-export function clipText(
-	ctx: Canvas2DLike<RasterImage>,
-	[x0, y0, x1, y1]: readonly [number, number, number, number],
-	matrix: Matrix
-): void {
+function clipText(ctx: Canvas2DLike<RasterImage>, [x0, y0, x1, y1]: readonly [number, number, number, number], matrix: Matrix): void {
 	ctx.setTransform(matrix[0] ?? 1, matrix[1] ?? 0, matrix[2] ?? 0, matrix[3] ?? 1, matrix[4] ?? 0, matrix[5] ?? 0)
 	ctx.beginPath()
 	ctx.rect(x0, y0, x1 - x0, y1 - y0)
 	ctx.clip()
-}
-
-// The slide y of a layer's bottom edge: what its reflection mirrors about.
-function layerBottom(layer: EffectsLayer): number {
-	const [, , , d = 1, , f = 0] = layer.matrix
-
-	return f + d * layer.drawing.height
 }
 
 // The slide box of `width` x `height` under `matrix`.
@@ -310,7 +314,6 @@ export function outerEffectsBox(
 	items?: ItemRange
 ): Box | undefined {
 	const own = contentBox(layer)
-	const bottom = layerBottom(layer)
 	const [a = 1, b = 0, c = 0, d = 1] = layer.matrix
 	const linear = Math.max(Math.hypot(a, b), Math.hypot(c, d))
 	const first = (items?.start ?? 0) <= 0
@@ -335,7 +338,10 @@ export function outerEffectsBox(
 				break
 			case "reflection":
 				if ((effect.startAlpha + effect.endAlpha) / 2 > 0)
-					box = union(box, { ...own, y: 2 * bottom + effect.distance - (own.y + own.height) })
+					box = union(
+						box,
+						mappedBox(multiply(reflectionMatrix(layer, effect.distance), [1, 0, 0, 1, own.x, own.y]), own.width, own.height)
+					)
 				break
 			default:
 				break
@@ -420,16 +426,7 @@ export async function rasterizeLayerEffects(
 		if (effects.length > 0) {
 			const plain = layer.drawing.shadows.length > 0 ? { ...layer.drawing, shadows: [] } : layer.drawing
 
-			paintEffects(
-				ctx,
-				effects,
-				scale,
-				(extra, silhouettes) => paint(extra, onText, plain, silhouettes),
-				new Map(),
-				layerBottom(layer),
-				away,
-				layer.matrix
-			)
+			paintLayerEffects(ctx, layer, effects, scale, away, (extra, silhouettes) => paint(extra, onText, plain, silhouettes))
 		}
 
 		if (carried !== null) paint([1, 0, 0, 1, -away, 0], false, carried)
@@ -559,9 +556,10 @@ function paintEquations(ctx: Canvas2DLike<RasterImage>, text: TextPage, matrix: 
 				ctx.font = font(item.size, item.italic)
 
 				const natural = ctx.measureText(item.text).width
+				// A stretched glyph, and every token fitted to the width layout measured (upright), scaled about its origin.
+				const fitted = scaleX * (natural > 0 ? item.width / natural : 1)
 
-				// A stretched glyph scaled about its origin; every token fitted to the width layout measured.
-				place([scaleX * (natural > 0 ? item.width / natural : 1), 0, 0, scaleY, item.x * (1 - scaleX), item.y * (1 - scaleY)])
+				place([fitted, 0, 0, scaleY, item.x * (1 - fitted), item.y * (1 - scaleY)])
 				ctx.fillText(item.text, item.x, item.y)
 			} else if (item.kind === "rule") {
 				place(IDENTITY)

@@ -30,7 +30,8 @@ import {
 } from "../dom/presentation/engine/show"
 import { FragmentInt, LINE_FLOATS, LINE_INTS, LineFlag, LineFloat, LineInt } from "../core/text/displayList"
 import type { LayerPlan, ShowLayer } from "../dom/presentation/protocol"
-import { presentationTextServices } from "../dom/presentation/engine/view"
+import { thumbsCapability, thumbsCapabilityOf } from "../dom/presentation/engine/thumbs"
+import { presentationTextServices, readPart, renderSlideFor } from "../dom/presentation/engine/view"
 import { installPresentationRealm, MAX_CANVAS_SIDE, type RasterCanvas, type RasterImage } from "../dom/presentation/services"
 import { TIMING_XML, TimingBuilder } from "./animFixtures"
 import { fixtureTextPage } from "./fixtures/presentation/textPage"
@@ -942,6 +943,160 @@ describe("showCapability", () => {
 			} finally {
 				close()
 			}
+		}
+	})
+
+	it("does not keep a render an edit landed in", async () => {
+		const { context, ref, close } = await harness()
+		const deck = context.session.deck
+		const box = (): number | undefined => deck.nodes.get(ref)?.shapes.find(shape => shape.id === 4)?.xfrm?.x
+		let now = 0
+		// An edit at every pause: the render's last attempt shows the slide before the last of them.
+		const editing: CallContext = {
+			...context,
+			slicing: {
+				sliceMs: 8,
+				now: () => (now += 100),
+				pause: () => {
+					const shape = deck.nodes.get(ref)?.shapes.find(candidate => candidate.id === 4)
+					const node = deck.nodes.get(ref)
+
+					if (shape?.xfrm !== undefined && node !== undefined) {
+						shape.xfrm = { ...shape.xfrm, x: shape.xfrm.x + EMU }
+						node.revision++
+					}
+
+					return Promise.resolve()
+				}
+			}
+		}
+		const flyer = async (call: CallContext): Promise<number | undefined> =>
+			(await showCapability.timegraph(call, ref)).source?.geometry[11]
+
+		try {
+			expect(await flyer(editing)).toBeLessThan(box() ?? 0)
+			expect(await flyer(context)).toBe(box())
+		} finally {
+			close()
+		}
+	})
+
+	it("draws a slide anew whose layout, theme or place in the deck was edited", async () => {
+		const art = `${xfrm(914400, 914400, 914400, 914400)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>`
+		const number = body('<a:p><a:fld id="{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}" type="slidenum"><a:t>9</a:t></a:fld></a:p>')
+		const shapes = sp(3, "Number", undefined, xfrm(4572000, 914400, 914400, 914400), number)
+		const { context, ref, close } = await harness(
+			buildPptx({
+				slides: [{ shapes }, { shapes }],
+				layouts: [{ name: "Art", type: "blank", shapes: sp(2, "Logo", undefined, art) }]
+			})
+		)
+		const deck = context.session.deck
+		// Where the layout's art is, and the slide number.
+		const painted = async (): Promise<readonly [number | undefined, string | undefined]> => {
+			canvases.length = 0
+
+			for (const layer of await showCapability.layers(context, ref, 1280, { shapes: [], dpr: 1 })) layer.bitmap.close()
+
+			const calls = canvases.flatMap(canvas => canvas.calls)
+
+			return [
+				// The background starts at the slide's own corner.
+				calls.find(call => call.op === "moveTo" && call.transform[4] !== 0)?.transform[4],
+				calls.flatMap(call => (call.op === "fillText" ? [String(call.args[0])] : []))[0]
+			]
+		}
+
+		try {
+			await showCapability.timegraph(context, ref)
+
+			const layout = deck.nodes.get(deck.nodes.get(ref)?.parent ?? slideRef(0))
+			const master = deck.nodes.get(layout?.parent ?? slideRef(0))
+			const logo = layout?.shapes[0]
+
+			if (layout === undefined || master?.theme === undefined || logo?.xfrm === undefined) throw new Error("no layout")
+
+			logo.xfrm = { ...logo.xfrm, x: logo.xfrm.x + 100 * EMU }
+			// The render timegraph kept, as no revision tells of the move.
+			expect(await painted()).toEqual([96, "1"])
+
+			layout.revision++
+			expect(await painted()).toEqual([196, "1"])
+
+			logo.xfrm = { ...logo.xfrm, x: logo.xfrm.x + 100 * EMU }
+			master.theme.revision++
+			expect(await painted()).toEqual([296, "1"])
+
+			deck.slides = [...deck.slides].reverse()
+			expect(await painted()).toEqual([296, "2"])
+		} finally {
+			close()
+		}
+	})
+
+	it("keeps no thumbnail of a slide first parsed by a render edits of its layout landed in", async () => {
+		const art = `${xfrm(914400, 914400, 914400, 914400)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>`
+		const { context, ref, close } = await harness(
+			buildPptx({
+				slides: [{ shapes: "" }],
+				layouts: [{ name: "Art", type: "blank", shapes: sp(2, "Logo", undefined, art) }]
+			})
+		)
+		const deck = context.session.deck
+		const logo = (): ShapeNode | undefined => [...deck.nodes.values()].find(node => node.kind === "layout")?.shapes[0]
+		let now = 0
+		const editing: CallContext = {
+			...context,
+			slicing: {
+				sliceMs: 8,
+				now: () => (now += 100),
+				pause: () => {
+					const shape = logo()
+
+					for (const node of deck.nodes.values()) {
+						if (node.kind !== "layout" || shape?.xfrm === undefined) continue
+
+						shape.xfrm = { ...shape.xfrm, x: shape.xfrm.x + 10 * EMU }
+						node.revision++
+					}
+
+					return Promise.resolve()
+				}
+			}
+		}
+		// Where a thumbnail at the slide's own size draws the layout's art; undefined when nothing is drawn.
+		const drawn = async (call: CallContext): Promise<number | undefined> => {
+			canvases.length = 0
+			await thumbsCapabilityOf((_, slide) => renderSlideFor(call, slide), readPart).thumbnails(context, [ref], 1280)
+
+			return canvases.flatMap(canvas => canvas.calls).find(entry => entry.op === "moveTo" && entry.transform[4] !== 0)?.transform[4]
+		}
+		const place = (): number => (logo()?.xfrm?.x ?? 0) / EMU
+
+		try {
+			expect(deck.nodes.has(ref)).toBe(false)
+			expect(await drawn(editing)).toBeLessThan(place())
+			expect(await drawn(context)).toBe(place())
+			expect(await drawn(context)).toBeUndefined()
+		} finally {
+			close()
+		}
+	})
+
+	it("keeps the thumbnail of a slide its first render parsed", async () => {
+		const { context, ref, close } = await harness()
+		const drawn = async (): Promise<boolean> => {
+			canvases.length = 0
+			await thumbsCapability.thumbnails(context, [ref], 192)
+
+			return canvases.length > 0
+		}
+
+		try {
+			expect(context.session.deck.nodes.has(ref)).toBe(false)
+			expect([await drawn(), await drawn()]).toEqual([true, false])
+		} finally {
+			close()
 		}
 	})
 

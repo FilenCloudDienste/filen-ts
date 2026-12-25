@@ -8,7 +8,7 @@ import type {
 	TimingTree,
 	Transition
 } from "../../../core/anim/model"
-import { isMediaBehavior } from "../../../core/anim/attributes"
+import { attributeEntry, isMediaBehavior } from "../../../core/anim/attributes"
 import {
 	DRAWING_RUN,
 	RUN_INTS,
@@ -21,8 +21,7 @@ import {
 	type ParagraphElements
 } from "../../../core/anim/runs"
 import { compileSource } from "../../../core/anim/timegraph"
-import { paintTextPageCanvas } from "../../../core/drawingml/canvas"
-import { elementEffectsBounds } from "../../../core/drawingml/canvasEffects"
+import { elementEffectsBounds, reflectionAlpha } from "../../../core/drawingml/canvasEffects"
 import {
 	DrawingList,
 	EMU_PER_PX,
@@ -37,6 +36,7 @@ import {
 	type DrawingData,
 	type Rgba
 } from "../../../core/drawingml/index"
+import { clamp, invert, MAX_COORD, type Matrix } from "../../../core/drawingml/paintShared"
 import { findShape } from "../../../core/presentation/edit/changes"
 import { PresentationError, type ColorModel, type ShapeNode, type SlideNode, type SlideRef } from "../../../core/presentation/model"
 import type { RenderEffects, SlideLayer, SlideRender, TextPage } from "../../../core/presentation/output"
@@ -46,13 +46,17 @@ import { deckWebglTransitions, morphShapes, pptxGeometry } from "../../../core/a
 import { pptxParts } from "./open/pptx"
 import { effectiveClrMap, resolveColor, themeOf, toRgba } from "../../../core/presentation/theme"
 import { OBJECT_FLOATS, OBJECT_INTS, ObjectInt } from "../../../core/docx/layout/output"
+import { MATH_OBJECT } from "../../../core/presentation/text/page"
 import { sliceClock } from "../../../core/slicing"
 import {
 	FRAGMENT_FLOATS,
 	FRAGMENT_INTS,
+	FRAGMENT_KIND_MASK,
 	FRAGMENT_LEVEL_SHIFT,
+	FragmentFlag,
 	FragmentFloat,
 	FragmentInt,
+	FragmentKind,
 	LINE_FLOATS,
 	LINE_INTS,
 	LineFlag,
@@ -63,8 +67,8 @@ import type { CallContext, EngineSession, ShowCapability } from "../engine"
 import type { BitmapLike, LayerPlan, ShowLayer } from "../protocol"
 import { packAtlas } from "../../../core/anim/morph"
 import { MAX_CANVAS_SIDE, presentationRealm, type RasterCanvas } from "../services"
-import { clipText, decodeSlidePictures, paintLayerText, paintSlideCanvas } from "../thumbs"
-import { sessionPictures } from "./thumbs"
+import { awayFrom, decodeSlidePictures, paintLayerEffects, paintLayerText, paintSlideCanvas, reflectionMatrix } from "../thumbs"
+import { parsedForStamp, sessionPictures, thumbStampOf } from "./thumbs"
 import { readPart, renderSlideFor, viewParts } from "./view"
 
 // The slide show's side of the worker. timegraph(): the slide's timing compiled once against its layers (the budgets
@@ -93,6 +97,8 @@ const REACH = 1
 const TEXT_BLEED = 0.25
 // A run reaching a line's end extends this far past it (text px).
 const BAND_REACH = 1_000_000
+// How far above and below its page a run's line is cut across (text px; further off than any layer reaches).
+const LINE_REACH = 1 << 14
 
 type Range = { readonly target: "para" | "char"; readonly range: readonly [number, number] }
 type Box = [number, number, number, number]
@@ -431,31 +437,42 @@ export function runClips(
 	return out
 }
 
-// What a run paints (slide px), its lines widened by `reach` of their height; without bleed, the glyph box.
+// What a run paints (slide px), its lines widened by their bleed and effects; without bleed, the glyph box.
 function clipBounds(layer: SlideLayer, clips: readonly RunClip[], bleed: boolean): Box | undefined {
-	const data = layer.text?.page
+	const text = layer.text
 
-	if (data === undefined) return undefined
+	if (text === undefined) return undefined
 
+	const standing = bleed ? objectLines(text.page) : undefined
 	let effects = 0
 
-	if (bleed) for (const list of layer.text?.textEffects ?? []) effects = Math.max(effects, effectReach(list))
+	if (bleed) for (const list of text.textEffects) effects = Math.max(effects, effectReach(list))
 
 	let box: Box | undefined
 
 	for (const [line, x0, x1] of clips) {
-		const lf = line * LINE_FLOATS
-		const top = data.lineFloats[lf + LineFloat.TOP] ?? 0
-		const height = data.lineFloats[lf + LineFloat.HEIGHT] ?? 0
-		const left = data.lineFloats[lf + LineFloat.X] ?? 0
-		const width = data.lineFloats[lf + LineFloat.WIDTH] ?? 0
-		const reach = bleed ? Math.max(height * TEXT_BLEED, effects) : 0
-		const a = Math.max(x0, left - reach)
-		const b = Math.min(x1, left + width + reach)
+		const ink = bleed ? lineInk(text, line) : undefined
+		let content = ink?.box ?? lineBox(text.page, line)
+
+		for (const k of standing === undefined ? [] : objectsAcross(text.page, standing, line, x0, x1))
+			content = union(content, objectBox(text.page, k))
+
+		const reach = ink === undefined ? 0 : Math.max(ink.height * TEXT_BLEED, effects)
+		const a = Math.max(x0, content[0] - reach)
+		const b = Math.min(x1, Math.max(content[2] + reach, ink?.mirrored?.[2] ?? Number.NEGATIVE_INFINITY))
 
 		if (b <= a) continue
 
-		box = union(box, transformRect(layer.textMatrix ?? layer.matrix, a, top - reach, b, top + height + reach))
+		box = union(
+			box,
+			transformRect(
+				layer.textMatrix ?? layer.matrix,
+				a,
+				content[1] - reach,
+				b,
+				Math.max(content[3] + reach, ink?.mirrored?.[3] ?? Number.NEGATIVE_INFINITY)
+			)
+		)
 	}
 
 	return box
@@ -707,19 +724,23 @@ async function slideRender(context: CallContext, ref: SlideRef): Promise<{ reado
 	if (parts === undefined) throw new PresentationError("notImplemented", "show")
 	if (!session.deck.slides.includes(ref)) throw new PresentationError("notFound", "slide")
 
-	const parsed = await parts.slide(ref, context.slicing)
+	const parsed = await parsedForStamp(parts, ref, context.slicing)
 	const held = renders.get(session)
-	const key = (node: SlideNode): string => `${String(session.deck.revision)}:${String(node.revision)}`
-	const found = held?.find(entry => entry.ref === ref && entry.key === key(parsed))
+	const key = (node: SlideNode): string => `${String(session.deck.revision)}:${thumbStampOf(session.deck, node)}`
+	const before = key(parsed)
+	const found = held?.find(entry => entry.ref === ref && entry.key === before)
 
 	if (found !== undefined) return { node: parsed, render: found.render }
 
 	const render = await renderSlideFor(context, ref)
 	const node = session.deck.nodes.get(ref) ?? parsed
 
+	// The slide or what it is drawn on was edited while it was rendered: it may show it before the edit, and is not kept.
+	if (key(node) !== before) return { node, render }
+
 	if (held === undefined) session.onClose(() => renders.delete(session))
 
-	renders.set(session, [{ ref, key: key(node), render }, ...(held ?? []).filter(entry => entry.ref !== ref)].slice(0, KEPT_RENDERS))
+	renders.set(session, [{ ref, key: before, render }, ...(held ?? []).filter(entry => entry.ref !== ref)].slice(0, KEPT_RENDERS))
 
 	return { node, render }
 }
@@ -794,16 +815,22 @@ export interface LayerPiece {
 	readonly textOnly?: true
 	// A run's lines, each painted alone and clipped to the run's extent across it.
 	readonly clips?: readonly RunClip[]
+	// Only what the layer's effects cast from its text paints, not the text.
+	readonly castOnly?: true
 }
 
 export interface PlannedLayer {
 	readonly shape: number
 	readonly range?: Range
+	// ShowLayer.untinted.
+	readonly untinted?: true
 	// Paints the slide's background first (the first static run).
 	readonly background: boolean
 	readonly pieces: LayerPiece[]
 	// Slide px: x0, y0, x1, y1.
 	bounds: Box
+	// A run's glyph box (slide px), the same whatever its effects reach.
+	frame?: Box
 }
 
 // Per shape id, its ancestors' ids then its own (outermost first).
@@ -838,13 +865,9 @@ function linesOf(text: TextPage, from: number, to: number): TextPage {
 	}
 }
 
-// The objects (picture bullets, equations) of a text page that stand in the paragraphs `wanted`.
-function objectsOf(page: TextPage["page"], wanted: (paragraph: number) => boolean): Partial<TextPage["page"]> {
+// The objects `kept` (picture bullets, equations; indices) of a text page.
+function objectsOf(page: TextPage["page"], kept: readonly number[]): Partial<TextPage["page"]> {
 	if (page.objectCount === 0) return {}
-
-	const kept: number[] = []
-
-	for (let k = 0; k < page.objectCount; k++) if (wanted(page.objectInts[k * OBJECT_INTS + ObjectInt.SOURCE] ?? -1)) kept.push(k)
 
 	return {
 		objectCount: kept.length,
@@ -852,6 +875,128 @@ function objectsOf(page: TextPage["page"], wanted: (paragraph: number) => boolea
 		objectInts: Int32Array.from(kept.flatMap(k => [...page.objectInts.subarray(k * OBJECT_INTS, (k + 1) * OBJECT_INTS)])),
 		objectKinds: Uint8Array.from(kept, k => page.objectKinds[k] ?? 0)
 	}
+}
+
+// The shapes with a behaviour that changes their text's colour.
+function recoloured(timing: TimingTree | undefined): Set<number> {
+	const out = new Set<number>()
+
+	forEachBehavior(timing, behavior => {
+		if (isMediaBehavior(behavior)) return
+
+		const { target, attrNames } = behavior.common
+
+		if ((target.kind === "shape" || target.kind === "text") && attrNames.some(name => attributeEntry(name)?.dom === "textColor"))
+			out.add(target.shape)
+	})
+
+	return out
+}
+
+// A text piece of a shape whose text colour animates, cut into what the colour is not put on (the shadow and glow it
+// casts, its picture bullets) and its glyphs and equations, each part with its own mirror image; undefined when it has
+// nothing of the former.
+function untintedParts(piece: LayerPiece): { readonly under: readonly LayerPiece[]; readonly glyphs: LayerPiece } | undefined {
+	const { layer } = piece
+	const text = layer.text
+
+	if (text === undefined) return undefined
+
+	const page = text.page
+	const effects = layer.effectsOnText === true ? (layer.effects ?? []) : []
+	const casts = effects.filter(effect => effect.kind === "outerShadow" || effect.kind === "glow")
+	const mirrors = effects.filter(effect => effect.kind === "reflection")
+	const standing = objectLines(page)
+	const pictures: number[] = []
+	const equations: number[] = []
+
+	for (let k = 0; k < page.objectCount; k++) (page.objectKinds[k] === MATH_OBJECT ? equations : pictures).push(k)
+
+	const bulleted =
+		piece.clips === undefined || standing === undefined
+			? pictures.length > 0
+			: piece.clips.some(([line, x0, x1]) =>
+					objectsAcross(page, standing, line, x0, x1).some(k => page.objectKinds[k] !== MATH_OBJECT)
+				)
+
+	if (casts.length === 0 && !bulleted) return undefined
+
+	const part = (changed: Partial<TextPage["page"]>): LayerPiece => ({
+		...piece,
+		layer: { ...layer, effects: mirrors, text: { ...text, page: { ...page, ...changed } } }
+	})
+
+	return {
+		under: [
+			...(casts.length > 0 ? [{ ...piece, layer: { ...layer, effects: casts }, castOnly: true as const }] : []),
+			...(bulleted ? [part({ ...objectsOf(page, pictures), ...withoutFragments(page) })] : [])
+		],
+		glyphs: part(objectsOf(page, equations))
+	}
+}
+
+// A text page's lines with nothing written on them.
+function withoutFragments(page: TextPage["page"]): Partial<TextPage["page"]> {
+	const lineInts = page.lineInts.slice()
+
+	for (let line = 0; line < page.lineCount; line++) {
+		lineInts[line * LINE_INTS + LineInt.FRAGMENT_COUNT] = 0
+		lineInts[line * LINE_INTS + LineInt.FIRST_DECORATION] = 0
+	}
+
+	return { lineInts, decorationCount: 0 }
+}
+
+// The line each object of a text page stands on: an equation its own fragment's (they come in the lines' order), a picture
+// bullet its paragraph's first; undefined for a page without any.
+function objectLines(page: TextPage["page"]): Int32Array | undefined {
+	if (page.objectCount === 0) return undefined
+
+	const out = new Int32Array(page.objectCount).fill(-1)
+	const first = new Map<number, number>()
+	let math = 0
+
+	for (let line = 0; line < page.lineCount; line++) {
+		const source = page.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? -1
+		const from = page.lineInts[line * LINE_INTS + LineInt.FIRST_FRAGMENT] ?? 0
+		const to = from + (page.lineInts[line * LINE_INTS + LineInt.FRAGMENT_COUNT] ?? 0)
+
+		if (!first.has(source)) first.set(source, line)
+
+		for (let k = from; k < to; k++) {
+			if (((page.fragmentInts[k * FRAGMENT_INTS + FragmentInt.INFO] ?? 0) & FRAGMENT_KIND_MASK) !== FragmentKind.OBJECT) continue
+
+			while (math < page.objectCount && page.objectKinds[math] !== MATH_OBJECT) math++
+
+			if (math < page.objectCount) out[math++] = line
+		}
+	}
+
+	for (let k = 0; k < page.objectCount; k++) {
+		if (page.objectKinds[k] !== MATH_OBJECT) out[k] = first.get(page.objectInts[k * OBJECT_INTS + ObjectInt.SOURCE] ?? -1) ?? -1
+	}
+
+	return out
+}
+
+function objectBox(page: TextPage["page"], k: number): Box {
+	const [x = 0, y = 0, width = 0, height = 0] = page.objectFloats.subarray(k * OBJECT_FLOATS, (k + 1) * OBJECT_FLOATS)
+
+	return [x, y, x + width, y + height]
+}
+
+// The objects of a line (`standing`: objectLines) whose middle lies between x0 and x1: each in one run of the line.
+function objectsAcross(page: TextPage["page"], standing: Int32Array, line: number, x0: number, x1: number): number[] {
+	const out: number[] = []
+
+	standing.forEach((at, k) => {
+		const [left, , right] = objectBox(page, k)
+		const middle = (left + right) / 2
+
+		if (at === line && middle >= x0 && middle < x1) out.push(k)
+	})
+
+	return out
 }
 
 // The text of the paragraphs `wanted` as pages of their own, one per run of neighbouring ones; none for a run that
@@ -878,8 +1023,15 @@ export function paragraphPages(text: TextPage, wanted: (paragraph: number) => bo
 		const lines = linesOf(text, from, line)
 		const first = sourceOf(from)
 		const last = sourceOf(line - 1)
+		const kept: number[] = []
 
-		out.push({ ...lines, page: { ...lines.page, ...objectsOf(page, paragraph => paragraph >= first && paragraph <= last) } })
+		for (let k = 0; k < page.objectCount; k++) {
+			const paragraph = page.objectInts[k * OBJECT_INTS + ObjectInt.SOURCE] ?? -1
+
+			if (paragraph >= first && paragraph <= last) kept.push(k)
+		}
+
+		out.push({ ...lines, page: { ...lines.page, ...objectsOf(page, kept) } })
 	}
 
 	return out
@@ -896,6 +1048,72 @@ function effectReach(effects: RenderEffects | undefined): number {
 	return reach
 }
 
+// How far below its box a text's reflection reaches (`height`: its style's ascent and descent), as the canvas painter
+// draws it; 0 for none.
+function reflectionReach(effects: RenderEffects | undefined, height: number): number {
+	const effect = effects?.find(candidate => candidate.kind === "reflection")
+
+	if (effect === undefined) return 0
+
+	const endPos = clamp(effect.endPos, 0, 1, 0)
+
+	return clamp(effect.startAlpha, 0, 1, 0) === 0 || endPos === 0 ? 0 : clamp(effect.distance, 0, MAX_COORD, 0) + endPos * height
+}
+
+// A line's own box (text px).
+function lineBox(page: TextPage["page"], line: number): Box {
+	const lf = line * LINE_FLOATS
+	const x = page.lineFloats[lf + LineFloat.X] ?? 0
+	const top = page.lineFloats[lf + LineFloat.TOP] ?? 0
+
+	return [x, top, x + (page.lineFloats[lf + LineFloat.WIDTH] ?? 0), top + (page.lineFloats[lf + LineFloat.HEIGHT] ?? 0)]
+}
+
+// What a line paints (text px).
+interface LineInk {
+	// Its box with its glyphs, which stand out of lines set closer than their size.
+	readonly box: Box
+	// The tallest of the line and its glyphs.
+	readonly height: number
+	// Where its glyphs' reflections land, with the glyphs.
+	readonly mirrored: Box | undefined
+}
+
+function lineInk(text: TextPage, line: number): LineInk {
+	const page = text.page
+	const baseline = page.lineFloats[line * LINE_FLOATS + LineFloat.BASELINE] ?? 0
+	const first = page.lineInts[line * LINE_INTS + LineInt.FIRST_FRAGMENT] ?? 0
+	const end = first + (page.lineInts[line * LINE_INTS + LineInt.FRAGMENT_COUNT] ?? 0)
+	let box = lineBox(page, line)
+	let height = box[3] - box[1]
+	let mirrored: Box | undefined
+
+	for (let k = first; k < end; k++) {
+		const style = text.styles[page.fragmentInts[k * FRAGMENT_INTS + FragmentInt.STYLE] ?? -1]
+		const ascent = style?.ascent ?? 0
+		const descent = style?.descent ?? 0
+		const left = page.fragmentFloats[k * FRAGMENT_FLOATS + FragmentFloat.X] ?? 0
+		const right = left + (page.fragmentFloats[k * FRAGMENT_FLOATS + FragmentFloat.WIDTH] ?? 0)
+		const y = baseline - (style?.shift ?? 0)
+		const below = reflectionReach(text.textEffects[style?.effects ?? -1], ascent + descent)
+
+		box = union(box, [left, y - ascent, right, y + descent])
+		height = Math.max(height, ascent + descent)
+
+		if (below === 0) continue
+
+		// An upright cluster of sideways text is drawn turned counter-clockwise: below it is to its right.
+		mirrored = union(
+			mirrored,
+			((page.fragmentInts[k * FRAGMENT_INTS + FragmentInt.INFO] ?? 0) & FragmentFlag.UPRIGHT) === 0
+				? [left, y - ascent, right, y + descent + below]
+				: [left, y - ascent, (left + right + ascent + descent) / 2 + below, y + descent]
+		)
+	}
+
+	return { box, height, mirrored }
+}
+
 // What a layer's text paints (slide px): its lines, their glyphs and objects, with the text box unless `linesOnly`, widened by
 // their bleed and effects.
 function textBounds(layer: SlideLayer, linesOnly: boolean): Box | undefined {
@@ -905,56 +1123,36 @@ function textBounds(layer: SlideLayer, linesOnly: boolean): Box | undefined {
 
 	const page = text.page
 	let box: Box | undefined = linesOnly ? undefined : [0, 0, page.width, page.height]
-	let lineHeight = 0
-	let glyphHeight = 0
+	let height = 0
+	let mirrored: Box | undefined
 
 	for (let line = 0; line < page.lineCount; line++) {
-		const lf = line * LINE_FLOATS
-		const li = line * LINE_INTS
-		const top = page.lineFloats[lf + LineFloat.TOP] ?? 0
-		const height = page.lineFloats[lf + LineFloat.HEIGHT] ?? 0
-		const baseline = page.lineFloats[lf + LineFloat.BASELINE] ?? 0
-		const x = page.lineFloats[lf + LineFloat.X] ?? 0
-		const first = page.lineInts[li + LineInt.FIRST_FRAGMENT] ?? 0
-		const end = first + (page.lineInts[li + LineInt.FRAGMENT_COUNT] ?? 0)
+		const ink = lineInk(text, line)
 
-		box = union(box, [x, top, x + (page.lineFloats[lf + LineFloat.WIDTH] ?? 0), top + height])
-		lineHeight = Math.max(lineHeight, height)
+		box = union(box, ink.box)
+		height = Math.max(height, ink.height)
 
-		// Glyphs stand out of lines set closer than their size.
-		for (let k = first; k < end; k++) {
-			const left = page.fragmentFloats[k * FRAGMENT_FLOATS + FragmentFloat.X] ?? 0
-			const style = text.styles[page.fragmentInts[k * FRAGMENT_INTS + FragmentInt.STYLE] ?? -1]
-			const y = baseline - (style?.shift ?? 0)
-
-			box = union(box, [
-				left,
-				y - (style?.ascent ?? 0),
-				left + (page.fragmentFloats[k * FRAGMENT_FLOATS + FragmentFloat.WIDTH] ?? 0),
-				y + (style?.descent ?? 0)
-			])
-			glyphHeight = Math.max(glyphHeight, (style?.ascent ?? 0) + (style?.descent ?? 0))
-		}
+		if (ink.mirrored !== undefined) mirrored = union(mirrored, ink.mirrored)
 	}
 
-	// So do equations.
-	for (let k = 0; k < page.objectCount; k++) {
-		const [x = 0, y = 0, width = 0, height = 0] = page.objectFloats.subarray(k * OBJECT_FLOATS, (k + 1) * OBJECT_FLOATS)
-
-		box = union(box, [x, y, x + width, y + height])
-	}
+	// Equations stand out of their lines too.
+	for (let k = 0; k < page.objectCount; k++) box = union(box, objectBox(page, k))
 
 	if (box === undefined) return undefined
 
-	let reach = Math.max(lineHeight, glyphHeight) * TEXT_BLEED
+	let reach = height * TEXT_BLEED
 
 	for (const effects of text.textEffects) reach = Math.max(reach, effectReach(effects))
 
-	return transformRect(layer.textMatrix ?? layer.matrix, box[0] - reach, box[1] - reach, box[2] + reach, box[3] + reach)
+	return transformRect(
+		layer.textMatrix ?? layer.matrix,
+		...union(mirrored, [box[0] - reach, box[1] - reach, box[2] + reach, box[3] + reach])
+	)
 }
 
 // What a drawing paints (drawing px): its frame, and every item's extent past it (a callout's pointer, a line's
-// arrowhead): a path's extrema widened by half its stroke, an image's or text's local box, each under its matrix.
+// arrowhead): a path's extrema widened by half its stroke, an image's or text's local box, each under its matrix, and
+// the shadows they cast.
 export function drawingExtent(drawing: DrawingData): Box {
 	let box: Box = [0, 0, drawing.width, drawing.height]
 	const count = Math.min(drawing.itemCount, Math.floor(drawing.itemInts.length / ITEM_INTS))
@@ -1005,39 +1203,59 @@ export function drawingExtent(drawing: DrawingData): Box {
 		const stroke = drawing.strokes[drawing.itemInts[i + ItemInt.STROKE] ?? -1]
 		const half = stroke === undefined ? 0 : (stroke.width / 2) * Math.max(Math.hypot(a, b), Math.hypot(c, d))
 
-		box = union(box, [x0 - half, y0 - half, x1 + half, y1 + half])
+		const painted: Box = [x0 - half, y0 - half, x1 + half, y1 + half]
+		const shadow = drawing.shadows[drawing.itemInts[i + ItemInt.SHADOW] ?? -1]
+
+		box = union(box, painted)
+
+		if (shadow !== undefined) box = union(box, shadowExtent(shadow, painted, [a, b, c, d, e, ff]))
 	}
 
 	return box
 }
 
+// Where an item (`painted`, drawing px; its matrix `m`) casts a shadow.
+function shadowExtent(shadow: DrawingData["shadows"][number], painted: Box, m: Matrix): Box {
+	const inverse = shadow.matrix === undefined ? null : invert(m)
+	// A scaled or skewed one: through its transform of the item's local space.
+	const [x0, y0, x1, y1] =
+		shadow.matrix === undefined || inverse === null ? painted : transformRect(multiply(multiply(m, shadow.matrix), inverse), ...painted)
+	const blur = 2 * shadow.blur
+
+	return [x0 + shadow.dx - blur, y0 + shadow.dy - blur, x1 + shadow.dx + blur, y1 + shadow.dy + blur]
+}
+
+// `box` (slide px) with where a layer's own effects land, cast from what paints in it.
+function effectsBounds(layer: SlideLayer, box: Box): Box {
+	const reach = effectReach(layer.effects)
+	const out: Box = [box[0] - reach, box[1] - reach, box[2] + reach, box[3] + reach]
+	const reflection = layer.effects?.find(effect => effect.kind === "reflection")
+
+	return reflection === undefined || reflectionAlpha(reflection) === 0
+		? out
+		: union(out, transformRect(reflectionMatrix(layer, reflection.distance), ...out))
+}
+
 function pieceBounds(piece: LayerPiece): Box | undefined {
 	const layer = piece.layer
-	let box: Box | undefined
+	const text = piece.clips === undefined ? textBounds(layer, piece.textOnly === true) : clipBounds(layer, piece.clips, true)
 
-	if (piece.clips !== undefined) return clipBounds(layer, piece.clips, true)
+	if (piece.textOnly === true || piece.clips !== undefined)
+		return text === undefined || layer.effectsOnText !== true ? text : effectsBounds(layer, text)
 
-	if (piece.textOnly !== true) {
-		const reach = effectReach(layer.effects)
-		const [dx0, dy0, dx1, dy1] = drawingExtent(layer.drawing)
-		const drawn = transformRect(layer.matrix, dx0, dy0, dx1, dy1)
-		// The outer effects of elements nested in the drawing (a grouped shape's glow or reflection) reach past it, and
-		// the layer's own effects are cast from them too.
-		const nested = elementEffectsBounds(layer.drawing)
-		const [x0, y0, x1, y1] =
-			nested === undefined
-				? drawn
-				: union(drawn, transformRect(layer.matrix, nested.x, nested.y, nested.x + nested.width, nested.y + nested.height))
-		const reflection = layer.effects?.find(effect => effect.kind === "reflection")
-		// A reflection mirrors what is drawn about the drawing's bottom edge.
-		const below = reflection === undefined ? y1 : Math.max(y1, 2 * drawn[3] + reflection.distance - y0)
+	const [dx0, dy0, dx1, dy1] = drawingExtent(layer.drawing)
+	const drawn = transformRect(layer.matrix, dx0, dy0, dx1, dy1)
+	// The outer effects of elements nested in the drawing (a grouped shape's glow or reflection) reach past it, and
+	// the layer's own effects are cast from them too, and from its text where they are drawn on it.
+	const nested = elementEffectsBounds(layer.drawing)
+	const content =
+		nested === undefined
+			? drawn
+			: union(drawn, transformRect(layer.matrix, nested.x, nested.y, nested.x + nested.width, nested.y + nested.height))
 
-		box = [x0 - reach, y0 - reach, x1 + reach, below + reach]
-	}
+	if (text === undefined) return effectsBounds(layer, content)
 
-	const text = textBounds(layer, piece.textOnly === true)
-
-	return text === undefined ? box : union(box, text)
+	return layer.effectsOnText === true ? effectsBounds(layer, union(content, text)) : union(effectsBounds(layer, content), text)
 }
 
 // Whether a slide entered with `own` or left with `next` (the next slide's transition) is drawn with its backdrop
@@ -1054,14 +1272,15 @@ export function backdropWanted(own: Transition | undefined, next: Transition | u
 // The output layers of a render for a plan, in z-order: static runs (shape -1, the first with the background) and the
 // planned shapes' layers, each with its bounds (slide px, kept within one slide size around the slide). With
 // `backdrop`, the background and the master and layout art before the slide's own shapes are a layer of their own
-// (shape -2) under the first static run.
+// (shape -2) under the first static run. A text range of a shape in `recoloured` has what its colour is not put on in a
+// layer of its own under its glyphs.
 export function planShowLayers(
 	render: SlideRender,
 	node: SlideNode,
 	plan: LayerPlan,
 	slide: { readonly w: number; readonly h: number },
 	measure?: TextMeasure,
-	options: { readonly backdrop?: boolean } = {}
+	options: { readonly backdrop?: boolean; readonly recoloured?: ReadonlySet<number> } = {}
 ): PlannedLayer[] {
 	const planned = new Set(plan.shapes)
 	const rangesOf = new Map<number, readonly Range[]>()
@@ -1078,23 +1297,39 @@ export function planShowLayers(
 	]
 	// Master and layout art reach the backdrop until the slide's own first shape.
 	let backdrop = options.backdrop === true
-	const output = (shape: number, range: Range | undefined): PlannedLayer => {
+	const output = (shape: number, range: Range | undefined, untinted = false): PlannedLayer => {
 		const last = out[out.length - 1]
 
 		if (
 			last !== undefined &&
 			last.shape === shape &&
+			(last.untinted === true) === untinted &&
 			last.range?.target === range?.target &&
 			last.range?.range[0] === range?.range[0] &&
 			last.range?.range[1] === range?.range[1]
 		)
 			return last
 
-		const made: PlannedLayer = { shape, ...(range === undefined ? {} : { range }), background: false, pieces: [], bounds: [0, 0, 0, 0] }
+		const made: PlannedLayer = {
+			shape,
+			...(range === undefined ? {} : { range }),
+			...(untinted ? { untinted } : {}),
+			background: false,
+			pieces: [],
+			bounds: [0, 0, 0, 0]
+		}
 
 		out.push(made)
 
 		return made
+	}
+	// The text of a range built on its own.
+	const outputText = (shape: number, range: Range, pieces: readonly LayerPiece[]): void => {
+		const cut = pieces.map(piece => (options.recoloured?.has(shape) === true ? untintedParts(piece) : undefined))
+		const under = cut.flatMap(parts => parts?.under ?? [])
+
+		if (under.length > 0) output(shape, range, true).pieces.push(...under)
+		if (pieces.length > 0) output(shape, range).pieces.push(...pieces.map((piece, k) => cut[k]?.glyphs ?? piece))
 	}
 
 	for (const layer of render.layers) {
@@ -1141,7 +1376,9 @@ export function planShowLayers(
 
 		const covered = (paragraph: number): boolean =>
 			split.has(paragraph) || paragraphs.some(({ range }) => paragraph >= range[0] && paragraph <= range[1])
-		const { text, ...drawing } = layer
+		const { text, ...untexted } = layer
+		// Effects drawn on the text go with it.
+		const drawing: SlideLayer = layer.effectsOnText === true ? { ...untexted, effects: [] } : untexted
 		// The text of the paragraphs `wanted`, each run of them a piece.
 		const textOf = (wanted: (paragraph: number) => boolean): LayerPiece[] =>
 			text === undefined ? [] : paragraphPages(text, wanted).map(page => ({ layer: { ...layer, text: page }, textOnly: true }))
@@ -1155,18 +1392,19 @@ export function planShowLayers(
 
 		whole.pieces.push(...textOf(paragraph => !covered(paragraph)))
 
-		for (const range of paragraphs) {
-			const pieces = textOf(paragraph => paragraph >= range.range[0] && paragraph <= range.range[1] && !split.has(paragraph))
-
-			if (pieces.length > 0) output(owner, range).pieces.push(...pieces)
-		}
+		for (const range of paragraphs)
+			outputText(
+				owner,
+				range,
+				textOf(paragraph => paragraph >= range.range[0] && paragraph <= range.range[1] && !split.has(paragraph))
+			)
 
 		if (starts === undefined) continue
 
 		for (const range of runs) {
 			const clips = runClips(layer, starts, range.range, measure)
 
-			if (clips.length > 0) output(owner, range).pieces.push({ layer, clips })
+			if (clips.length > 0) outputText(owner, range, [{ layer, clips }])
 		}
 	}
 
@@ -1180,6 +1418,10 @@ export function planShowLayers(
 			const bounds = pieceBounds(piece)
 
 			if (bounds !== undefined) box = union(box, bounds)
+
+			const glyphs = piece.clips === undefined ? undefined : clipBounds(piece.layer, piece.clips, false)
+
+			if (glyphs !== undefined) layer.frame = union(layer.frame, glyphs)
 		}
 
 		const [x0, y0, x1, y1] = box ?? [0, 0, 0, 0]
@@ -1212,66 +1454,97 @@ export function layerScales(layers: readonly PlannedLayer[], scale: number, budg
 
 const EMPTY = drawingDataOf(new DrawingList())
 
+type LayerImages = Parameters<typeof paintSlideCanvas>[3]
+
 function paintLayer(
 	ctx: Parameters<typeof paintSlideCanvas>[0],
 	render: SlideRender,
 	layer: PlannedLayer,
 	scale: number,
-	images: Parameters<typeof paintSlideCanvas>[3],
+	images: LayerImages,
 	// Where in the canvas the layer's top left goes (device px; an atlas page's slot).
 	at: { readonly x: number; readonly y: number } = { x: 0, y: 0 }
 ): void {
 	const origin = { x: layer.bounds[0] - at.x / scale, y: layer.bounds[1] - at.y / scale }
+	const base = [scale, 0, 0, scale, -origin.x * scale, -origin.y * scale]
+	// Nothing painted, of the slide's size (what a layer's effects are cast from is drawn off it).
+	const blank = { ...EMPTY, width: render.background.width, height: render.background.height }
 
 	if (layer.background) paintSlideCanvas(ctx, { ...render, layers: [] }, scale, images, origin)
 
-	for (const piece of layer.pieces) {
-		const text = piece.layer.text
+	for (const { layer: own, textOnly, clips, castOnly } of layer.pieces) {
+		const effects = own.effectsOnText === true ? (own.effects ?? []) : []
 
-		if (piece.clips !== undefined && text !== undefined) {
-			paintRun(
-				ctx,
-				text,
-				multiply([scale, 0, 0, scale, -origin.x * scale, -origin.y * scale], piece.layer.textMatrix ?? piece.layer.matrix),
-				piece.clips,
-				piece.layer.textClip
-			)
+		if (clips !== undefined) {
+			if (effects.length > 0) paintRunEffects(ctx, own, clips, effects, scale, base, layer.bounds, awayFrom(blank), images)
+			if (castOnly !== true) paintRun(ctx, own, clips, base, images)
+		} else if (textOnly === true) {
+			if (effects.length > 0)
+				paintLayerEffects(ctx, own, effects, scale, awayFrom(blank), extra =>
+					paintLayerText(ctx, own, multiply(base, extra), images)
+				)
 
-			continue
-		}
-
-		if (piece.textOnly === true) paintLayerText(ctx, piece.layer, [scale, 0, 0, scale, -origin.x * scale, -origin.y * scale], images)
-		else paintSlideCanvas(ctx, { ...render, background: EMPTY, layers: [piece.layer] }, scale, images, origin)
+			if (castOnly !== true) paintLayerText(ctx, own, base, images)
+		} else paintSlideCanvas(ctx, { ...render, background: blank, layers: [own] }, scale, images, origin)
 	}
 }
 
-// A run: each of its lines painted alone (a page of that one line, its decorations only), clipped to the run's extent.
+// A run under `base` (slide px → device px): each of its lines painted alone (a page of that one line, its decorations
+// and objects only), clipped to the run's extent across it.
 function paintRun(
 	ctx: Parameters<typeof paintSlideCanvas>[0],
-	text: TextPage,
-	m: readonly number[],
+	layer: SlideLayer,
 	clips: readonly RunClip[],
-	textClip: SlideLayer["textClip"]
+	base: readonly number[],
+	images: LayerImages
 ): void {
-	const data = text.page
+	const text = layer.text
+
+	if (text === undefined) return
+
+	const standing = objectLines(text.page)
+	const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = multiply(base, layer.textMatrix ?? layer.matrix)
 
 	for (const [line, x0, x1] of clips) {
-		const lf = line * LINE_FLOATS
-		const top = data.lineFloats[lf + LineFloat.TOP] ?? 0
-		const height = data.lineFloats[lf + LineFloat.HEIGHT] ?? 0
+		const alone = linesOf(text, line, line + 1)
+		const objects = standing === undefined ? {} : objectsOf(text.page, objectsAcross(text.page, standing, line, x0, x1))
 
 		ctx.save()
-		ctx.setTransform(m[0] ?? 1, m[1] ?? 0, m[2] ?? 0, m[3] ?? 1, m[4] ?? 0, m[5] ?? 0)
+		ctx.setTransform(a, b, c, d, e, f)
 		ctx.beginPath()
-		// Glyphs reach past their line box (accents, descenders): a line's height above and below.
-		ctx.rect(x0, top - height, x1 - x0, 3 * height)
+		ctx.rect(x0, -LINE_REACH, x1 - x0, 2 * LINE_REACH)
 		ctx.clip()
-
-		if (textClip !== undefined) clipText(ctx, textClip, m)
-
-		paintTextPageCanvas(ctx, linesOf(text, line, line + 1), m)
+		paintLayerText(ctx, { ...layer, text: { ...alone, page: { ...alone.page, ...objects } } }, base, images)
 		ctx.restore()
 	}
+}
+
+// The effects its shape draws on a run's text, cast from the run drawn apart on a canvas of its layer's `bounds`: under
+// the run's clip a shadow would be cut, and the line's other letters would cast theirs into it.
+function paintRunEffects(
+	ctx: Parameters<typeof paintSlideCanvas>[0],
+	layer: SlideLayer,
+	clips: readonly RunClip[],
+	effects: RenderEffects,
+	scale: number,
+	base: readonly number[],
+	[x, y, right, bottom]: Box,
+	away: number,
+	images: LayerImages
+): void {
+	const width = Math.max(1, Math.ceil((right - x) * scale))
+	const height = Math.max(1, Math.ceil((bottom - y) * scale))
+	const surface = images.surface?.(width, height)
+
+	if (surface === undefined) return
+
+	paintRun(surface.context, layer, clips, [scale, 0, 0, scale, -x * scale, -y * scale], images)
+	paintLayerEffects(ctx, layer, effects, scale, away, extra => {
+		const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = multiply(base, multiply(extra, [1, 0, 0, 1, x, y]))
+
+		ctx.setTransform(a, b, c, d, e, f)
+		ctx.drawImage(surface.canvas, 0, 0, width / scale, height / scale)
+	})
 }
 
 // The transition of the slide shown after `ref` in deck order (hidden slides skipped): the one it is left with in a
@@ -1320,7 +1593,9 @@ async function layers(context: CallContext, ref: SlideRef, widthPx: number, plan
 	const slide = { w: session.deck.size.cx / EMU_PER_PX, h: session.deck.size.cy / EMU_PER_PX }
 	const scale = Math.min((widthPx * plan.dpr) / slide.w, MAX_CANVAS_SIDE / slide.w)
 	const planned = planShowLayers(render, node, plan, slide, canvasMeasure(), {
-		backdrop: backdropWanted(node.transition, await nextTransition(context, parts, ref))
+		backdrop: backdropWanted(node.transition, await nextTransition(context, parts, ref)),
+		// A morph mixes its bitmaps with the other slide's and recolours nothing.
+		...(plan.atlas === undefined ? { recoloured: recoloured(node.timing) } : {})
 	})
 	const scales = layerScales(planned, scale)
 	const pictures = await decodeSlidePictures(
@@ -1345,7 +1620,19 @@ async function layers(context: CallContext, ref: SlideRef, widthPx: number, plan
 	}
 }
 
-type LayerImages = Parameters<typeof paintSlideCanvas>[3]
+// Where a layer goes on the slide.
+function placeOf({ shape, range, untinted, bounds, frame }: PlannedLayer): Omit<ShowLayer, "bitmap" | "atlas"> {
+	return {
+		shape,
+		...(range === undefined ? {} : { range }),
+		...(untinted === undefined ? {} : { untinted }),
+		x: bounds[0],
+		y: bounds[1],
+		width: bounds[2] - bounds[0],
+		height: bounds[3] - bounds[1],
+		...(frame === undefined ? {} : { frame: { x: frame[0], y: frame[1], width: frame[2] - frame[0], height: frame[3] - frame[1] } })
+	}
+}
 
 // One bitmap per layer.
 async function layerBitmaps(
@@ -1377,15 +1664,7 @@ async function layerBitmaps(
 			if (canvas === undefined || ctx === null) throw new PresentationError("tooLarge", "show layer canvas")
 
 			paintLayer(ctx, render, layer, layerScale, images)
-			out.push({
-				shape: layer.shape,
-				...(layer.range === undefined ? {} : { range: layer.range }),
-				bitmap: canvas.transferToImageBitmap(),
-				x: layer.bounds[0],
-				y: layer.bounds[1],
-				width,
-				height
-			})
+			out.push({ ...placeOf(layer), bitmap: canvas.transferToImageBitmap() })
 
 			if (clock.due) await clock.pause()
 		}
@@ -1471,16 +1750,7 @@ async function atlasBitmaps(
 
 				if (slot === undefined || pixels === undefined) continue
 
-				placed[k] = {
-					shape: layer.shape,
-					...(layer.range === undefined ? {} : { range: layer.range }),
-					bitmap,
-					atlas: { x: slot.x, y: slot.y, width: pixels.w, height: pixels.h },
-					x: layer.bounds[0],
-					y: layer.bounds[1],
-					width: layer.bounds[2] - layer.bounds[0],
-					height: layer.bounds[3] - layer.bounds[1]
-				}
+				placed[k] = { ...placeOf(layer), bitmap, atlas: { x: slot.x, y: slot.y, width: pixels.w, height: pixels.h } }
 			}
 		}
 	} catch (error) {
