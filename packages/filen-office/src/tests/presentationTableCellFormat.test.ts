@@ -221,4 +221,41 @@ describe("table cell format in an odp deck", () => {
 		expect(Math.abs((props?.marT ?? 0) - 45720)).toBeLessThan(500)
 		expect(reopened.rows[0]?.cells[1]?.props).toMatchObject({ vert: "vert270" })
 	})
+
+	it("saves a cell turned back to horizontal, or given a direction ODF holds as a plain turn", async () => {
+		// The second cell of the source is turned.
+		for (const [col, vert, reads] of [
+			[0, "horz", undefined],
+			[1, "horz", undefined],
+			[0, "eaVert", "vert"],
+			[1, "mongolianVert", "vert"]
+		] as const) {
+			const opened = await openOdpDeck(
+				odpBytes({
+					automatic: ODP_AUTOMATIC,
+					body: `<draw:page draw:name="One" draw:master-page-name="M">${ODP_TABLE}</draw:page>`
+				})
+			)
+			const node = slideAt(opened, 0)
+			const target = { slide: node.ref, id: shapeNamed(node, "Table").id }
+
+			expect(
+				odpApplier(opened)({
+					family: "table",
+					kind: "setCellProps",
+					target,
+					range: { row: 0, col, rows: 1, cols: 1 },
+					props: { vert }
+				})
+			).toBeUndefined()
+
+			const { outcome, bytes } = await saveDeck(opened, changes())
+
+			expect(outcome, `${String(col)} ${vert}`).toMatchObject({ kind: "written" })
+
+			const reopened = tableOf(shapeNamed(slideAt(await openOdpDeck(bytes), 0), "Table"))
+
+			expect(reopened.rows[0]?.cells[col]?.props?.vert, `${String(col)} ${vert}`).toBe(reads)
+		}
+	})
 })

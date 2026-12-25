@@ -12,7 +12,7 @@ import {
 	type PartBytes,
 	type ZipChanges
 } from "../../opc/index"
-import { arrivalChecked, checkedItems, IN_MEMORY_LIMIT } from "../../pptx/write/save"
+import { addedBytes, arrivalChecked, checkedItems, IN_MEMORY_LIMIT } from "../../pptx/write/save"
 import type { PptxSaveOptions, PptxSaveOutcome, PptxSnapshot } from "../../pptx/write/types"
 import { sizeStateOf, type SizeState } from "../../presentation/edit/apply/design"
 import { noteIssuedNames } from "../../presentation/issuedNames"
@@ -23,7 +23,7 @@ import { concatBytes } from "../../xml/bytes"
 import { openOdp, type HeldEntry, type OdpOpen, type OdpParts } from "../read/document"
 import { packagePart } from "../read/fills"
 import { odpMasterName } from "./emit/design"
-import { notesDiffer, scaledTolerance, slideDiffers } from "./meaning"
+import { notesDiffer, scaledTolerance, slideDiffers, type PageJumps } from "./meaning"
 import { withManifestEntries, withoutManifestEntries } from "./manifestPrune"
 import { odpSplice, sameCopied, type OdpSaveInput, type OdpSplice } from "./splice"
 import type { SavedPage } from "./source"
@@ -187,7 +187,12 @@ export async function odpSnapshot(input: OdpSaveInput): Promise<OdpSnapshot | Re
 		snapshotOrders.set(input.deck, orders)
 	}
 
-	orders.set(splice.revision, { order, masters, baselines: splice.baselines, size })
+	// Beside the one of a save of the same revision not committed yet (never more than one: a save runs once the one before
+	// it is uploaded).
+	orders.set(splice.revision, [
+		...(orders.get(splice.revision) ?? []).slice(0, 1),
+		{ order, masters, baselines: new Map(splice.baselines), size }
+	])
 
 	return {
 		revision: splice.revision,
@@ -206,40 +211,45 @@ export async function odpSnapshot(input: OdpSaveInput): Promise<OdpSnapshot | Re
 // The slide order each snapshot of a deck wrote, by the save's revision: the pages of the file that save makes, in
 // order, whatever the deck does while it is uploaded or waits for its commit (a commit may come after a later save's
 // snapshot), with the nodes it saved them from. Kept until a commit at that revision or a later one lands.
-const snapshotOrders = new WeakMap<
-	Deck,
-	Map<
-		number,
-		{
-			readonly order: readonly SlideRef[]
-			// By the name of their master page.
-			readonly masters: ReadonlyMap<string, SlideRef>
-			readonly baselines: ReadonlyMap<SlideRef, SavedPage>
-			readonly size: SizeState
-		}
-	>
->()
+interface SnapshotOrder {
+	readonly order: readonly SlideRef[]
+	// By the name of their master page.
+	readonly masters: ReadonlyMap<string, SlideRef>
+	readonly baselines: Map<SlideRef, SavedPage>
+	readonly size: SizeState
+}
+
+// By revision; of two saves of one revision, the first is the one that lands first.
+const snapshotOrders = new WeakMap<Deck, Map<number, readonly SnapshotOrder[]>>()
 
 // The slides the deck's snapshot at `revision` wrote, page by page (what the rebase onto that save's file binds its
 // pages to).
 export function snapshotSlideOrder(deck: Deck, revision: number): readonly SlideRef[] | undefined {
-	return snapshotOrders.get(deck)?.get(revision)?.order
+	return snapshotOrders.get(deck)?.get(revision)?.[0]?.order
 }
 
 // The deck's masters as its snapshot at `revision` wrote them, by the name of their master page.
 export function snapshotMasters(deck: Deck, revision: number): ReadonlyMap<string, SlideRef> | undefined {
-	return snapshotOrders.get(deck)?.get(revision)?.masters
+	return snapshotOrders.get(deck)?.get(revision)?.[0]?.masters
 }
 
 // The nodes, at their revisions, the deck's snapshot at `revision` saved its parsed pages from (the baselines of the
 // reading of that save's file).
 export function snapshotBaselines(deck: Deck, revision: number): ReadonlyMap<SlideRef, SavedPage> | undefined {
-	return snapshotOrders.get(deck)?.get(revision)?.baselines
+	return snapshotOrders.get(deck)?.get(revision)?.[0]?.baselines
 }
 
 // What size changes had made of the deck when its snapshot at `revision` was taken.
 export function snapshotSizeState(deck: Deck, revision: number): SizeState | undefined {
-	return snapshotOrders.get(deck)?.get(revision)?.size
+	return snapshotOrders.get(deck)?.get(revision)?.[0]?.size
+}
+
+// The pages the snapshots after the one `revision` names were written from (saves under way or not committed yet, one of
+// the same revision too): a rebase onto that save's file moves their refs with the session's.
+export function laterSnapshots(deck: Deck, revision: number): readonly Map<SlideRef, SavedPage>[] {
+	return [...(snapshotOrders.get(deck) ?? [])].flatMap(([saved, each]) =>
+		saved < revision ? [] : (saved === revision ? each.slice(1) : each).map(({ baselines }) => baselines)
+	)
 }
 
 // The revision of the deck's latest snapshot still kept (a caller that does not say which save's file it rebases
@@ -250,18 +260,24 @@ export function latestSnapshotRevision(deck: Deck): number | undefined {
 	return orders === undefined || orders.size === 0 ? undefined : maxOf(orders.keys())
 }
 
-// A commit at `revision` landed: the orders of it and every earlier save are no file's to come.
+// A commit at `revision` landed: the orders of it and every earlier save are no file's to come (that of another save of
+// the same revision is).
 export function releaseSnapshotOrders(deck: Deck, revision: number): void {
 	const orders = snapshotOrders.get(deck)
 
 	if (orders === undefined) return
 
+	const [, ...others] = orders.get(revision) ?? []
+
 	for (const saved of [...orders.keys()]) if (saved <= revision) orders.delete(saved)
+
+	if (others.length > 0) orders.set(revision, others)
 }
 
 // Pictures, media and embedded objects of the source a save lets go of (a picture, medium or object deleted, an image
 // replaced): those the source content.xml names that neither the written content.xml nor styles.xml does. An object
-// goes whole: its Object N/ folder, its ObjectReplacements image and their manifest entries. Held by deck while a step
+// goes whole: its Object N/ folder with its manifest entries, and its ObjectReplacements image unless the markup names
+// that (a copy's frame may still, whose object is another): it is then one of the pictures. Held by deck while a step
 // the history holds names them (OdpSaveInput.keep), so the save writing them again (an undo) adds every entry back as
 // it was, with its manifest entries.
 interface HeldMedia {
@@ -278,7 +294,7 @@ interface HeldUnit {
 }
 
 const heldMedia = new WeakMap<Deck, Map<string, HeldUnit>>()
-const SOURCE_MEDIA = /^(?:Pictures|Media)\/[^/]+$/u
+const SOURCE_MEDIA = /^(?:Pictures|Media|ObjectReplacements)\/[^/]+$/u
 const EMBEDDED = "application/vnd.oasis.opendocument."
 const NO_BYTES = new Uint8Array(0)
 
@@ -384,11 +400,10 @@ async function releasedMedia(
 		const folder = path.slice(0, -1)
 		const replacement = `ObjectReplacements/${folder}`
 		const inside = archive.entries.map(entry => entry.name).filter(name => name.startsWith(path))
-		// A copied page's frame shows its source's replacement beside an object of its own.
-		const replaced = !written.some(each => names(each, replacement))
-		const all = replaced && has.has(replacement) ? [...inside, replacement] : inside
+		const own = has.has(replacement) && !names(source, replacement)
+		const all = own ? [...inside, replacement] : inside
 
-		const listed = [...types.keys()].filter(name => name.startsWith(path) || (replaced && name === replacement))
+		const listed = [...types.keys()].filter(name => name.startsWith(path) || (own && name === replacement))
 
 		units.set(folder, { entries: all, manifest: listed, folder: type })
 	}
@@ -522,24 +537,19 @@ async function verifyPages(snapshot: OdpSnapshot, opened: OdpOpen, copiedBytes: 
 
 		const node = at.node
 		const read = await opened.parts.slide(ref)
-		const differs = slideDiffers(
-			node,
-			read,
-			name,
-			{
-				at: index,
-				count: written.length,
-				expected: target => snapshot.order.indexOf(target),
-				read: target => written.indexOf(target)
-			},
-			snapshot.within
-		)
+		const jumps: PageJumps = {
+			at: index,
+			count: written.length,
+			expected: target => snapshot.order.indexOf(target),
+			read: target => written.indexOf(target)
+		}
+		const differs = slideDiffers(node, read, name, jumps, snapshot.within)
 
 		if (differs !== undefined) return pageRefusal(snapshot, index, page.ref, `reads back differently: ${differs}`)
 
 		const notes = at.notes
 		const readNotes = read.notes === undefined ? undefined : opened.deck.nodes.get(read.notes)
-		const notesDiffers = notesDiffer(notes, readNotes)
+		const notesDiffers = notesDiffer(notes, readNotes, jumps)
 
 		if (notesDiffers !== undefined) return pageRefusal(snapshot, index, page.ref, `reads back differently: ${notesDiffers}`)
 	}
@@ -658,7 +668,8 @@ export async function writeOdpSnapshot(snapshot: PptxSnapshot, sink: ByteSink, o
 
 		if (planned !== snapshot.copies) return refused("proofFailed", "The zip plans a different number of copies than the splice")
 
-		if (archive.source.size <= limit) {
+		// What the package holds in memory is the source and what the save adds (an inserted medium may be large).
+		if (archive.source.size + addedBytes(snapshot.changes) <= limit) {
 			const memory = memorySink()
 			const report = await writeZip(plan, archive, memory, zipOptions)
 			// Read back over the pieces as written: joining them would hold the package twice.

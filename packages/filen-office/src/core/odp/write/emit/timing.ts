@@ -44,7 +44,8 @@ export const emitOdpTiming: OdpEmitFamily = {
 					shapes: slide.shapes,
 					heldFragment,
 					...(context.targetIds === undefined ? {} : { ids: context.targetIds }),
-					...(context.paragraphIds === undefined ? {} : { paragraphIds: context.paragraphIds })
+					...(context.paragraphIds === undefined ? {} : { paragraphIds: context.paragraphIds }),
+					...(context.newId === undefined ? {} : { newId: context.newId })
 				},
 				slide.timing,
 				pristine

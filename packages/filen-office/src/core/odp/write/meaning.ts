@@ -1,5 +1,6 @@
 import { INSERTED_PREFIX } from "../../presentation/inserted"
 import { digestOf, sameDigest } from "../../presentation/edit/changes"
+import { JUMP_REPLACEMENT } from "../../presentation/edit/integrity"
 import type {
 	Action,
 	Bullet,
@@ -15,6 +16,7 @@ import type {
 	ShapeNode,
 	SlideNode,
 	SlideRef,
+	TableCellProps,
 	TableModel,
 	TextBody,
 	Xfrm
@@ -24,6 +26,7 @@ import { odfCustomCommands } from "../../odf/presetShapes"
 import { bulletSize, jumpIndex, paragraphNumbers } from "./emit/text"
 import { IDENTITY, canonicalBox, fillsOpenStroke, groupMapping, hasOpenFigure, lineEnds, placed, type Affine } from "./emit/shape"
 import { connectorRoute, isStraightConnector } from "./emit/connector"
+import { visibleCellProps } from "./emit/table"
 import { equationCharacters } from "../../presentation/math"
 import { isRefused } from "../../presentation/refusal"
 
@@ -118,10 +121,17 @@ export interface JumpIndex {
 let sides: { readonly expected: JumpIndex; readonly read: JumpIndex } | undefined
 let jumps: JumpIndex | undefined
 
-function landing(rPr: RunProps): RunProps {
-	const link = rPr.hlinkClick
+// A jump the session holds to a slide the deck no longer has is written as what a delete turns the jumps to it into.
+function listed(action: Action | undefined, index: JumpIndex): Action | undefined {
+	return action?.kind === "slide" && index !== sides?.read && index.index(action.slide) < 0 ? JUMP_REPLACEMENT : action
+}
 
-	if (link === undefined || jumps === undefined) return rPr
+function landing(rPr: RunProps): RunProps {
+	if (rPr.hlinkClick === undefined || jumps === undefined) return rPr
+
+	const link = listed(rPr.hlinkClick, jumps)
+
+	if (link === undefined) return rPr
 	if (link.kind === "slide") return { ...rPr, hlinkClick: { kind: "url", href: `#${String(jumps.index(link.slide))}` } }
 	if (link.kind === "internal") {
 		const index = jumpIndex(link.jump, jumps.at, jumps.count)
@@ -144,7 +154,9 @@ function landing(rPr: RunProps): RunProps {
 function actionsLanding(actions: ShapeNode["actions"], index: JumpIndex | undefined): unknown {
 	if (index === undefined) return actions ?? {}
 
-	const land = (action: Action | undefined): unknown => {
+	const land = (held: Action | undefined): unknown => {
+		const action = listed(held, index)
+
 		if (action?.kind === "slide") return { kind: "page", index: index.index(action.slide) }
 		if (action?.kind === "internal") {
 			const at = jumpIndex(action.jump, index.at, index.count)
@@ -548,6 +560,16 @@ function withoutListStyle(body: TextBody): TextBody {
 	return rest
 }
 
+// A cell's direction as the turn ODF holds of it (style:rotation-angle): horizontal is none, and the East Asian and
+// Mongolian vertical ones are written as the plain 270 degrees. A value that is what a cell without any draws is none
+// (written where the cell's template role gives another).
+function cellPropsMeaning(props: TableCellProps | undefined): TableCellProps {
+	const visible = visibleCellProps(props)
+	const { vert } = visible
+
+	return vert === "eaVert" || vert === "mongolianVert" ? { ...visible, vert: "vert" } : visible
+}
+
 function tableDiffers(expected: TableModel, read: TableModel): string | undefined {
 	if (expected.grid.length !== read.grid.length || expected.grid.some((width, k) => !near(width, read.grid[k] ?? Number.NaN)))
 		return "grid"
@@ -570,7 +592,7 @@ function tableDiffers(expected: TableModel, read: TableModel): string | undefine
 			if (covered(a) !== covered(b)) return `${at} covered`
 			if (covered(a)) continue
 			if ((a.gridSpan ?? 1) !== (b.gridSpan ?? 1) || (a.rowSpan ?? 1) !== (b.rowSpan ?? 1)) return `${at} span`
-			if (!same(a.props ?? {}, b.props ?? {})) return `${at} props`
+			if (!same(cellPropsMeaning(a.props), cellPropsMeaning(b.props))) return `${at} props`
 
 			const differs = bodyDiffers(withoutListStyle(a.text), withoutListStyle(b.text))
 
@@ -601,6 +623,14 @@ function shapesDiffer(expected: readonly ShapeNode[], read: readonly ShapeNode[]
 	return undefined
 }
 
+// Where each side's jumps land (the session's refs and the read deck's), for the links of page `at` of `count`.
+export interface PageJumps {
+	readonly at: number
+	readonly count: number
+	expected(ref: SlideRef): number
+	read(ref: SlideRef): number
+}
+
 // What a page's background is drawn as: a pattern is written as a picture (its tile), and a plain page over its master's
 // background as white paper.
 function backgroundKind({ background }: SlideNode): string | undefined {
@@ -609,21 +639,14 @@ function backgroundKind({ background }: SlideNode): string | undefined {
 	return fill?.kind === "solid" ? undefined : fill?.kind === "pattern" ? "picture" : fill?.kind
 }
 
-// The first difference between a slide as the session holds it and as its written page reads, or undefined. `index`:
-// where each side's jumps land (the session's refs and the read deck's), for text links. `within`:
+// A page's shapes (or its notes') compared, their jumps by the page they land on when `index` is given. `within`:
 // scaledTolerance at the save.
-export function slideDiffers(
+function pageShapesDiffer(
 	expected: SlideNode,
 	read: SlideNode,
-	name: string,
-	index?: { readonly at: number; readonly count: number; expected(ref: SlideRef): number; read(ref: SlideRef): number },
-	within?: number
+	index: PageJumps | undefined,
+	within: number | undefined
 ): string | undefined {
-	if (read.name !== name) return `name ${name} read as ${String(read.name)}`
-	if (expected.hidden !== read.hidden) return "hidden"
-	if (expected.showMasterShapes !== read.showMasterShapes) return "master shapes"
-	if (backgroundKind(expected) !== backgroundKind(read)) return "background"
-
 	sides =
 		index === undefined
 			? undefined
@@ -641,11 +664,26 @@ export function slideDiffers(
 	}
 }
 
-export function notesDiffer(expected: SlideNode | undefined, read: SlideNode | undefined): string | undefined {
+// The first difference between a slide as the session holds it and as its written page reads, or undefined.
+export function slideDiffers(expected: SlideNode, read: SlideNode, name: string, index?: PageJumps, within?: number): string | undefined {
+	if (read.name !== name) return `name ${name} read as ${String(read.name)}`
+	if (expected.hidden !== read.hidden) return "hidden"
+	if (expected.showMasterShapes !== read.showMasterShapes) return "master shapes"
+	if (backgroundKind(expected) !== backgroundKind(read)) return "background"
+
+	return pageShapesDiffer(expected, read, index, within)
+}
+
+export function notesDiffer(
+	expected: SlideNode | undefined,
+	read: SlideNode | undefined,
+	index?: PageJumps,
+	within?: number
+): string | undefined {
 	if (expected === undefined) return read === undefined || read.shapes.length === 0 ? undefined : "notes"
 	if (read === undefined) return expected.shapes.length === 0 ? undefined : "notes"
 
-	const differs = shapesDiffer(expected.shapes, read.shapes, IDENTITY, IDENTITY)
+	const differs = pageShapesDiffer(expected, read, index, within)
 
 	return differs === undefined ? undefined : `notes ${differs}`
 }

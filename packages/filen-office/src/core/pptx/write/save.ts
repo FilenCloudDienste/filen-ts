@@ -13,6 +13,7 @@ import {
 	type ByteSink,
 	type ByteSource,
 	type PartBytes,
+	type ZipChanges,
 	type ZipPlan,
 	type ZipPlanItem
 } from "../../opc/index"
@@ -206,6 +207,11 @@ async function diagramDrawingsProblem(final: FinalPackage, baseline: ReadonlySet
 	return undefined
 }
 
+// The bytes a save writes beside the entries it copies.
+export function addedBytes(changes: ZipChanges): number {
+	return [...(changes.replace ?? []), ...(changes.add ?? [])].reduce((sum, change) => sum + change.bytes.length, 0)
+}
+
 // Writes a snapshot: gate 2, then the zip (in memory and read back, or streamed and checked).
 export async function writeSnapshot(snapshot: PptxSnapshot, sink: ByteSink, options: PptxSaveOptions = {}): Promise<PptxSaveOutcome> {
 	const splice = snapshot as SpliceSnapshot
@@ -228,10 +234,9 @@ export async function writeSnapshot(snapshot: PptxSnapshot, sink: ByteSink, opti
 		}
 
 		const changed = [...(snapshot.changes.replace ?? []), ...(snapshot.changes.add ?? [])]
-		// What the package holds in memory is the source and what the save adds (an inserted medium may be large).
-		const added = changed.reduce((sum, change) => sum + change.bytes.length, 0)
 
-		if (source.archive.source.size + added <= limit) {
+		// What the package holds in memory is the source and what the save adds (an inserted medium may be large).
+		if (source.archive.source.size + addedBytes(snapshot.changes) <= limit) {
 			const memory = memorySink()
 			const report = await writeZip(plan, source.archive, memory, zipOptions)
 			// Read back over the pieces as written: joining them would hold the package twice.

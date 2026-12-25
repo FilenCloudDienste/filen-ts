@@ -25,7 +25,7 @@ import {
 import { resolvePath, structuralPath, visitSources } from "../../core/pptx/sourcePath"
 import { isRawPart } from "../../core/presentation/edit/ops"
 import type { OdpSaveSource } from "../../core/odp/write/splice"
-import { IN_MEMORY_LIMIT } from "../../core/pptx/write/save"
+import { addedBytes, IN_MEMORY_LIMIT } from "../../core/pptx/write/save"
 import { sealInto } from "../../core/pptx/write/seal"
 import type { PptxSaveOptions, PptxSnapshot, PptxSource, SpliceWriter } from "../../core/pptx/write/types"
 import type { XmlDocument } from "../../core/xml/index"
@@ -34,7 +34,7 @@ import type { DriveFileRef, PortLike, PresentationNotice, SaveResult } from "./p
 import { layoutEditedDiagrams } from "./engine/smartart"
 import { commitInsertedWrites, insertedWrites, type InsertedWrites } from "./media"
 import { authoredEntries, commitAuthoredEntries, prunePlan } from "./prune"
-import { noteSnapshotFrames } from "../../core/presentation/edit/apply/smartart"
+import { noteSnapshotFrames, type DeckSnapshot } from "../../core/presentation/edit/apply/smartart"
 import type { DeckHistory } from "../../core/presentation/edit/history"
 import { holdDeckParts, releasedDeckParts } from "../../core/pptx/write/parts"
 import {
@@ -54,9 +54,10 @@ import {
 // file the session's base source, so a drive with versioning off (which deletes the old version) never leaves the
 // session reading a file that is gone.
 //
-// A package up to IN_MEMORY_LIMIT (the pptx writer's) is kept as it goes out (the writer holds it whole anyway), so the rebase reads
-// it from memory with no download; an encrypted one is zipped in memory and sealed (its container needs the sealed size
-// up front), its zip kept the same way.
+// A package whose source and added parts are up to IN_MEMORY_LIMIT together (the writers' own bound: they hold such a one
+// whole anyway) is kept as it goes out, so the rebase reads it from memory with no download; a larger one (a big medium
+// inserted into a small deck) is streamed and read from the saved file. An encrypted one is zipped in memory and sealed
+// (its container needs the sealed size up front), its zip kept the same way.
 
 // Progress events at most this often (bytes sent).
 const PROGRESS_STEP = 4 * 1024 * 1024
@@ -103,6 +104,8 @@ export interface SaveHistory {
 	// Takes back, before the snapshot, what the deck holds that the user has not made yet (notes started, nothing
 	// typed): the file never holds it.
 	settle?(): void
+	// The session moved onto the file a save made: what an undo put back while it was on its way reads from there on.
+	landed?(): void
 	// The edit engine's history itself (what its steps hold, for the prune: prune.ts prunePlan).
 	readonly steps?: DeckHistory
 }
@@ -451,6 +454,8 @@ export interface SavedPackage {
 	readonly pruned?: readonly string[]
 	// The password change it wrote (passwordChanges).
 	readonly reseal?: number
+	// What its snapshot saw of the deck.
+	readonly seen?: DeckSnapshot
 }
 
 interface PendingSave {
@@ -475,6 +480,7 @@ interface RetainedSave {
 	readonly authored?: readonly string[]
 	readonly pruned?: readonly string[]
 	readonly reseal?: number
+	readonly seen?: DeckSnapshot
 	// The deck's protection it was sealed (or left plain) for (protections).
 	readonly protection: number | undefined
 }
@@ -741,6 +747,8 @@ export async function saveSession(
 	let outline: DeckOutline | undefined
 	// The sealing taken in the turn with the password change the save writes (reseal), or none for a plain deck.
 	let held: HeldSeal | undefined
+	// The shapes and frames as the package holds them.
+	let seen: DeckSnapshot | undefined
 	// The protection the package is sealed (or left plain) for, read in the same turn as the sealing.
 	let protection: number | undefined
 
@@ -800,7 +808,7 @@ export async function saveSession(
 				changes,
 				revision: point.revision
 			}
-			noteSnapshotFrames(deck)
+			seen = noteSnapshotFrames(deck)
 
 			const plan = await prunePlan(session, history.steps, mediaDropped(deck, changes))
 
@@ -966,7 +974,8 @@ export async function saveSession(
 			slicing: context.slicing,
 			inMemoryLimit: seal === undefined ? limit : Number.POSITIVE_INFINITY
 		}
-		const kept = seal !== undefined ? keepingSink(undefined) : pkg.bytes <= limit ? keepingSink(writer) : undefined
+		const small = pkg.bytes + addedBytes(snapshot.changes) <= limit
+		const kept = seal !== undefined ? keepingSink(undefined) : small ? keepingSink(writer) : undefined
 		const sink: ByteSink = kept ?? writer
 
 		if (seal === undefined) progressOf(session, writer, undefined)
@@ -1019,6 +1028,7 @@ export async function saveSession(
 				authored,
 				pruned,
 				...(reseal === undefined ? {} : { reseal }),
+				...(seen === undefined ? {} : { seen }),
 				protection
 			},
 			transfer.downloaded
@@ -1076,6 +1086,7 @@ export async function saveSession(
 					...(authored === undefined ? {} : { authored }),
 					...(pruned === undefined ? {} : { pruned }),
 					...(reseal === undefined ? {} : { reseal }),
+					...(saved.seen === undefined ? {} : { seen: saved.seen }),
 					protection: sealedFor
 				}
 			}
@@ -1114,7 +1125,8 @@ export async function saveSession(
 				inserted,
 				...(authored === undefined ? {} : { authored }),
 				...(pruned === undefined ? {} : { pruned }),
-				...(reseal === undefined ? {} : { reseal })
+				...(reseal === undefined ? {} : { reseal }),
+				...(saved.seen === undefined ? {} : { seen: saved.seen })
 			},
 			release
 		}
@@ -1262,6 +1274,8 @@ async function rebaseOnto(
 		],
 		pending.saved.pruned
 	)
+
+	history?.landed?.()
 
 	const dirty = (history?.dirty ?? false) || passwordChanges.has(session.deck)
 

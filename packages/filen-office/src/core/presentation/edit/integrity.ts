@@ -154,7 +154,8 @@ export interface JumpRewrite {
 // After a delete, a jump to a removed slide goes to the next slide (and is reported).
 export const JUMP_REPLACEMENT: Action = { kind: "internal", jump: "next" }
 
-// `writable`: only the shapes a save writes (none a lock keeps).
+// `slide`: the slide, notes page, layout or master the shapes are on. `writable`: only the shapes a save writes (none a
+// lock keeps).
 function jumpsIn(
 	shapes: readonly ShapeNode[],
 	slide: SlideRef,
@@ -210,18 +211,14 @@ function jumpsIn(
 	}
 }
 
-// The jumps to `targets` in the deck's parsed slides (other than the targets) and, but for an ODP deck's, its layouts
-// and masters. A locked shape of those keeps its jump: it is no reason to refuse the delete.
-export function jumpsTo(deck: Deck, targets: ReadonlySet<SlideRef>): JumpRewrite[] {
-	const out: JumpRewrite[] = []
-
-	for (const ref of deck.slides) {
-		if (targets.has(ref)) continue
-
-		const node = deck.nodes.get(ref)
-
-		if (node !== undefined) jumpsIn(node.shapes, ref, targets, out)
-	}
+// The jumps to `targets` in the deck's parsed slides (other than the targets), their notes and, but for an ODP deck's, its
+// layouts and masters. A locked shape of all but the slides keeps its jump: it is no reason to refuse the delete.
+export function jumpsTo(deck: Deck, targets: Pick<ReadonlySet<SlideRef>, "has">): JumpRewrite[] {
+	const out = jumpsOf(
+		deck,
+		deck.slides.filter(ref => !targets.has(ref)),
+		targets
+	)
 
 	if (deck.format !== "odp")
 		for (const ref of [...deck.masters, ...deck.layouts]) {
@@ -233,13 +230,27 @@ export function jumpsTo(deck: Deck, targets: ReadonlySet<SlideRef>): JumpRewrite
 	return out
 }
 
-// The jumps of `slides` to slides the deck does not list.
-export function lostJumps(deck: Deck, slides: readonly SlideRef[]): JumpRewrite[] {
-	const out: JumpRewrite[] = []
-	let listed: ReadonlySet<SlideRef> | undefined
+// The jumps of `slides` and their notes to a slide the deck does not list.
+export function deadJumps(deck: Deck, slides: readonly SlideRef[]): JumpRewrite[] {
+	const listed = new Set(deck.slides)
 
-	for (const ref of slides)
-		jumpsIn(deck.nodes.get(ref)?.shapes ?? [], ref, { has: slide => !(listed ??= new Set(deck.slides)).has(slide) }, out)
+	return jumpsOf(deck, slides, { has: slide => !listed.has(slide) })
+}
+
+function jumpsOf(deck: Deck, slides: readonly SlideRef[], targets: Pick<ReadonlySet<SlideRef>, "has">): JumpRewrite[] {
+	const out: JumpRewrite[] = []
+
+	for (const ref of slides) {
+		const node = deck.nodes.get(ref)
+
+		if (node === undefined) continue
+
+		jumpsIn(node.shapes, ref, targets, out)
+
+		const notes = node.notes === undefined ? undefined : deck.nodes.get(node.notes)
+
+		if (notes !== undefined) jumpsIn(notes.shapes, notes.ref, targets, out, true)
+	}
 
 	return out
 }

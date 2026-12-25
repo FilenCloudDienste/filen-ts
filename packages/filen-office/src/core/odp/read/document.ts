@@ -212,6 +212,11 @@ function pendingMedia(): PendingMedia {
 	return { images: new Set(), charts: new Set(), clips: [], nodes: [] }
 }
 
+// The name of a page without a draw:name: its place's.
+export function placeName(index: number): string {
+	return `page${String(index + 1)}`
+}
+
 // An entry of the package a save let go of that the session holds for an undo.
 export interface HeldEntry {
 	readonly name: string
@@ -401,6 +406,8 @@ export class OdpParts {
 		// No edit changes such an object, and no other is ever given its name.
 		for (const key of from.undrawn) this.undrawn.add(key)
 		for (const [key, formula] of from.formulas) this.formulas.set(key, formula)
+
+		this.context.carryRead(from.context)
 
 		// The translations by their object's content (CRC and size): a copy the save made of an object (a duplicated
 		// page's chart, emit/chart.ts copyObject) reads as its source did.
@@ -1131,6 +1138,13 @@ export class OdpParts {
 		return this.heads.get(ref)?.name
 	}
 
+	// The name a page reads back with when its bytes are copied to place `index`: its draw:name, else its place's.
+	pageNameAt(ref: SlideRef, index: number): string | undefined {
+		const head = this.heads.get(ref)
+
+		return head === undefined ? undefined : (head.attributes.get("draw:name") ?? placeName(index))
+	}
+
 	// Builds the deck: masters, layouts and notes masters now; pages listed, parsed on demand.
 	build(template: boolean, signed: boolean, macros: boolean): Deck {
 		const sheet = this.sheet
@@ -1247,7 +1261,7 @@ export class OdpParts {
 			}
 
 			const head: PageHead = {
-				name: attributes.get("draw:name") ?? `page${String(index + 1)}`,
+				name: attributes.get("draw:name") ?? placeName(index),
 				style: attributes.get("draw:style-name"),
 				master: master?.name ?? "",
 				layout: layoutName,

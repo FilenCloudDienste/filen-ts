@@ -1,22 +1,12 @@
 import { equalBytes, sameBytes } from "../../docx/write/bytes"
 import type { ByteSource } from "../../opc/index"
-import { resolvePath, sameMarkup, structuralPath, visitSources, type PathStep } from "../../pptx/sourcePath"
-import { NodeKind, type XmlDocument } from "../../xml/index"
-import {
-	refused,
-	type Deck,
-	type Refused,
-	type ShapeNode,
-	type SlideNode,
-	type SlideRef,
-	type SourceRef,
-	type TableCell
-} from "../../presentation/model"
+import { below, resolvePath, sameMarkup, structuralPath, visitSources } from "../../pptx/sourcePath"
+import { NodeKind } from "../../xml/index"
+import { refused, type Deck, type Refused, type ShapeNode, type SlideNode, type SlideRef, type SourceRef } from "../../presentation/model"
 import { isHeldChart } from "../../presentation/edit/apply/chart"
 import { rebaseSizeState, sizeTakenBack } from "../../presentation/edit/apply/design"
 import { fieldless, sameDigest } from "../../presentation/edit/changes"
-import { forEachShape } from "../../presentation/shapes"
-import { resourceHolds } from "./resources"
+import { cellsOf, forEachShape } from "../../presentation/shapes"
 import { openOdp, type OdpOpenOptions, type OdpParts } from "../read/document"
 import { readOdpTiming } from "../../anim/odf"
 import type { TimeNode, TimingTree } from "../../anim/model"
@@ -24,6 +14,7 @@ import { moveTimeNodes, timeNodes } from "../../anim/prune"
 import type { Fragment } from "../read/context"
 import type { PageSpan } from "../read/scan"
 import {
+	laterSnapshots,
 	latestSnapshotRevision,
 	releaseSnapshotOrders,
 	snapshotBaselines,
@@ -32,10 +23,9 @@ import {
 	snapshotSlideOrder
 } from "./save"
 import {
-	cellsOf,
-	imageOf,
 	odpWriteSource,
 	outlineOf,
+	ownOutlineOf,
 	timeOutlineOf,
 	type SavedPage,
 	type ShapeOutline,
@@ -65,6 +55,15 @@ export async function rebaseOdpDeck(
 	const saved = revision ?? latestSnapshotRevision(deck)
 	const order = (saved === undefined ? undefined : snapshotSlideOrder(deck, saved)) ?? deck.slides
 	const masters = saved === undefined ? undefined : snapshotMasters(deck, saved)
+	// The snapshots of later saves name what the session does: their refs move as its do.
+	const later = saved === undefined ? [] : laterSnapshots(deck, saved)
+	const moveLater = (ref: SlideRef, move: (page: SavedPage) => SavedPage): void => {
+		for (const pages of later) {
+			const page = pages.get(ref)
+
+			if (page !== undefined) pages.set(ref, move(page))
+		}
+	}
 	const options: OdpOpenOptions = {
 		epoch: parts.epoch + 1,
 		budgets: parts.budgets,
@@ -137,7 +136,7 @@ export async function rebaseOdpDeck(
 	// (an undo of a size change puts its pages back), is no page of the saved file: the page it was read from is held as it
 	// was, its refs moved into it node for node (the same document), so the next save reads it as an undo's held page. So is
 	// every page once the size change the save wrote was taken back (its markup states the size left), and one whose own
-	// background an undo put back, where no resource written from the model holds that whole (a tile).
+	// background an undo put back: the save wrote another in its place, and the model does not say all of it (a tile's offset).
 	const written = new Set(
 		order.filter(ref => {
 			const was = snapshotOf(ref)
@@ -163,6 +162,8 @@ export async function rebaseOdpDeck(
 		rebind(node, from, to)
 
 		if (notes !== undefined) rebind(notes, from, to)
+
+		moveLater(ref, page => withRefs(page, each => remap(each, from, to)))
 	}
 
 	for (const [index, ref] of order.entries()) {
@@ -187,6 +188,8 @@ export async function rebaseOdpDeck(
 
 			if (notes !== undefined) visitSources(notes, moved)
 
+			moveLater(ref, page => withRefs(page, moved))
+
 			continue
 		}
 
@@ -203,8 +206,9 @@ export async function rebaseOdpDeck(
 		if (wasWritten(from, src.fragment, span)) {
 			const written = after.readHeld(to)
 			const snapshot = snapshotOf(ref)
+			const moved = adopt(node.shapes, snapshot?.shapes ?? outlineOf(node.shapes), written.slide.shapes, from, to)
 
-			adopt(node.shapes, snapshot?.shapes ?? outlineOf(node.shapes), written.slide.shapes, from, to)
+			moveLater(ref, page => ({ ...page, shapes: moved(page.shapes) }))
 
 			// A background written through a drawing resource (gradient, pattern, picture) as the file now has it, so
 			// the next save finds the page as it reads and leaves it. One set or undone since the snapshot is that save's.
@@ -215,11 +219,16 @@ export async function rebaseOdpDeck(
 			) {
 				const read = opened.parts.pageFields(to, to.document.firstChildElement(to.document.documentElement())).background
 
-				if (read !== undefined) node.background = read
+				if (read !== undefined) {
+					const { background } = node
+
+					moveLater(ref, page => (page.background === background ? { ...page, background: read } : page))
+					node.background = read
+				}
 			}
 
-			if (notes !== undefined && written.notes !== undefined)
-				adopt(
+			if (notes !== undefined && written.notes !== undefined) {
+				const movedNotes = adopt(
 					notes.shapes,
 					snapshot === undefined || snapshot.notes?.ref !== notes.ref ? outlineOf(notes.shapes) : snapshot.notesShapes,
 					written.notes.shapes,
@@ -227,15 +236,28 @@ export async function rebaseOdpDeck(
 					to
 				)
 
+				moveLater(ref, page => (page.notes?.ref === notes.ref ? { ...page, notesShapes: movedNotes(page.notesShapes) } : page))
+			}
+
 			// Its timing likewise.
-			if (node.timing !== undefined)
-				moveTiming(node.timing, snapshot?.timing ?? timeOutlineOf(timeNodes(node.timing.root)), written.slide.shapes, to)
+			if (node.timing !== undefined) {
+				const movedTiming = moveTiming(
+					node.timing,
+					snapshot?.timing ?? timeOutlineOf(timeNodes(node.timing.root)),
+					written.slide.shapes,
+					to
+				)
+
+				moveLater(ref, page => ({ ...page, timing: movedTiming(page.timing) }))
+			}
 		}
 
 		// The rest (a copied page's refs, the page's own, its timing) by their paths from the page's root.
 		rebind(node, from, to)
 
 		if (notes !== undefined) rebind(notes, from, to)
+
+		moveLater(ref, page => withRefs(page, each => remap(each, from, to)))
 	}
 
 	// Every other ref (styles.xml: masters, notes masters) moves to the new epoch: unchanged when styles.xml is, else (a
@@ -269,8 +291,7 @@ export async function rebaseOdpDeck(
 
 	// (A page put back after its delete names a style that save retired.)
 	function ownBackgroundBack({ src, background }: SlideNode, was: SavedPage): boolean {
-		if (src?.format !== "odp" || background?.kind !== "fill" || background === was.background || resourceHolds(background.fill))
-			return false
+		if (src?.format !== "odp" || background?.kind !== "fill" || background === was.background) return false
 
 		const page = before.fragmentOf(src)
 
@@ -315,8 +336,14 @@ export async function rebaseOdpDeck(
 
 	// Each time node moved onto the one the written page holds for it: the one at the place it had in the snapshot, whatever
 	// the session did to the timing since. A node the page does not hold is written from the model, an effect from the bytes
-	// it had. None moves when the page does not hold the snapshot's nodes in order.
-	function moveTiming(timing: TimingTree, snapshot: readonly TimeOutline[], shapes: readonly ShapeNode[], page: Fragment): void {
+	// it had. None moves when the page does not hold the snapshot's nodes in order. Answers the same move for a later
+	// snapshot's nodes.
+	function moveTiming(
+		timing: TimingTree,
+		snapshot: readonly TimeOutline[],
+		shapes: readonly ShapeNode[],
+		page: Fragment
+	): (nodes: readonly TimeOutline[]) => readonly TimeOutline[] {
 		const read = readOdpTiming(page, page.document.firstChildElement(page.document.documentElement()), shapes, parts.budgets.timing)
 		const written = timeNodes(read?.root)
 		const mine = timeNodes(timing.root)
@@ -328,15 +355,39 @@ export async function rebaseOdpDeck(
 				return node.kind === was?.kind && node.children === was.children && node.afterEffects === was.afterEffects
 			})
 
-		if (!asSaved(written)) return
+		if (!asSaved(written)) return nodes => nodes
+
+		// By number and element: a node the save wrote new has none of its own till now.
+		const nameOf = (id: number, src: SourceRef | undefined): string => `${String(id)} ${src === undefined ? "" : refKey(src)}`
+		const names = mine.map(({ ctn }) => nameOf(ctn.id, ctn.src))
+		// (Edited since the snapshot, its element is not what it holds.)
+		const onto = (node: TimeNode, k: number): SourceRef | undefined => {
+			const src = written[k]?.ctn.src
+			const was = snapshot[k]?.node
+
+			return src === undefined || was === node || sameDigest(was, node) ? src : { ...src, changed: true }
+		}
+		const movedLater = (nodes: readonly TimeOutline[]): readonly TimeOutline[] => {
+			const places = new Map([
+				...snapshot.map(({ id, src }, k) => [nameOf(id, src), written[k]?.ctn.src] as const),
+				...mine.map(({ ctn }, k) => [names[k] ?? "", ctn.src] as const)
+			])
+
+			return nodes.map(node => {
+				const name = nameOf(node.id, node.src)
+
+				return places.has(name) ? { ...node, src: places.get(name) } : node
+			})
+		}
 
 		if (read?.src === undefined) delete timing.src
 		else timing.src = read.src
 
 		if (asSaved(mine) && mine.every(({ ctn }, k) => ctn.id === snapshot[k]?.id && sameRef(ctn.src, snapshot[k]?.src))) {
 			// (Its numbers stay: the history's steps name effects by them.)
-			for (const [k, { ctn }] of mine.entries()) {
-				const src = written[k]?.ctn.src
+			for (const [k, node] of mine.entries()) {
+				const { ctn } = node
+				const src = onto(node, k)
 
 				if (src === undefined) delete ctn.src
 				else ctn.src = src
@@ -344,79 +395,47 @@ export async function rebaseOdpDeck(
 				delete ctn.raw
 			}
 
-			return
+			return movedLater
 		}
 
-		const places = new Map(snapshot.flatMap(({ src }, k) => (src === undefined ? [] : [[refKey(src), written[k]?.ctn.src] as const])))
+		const places = new Map(snapshot.flatMap(({ src }, k) => (src === undefined ? [] : [[refKey(src), k] as const])))
 
 		moveTimeNodes(
 			timing,
-			({ ctn: { src } }) => (src === undefined ? undefined : places.get(refKey(src))),
+			node => {
+				const { src } = node.ctn
+				const place = src === undefined ? undefined : places.get(refKey(src))
+
+				return place === undefined ? undefined : onto(node, place)
+			},
 			src => {
-				const bytes = before.sourceBytes(src)
+				const bytes = src.changed === true ? undefined : before.sourceBytes(src)
 
 				return bytes instanceof Uint8Array ? bytes : undefined
 			}
 		)
+
+		return movedLater
 	}
 
 	// Each session shape moved onto the shape the written page holds for it: the one at the place it had in the snapshot
 	// the save wrote. One the snapshot did not have so (put back or copied since, or its text or image put back) is not what
 	// the file holds there: it reads from the old page, held as it was. None moves when the page does not hold the
-	// snapshot's shapes in order.
+	// snapshot's shapes in order. Answers the same move for a later snapshot's shapes.
 	function adopt(
 		session: readonly ShapeNode[],
 		snapshot: readonly ShapeOutline[],
 		written: readonly ShapeNode[],
 		from: Fragment,
 		page: Fragment
-	): void {
+	): (outlines: readonly ShapeOutline[]) => readonly ShapeOutline[] {
 		let old: Fragment | undefined
 		const onOldPage = (src: SourceRef): boolean =>
 			src.format === "odp" && src.part === from.part && src.fragment === from.offset && src.epoch === from.epoch
 		// A ref into the page as it was before the save, held for what the saved page does not have.
 		const keep = (src: SourceRef): SourceRef =>
 			onOldPage(src) ? (old ??= after.hold(from.document, "content", before.scaleOf(from))).src(src.node) : src
-		// A table's cells by their place in it likewise, one the save did not write (a column put back since) reading from
-		// where it did. False for no table, or one the saved file does not hold cell for cell.
-		const moveCells = (shape: ShapeNode, was: ShapeOutline, read: ShapeNode): boolean => {
-			const now = cellsOf(read)
-
-			if (now.length === 0 || now.length !== was.cells.length) return false
-
-			// By its text, or (typed in since) the element it was read from, once it is not where it was.
-			let index: Map<unknown, number> | undefined
-			const placeOf = (cell: TableCell, k: number): number => {
-				if (was.cells[k]?.text === cell.text) return k
-
-				if (index === undefined) {
-					index = new Map()
-
-					for (const [at, each] of was.cells.entries()) {
-						index.set(each.text, at)
-						if (each.src !== undefined) index.set(refKey(each.src), at)
-					}
-				}
-
-				return index.get(cell.text) ?? (cell.src === undefined ? undefined : index.get(refKey(cell.src))) ?? -1
-			}
-
-			for (const [k, cell] of cellsOf(shape).entries()) {
-				const place = placeOf(cell, k)
-				const [outline, written] = [was.cells[place], now[place]]
-
-				if (outline !== undefined && written !== undefined) {
-					moveParagraphs(cell.text, outline, written.text)
-
-					if (cell.src !== undefined && written.src !== undefined) (cell as { src?: SourceRef }).src = written.src
-				}
-
-				visitSources(cell, keep)
-			}
-
-			return true
-		}
-		const places = new Map<number, { readonly was: ShapeOutline; readonly shape: ShapeNode; readonly members: boolean }>()
+		const places = new Map<number, Place>()
 		const own = (shapes: readonly ShapeNode[] | undefined): ShapeNode[] => (shapes ?? []).filter(shape => shape.synthetic !== true)
 		const place = (shapes: readonly ShapeOutline[], read: readonly ShapeNode[]): boolean => {
 			if (shapes.length !== read.length) return false
@@ -430,16 +449,29 @@ export async function rebaseOdpDeck(
 			return true
 		}
 
-		if (!place(snapshot, own(written))) return
+		if (!place(snapshot, own(written))) return outlines => outlines
+
+		// The place a shape had in the snapshot. (A new shape may take the number of one deleted: it has another source or, a
+		// new group, other members.)
+		const placeOf = (outline: ShapeOutline, members: readonly Member[] | undefined): Place | undefined => {
+			const at = places.get(outline.id)
+
+			return at === undefined ||
+				!sameRef(at.was.src, outline.src) ||
+				(outline.src === undefined ? !sharesMember(members, at.was.children) : putBack(outline, outline.src, at.was))
+				? undefined
+				: at
+		}
 
 		const visit = (shapes: readonly ShapeNode[]): void => {
 			for (const shape of shapes) {
 				if (shape.synthetic === true) continue
 
 				const src = shape.src
-				const at = places.get(shape.id)
+				const outline = ownOutlineOf(shape)
+				const at = placeOf(outline, shape.children)
 
-				if (at === undefined || !sameRef(at.was.src, src) || (src !== undefined && putBack(shape, src, at.was))) {
+				if (at === undefined) {
 					const whole = src !== undefined && onOldPage(src)
 					const { children, ...own } = shape
 
@@ -458,52 +490,160 @@ export async function rebaseOdpDeck(
 					// A group the save wrote new.
 					if (shape.kind === "grpSp" && other.kind === "grpSp" && other.src?.format === "odp") shape.src = other.src
 				} else if (other.src?.format === "odp" && held !== undefined) {
-					// A file's chart the save gave an object of its own (a duplicated page's copy): the frame names it from now on.
-					// (One whose edit was undone since names what it had.)
-					if (
-						shape.frame?.kind === "chart" &&
-						at.was.frame?.kind === "chart" &&
-						other.frame?.kind === "chart" &&
-						shape.frame.part === at.was.frame.part &&
-						!isHeldChart(shape.frame.part)
-					)
-						shape.frame = other.frame
+					if (shape.frame !== undefined) shape.frame = frameNow(shape.frame, at)
 
 					// Each paragraph names the element it is in the saved file by its place then (gate 2 read the shape back
 					// paragraph for paragraph): an old path would lead to another paragraph once the save wrote the body without
 					// one. One a body typed since has anew names none.
-					moveParagraphs(shape.text, at.was, other.text)
+					shape.text?.paragraphs.forEach((paragraph, k) => {
+						const element = paragraphNow(outline, k, at.was, other.text)
 
-					const cells = moveCells(shape, at.was, other)
+						if (element !== undefined) (paragraph as { src?: SourceRef }).src = element
+					})
 
-					moveShape(shape, held, src.node, page, other.src.node, { members: !at.members, frame: !cells })
+					const cells = cellsNow(outline, at)
+
+					cellsOf(shape).forEach((cell, k) => {
+						const now = cells?.[k]
+
+						if (now === undefined) return
+
+						cell.text.paragraphs.forEach((paragraph, at) => {
+							const element = now.paragraphs[at]
+
+							if (element !== undefined) (paragraph as { src?: SourceRef }).src = element
+						})
+
+						if (now.src !== undefined) (cell as { src?: SourceRef }).src = now.src
+
+						visitSources(cell, keep)
+					})
+
+					moveShape(shape, held, src.node, page, other.src.node, { members: !at.members, frame: cells === undefined })
 				}
 
 				visit(shape.children ?? [])
 			}
 		}
+		const visitLater = (outlines: readonly ShapeOutline[]): readonly ShapeOutline[] =>
+			outlines.map(outline => {
+				const { src, children, ...rest } = outline
+				const at = placeOf(outline, children)
+
+				if (at === undefined) {
+					return {
+						...shapeRefs({ ...outline, children: [] }, keep),
+						children: src !== undefined && onOldPage(src) ? children.map(child => shapeRefs(child, keep)) : visitLater(children)
+					}
+				}
+
+				const other = at.shape
+				const held = src === undefined ? undefined : before.fragmentOf(src)
+
+				if (src === undefined)
+					return {
+						...rest,
+						src: other.kind === "grpSp" && children.length > 0 ? other.src : undefined,
+						children: visitLater(children)
+					}
+				if (src.format !== "odp" || other.src?.format !== "odp" || held === undefined)
+					return { ...outline, children: visitLater(children) }
+
+				const move = mover(held, src.node, page, other.src.node)
+				const cells = cellsNow(outline, at)
+
+				return {
+					...rest,
+					src: move(src),
+					frame: outline.frame === undefined ? undefined : frameNow(outline.frame, at),
+					paragraphs: outline.paragraphs.map((each, k) => paragraphNow(outline, k, at.was, other.text) ?? movedRef(each, move)),
+					cells: (cells ?? outline.cells).map(cell => cellRefs(cell, src => move(cells === undefined ? src : keep(src)))),
+					children: visitLater(at.members ? children : children.map(child => shapeRefs(child, move)))
+				}
+			})
 
 		visit(session)
+
+		return visitLater
+
+		// A file's chart the save gave an object of its own (a duplicated page's copy): the frame names it from now on. (One
+		// whose edit was undone since names what it had.)
+		function frameNow(frame: NonNullable<ShapeNode["frame"]>, { was, shape }: Place): NonNullable<ShapeNode["frame"]> {
+			return frame.kind === "chart" &&
+				was.frame?.kind === "chart" &&
+				shape.frame?.kind === "chart" &&
+				frame.part === was.frame.part &&
+				!isHeldChart(frame.part)
+				? shape.frame
+				: frame
+		}
+
+		// A table's cells with the elements the saved page has for them, by their place in it: one the save did not write (a
+		// column put back since) as it is, reading from where it did. Undefined for no table, or one the saved file does not
+		// hold cell for cell.
+		function cellsNow({ cells }: ShapeOutline, { was, shape }: Place): ShapeOutline["cells"] | undefined {
+			const now = cellsOf(shape)
+
+			if (now.length === 0 || now.length !== was.cells.length) return undefined
+
+			// By its text, or (typed in since) the element it was read from, once it is not where it was.
+			let index: Map<unknown, number> | undefined
+			const indexOf = (cell: ShapeOutline["cells"][number], k: number): number => {
+				if (was.cells[k]?.text === cell.text) return k
+
+				if (index === undefined) {
+					index = new Map()
+
+					for (const [at, each] of was.cells.entries()) {
+						index.set(each.text, at)
+						if (each.src !== undefined) index.set(refKey(each.src), at)
+					}
+				}
+
+				return index.get(cell.text) ?? (cell.src === undefined ? undefined : index.get(refKey(cell.src))) ?? -1
+			}
+
+			return cells.map((cell, k) => {
+				const place = indexOf(cell, k)
+				const [outline, written] = [was.cells[place], now[place]]
+
+				return outline === undefined || written === undefined
+					? cell
+					: {
+							...cell,
+							src: cell.src === undefined ? undefined : (written.src ?? cell.src),
+							paragraphs: cell.paragraphs.map((each, at) => paragraphNow(cell, at, outline, written.text) ?? each)
+						}
+			})
+		}
 	}
 
-	// Whether a shape has an image or text the save did not write but its source holds: an undo's. It is written from that
-	// again, with all the model does not say of it (bookmarks). So is a table with such a cell: the save may have written it
-	// anew.
-	function putBack(shape: ShapeNode, src: SourceRef, was: ShapeOutline): boolean {
-		if (imageOf(shape) !== was.image) return true
+	// Whether a shape has an image, a click action or text the save did not write but its source holds: an undo's. It is
+	// written from that again, with all the model does not say of it (bookmarks, a script). So is a table with such a cell:
+	// the save may have written it anew.
+	function putBack(shape: ShapeOutline, src: SourceRef, was: ShapeOutline): boolean {
+		if (shape.image !== was.image) return true
 		if (cellPutBack(shape, was)) return true
+		if (shape.click !== undefined && !sameDigest(shape.click, was.click) && sameDigest(shape.click, heldShape(src)?.actions?.click))
+			return true
 		if (shape.text === was.text) return false
 
-		for (const { src: from } of shape.text?.paragraphs ?? [])
-			if (from !== undefined && !was.paragraphs.some(each => sameRef(each, from))) return true
+		for (const from of shape.paragraphs) if (from !== undefined && !was.paragraphs.some(each => sameRef(each, from))) return true
 
 		const text = fieldless(shape.text)
 
-		if (src.format !== "odp" || sameDigest(text, fieldless(was.text))) return false
+		if (sameDigest(text, fieldless(was.text))) return false
 
+		const held = heldShape(src)
+
+		return held !== undefined && sameDigest(text, fieldless(held.text))
+	}
+
+	// The shape a ref of the file before names, as its markup reads.
+	function heldShape(src: SourceRef): ShapeNode | undefined {
 		const from = before.fragmentOf(src)
 
-		if (from === undefined) return false
+		if (from === undefined) return undefined
 
 		let reading = readings.get(from)
 
@@ -520,43 +660,30 @@ export async function rebaseOdpDeck(
 			readings.set(from, byNode)
 		}
 
-		const held = reading.get(src.node)
-
-		return held !== undefined && sameDigest(text, fieldless(held.text))
+		return reading.get(src.node)
 	}
 
 	// Whether one of a table's cells has a paragraph of its source that no cell had when the save wrote it.
-	function cellPutBack(shape: ShapeNode, was: ShapeOutline): boolean {
-		const cells = cellsOf(shape)
-
+	function cellPutBack({ cells }: ShapeOutline, was: ShapeOutline): boolean {
 		if (cells.every(({ text }, k) => text === was.cells[k]?.text)) return false
 
 		const texts = new Set(was.cells.map(({ text }) => text))
 		const paragraphs = new Set(was.cells.flatMap(cell => cell.paragraphs.flatMap(src => (src === undefined ? [] : [refKey(src)]))))
 
 		return cells.some(
-			({ text }) => !texts.has(text) && text?.paragraphs.some(({ src }) => src !== undefined && !paragraphs.has(refKey(src))) === true
+			({ text, paragraphs: own }) => !texts.has(text) && own.some(src => src !== undefined && !paragraphs.has(refKey(src)))
 		)
 	}
 
-	// Each paragraph of a body the save wrote (`was`, as `read` has it) that has a place in it given its element there.
-	function moveParagraphs(text: ShapeNode["text"], was: TextOutline, read: ShapeNode["text"]): void {
-		if (read === undefined || read.paragraphs.length !== was.paragraphs.length) return
+	// The element paragraph `k` of a body has in the saved file, by the place the body the save wrote (`was`, as `read` has
+	// it) had it at; undefined without one.
+	function paragraphNow(body: TextOutline, k: number, was: TextOutline, read: ShapeNode["text"]): SourceRef | undefined {
+		if (read === undefined || read.paragraphs.length !== was.paragraphs.length) return undefined
 
-		text?.paragraphs.forEach((paragraph, k) => {
-			const place = text === was.text ? k : was.paragraphs.findIndex(each => each !== undefined && sameRef(each, paragraph.src))
-			const element = read.paragraphs[place]?.src
+		const src = body.paragraphs[k]
+		const place = body.text === was.text ? k : was.paragraphs.findIndex(each => each !== undefined && sameRef(each, src))
 
-			if (element !== undefined) (paragraph as { src?: SourceRef }).src = element
-		})
-	}
-
-	function refKey(src: SourceRef): string {
-		return `${src.part}|${src.format === "odp" ? String(src.fragment) : ""}|${String(src.node)}|${String(src.epoch)}`
-	}
-
-	function sameRef(a: SourceRef | undefined, b: SourceRef | undefined): boolean {
-		return a === undefined || b === undefined ? a === b : sameMarkup(a, b) && a.node === b.node
+		return read.paragraphs[place]?.src
 	}
 
 	// The refs of a shape (with `members`, of everything under it too; with `frame`, of its frame) into `held` moved under
@@ -569,22 +696,30 @@ export async function rebaseOdpDeck(
 		onto: number,
 		also: { readonly members: boolean; readonly frame: boolean }
 	): void {
-		const base = structuralPath(held.document, element)?.length ?? 0
-		const move = (src: SourceRef): SourceRef => {
-			// A ref already in the saved page (a paragraph of a body the save wrote anew) stays.
-			if (src.format !== "odp" || src.part !== held.part || src.fragment !== held.offset || src.epoch !== held.epoch) return src
-			if (src.node === element) return { format: "odp", part: page.part, fragment: page.offset, node: onto, epoch: page.epoch }
-
-			const path = structuralPath(held.document, src.node)
-			const found = path === undefined ? undefined : resolveBelow(page.document, onto, path.slice(base))
-
-			return found === undefined ? src : { format: "odp", part: page.part, fragment: page.offset, node: found, epoch: page.epoch }
-		}
+		const move = mover(held, element, page, onto)
 		const { src, children, frame, ...own } = shape
 
 		if (src !== undefined) shape.src = move(src)
 
 		visitSources([own, also.members ? children : undefined, also.frame ? frame : undefined], move)
+	}
+
+	// A ref of `held` at or below `element` moved under element `onto` of `page`, by its path below `element`.
+	function mover(held: Fragment, element: number, page: Fragment, onto: number): (src: SourceRef) => SourceRef {
+		let base: number | undefined
+
+		return src => {
+			// A ref already in the saved page (a paragraph of a body the save wrote anew) stays.
+			if (src.format !== "odp" || src.part !== held.part || src.fragment !== held.offset || src.epoch !== held.epoch) return src
+			if (src.node === element) return { ...src, part: page.part, fragment: page.offset, node: onto, epoch: page.epoch }
+
+			base ??= structuralPath(held.document, element)?.length ?? 0
+
+			const path = structuralPath(held.document, src.node)
+			const found = path === undefined ? undefined : below(page.document, onto, path.slice(base))
+
+			return found === undefined ? src : { ...src, part: page.part, fragment: page.offset, node: found, epoch: page.epoch }
+		}
 	}
 
 	// The refs under one node (its shapes, paragraphs, cells) into `from` moved into `to`.
@@ -620,34 +755,77 @@ export async function rebaseOdpDeck(
 		const node = nodes.get(src.node)
 
 		// Not found again: the ref stays on its old epoch (refused as stale where it is read).
-		return node === undefined ? src : { format: "odp", part: to.part, fragment: to.offset, node, epoch: to.epoch }
+		return node === undefined ? src : { ...src, part: to.part, fragment: to.offset, node, epoch: to.epoch }
 	}
 }
 
-// The element below `start` that `steps` lead to (each an element name and its position among same-named siblings).
-function resolveBelow(document: XmlDocument, start: number, steps: readonly PathStep[]): number | undefined {
-	let node = start
+// A shape of the snapshot a save wrote, and the one its file holds there. `members`: whether it holds its members one for
+// one.
+interface Place {
+	readonly was: ShapeOutline
+	readonly shape: ShapeNode
+	readonly members: boolean
+}
 
-	for (const step of steps) {
-		let found = -1
-		let ordinal = 0
+interface Member {
+	readonly id: number
+	readonly src?: SourceRef | undefined
+	readonly children?: readonly Member[]
+}
 
-		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
-			if (document.name(child) !== step.name) continue
+// Whether a new group (`was` its members in a snapshot, none for any other shape) has one of them still.
+function sharesMember(members: readonly Member[] | undefined, was: readonly Member[]): boolean {
+	return (
+		was.length === 0 ||
+		(members ?? []).some(member =>
+			was.some(
+				each =>
+					each.id === member.id &&
+					sameRef(each.src, member.src) &&
+					(member.src !== undefined || sharesMember(member.children, each.children ?? []))
+			)
+		)
+	)
+}
 
-			if (ordinal++ === step.ordinal) {
-				found = child
+type MoveRef = (src: SourceRef) => SourceRef | undefined
 
-				break
-			}
-		}
+function movedRef(src: SourceRef | undefined, move: MoveRef): SourceRef | undefined {
+	return src === undefined ? undefined : move(src)
+}
 
-		if (found < 0) return undefined
+function cellRefs(cell: ShapeOutline["cells"][number], move: MoveRef): ShapeOutline["cells"][number] {
+	return { ...cell, src: movedRef(cell.src, move), paragraphs: cell.paragraphs.map(src => movedRef(src, move)) }
+}
 
-		node = found
+// A shape as a snapshot had it, its refs and those of its members moved.
+function shapeRefs(shape: ShapeOutline, move: MoveRef): ShapeOutline {
+	return {
+		...shape,
+		src: movedRef(shape.src, move),
+		paragraphs: shape.paragraphs.map(src => movedRef(src, move)),
+		cells: shape.cells.map(cell => cellRefs(cell, move)),
+		children: shape.children.map(child => shapeRefs(child, move))
 	}
+}
 
-	return node
+// A page as a snapshot had it, its refs moved.
+function withRefs(page: SavedPage, move: (src: SourceRef) => SourceRef): SavedPage {
+	return {
+		...page,
+		src: move(page.src),
+		shapes: page.shapes.map(shape => shapeRefs(shape, move)),
+		notesShapes: page.notesShapes.map(shape => shapeRefs(shape, move)),
+		timing: page.timing.map(node => ({ ...node, src: movedRef(node.src, move) }))
+	}
+}
+
+function refKey(src: SourceRef): string {
+	return `${src.part}|${src.format === "odp" ? String(src.fragment) : ""}|${String(src.node)}|${String(src.epoch)}`
+}
+
+function sameRef(a: SourceRef | undefined, b: SourceRef | undefined): boolean {
+	return a === undefined || b === undefined ? a === b : sameMarkup(a, b) && a.node === b.node
 }
 
 // Where a node of styles.xml is in the saved styles.xml: the same index when the bytes are the same; else, below a
@@ -689,7 +867,7 @@ function stylesMover(before: Fragment | undefined, after: Fragment | undefined):
 
 			const page = pagesAfter().get(before.attributes(at).get("style:name") ?? "")
 
-			return page === undefined ? undefined : resolveBelow(after.document, page, path.slice(depth + 1))
+			return page === undefined ? undefined : below(after.document, page, path.slice(depth + 1))
 		}
 
 		return resolvePath(after.document, path)

@@ -16,7 +16,8 @@ import {
 	pruneInsertedImages,
 	type StillNamed
 } from "../../core/presentation/edit/apply/picture"
-import { backgroundRaw, heldPageMarkup } from "../../core/presentation/edit/apply/design"
+import { backgroundRaw } from "../../core/presentation/background"
+import { heldPageMarkup } from "../../core/presentation/edit/apply/design"
 import { heldTimingMarkup, timingSoundIds } from "../../core/presentation/edit/apply/timing"
 import { transitionRaw } from "../../core/presentation/edit/apply/transition"
 import { holdsChartVersions, isHeldChart, pruneChartVersions } from "../../core/presentation/edit/apply/chart"
@@ -1044,8 +1045,10 @@ async function judgePptx(
 					name => parts.document(name)?.bytes
 				)
 
-	// What a deleted shape the history holds relates: a save that lets it go keeps its bytes for the undo.
-	if (media) keepReleasedMedia(session.deck, heldIds)
+	// What a deleted shape the history holds relates: a save that lets it go keeps its bytes for the undo. So it does for
+	// the diagram parts a step names, and those a frame an undo or a redo put back names while the package lacks them.
+	if (media)
+		keepReleasedMedia(session.deck, heldIds, new Set([...reach.history, ...[...reach.byName].filter(name => !entries.has(name))]))
 
 	// A released part left in the package unread (a medium, a part over DEFLATE_HELD) the slide no longer relates: the
 	// records that survived for the held markup name it by relationship id (an action sound, an embedded object), so
