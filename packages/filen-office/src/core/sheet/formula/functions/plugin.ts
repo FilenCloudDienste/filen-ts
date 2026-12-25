@@ -263,6 +263,21 @@ function adjustToExcel(interpreter: Interpreter, helper: Helper): void {
 	}
 }
 
+// A range given for one value, blank where the formula's own cell of it lies past where the engine ends reading a whole
+// column or row: the engine takes the value there from what it read, and fails.
+function ownCell(value: unknown, state: PluginState): unknown {
+	if (!(value instanceof SimpleRangeValue) || value.range === undefined || value.range.sheet !== state.formulaAddress.sheet) return value
+
+	const { start, end } = value.range
+	const { row, col } = state.formulaAddress
+	const past =
+		start.col === end.col
+			? row <= end.row && row - start.row >= value.height()
+			: start.row === end.row && col <= end.col && col - start.col >= value.width()
+
+	return past ? EmptyValue : value
+}
+
 let textInstalled = false
 
 // The engine's own text functions as Excel's, once: a number argument read as its General text (numberText, in the
@@ -274,9 +289,14 @@ function installExcelText(): void {
 	textInstalled = true
 
 	const SCALAR: FunctionArgument = { argumentType: FunctionArgumentType.SCALAR }
-	type Coerce = (this: FunctionPlugin, arg: unknown, type: FunctionArgument, state: unknown) => unknown
+	type Coerce = (this: FunctionPlugin, arg: unknown, type: FunctionArgument, state: PluginState) => unknown
 	const plugin = FunctionPlugin.prototype as unknown as { coerceToType: Coerce }
-	const coerce = plugin.coerceToType
+	const single = plugin.coerceToType
+	const coerce: Coerce = function (arg, type, state) {
+		const whole = type.argumentType === FunctionArgumentType.RANGE || type.argumentType === FunctionArgumentType.ANY
+
+		return single.call(this, whole ? arg : ownCell(arg, state), type, state)
+	}
 
 	plugin.coerceToType = function (arg, type, state) {
 		if (type.argumentType !== FunctionArgumentType.STRING) return coerce.call(this, arg, type, state)
@@ -544,7 +564,8 @@ export function referenceArea(
 // The argument IF, IFS, SWITCH or CHOOSE gives as its result, its other arguments calculated as it reads them; null
 // where that is no argument (IF's omitted value_if_false, an array test or selector), an error a test or selector
 // gives, undefined for any other function.
-function chosenArgument(host: ReferencePlugin, call: PluginCall, state: PluginState): PluginAst | CellError | null | undefined {
+export function chosenArgument(plugin: object, call: PluginCall, state: PluginState): PluginAst | CellError | null | undefined {
+	const host = plugin as ReferencePlugin
 	const args = call.args
 
 	if (call.procedureName === "IFS") {
@@ -553,7 +574,8 @@ function chosenArgument(host: ReferencePlugin, call: PluginCall, state: PluginSt
 
 			if (test instanceof SimpleRangeValue) return null
 
-			const met = truthOf(test)
+			// The engine's IFS takes no text for a test, as Excel's.
+			const met = typeof test === "string" ? undefined : truthOf(test)
 
 			if (met instanceof CellError) return met
 			if (met === undefined) return valueError()
@@ -786,11 +808,10 @@ function passedArgument(name: string, values: readonly PluginValue[], helper: He
 	return first instanceof CellError ? first : name === "SWITCH" ? naError() : valueError()
 }
 
-// The calls of IF, IFS, CHOOSE and SWITCH in each formula's syntax (the engine shares one between the cells holding
-// it), each true where its result is a value, not passed on as a reference: the cell's value (in parentheses or not,
-// through another one's result, the first argument of the INDEX((formula),1,1) an ordinary formula with an array
-// function is read through, or LET's calculation), or bound to a name or a parameter (LET's values, a LAMBDA's body,
-// a LAMBDA call's values), which keeps a value.
+// The calls of IF, IFS, CHOOSE, SWITCH, LET and a LAMBDA in each formula's syntax (the engine shares one between the
+// cells holding it), each true where its result is a value, not passed on as a reference: the cell's value, in
+// parentheses or not, through another one's result, or the first argument of the INDEX((formula),1,1) an ordinary
+// formula with an array function is read through. A name or a parameter keeps a reference (functions/lambda.ts).
 const VALUE_CALLS = new WeakMap<PluginAst, ReadonlyMap<PluginAst, boolean>>()
 
 const SELECTING = new Set(["IF", "IFS", "CHOOSE", "SWITCH"])
@@ -823,7 +844,7 @@ function callsArrayResult(ast: PluginAst): boolean {
 }
 
 // A syntax node's operands.
-function childrenOf(ast: PluginAst): PluginAst[] {
+export function childrenOf(ast: PluginAst): PluginAst[] {
 	const node = ast as unknown as {
 		readonly type: string
 		readonly args?: readonly (PluginAst | readonly PluginAst[])[]
@@ -848,11 +869,9 @@ function childrenOf(ast: PluginAst): PluginAst[] {
 // Whether a call's argument (by position, of `count`) is read as a value (VALUE_CALLS), `value` whether the call is.
 function readAsValue(name: string, index: number, count: number, value: boolean): boolean {
 	if (SELECTING.has(name)) return value
-	if (name === "LET") return index === count - 1 ? value : index % 2 === 1
-	if (name === "LAMBDA") return index === count - 1
-	if (name === CALL_FUNCTION) return index > 0 || value
+	if (name === "LET" || name === "LAMBDA") return value && index === count - 1
 
-	return false
+	return name === CALL_FUNCTION && value && index === 0
 }
 
 // VALUE_CALLS of a formula's syntax, `root` its whole formula.
@@ -883,7 +902,7 @@ function valueCalls(root: PluginAst): ReadonlyMap<PluginAst, boolean> {
 
 		const { args, procedureName } = node as unknown as PluginCall
 
-		if (SELECTING.has(procedureName)) calls.set(node, value)
+		if (SELECTING.has(procedureName) || procedureName === "LET" || procedureName === CALL_FUNCTION) calls.set(node, value)
 
 		args.forEach((arg, index) => stack.push([arg, readAsValue(procedureName, index, args.length, value)]))
 	}
@@ -899,11 +918,19 @@ function valueCalls(root: PluginAst): ReadonlyMap<PluginAst, boolean> {
 // the reference goes to what reads it: a function taking a range reads it whole, one taking a value (and an operator)
 // intersects it.
 function wholeFormula(ast: PluginCall, state: PluginState): boolean {
+	return cellValue(ast, state) ?? true
+}
+
+// Whether the result of a call (VALUE_CALLS) is an ordinary formula's value; undefined for a call outside its syntax. Never
+// in a defined name's expression (calculated on no sheet): the formula reading the name reads the reference.
+export function cellValue(ast: PluginCall, state: PluginState): boolean | undefined {
+	if (state.formulaAddress.sheet < 0) return false
+
 	const vertex = state.formulaVertex as { readonly formula?: PluginAst; readonly array?: unknown } | undefined
 
 	if (vertex?.formula === undefined || vertex.array !== undefined) return false
 
-	return valueCalls(vertex.formula).get(ast as unknown as PluginAst) ?? true
+	return valueCalls(vertex.formula).get(ast as unknown as PluginAst)
 }
 
 // Whether a call is the whole of an ordinary (one-cell) formula, in parentheses or not. A defined name's is not: a name
@@ -1029,27 +1056,86 @@ export function guardFunctionPlugins(): void {
 	}
 }
 
-// Whether a function was lifted over an array while `work` calculated: a range or array where it takes one value,
-// so it gave an array of its results (Excel's dynamic arrays; the engine's vectorization).
-let lifting: { lifted: boolean } | null = null
+// What work tracked (trackLifts) calculated over an array. `functions`: calls of the engine's functions lifted over one (a
+// range or array where each takes one value, giving an array of its results: Excel's dynamic arrays, the engine's
+// vectorization). `arrayOnly`: those, operators, and ROW and COLUMN calls numbering more than one row or column, but for
+// those within a function that reads arrays in an ordinary formula too (SUMPRODUCT, LOOKUP). `made`: the arrays among them
+// that a function made of no range (madeArray).
+interface Lifts {
+	functions: number
+	arrayOnly: number
+	made: number
+}
 
-export function trackLifts<T>(work: () => T): { readonly value: T; readonly lifted: boolean } {
+// `within`: how many calls are being calculated that read arrays in an ordinary formula too, but for the ARRAYFORMULA the
+// formula tracked is.
+let lifting: { readonly lifts: Lifts; readonly made: boolean; within: number } | null = null
+
+// Runs work calculating a formula (ARRAYFORMULA(...)), telling what it calculated over an array; without `made`,
+// madeArray's arrays are errors to it.
+export function trackLifts<T>(work: () => T, made = true): { readonly value: T; readonly lifts: Readonly<Lifts> } {
 	const previous = lifting
-	const tracked = { lifted: false }
+	const lifts: Lifts = { functions: 0, arrayOnly: 0, made: 0 }
 
-	lifting = tracked
+	lifting = { lifts, made, within: -1 }
 
 	try {
-		return { value: work(), lifted: tracked.lifted }
+		return { value: work(), lifts }
 	} finally {
 		lifting = previous
 	}
 }
 
+// Counts a call or operator calculated over an array.
+export function noteArray(): void {
+	if (lifting !== null && lifting.within <= 0) lifting.lifts.arrayOnly++
+}
+
+// Counts an array made of no range the formula names: the numbers of ROW(INDIRECT("1:8")), OFFSET's references for an
+// array of shifts. False where it is an error to the work tracked.
+export function madeArray(): boolean {
+	if (lifting === null) return true
+
+	lifting.lifts.made++
+
+	return lifting.made
+}
+
 let liftsInstalled = false
 
-// The engine sizes every lifted call's result before calculating it: a size past one cell is a lift.
-export function installLiftTracking(): void {
+// Whether a value is an array an operator writes its results into, being no range.
+function writable(value: unknown): value is SimpleRangeValue {
+	return value instanceof SimpleRangeValue && value.isAdHoc()
+}
+
+function copied(value: SimpleRangeValue): SimpleRangeValue {
+	return SimpleRangeValue.onlyValues(value.data.map(row => [...row]))
+}
+
+// An operator's two values as the engine may calculate with them. It writes the results into the first of them that is
+// an array and no range (both arrays only where they are alike in size): given a copy of it, as a defined name, LET or
+// LAMBDA may hold the array and read it again.
+function operands(left: unknown, right: unknown): readonly [unknown, unknown] {
+	if (left instanceof SimpleRangeValue && right instanceof SimpleRangeValue && !left.sameDimensionsAs(right)) return [left, right]
+	if (writable(left)) return [copied(left), right]
+
+	return [left, writable(right) ? copied(right) : right]
+}
+
+// The engine's calculation of an operator over its values, ranges and arrays among them.
+interface OperatorWrappers {
+	unaryRangeWrapper(op: unknown, arg: unknown, state: PluginState): unknown
+	binaryRangeWrapper(op: unknown, left: unknown, right: unknown, state: PluginState): unknown
+}
+
+// Whether a value is a range or array of more than one cell.
+export function many(value: unknown): boolean {
+	return value instanceof SimpleRangeValue && (value.height() > 1 || value.width() > 1)
+}
+
+// The engine sizes every lifted call's result before calculating it: a size past one cell is a lift. Its operators it
+// calculates over an array only where arrays are evaluated; elsewhere they take a range's one cell.
+export function installLiftTracking(licenseKey: string): void {
 	if (liftsInstalled) return
 
 	liftsInstalled = true
@@ -1062,9 +1148,66 @@ export function installLiftTracking(): void {
 	prototype.calculateSizeOfVectorizedResultArray = function (this: unknown, ...args: unknown[]) {
 		const result = size.apply(this, args)
 
-		if (lifting !== null && (result[0] > 1 || result[1] > 1)) lifting.lifted = true
+		if (lifting !== null && (result[0] > 1 || result[1] > 1)) {
+			lifting.lifts.functions++
+			noteArray()
+		}
 
 		return result
+	}
+
+	// The functions reading arrays wherever they stand: ARRAYFORMULA around SUMPRODUCT's arguments is one (formulaRefs.ts
+	// ARRAY_ARGUMENTS).
+	for (const plugin of HyperFormula.getAllFunctionPlugins()) {
+		const methods = plugin.prototype as unknown as Record<string, PluginMethod>
+		const readers = new Map<string, Set<string>>()
+
+		for (const [name, { method, enableArrayArithmeticForArguments: reads }] of Object.entries(plugin.implementedFunctions))
+			if (reads === true) readers.set(method, (readers.get(method) ?? new Set()).add(name))
+
+		for (const [method, names] of readers) {
+			const run = methods[method]
+
+			if (run !== undefined)
+				methods[method] = function (this: unknown, ...args: unknown[]) {
+					const tracked = lifting
+
+					if (tracked === null || !names.has((args[0] as PluginCall).procedureName)) return run.apply(this, args)
+
+					tracked.within++
+
+					try {
+						return run.apply(this, args)
+					} finally {
+						tracked.within--
+					}
+				}
+		}
+	}
+
+	const probe = HyperFormula.buildEmpty({ licenseKey })
+
+	try {
+		const { interpreter } = probe.evaluator as unknown as { readonly interpreter: object }
+		const operators = Object.getPrototypeOf(interpreter) as Partial<OperatorWrappers>
+		const { unaryRangeWrapper: unary, binaryRangeWrapper: binary } = operators
+
+		if (unary === undefined || binary === undefined) throw new Error("spreadsheet: no engine operators")
+
+		operators.unaryRangeWrapper = function (op, arg, state) {
+			if (!state.arraysFlag) return unary.call(this, op, ownCell(arg, state), state)
+			if (many(arg)) noteArray()
+
+			return unary.call(this, op, arg, state)
+		}
+		operators.binaryRangeWrapper = function (op, left, right, state) {
+			if (!state.arraysFlag) return binary.call(this, op, ownCell(left, state), ownCell(right, state), state)
+			if (many(left) || many(right)) noteArray()
+
+			return binary.call(this, op, ...operands(left, right), state)
+		}
+	} finally {
+		probe.destroy()
 	}
 }
 

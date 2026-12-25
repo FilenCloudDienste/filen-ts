@@ -1,6 +1,7 @@
 import { CellError, ErrorType, HyperFormula, type SimpleCellAddress } from "hyperformula"
 import { forgetCriteria } from "./criteriaCache"
 import { forgetExactSearches } from "./exactSearch"
+import { nameMoved } from "./functions/lambda"
 import { newCalculation, rawValue } from "./functions/plugin"
 
 // Circles in the engine's dependency graph as Excel calculates them, in place of the engine's #CYCLE!. Iterating
@@ -259,7 +260,7 @@ export function installCircles(licenseKey: string): void {
 		prototype.recomputeVertex = function (vertex, changes) {
 			if (host !== null) outside(vertex)
 
-			return recomputeVertex.call(this, vertex, changes)
+			return recomputeVertex.call(this, vertex, changes) || nameMoved(vertex)
 		}
 
 		prototype.processVertexOnCycle = function (vertex, changes) {

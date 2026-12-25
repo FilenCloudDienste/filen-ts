@@ -1,24 +1,39 @@
-import { CellError, EmptyValue, FunctionArgumentType, SimpleRangeValue, type ImplementedFunctions } from "hyperformula"
-import { CALL_FUNCTION } from "../../functions/engineNames"
+import {
+	CellError,
+	EmptyValue,
+	FunctionArgumentType,
+	HyperFormula,
+	SimpleRangeValue,
+	type ImplementedFunctions,
+	type SimpleCellAddress
+} from "hyperformula"
+import { CALL_FUNCTION, INDEX_REFERENCE_FUNCTION, INTERSECT_FUNCTION, OFFSET_FUNCTION, RANGE_FUNCTION } from "../../functions/engineNames"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
-import { holdArray } from "../heldArrays"
 import { noteNamedArray, noteNamedPart, type Plugin } from "./blankTails"
-import { areaReference } from "./indirect"
+import { boundForPlace, cellRange, nameOf, placeOnly, readsInto, type IndirectRead } from "./indirect"
 import {
 	calcError,
+	cellValue,
+	chosenArgument,
 	EvaluationSuspended,
 	naError,
+	nameExpression,
 	numError,
+	referenceArea,
 	SheetFunctionPlugin,
+	trackLifts,
 	truthOf,
 	unwrap,
 	valueError,
+	type NameHost,
 	type PluginAst,
 	type PluginCall,
+	type PluginRange,
 	type PluginScalar,
 	type PluginState,
 	type PluginValue
 } from "./plugin"
+import { joinToName } from "./reference"
 
 // LET, LAMBDA and the functions that call a LAMBDA (MAP, REDUCE, SCAN, BYROW, BYCOL, MAKEARRAY, ISOMITTED), as
 // support.microsoft.com defines them. A file stores the names these bind with the "_xlpm." prefix; the engine parses
@@ -28,11 +43,18 @@ import {
 // The prefix a file stores LET and LAMBDA names under ([MS-XLSX] 2.2.2: _xlpm.).
 const PARAMETER = "_XLPM."
 
-// An argument left out of a call (f(1,)), which ISOMITTED tells apart; read as an empty value.
+// The prefix a file declares an optional LAMBDA parameter ([y]) under (the same grammar's lambda-parameter-name:
+// _xlop.); its uses have PARAMETER.
+const OPTIONAL = "_XLOP."
+
+// An argument left out of a call (f(1,), or an optional one not given), which ISOMITTED tells apart; read as an empty
+// value.
 const OMITTED = Symbol("omitted")
 
-// A LAMBDA: its parameters (upper case, with the prefix), its calculation, and the names in scope where it was
-// written (lexical scope: a name bound after it is not seen by it).
+const NO_NAMES: ReadonlySet<string> = new Set()
+
+// A LAMBDA: its parameters (upper case, with the prefix), those a call may leave out, its calculation, and the names in
+// scope where it was written (lexical scope: a name bound after it is not seen by it).
 // A function named in a LAMBDA's place (BYROW(A1:B3,SUM)), which a file stores as _xleta.SUM: called with any number
 // of values (eta).
 export class Lambda {
@@ -43,24 +65,40 @@ export class Lambda {
 	// What it was written in, the same each time it is read (its syntax tree, or the defined name's cell whose tree
 	// the engine may give anew): what tells calls apart (callKey).
 	readonly origin: object
+	readonly optional: ReadonlySet<string>
 
-	constructor(params: readonly string[], body: PluginAst, scope: Scope | null, eta: string | null = null, origin: object = body) {
+	constructor(
+		params: readonly string[],
+		body: PluginAst,
+		scope: Scope | null,
+		eta: string | null = null,
+		origin: object = body,
+		optional: ReadonlySet<string> = NO_NAMES
+	) {
 		this.params = params
 		this.body = body
 		this.scope = scope
 		this.eta = eta
 		this.origin = origin
+		this.optional = optional
 	}
 
-	// Whether it takes `count` values.
+	// Whether it takes `count` values: one for each parameter, optional ones at the end left out.
 	takes(count: number): boolean {
-		return this.eta !== null || this.params.length === count
+		return this.eta !== null || (count <= this.params.length && this.params.slice(count).every(name => this.optional.has(name)))
+	}
+
+	// Its parameters as text, the optional ones marked.
+	signature(): string {
+		return this.params.map(name => (this.optional.has(name) ? `[${name}]` : name)).join(",")
 	}
 }
 
 // The prefix a file stores a function named in a LAMBDA's place under.
 const ETA = "_XLETA."
 
+// What a name holds. A reference is kept as one, a single cell too (a one-cell range, which the engine's evaluateAst
+// reads out as its value), so that SUBTOTAL, ROW or OFFSET read where it is.
 export type Bound = PluginValue | Lambda | typeof OMITTED
 
 export interface Scope {
@@ -87,6 +125,9 @@ let depth = 0
 //   the smallest stack the core runs on (a WebKit worker, about 240);
 // - LAMBDA_STEPS expressions evaluated by one outermost call once it set a call aside: a bound on one cell's work,
 //   the same whatever else recalculates with it.
+// - DRAWN_STEPS expressions evaluated by one outermost call once it recursed that deep through a call that may not be
+//   set aside, whose results are not kept: a LAMBDA calling itself twice makes a number of calls that doubles at each
+//   level, which MAX_NESTING does not bound.
 // Past any of them: #NUM!. A call whose calculation may draw a random number (RAND, RANDBETWEEN, RANDARRAY, through
 // the LAMBDAs and defined names it reads too: reachesVolatile) is never set aside nor its result kept, so each call
 // draws its own as in Excel: it recurses on the stack, up to MAX_NESTING. The other volatile functions (NOW, TODAY,
@@ -96,6 +137,7 @@ export const MAX_NESTING = 128
 const SUSPEND_AT = 48
 export const MAX_LEVELS = 1_024
 export const LAMBDA_STEPS = 20_000
+const DRAWN_STEPS = 2_000_000
 
 // LAMBDA calls one inside another, counted across those set aside.
 let level = 0
@@ -122,12 +164,13 @@ class Suspended extends EvaluationSuspended {
 interface Known {
 	readonly lambda: Lambda
 	readonly values: readonly Bound[]
-	readonly value: PluginValue
+	readonly value: PluginValue | Lambda
 }
 
 // The drive under way: the results of the calls set aside, by key; whether one was set aside, and the steps it may
-// still take from then on (LAMBDA_STEPS).
-let driving: { readonly results: Map<string, Known[]>; suspended: boolean; steps: number } | null = null
+// still take from then on (LAMBDA_STEPS); the steps it may take once a call that may not be set aside recursed deep
+// (DRAWN_STEPS), null before.
+let driving: { readonly results: Map<string, Known[]>; suspended: boolean; steps: number; drawn: number | null } | null = null
 
 // Keys finding calls by what they calculate: a LAMBDA's calculation (its syntax tree), the names in its scope and the
 // values it is called with, an array by a hash of its values (sameCall confirms a match). Null for a value of a kind
@@ -283,7 +326,7 @@ function sameBound(a: Bound, b: Bound): boolean {
 
 function sameLambda(a: Lambda, b: Lambda): boolean {
 	if (a === b) return true
-	if (a.origin !== b.origin || a.eta !== b.eta || a.params.join(",") !== b.params.join(",")) return false
+	if (a.origin !== b.origin || a.eta !== b.eta || a.signature() !== b.signature()) return false
 
 	let x = a.scope
 	let y = b.scope
@@ -307,7 +350,7 @@ function lambdaKey(lambda: Lambda): string | null {
 
 	if (known !== undefined) return known
 
-	let key: string | null = `L${String(astId(lambda.origin))}${lambda.eta ?? ""}(${lambda.params.join(",")})`
+	let key: string | null = `L${String(astId(lambda.origin))}${lambda.eta ?? ""}(${lambda.signature()})`
 
 	for (let at = lambda.scope; at !== null && key !== null; at = at.parent) {
 		const value = valueKey(at.value)
@@ -352,24 +395,119 @@ function within<T>(inner: Scope | null, work: () => T): T {
 	}
 }
 
-// The bound name an argument is (upper case), or null.
-function nameOf(ast: PluginAst): string | null {
-	const node = unwrap(ast)
+// Runs work as a formula of its own, outside the names, LAMBDA calls and drive under way.
+function outermost<T>(work: () => T): T {
+	const before = { depth, nesting, level, driving }
 
-	return node.type === ("NAMED_EXPRESSION" as PluginAst["type"]) && "expressionName" in node ? node.expressionName.toUpperCase() : null
+	depth = 0
+	nesting = 0
+	level = 0
+	driving = null
+
+	try {
+		return within(null, work)
+	} finally {
+		;({ depth, nesting, level, driving } = before)
+	}
 }
 
 function isCall(ast: PluginAst, name: string): ast is PluginAst & PluginCall {
 	return ast.type === ("FUNCTION_CALL" as PluginAst["type"]) && "procedureName" in ast && ast.procedureName.toUpperCase() === name
 }
 
-const CELLS: ReadonlySet<string> = new Set(["CELL_REFERENCE", "CELL_RANGE"])
-
-const installed = new WeakSet<object>()
+// Each interpreter's evaluation of a syntax tree as install made it, a LAMBDA given as one.
+const evaluations = new WeakMap<object, Evaluations>()
 
 // Whether a syntax tree reaches a volatile function, and whether a LAMBDA's calls are pure (LambdaFunctions.pure).
 const volatileAsts = new WeakMap<object, boolean>()
 const pureLambdas = new WeakMap<Lambda, boolean>()
+
+// A defined name's cell in the engine.
+export interface NameVertex {
+	getAddress(service: unknown): SimpleCellAddress
+	getFormula(service: unknown): PluginAst
+	setCellValue(value: unknown): unknown
+}
+
+// The engine's plugin members nameCell reads (protected on the class), on any plugin's instance.
+interface NamePlugin {
+	readonly config: { readonly useArrayArithmetic: boolean }
+	readonly dependencyGraph: { readonly lazilyTransformingAstService: { version(): number } }
+}
+
+interface NameCell {
+	readonly cell: IndirectRead | null
+	// The engine's count of the sheets' changes (rows, columns, sheets moved) it was read at.
+	readonly version: number
+	// Whether the name was not given a value since.
+	current: boolean
+	readonly again: () => IndirectRead | null
+}
+
+// The one cell each defined name read here gives (nameCell).
+const nameCells = new WeakMap<object, NameCell>()
+
+// The one cell the expression of a defined name gives (null for none), kept until the name is calculated again or cells
+// move: calculated for each formula binding the name, a name looking a rate up would be searched for thousands of times.
+// Read as the name's own cell calculates it, which has recorded what it reads. `plugin`: any plugin's instance.
+export function nameCell(plugin: object, vertex: NameVertex): IndirectRead | null {
+	const { config, dependencyGraph } = plugin as NamePlugin
+	const service = dependencyGraph.lazilyTransformingAstService
+	const version = service.version()
+	const known = nameCells.get(vertex)
+
+	if (known?.current === true && known.version === version) return known.cell
+
+	const state = {
+		formulaAddress: vertex.getAddress(service),
+		arraysFlag: config.useArrayArithmetic,
+		formulaVertex: vertex
+	} as unknown as PluginState
+	const read = (): IndirectRead | CellError | null => referenceArea(plugin, vertex.getFormula(service), state)
+	const again = (): IndirectRead | null => nameCell(plugin, vertex)
+
+	// None while it is read: a name defined by itself ends here.
+	nameCells.set(vertex, { cell: null, version, current: true, again })
+
+	const area = readsInto(
+		() => {},
+		() => trackLifts(() => outermost(read)).value
+	)
+	const cell =
+		area !== null && !(area instanceof CellError) && area.startRow === area.endRow && area.startCol === area.endCol ? area : null
+
+	nameCells.set(vertex, { cell, version, current: true, again })
+
+	// Every calculation of the name, the evaluator's, a circle's or a data table's, gives it a value, also the same again.
+	if (!Object.hasOwn(vertex, "setCellValue")) {
+		const set = vertex.setCellValue
+
+		Object.defineProperty(vertex, "setCellValue", {
+			value: function (this: NameVertex, value: unknown): unknown {
+				const kept = nameCells.get(this)
+
+				if (kept !== undefined) kept.current = false
+
+				return set.call(this, value)
+			}
+		})
+	}
+
+	return cell
+}
+
+// Whether a vertex just calculated is a defined name read here that gives another cell than before: what reads it is
+// calculated again though the cell may hold the same value (ROW of the name).
+export function nameMoved(vertex: object): boolean {
+	const known = nameCells.get(vertex)
+
+	if (known === undefined || known.current) return false
+
+	const before = known.cell
+	const after = known.again()
+
+	return before?.sheet !== after?.sheet || before?.startRow !== after?.startRow || before?.startCol !== after?.startCol
+}
 
 // The functions that draw a new value each time they are called, even with the same arguments in one calculation
 // (support.microsoft.com "RAND function", "RANDBETWEEN function", "RANDARRAY function").
@@ -380,9 +518,9 @@ function volatileFunction(name: string): boolean {
 }
 
 // IF(condition, value_if_true, [value_if_false]) with only the branch the condition takes calculated (an empty one 0, a
-// missing one FALSE), as it is: an array or range it gives is the result. Undefined where the engine's own IF is
+// missing one FALSE), as it is: an array, range or LAMBDA it gives is the result. Undefined where the engine's own IF is
 // wanted: a condition that is an array (each of its values takes its own branch).
-function ifBranch(ast: PluginCall, state: PluginState, evaluate: Evaluate): PluginValue | undefined {
+function ifBranch(ast: PluginCall, state: PluginState, evaluate: Evaluate, bound: EvaluateBound): PluginValue | Lambda | undefined {
 	const [test, yes, no] = ast.args
 
 	if (test === undefined || yes === undefined || ast.args.length > 3) return undefined
@@ -401,42 +539,86 @@ function ifBranch(ast: PluginCall, state: PluginState, evaluate: Evaluate): Plug
 	if (branch === undefined) return false
 	if (branch.type === ("EMPTY" as PluginAst["type"])) return 0
 
-	return evaluate(branch, state)
+	return bound(branch, state)
 }
 
 type Evaluate = (ast: PluginAst, state: PluginState) => PluginValue
+type EvaluateBound = (ast: PluginAst, state: PluginState) => PluginValue | Lambda
 
-// The engine's interpreter reads a bound name as its value, before the defined names.
-function install(interpreter: object): void {
-	if (installed.has(interpreter)) return
+// The interpreter's evaluation in which LAMBDA, LET and FILEN.CALL give a LAMBDA as one (everything else reads it as
+// #CALC!, as Excel does): `bound` with the bound names and choices read here, `engine` the engine's own calculation.
+interface Evaluations {
+	readonly bound: EvaluateBound
+	readonly engine: EvaluateBound
+}
 
-	installed.add(interpreter)
+// The engine's aggregations (SUM, COUNT, COUNTA, AVERAGE, MAX, PRODUCT, STDEV, ...) read one cell by its syntax, an empty,
+// logical or text one left out as in a range: a name holding a cell is given to them as that cell. PRODUCT of no number
+// is 0, as Excel's, not the 1 the engine starts from. Once.
+let aggregationInstalled = false
+
+function installAggregation(): void {
+	if (aggregationInstalled) return
+
+	aggregationInstalled = true
+
+	interface Aggregation {
+		reduce(args: PluginAst[], state: PluginState, start: unknown, name: string, ...rest: unknown[]): unknown
+		doCount(args: PluginAst[], state: PluginState): unknown
+	}
+
+	let owner = (HyperFormula.getFunctionPlugin("SUMSQ")?.prototype ?? null) as Partial<Aggregation> | null
+
+	while (owner !== null && !Object.hasOwn(owner, "reduce")) owner = Object.getPrototypeOf(owner) as typeof owner
+
+	const reduce = owner?.reduce
+
+	if (owner === null || reduce === undefined) throw new Error("spreadsheet: the engine's aggregation was not found")
+
+	owner.reduce = function (this: Aggregation, args, state, start, name, ...rest) {
+		const read = scope === null ? args : args.map(boundCell)
+		const result = reduce.call(this, read, state, start, name, ...rest)
+
+		return result === 1 && name === "PRODUCT" && this.doCount(read, state) === 0 ? 0 : result
+	}
+}
+
+// The cell a name is bound to as its syntax; any other argument as it is.
+function boundCell(ast: PluginAst): PluginAst {
+	const name = nameOf(ast)
+	const value = name === null ? undefined : lookup(name)
+	const range = value instanceof SimpleRangeValue && value.width() === 1 && value.height() === 1 ? value.range : undefined
+
+	if (range === undefined) return ast
+
+	const { sheet, row, col } = range.start
+
+	return { type: "CELL_REFERENCE", reference: { sheet, toSimpleCellAddress: () => ({ sheet, row, col }) } } as unknown as PluginAst
+}
+
+// The engine's interpreter reads a bound name as its value, before the defined names. `bound`: an argument's value, a
+// LAMBDA kept as one (LambdaFunctions.bound); `chosen`: what IFS, CHOOSE or SWITCH gives (LambdaFunctions.chosen).
+function install(
+	interpreter: object,
+	bound: EvaluateBound,
+	chosen: (call: PluginCall, state: PluginState) => PluginValue | Lambda
+): Evaluations {
+	const known = evaluations.get(interpreter)
+
+	if (known !== undefined) return known
+
+	installAggregation()
 
 	const host = interpreter as { evaluateAstWithoutPostprocessing: Evaluate }
-	const evaluate = host.evaluateAstWithoutPostprocessing.bind(interpreter)
+	// (LambdaFunctions' own methods give a Lambda through it.)
+	const evaluate = host.evaluateAstWithoutPostprocessing.bind(interpreter) as EvaluateBound
 
-	host.evaluateAstWithoutPostprocessing = (ast, state) => {
-		if (scope !== null && ast.type === ("NAMED_EXPRESSION" as PluginAst["type"]) && "expressionName" in ast) {
-			const bound = lookup(ast.expressionName.toUpperCase())
-
-			if (bound === OMITTED) return EmptyValue
-			// A LAMBDA read as a value: Excel's #CALC!.
-			if (bound instanceof Lambda) return calcError()
-			if (bound !== undefined) return holdArray(bound)
-		}
-
+	const engine: EvaluateBound = (ast, state) => {
 		if (depth === 0) return evaluate(ast, state)
 		if (nesting >= MAX_NESTING) return numError()
-		// Inside a LAMBDA, IF calculates the branch it takes alone, as Excel does: the engine's IF calculates both, so a
-		// recursion's last call would go on calling itself in the branch not taken.
-		if (isCall(ast, "IF")) {
-			const taken = ifBranch(ast, state, (node, at) => (interpreter as { evaluateAst: Evaluate }).evaluateAst(node, at))
-
-			if (taken !== undefined) return taken
-		}
-
 		// Recursion set aside has its budget of steps.
 		if (driving?.suspended === true && driving.steps-- <= 0) return numError()
+		if (driving !== null && driving.drawn !== null && driving.drawn-- <= 0) return numError()
 
 		nesting++
 
@@ -446,6 +628,40 @@ function install(interpreter: object): void {
 			nesting--
 		}
 	}
+
+	const evaluateBound: EvaluateBound = (ast, state) => {
+		if (scope !== null && ast.type === ("NAMED_EXPRESSION" as PluginAst["type"]) && "expressionName" in ast) {
+			const value = lookup(ast.expressionName.toUpperCase())
+
+			if (value === OMITTED) return EmptyValue
+			if (value !== undefined) return value
+		}
+
+		if (depth === 0) return evaluate(ast, state)
+		if (nesting >= MAX_NESTING) return numError()
+		// Inside a LAMBDA, IF, IFS, CHOOSE and SWITCH calculate the argument they give alone, as Excel does: the engine's
+		// calculate each, so a recursion's last call would go on calling itself in the one not taken.
+		if (isCall(ast, "IF")) {
+			const taken = ifBranch(ast, state, (node, at) => (interpreter as { evaluateAst: Evaluate }).evaluateAst(node, at), bound)
+
+			if (taken !== undefined) return taken
+		} else if (ast.type === ("FUNCTION_CALL" as PluginAst["type"]) && SELECTING.has((ast as unknown as PluginCall).procedureName))
+			return chosen(ast as unknown as PluginCall, state)
+
+		return engine(ast, state)
+	}
+
+	host.evaluateAstWithoutPostprocessing = (ast, state) => {
+		const value = evaluateBound(ast, state)
+
+		return value instanceof Lambda ? calcError() : value
+	}
+
+	const made: Evaluations = { bound: evaluateBound, engine }
+
+	evaluations.set(interpreter, made)
+
+	return made
 }
 
 // Arguments evaluated here, as each call needs them; their references are still the formula's dependencies (the
@@ -453,11 +669,9 @@ function install(interpreter: object): void {
 const LAZY = { vectorizationForbidden: true } as const
 const ANY = { argumentType: FunctionArgumentType.ANY } as const
 
-// The element at (row, col) of a value, a single value at every position.
-function at(value: PluginValue, row: number, col: number): PluginScalar {
-	if (!(value instanceof SimpleRangeValue)) return value
-
-	return value.data[row]?.[col] ?? EmptyValue
+// A name's syntax.
+function nameNode(name: string): PluginAst {
+	return { type: "NAMED_EXPRESSION", expressionName: name } as unknown as PluginAst
 }
 
 function sizeOf(value: PluginValue): [number, number] {
@@ -466,6 +680,84 @@ function sizeOf(value: PluginValue): [number, number] {
 
 function result(rows: PluginScalar[][]): PluginValue {
 	return rows.length === 1 && rows[0]?.length === 1 ? (rows[0][0] ?? EmptyValue) : SimpleRangeValue.onlyValues(rows)
+}
+
+const SELECTING: ReadonlySet<string> = new Set(["IF", "IFS", "CHOOSE", "SWITCH"])
+
+// The arguments a call of SELECTING may give as its result.
+function choices(call: PluginCall): readonly PluginAst[] {
+	const last = call.args.length - 1
+
+	if (call.procedureName === "IFS") return call.args.filter((_, index) => index % 2 === 1)
+	if (call.procedureName === "SWITCH") return call.args.filter((_, index) => index > 0 && (index % 2 === 0 || index === last))
+
+	return call.args.slice(1)
+}
+
+// The functions whose result may be a LAMBDA or a reference, besides those of SELECTING, which give one of their choices.
+const KEPT: ReadonlySet<string> = new Set([
+	"LAMBDA",
+	"LET",
+	CALL_FUNCTION,
+	"INDEX",
+	"INDIRECT",
+	"XLOOKUP",
+	OFFSET_FUNCTION,
+	RANGE_FUNCTION,
+	INDEX_REFERENCE_FUNCTION
+])
+
+const WHOLE: ReadonlySet<string> = new Set(["COLUMN_RANGE", "ROW_RANGE"])
+const REFERENCES: ReadonlySet<string> = new Set(["CELL_REFERENCE", "CELL_RANGE", ...WHOLE])
+
+const keptAsts = new WeakMap<PluginAst, boolean>()
+
+// Whether an expression may give a LAMBDA or a reference, told from its syntax alone, once for each.
+function mayKeep(ast: PluginAst): boolean {
+	const node = unwrap(ast)
+
+	if (REFERENCES.has(node.type) || node.type === ("NAMED_EXPRESSION" as PluginAst["type"])) return true
+	if (node.type !== ("FUNCTION_CALL" as PluginAst["type"])) return false
+
+	const known = keptAsts.get(node)
+
+	if (known !== undefined) return known
+
+	const call = node as unknown as PluginCall
+	const may = KEPT.has(call.procedureName) || (SELECTING.has(call.procedureName) && choices(call).some(mayKeep))
+
+	keptAsts.set(node, may)
+
+	return may
+}
+
+// A cell in a syntax tree.
+interface CellNode {
+	toSimpleCellAddress(base: SimpleCellAddress): SimpleCellAddress
+}
+
+const DIGITS = /^\d+$/
+
+// What stands for `array` as XLOOKUP's return_array: of its size but without its values, it tells `taken` the position
+// of each row (column, `across`) read.
+function positionsOf(array: SimpleRangeValue, taken: (position: number, across: boolean) => void): SimpleRangeValue {
+	const read = (key: string | symbol, across: boolean): boolean => {
+		if (typeof key !== "string" || !DIGITS.test(key)) return false
+
+		taken(Number(key), across)
+
+		return true
+	}
+	const row = new Proxy([] as unknown[], {
+		get: (target, key, receiver) => (read(key, true) ? 0 : Reflect.get(target, key, receiver))
+	})
+	// The engine reads a row by its position, and a column of every row through map.
+	const rows = new Proxy([row] as unknown[], {
+		get: (target, key, receiver) =>
+			read(key, false) ? [0] : key === "map" ? target.map.bind(target) : Reflect.get(target, key, receiver)
+	})
+
+	return Object.create(array, { range: { value: undefined }, data: { value: rows } }) as SimpleRangeValue
 }
 
 export class LambdaFunctions extends SheetFunctionPlugin {
@@ -482,13 +774,25 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 		MAKEARRAY: { method: "makearray", parameters: [ANY], repeatLastArgs: 1, ...LAZY }
 	}
 
+	private readonly evaluateBound: EvaluateBound
+	private readonly evaluateEngine: EvaluateBound
+
 	constructor(interpreter: ConstructorParameters<typeof SheetFunctionPlugin>[0]) {
 		super(interpreter)
-		install(interpreter)
+
+		const { bound, engine } = install(
+			interpreter,
+			(ast, state) => this.bound(ast, state),
+			(call, state) => this.chosen(call, state)
+		)
+
+		this.evaluateBound = bound
+		this.evaluateEngine = engine
 	}
 
-	// What an argument evaluates to, a LAMBDA (written there, or a name holding one) kept as one.
-	protected bound(ast: PluginAst, state: PluginState): Bound {
+	// What an argument evaluates to, a LAMBDA (written there, a name holding one, or given by a call) kept as one, and a
+	// reference as one.
+	protected bound(ast: PluginAst, state: PluginState): PluginValue | Lambda {
 		const node = unwrap(ast)
 
 		if (isCall(node, "LAMBDA")) return this.closure(node)
@@ -505,10 +809,174 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 				const named = this.namedLambda(name, state)
 
 				if (named !== null) return named
+
+				const defined = nameExpression(this as unknown as NameHost, node, state.formulaAddress.sheet)
+
+				if (defined !== null)
+					return this.named(defined.expression, defined.vertex as NameVertex, this.evaluateAst(node, state), state)
 			}
+		} else if (node.type === ("CELL_REFERENCE" as PluginAst["type"])) return this.cell(node, this.evaluateAst(node, state), state)
+		else if (node.type === ("FUNCTION_CALL" as PluginAst["type"])) {
+			const call = node as unknown as PluginCall
+
+			if (call.procedureName === "INDEX" && call.args.length > 0) return this.index(call, state)
+
+			// Inside a LAMBDA, evaluateBound follows them.
+			if (depth === 0 && SELECTING.has(call.procedureName) && mayKeep(node)) return this.chosen(call, state)
+
+			if (call.procedureName === "XLOOKUP" && call.args[2] !== undefined && mayKeep(call.args[2]))
+				return this.found(call, call.args[2], state)
 		}
 
-		return this.evaluateAst(node, state)
+		return this.settled(this.evaluateBound(node, state), state)
+	}
+
+	// A value as evaluateAst gives it, but a LAMBDA or a one-cell reference kept as it is.
+	private settled(value: PluginValue | Lambda, state: PluginState): PluginValue | Lambda {
+		if (value instanceof Lambda || typeof value === "string" || typeof value === "boolean" || value === EmptyValue) return value
+		if (typeof value === "number" && value !== 0 && Number.isFinite(value)) return value
+		if (value instanceof SimpleRangeValue && (value.range !== undefined || value.width() > 1 || value.height() > 1)) return value
+
+		const name = `${PARAMETER}\u0001`
+
+		return within({ name, value, parent: null }, () => this.evaluateAst(nameNode(name), state))
+	}
+
+	// `value`, read from the cell `ast` refers to, as a reference to the cell, or to the whole column or row read as its one
+	// cell where it is empty; `value` where `ast` is neither.
+	private cell(ast: PluginAst, value: PluginValue, state: PluginState): PluginValue {
+		if (!(value instanceof SimpleRangeValue) && WHOLE.has(ast.type)) {
+			const whole = this.evaluateEngine(ast, state)
+
+			return whole instanceof SimpleRangeValue ? whole : value
+		}
+
+		if (ast.type !== ("CELL_REFERENCE" as PluginAst["type"]) && ast.type !== ("CELL_RANGE" as PluginAst["type"])) return value
+		if (value instanceof SimpleRangeValue) return value
+
+		const node = ast as PluginAst & { readonly [part in "reference" | "start" | "end"]?: CellNode }
+		const first = ast.type === ("CELL_REFERENCE" as PluginAst["type"]) ? node.reference : node.start
+		const at = first?.toSimpleCellAddress(state.formulaAddress)
+		const last = node.end === undefined ? at : node.end.toSimpleCellAddress(state.formulaAddress)
+
+		if (at === undefined || last === undefined || at.sheet !== last.sheet || at.row !== last.row || at.col !== last.col) return value
+
+		return at.row < 0 || at.col < 0 ? value : this.cellAt(at.sheet, at.row, at.col, value)
+	}
+
+	// `value`, a defined name's, as a reference where its expression `ast` gives one cell. Not one drawing a random
+	// number: calculated for its cell, it would give another than the value's.
+	private named(ast: PluginAst, vertex: NameVertex, value: PluginValue, state: PluginState): PluginValue {
+		if (value instanceof SimpleRangeValue || ast.type !== ("FUNCTION_CALL" as PluginAst["type"]) || !mayKeep(ast))
+			return this.cell(ast, value, state)
+		if (this.reachesVolatile(ast, state, new Set())) return value
+
+		// The name whose cell it is: one defined as it alone keeps its value where the cell moves to an equal one.
+		joinToName(this as unknown as NameHost, vertex, state)
+
+		const cell = nameCell(this, vertex)
+
+		return cell === null ? value : this.cellAt(cell.sheet, cell.startRow, cell.startCol, value)
+	}
+
+	private cellAt(sheet: number, row: number, col: number, value: PluginScalar): PluginValue {
+		const range = cellRange({ sheet, startRow: row, startCol: col, endRow: row, endCol: col })
+
+		return range === null ? value : new SimpleRangeValue([[value]], range, this.dependencyGraph, undefined)
+	}
+
+	// INDEX as a reference where its array is one and it picks one place of it, each argument evaluated once.
+	private index(call: PluginCall, state: PluginState): PluginValue | Lambda {
+		let inner = scope
+		let reference = false
+		const args = call.args.map((arg, position) => {
+			if (arg.type === ("EMPTY" as PluginAst["type"])) return arg
+
+			const value = position === 0 ? this.bound(arg, state) : this.evaluateAst(arg, state)
+			const name = `${PARAMETER}\u0001${String(position)}`
+
+			if (position === 0) reference = value instanceof SimpleRangeValue && value.range !== undefined
+			else if (value instanceof SimpleRangeValue) reference = false
+
+			inner = { name, value, parent: inner }
+
+			return nameNode(name)
+		})
+		const node = { ...call, procedureName: reference ? INDEX_REFERENCE_FUNCTION : call.procedureName, args } as unknown as PluginAst
+
+		return within(inner, () => this.settled(this.evaluateBound(node, state), state))
+	}
+
+	// What IF, IFS, CHOOSE or SWITCH gives: the argument it chooses, a LAMBDA or reference kept as one, the others not
+	// calculated. Where it chooses none whole (an array test), the engine's own on the tests calculated already.
+	private chosen(call: PluginCall, state: PluginState): PluginValue | Lambda {
+		const tests: PluginAst[] = []
+		const values: PluginValue[] = []
+		const test: Evaluate = (ast, at) => {
+			const value = this.evaluateAst(ast, at)
+
+			tests.push(ast)
+			values.push(value)
+
+			return value
+		}
+
+		if (call.procedureName === "IF") {
+			const taken = ifBranch(call, state, test, (branch, at) => this.bound(branch, at))
+
+			if (taken !== undefined) return taken
+		} else {
+			const choice = chosenArgument({ evaluateAst: test, arithmeticHelper: this.arithmeticHelper }, call, state)
+
+			if (choice instanceof CellError) return choice
+			if (choice !== null && choice !== undefined) return this.bound(choice, state)
+		}
+
+		let inner = scope
+		const args = call.args.map(arg => {
+			const index = tests.indexOf(arg)
+
+			if (index < 0) return arg
+
+			const name = `${PARAMETER}\u0002${String(index)}`
+
+			inner = { name, value: values[index] as PluginValue, parent: inner }
+
+			return nameNode(name)
+		})
+		const node = { ...call, args } as unknown as PluginAst
+
+		return within(inner, () => this.settled(this.evaluateEngine(node, state), state))
+	}
+
+	// XLOOKUP, its return_array `given`, as a reference where that is one: the row (column) of it at the position the
+	// engine's own search finds. Its own result where it finds none, or for an array of values looked up.
+	private found(call: PluginCall, given: PluginAst, state: PluginState): PluginValue | Lambda {
+		const array = this.bound(given, state)
+		const range = array instanceof SimpleRangeValue && (array.width() > 1 || array.height() > 1) ? array.range : undefined
+		let place: PluginRange | null = null
+
+		const value =
+			range === undefined
+				? array
+				: positionsOf(array as SimpleRangeValue, (position, across) => {
+						place = across
+							? range.rangeWithSameHeight(range.start.col + position, 1)
+							: range.rangeWithSameWidth(range.start.row + position, 1)
+					})
+		const name = `${PARAMETER}\u0003`
+		const args = call.args.map((arg, index) => (index === 2 ? nameNode(name) : arg))
+		const node = { ...call, args } as unknown as PluginAst
+		const outer = scope
+		const search = (from: PluginValue | Lambda) => within({ name, value: from, parent: outer }, () => this.evaluateBound(node, state))
+		const result = search(value)
+
+		if (place === null || !(result instanceof SimpleRangeValue)) return this.settled(result, state)
+
+		// An array of values looked up gives a value of each one's line.
+		return result.width() > 1 || result.height() > 1
+			? this.settled(search(array), state)
+			: SimpleRangeValue.onlyRange(place, this.dependencyGraph)
 	}
 
 	// The LAMBDA a defined name holds (Excel's Name Manager: =LAMBDA(x,x+1) named MyFn, called as MyFn(1)), the
@@ -590,30 +1058,51 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 		return reaches
 	}
 
-	// LAMBDA([parameter, ...], calculation) as a value: its parameters must be names (#VALUE! otherwise).
+	// LAMBDA([parameter, ...], calculation) as a value: its parameters must be names (#VALUE! otherwise), an optional one
+	// under the name its uses have.
 	private closure(call: PluginCall, origin?: object): Lambda | CellError {
 		const args = call.args
 
 		if (args.length === 0 || args.length > 254) return valueError()
 
 		const params: string[] = []
+		const optional = new Set<string>()
 
 		for (const arg of args.slice(0, -1)) {
-			const name = nameOf(arg)
+			const given = nameOf(arg)
 
-			if (name === null || !name.startsWith(PARAMETER) || params.includes(name)) return valueError()
+			if (given === null) return valueError()
+
+			const name = given.startsWith(OPTIONAL) ? `${PARAMETER}${given.slice(OPTIONAL.length)}` : given
+
+			if (!name.startsWith(PARAMETER) || params.includes(name)) return valueError()
+			if (name !== given) optional.add(name)
 
 			params.push(name)
 		}
 
 		const body = args[args.length - 1] as PluginAst
 
-		return new Lambda(params, body, scope, null, origin ?? body)
+		return new Lambda(params, body, scope, null, origin ?? body, optional.size === 0 ? NO_NAMES : optional)
 	}
 
-	// A LAMBDA called with values (OMITTED for an argument left out): #VALUE! for the wrong number of them.
+	// A LAMBDA called with values (OMITTED for an argument left out): #VALUE! for the wrong number of them, #CALC! where
+	// it gives a LAMBDA.
 	protected apply(lambda: Lambda, values: readonly Bound[], state: PluginState): PluginValue {
-		if (!lambda.takes(values.length)) return valueError()
+		const value = this.applied(lambda, values, state)
+
+		return value instanceof Lambda ? calcError() : value
+	}
+
+	// apply, a LAMBDA it gives kept as one.
+	private applied(lambda: Lambda, given: readonly Bound[], state: PluginState): PluginValue | Lambda {
+		if (!lambda.takes(given.length)) return valueError()
+
+		const values: readonly Bound[] =
+			given.length < lambda.params.length
+				? lambda.params.map((_, index) => (index < given.length ? (given[index] as Bound) : OMITTED))
+				: given
+
 		if (level >= MAX_LEVELS) return numError()
 		// The outermost call: driven, so that recursion goes on a stack of its own.
 		if (driving === null) return this.drive({ lambda, values, key: null, level: level + 1 }, state)
@@ -628,13 +1117,15 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 			throw new Suspended({ lambda, values, key, level: level + 1 })
 		}
 
+		if (nesting >= SUSPEND_AT) driving.drawn ??= DRAWN_STEPS
+
 		return this.invoke(lambda, values, state)
 	}
 
 	// Calculates `first` and every call set aside under it, from the bottom of the stack: a call set aside is
 	// calculated before the one it was called from, which is then calculated again, finding its result.
-	private drive(first: Pending, state: PluginState): PluginValue {
-		const own = { results: new Map<string, Known[]>(), suspended: false, steps: LAMBDA_STEPS }
+	private drive(first: Pending, state: PluginState): PluginValue | Lambda {
+		const own = { results: new Map<string, Known[]>(), suspended: false, steps: LAMBDA_STEPS, drawn: null }
 		const pending: Pending[] = [first]
 		const before = { nesting, level }
 
@@ -679,7 +1170,7 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 	}
 
 	// A call calculated here, on the JavaScript stack.
-	private invoke(lambda: Lambda, values: readonly Bound[], state: PluginState): PluginValue {
+	private invoke(lambda: Lambda, values: readonly Bound[], state: PluginState): PluginValue | Lambda {
 		let inner = lambda.scope
 		let body = lambda.body
 
@@ -690,7 +1181,7 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 
 				inner = { name, value, parent: inner }
 
-				return { type: "NAMED_EXPRESSION", expressionName: name } as unknown as PluginAst
+				return nameNode(name)
 			})
 
 			body = { type: "FUNCTION_CALL", procedureName: lambda.eta, args } as unknown as PluginAst
@@ -703,7 +1194,7 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 		level++
 
 		try {
-			return within(inner, () => this.evaluateAst(body, state))
+			return within(inner, () => this.bound(body, state))
 		} finally {
 			depth--
 			level--
@@ -719,14 +1210,6 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 		if (value instanceof Lambda) return value
 
 		return value instanceof CellError ? value : calcError()
-	}
-
-	// A cell written as a value (B2, B2:B2) as the reference it is, which its value alone would lose (SUBTOTAL(9,r) leaves
-	// out a filtered row's); null for anything else. Evaluated, it is the cell's value.
-	private cell(ast: PluginAst, state: PluginState): SimpleRangeValue | null {
-		const node = unwrap(ast)
-
-		return CELLS.has(node.type) ? areaReference(this.referenceArea(node, state), 1, 1, this.dependencyGraph) : null
 	}
 
 	// Notes the whole columns an array about to be bound to a name was computed from, in the names of `outer`.
@@ -749,21 +1232,37 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 
 			const given = args[index + 1] as PluginAst
 			const outer = inner
-			const value = this.cell(given, state) ?? within(outer, () => this.bound(given, state))
+			const bind = (): PluginValue | Lambda => within(outer, () => this.bound(given, state))
+			const value = boundForPlace(args, index) ? placeOnly(given, bind) : bind()
 
 			this.note(value, given, state, outer)
 
 			inner = { name, value, parent: inner }
 		}
 
-		return within(inner, () => this.evaluateAst(args[args.length - 1] as PluginAst, state))
+		return this.given(
+			ast,
+			within(inner, () => this.bound(args[args.length - 1] as PluginAst, state)),
+			state
+		)
 	}
 
-	// A LAMBDA not called: #CALC! ("LAMBDA function").
-	lambda(ast: PluginCall): unknown {
-		const made = this.closure(ast)
+	// The result of a LET or a LAMBDA call: where it is an ordinary formula's value, a reference to more than one cell read
+	// as such a formula reads one alone (its cell in the formula's row or column), and an array as its first value.
+	private given(ast: PluginCall, value: PluginValue | Lambda, state: PluginState): PluginValue | Lambda {
+		if (!(value instanceof SimpleRangeValue) || (value.width() === 1 && value.height() === 1)) return value
+		if (cellValue(ast, state) !== true) return value
+		if (value.range === undefined) return value.data[0]?.[0] ?? EmptyValue
 
-		return made instanceof CellError ? made : calcError()
+		const name = `${PARAMETER}\u0001`
+		const read = { type: "FUNCTION_CALL", procedureName: INTERSECT_FUNCTION, args: [nameNode(name)] } as unknown as PluginAst
+
+		return within({ name, value, parent: null }, () => this.evaluateAst(read, state))
+	}
+
+	// A LAMBDA not called: itself, which reads as #CALC! ("LAMBDA function") but where a LAMBDA is taken (install).
+	lambda(ast: PluginCall): unknown {
+		return this.closure(ast)
 	}
 
 	// FILEN.CALL(lambda, value1, ...): the LAMBDA called with the values; an empty argument is omitted.
@@ -786,7 +1285,7 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 			return value
 		})
 
-		return this.apply(lambda, values, state)
+		return this.given(ast, this.applied(lambda, values, state), state)
 	}
 
 	// ISOMITTED(argument): whether a LAMBDA's parameter was left out of its call.
@@ -805,13 +1304,44 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 		for (const arg of args) {
 			const value = this.bound(arg, state)
 
-			if (value instanceof Lambda || value === OMITTED) return valueError()
+			if (value instanceof Lambda) return valueError()
 			if (value instanceof CellError) return value
 
 			out.push(value)
 		}
 
 		return out
+	}
+
+	// The element at (row, col) of an array: of a reference, a reference to the cell.
+	private element(value: PluginValue, row: number, col: number): PluginValue {
+		if (!(value instanceof SimpleRangeValue)) return value
+
+		const item = value.data[row]?.[col] ?? EmptyValue
+		const range = value.range
+
+		return range === undefined ? item : this.cellAt(range.sheet, range.start.row + row, range.start.col + col, item)
+	}
+
+	// The row (column) at `index` of an array: of a reference, a reference to those cells.
+	private line(value: PluginValue, index: number, rows: boolean): PluginValue {
+		if (!(value instanceof SimpleRangeValue)) return value
+
+		const data = value.data
+		const range = value.range
+
+		if (range === undefined) return result(rows ? [[...(data[index] ?? [])]] : data.map(line => [line[index] ?? EmptyValue]))
+
+		const part: PluginRange = rows
+			? range.rangeWithSameWidth(range.start.row + index, 1)
+			: range.rangeWithSameHeight(range.start.col + index, 1)
+
+		return new SimpleRangeValue(
+			rows ? [data[index] ?? []] : data.map(line => [line[index] ?? EmptyValue]),
+			part,
+			this.dependencyGraph,
+			undefined
+		)
 	}
 
 	// One value a LAMBDA gives for one element: a single value, or #CALC! for an array.
@@ -852,9 +1382,9 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 				const values = arrays.map((array, index) => {
 					const [h, w] = sizes[index] as [number, number]
 
-					if (h === 1 && w === 1) return at(array, 0, 0)
+					if (h === 1 && w === 1) return this.element(array, 0, 0)
 
-					return row < h && col < w ? at(array, row, col) : naError()
+					return row < h && col < w ? this.element(array, row, col) : naError()
 				})
 
 				line.push(this.single(this.apply(lambda, values, state)))
@@ -885,7 +1415,7 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 
 		const array = arrayValue[0] as PluginValue
 		const [height, width] = sizeOf(array)
-		let accumulator: Bound | undefined =
+		let accumulator: PluginValue | Lambda | undefined =
 			initialAst === undefined || initialAst.type === ("EMPTY" as PluginAst["type"]) ? undefined : this.bound(initialAst, state)
 
 		if (accumulator instanceof Lambda) return valueError()
@@ -896,11 +1426,11 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 			const line: PluginScalar[] = []
 
 			for (let col = 0; col < width; col++) {
-				const value = at(array, row, col)
+				const value = this.element(array, row, col)
 
 				accumulator = accumulator === undefined ? value : this.apply(lambda, [accumulator, value], state)
 
-				if (keep) line.push(this.single(accumulator as PluginValue))
+				if (keep) line.push(this.single(accumulator))
 			}
 
 			if (keep) rows.push(line)
@@ -940,12 +1470,10 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 		this.note(array, args[0] as PluginAst, state)
 
 		const [height, width] = sizeOf(array)
-		const data: PluginScalar[][] = array instanceof SimpleRangeValue ? array.data : [[array]]
 		const out: PluginScalar[] = []
 
 		for (let index = 0; index < (rows ? height : width); index++) {
-			const slice: PluginScalar[][] = rows ? [[...(data[index] ?? [])]] : data.map(line => [line[index] ?? EmptyValue])
-			const value = result(slice)
+			const value = this.line(array, index, rows)
 
 			noteNamedPart(value, array)
 			out.push(this.single(this.apply(lambda, [value], state)))

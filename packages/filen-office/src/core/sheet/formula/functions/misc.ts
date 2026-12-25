@@ -70,17 +70,17 @@ export class MiscFunctions extends SheetFunctionPlugin {
 			case "COLUMN_RANGE":
 			case "ROW_RANGE":
 				return 1
-			case "NAMED_EXPRESSION":
+			case "NAMED_EXPRESSION": {
+				const area = this.referenceArea(node, state)
+
+				return area instanceof CellError ? area : area === null ? valueError() : 1
+			}
 			case "FUNCTION_CALL": {
-				if (node.type === "FUNCTION_CALL" && !REFERENCE_FUNCTIONS.has(node.procedureName.toUpperCase())) return valueError()
+				if (!REFERENCE_FUNCTIONS.has(node.procedureName.toUpperCase())) return valueError()
 
 				const value = this.evaluateAst(node, state)
 
-				if (value instanceof CellError) return value
-
-				return node.type === "FUNCTION_CALL" || (typeof value === "object" && "range" in value && value.range !== undefined)
-					? 1
-					: valueError()
+				return value instanceof CellError ? value : 1
 			}
 			case "ERROR":
 				return this.evaluateAst(node, state)
