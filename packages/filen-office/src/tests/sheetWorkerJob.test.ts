@@ -1,8 +1,10 @@
 import { MessageChannel, type MessagePort } from "node:worker_threads"
 import { describe, expect, it } from "vitest"
+import { passwordOdfSealing } from "../core/odf/crypto"
 import type { SheetHost, SheetOpenResult, SheetSessionApi } from "../core/sheet/protocol"
 import { checkSheetPassword, sheetJobs, sheetWorkerHost, type SheetWorkerLike } from "../dom/sheet/client"
 import { sheetPasswordJob } from "../dom/sheet/jobs"
+import { SHEET_PASSWORD_JOB } from "../dom/sheet/messages"
 import { workbookOpener } from "../dom/sheet/host"
 import { serveSheetWorker, type SheetWorkerJob } from "../dom/sheet/worker"
 import { SHEET_PDF_JOB, sheetPdf, type SheetPdfRequest } from "../react/sheet/print/pdfClient"
@@ -11,6 +13,8 @@ import { DEFAULT_PAGE_SETUP } from "../core/sheet/print/setup"
 import { nodeFontAssets } from "./sheetPdfFixtures"
 import { inflatedStreams } from "./pdfWriteFixtures"
 import { agileStreams, encryptedOfficeFile } from "./encryption/testing"
+import { encryptedXlsStream, xlsFile, xlsNumber, xlsWorkbookStream, type XlsEncryptOptions, type XlsSheetSpec } from "./encryption/xls"
+import { encryptedEntry, odsBytes, table } from "./odsFixtures"
 import { BASIC, buildFixture, firstTile } from "./sheetSessionFixtures"
 
 // Jobs a sheet worker runs beside a session: progress reaches the page, an abort reaches the job, a protected file's
@@ -114,6 +118,58 @@ describe("sheet worker jobs", () => {
 		host.dispose()
 		close()
 	}, 60_000)
+
+	it("checks an encrypted OpenDocument spreadsheet's password, an empty one without deriving a key", async () => {
+		const { host, close } = workerPair(sheetPasswordJob())
+		const session = opened(await host.open(buildFixture(BASIC), { kind: "xlsx" }, () => undefined))
+		const plain = odsBytes({ body: table("Sheet1", "") })
+		const stored = await (await passwordOdfSealing("secret")).seal(plain)
+
+		expect(await checkSheetPassword(session, stored, "wrong")).toBe("wrong")
+		expect(await checkSheetPassword(session, stored, "secret")).toBe("accepted")
+		expect(await checkSheetPassword(session, plain, "secret")).toBe("failed")
+
+		// The manifest names an encrypted stream the package lacks, which only a password that is tried finds out.
+		const damaged = odsBytes({ body: table("Sheet1", ""), manifestEntries: encryptedEntry("missing.xml") })
+
+		expect(await checkSheetPassword(session, damaged, "")).toBe("wrong")
+		expect(await checkSheetPassword(session, damaged, "secret")).toBe("failed")
+		host.dispose()
+		close()
+	}, 60_000)
+
+	it("checks an Excel 97–2003 workbook's password, the default one first", async () => {
+		const { host, close } = workerPair(sheetPasswordJob())
+		const session = opened(await host.open(buildFixture(BASIC), { kind: "xlsx" }, () => undefined))
+		const sheets: readonly XlsSheetSpec[] = [{ name: "Sheet1", records: [xlsNumber(0, 0, 12.5)] }]
+		const encrypted = (options: XlsEncryptOptions): Promise<Uint8Array> => xlsFile(encryptedXlsStream(sheets, options).encrypted)
+
+		for (const scheme of ["xor", "rc4", "cryptoApiRc4"] as const) {
+			const stored = await encrypted({ scheme, password: "secret" })
+
+			expect(await checkSheetPassword(session, stored, "")).toBe("wrong")
+			expect(await checkSheetPassword(session, stored, "wrong")).toBe("wrong")
+			expect(await checkSheetPassword(session, stored, "secret")).toBe("accepted")
+			expect(await checkSheetPassword(session, await encrypted({ scheme, password: "VelvetSweatshop" }), "")).toBe("default")
+		}
+
+		expect(await checkSheetPassword(session, await xlsFile(xlsWorkbookStream(sheets)), "secret")).toBe("failed")
+		// A FilePass of a cipher no password opens here.
+		expect(await checkSheetPassword(session, await xlsFile(xlsWorkbookStream(sheets, Uint8Array.of(2, 0, 0, 0))), "secret")).toBe(
+			"failed"
+		)
+		host.dispose()
+		close()
+	})
+
+	it("answers an abort during the check of an OpenDocument or Excel 97–2003 password as aborted", async () => {
+		const check = sheetPasswordJob()[SHEET_PASSWORD_JOB]
+		const sealed = await (await passwordOdfSealing("secret")).seal(odsBytes({ body: table("Sheet1", "") }))
+		const legacy = await xlsFile(encryptedXlsStream([{ name: "Sheet1", records: [] }], { scheme: "rc4", password: "secret" }).encrypted)
+		const context = { signal: { aborted: true }, progress: () => undefined } as never
+
+		for (const bytes of [sealed, legacy]) expect(await check?.({ bytes, password: "secret" }, context)).toBe("aborted")
+	})
 
 	it("gives tiles for a print without holding them for the grid or counting their looks as sent", async () => {
 		const { host, close } = workerPair({})
