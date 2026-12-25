@@ -1,6 +1,6 @@
 import { appendAll } from "../../arrays"
-import { paragraphAttributes, runAttributes } from "../../odt/write/inverse"
-import { readProps, type PropertyValue, type Props } from "../../odt/write/meaning"
+import { effectiveTabs, paragraphAttributes, runAttributes, statedBy, tabStopsMarkup } from "../../odt/write/inverse"
+import { readProps, StyleChains, type PropertyValue, type Props } from "../../odt/write/meaning"
 import { levelStyle } from "../../odt/write/writer"
 import { symbolTable, symbolText } from "../../fonts/symbols"
 import type { ListTarget } from "../../odt/write/emit"
@@ -138,7 +138,7 @@ export function propertiesMarkup(
 	const tAttributes = new Map<string, string>(extra.text ?? [])
 
 	for (const [local, value] of run) {
-		if (RUN_SKIPPED.has(local)) continue
+		if (RUN_SKIPPED.has(local) || statedBy(local, run) !== local) continue
 
 		const written = runAttributes(local, value, fonts, fontSize)
 
@@ -165,7 +165,7 @@ export function propertiesMarkup(
 	let out = ""
 
 	if (pAttributes.size > 0 || tabs !== undefined)
-		out += `<style:paragraph-properties${attributeList(pAttributes)}${tabs === undefined || tabs === "" ? "/>" : `><style:tab-stops>${tabs}</style:tab-stops></style:paragraph-properties>`}`
+		out += `<style:paragraph-properties${attributeList(pAttributes)}${tabs === undefined ? "/>" : `>${tabStopsMarkup(tabs)}</style:paragraph-properties>`}`
 	if (tAttributes.size > 0) out += `<style:text-properties${attributeList(tAttributes)}/>`
 
 	return out
@@ -274,6 +274,8 @@ export function convertStyles(
 
 	let out = `<style:default-style style:family="paragraph">${propertiesMarkup(defaultParagraphProps, defaultRun, fonts, defaultSize, lossy, { paragraph: [["style:tab-stop-distance", pt(defaultTab)]] })}</style:default-style>`
 
+	const chains = new StyleChains(document)
+
 	for (const entry of entries) {
 		const name = entry.type === "paragraph" ? paragraph.get(entry.id) : entry.type === "character" ? character.get(entry.id) : undefined
 
@@ -287,6 +289,16 @@ export function convertStyles(
 			entry.type === "paragraph" ? paragraph.get(document.attribute(child(document, entry.node, "next"), "w:val") ?? "") : undefined
 		const pPr = props(document, child(document, entry.node, "pPr"), PARAGRAPH_SKIPPED)
 		const rPr = props(document, child(document, entry.node, "rPr"))
+		const tabs = entry.type === "paragraph" ? pPr.get("tabs") : undefined
+
+		// Added to those of the styles it is based on; ODF's replace them.
+		if (tabs !== undefined) pPr.set("tabs", effectiveTabs(chains.paragraph(entry.id).pPr.get("tabs"), tabs))
+
+		// Its sides fall back to those of the styles it is based on; ODF's indents are one item.
+		const indent = entry.type === "paragraph" && pPr.has("ind") ? chains.paragraph(entry.id).pPr.get("ind") : undefined
+
+		if (indent !== undefined) pPr.set("ind", indent)
+
 		const outline = props(document, child(document, entry.node, "pPr"))
 			.get("outlineLvl")
 			?.attributes.get("val")

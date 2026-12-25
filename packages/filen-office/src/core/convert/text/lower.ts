@@ -8,7 +8,7 @@ import { symbolTable, symbolToUnicode } from "../../fonts/symbols"
 import { ommlToMathTreeChecked } from "../../math/index"
 import { ByteKeyMap } from "../../odt/write/byteKeys"
 import { paragraphAttributes, runAttributes } from "../../odt/write/inverse"
-import { readProps, StyleChains, type Props } from "../../odt/write/meaning"
+import { readProps, StyleChains, type PropertyValue, type Props } from "../../odt/write/meaning"
 import { percentEncoded, URI_CHARACTERS, uriEscapeAt, uriFragment } from "../../uri"
 import { encodeUtf8, escapeAttribute, escapeText, NodeKind, parseXml, type XmlDocument } from "../../xml/index"
 import { odfFieldKept, odfToc } from "./odtFields"
@@ -161,6 +161,8 @@ const BREAK_BEFORE_HEAD = new RegExp(
 	"u"
 )
 const OUTLINE_LEVEL = new RegExp(emptyElement("outlineLvl"), "u")
+const INDENT = new RegExp(emptyElement("ind"), "u")
+const INDENT_SIDES: Readonly<Record<string, string>> = { start: "left", end: "right" }
 const JUSTIFICATION = new RegExp(emptyElement("jc"), "u")
 
 // A lowered start tag (`empty`: an empty element), its quoted values stepped over as emptyElement does.
@@ -273,7 +275,7 @@ export interface LoweringStyles {
 	readonly chains: StyleChains
 	readonly paragraphStyles: ReadonlyMap<string, string>
 	readonly characterStyles: ReadonlyMap<string, string>
-	readonly lists: { has(numId: string): boolean }
+	readonly lists: { has(numId: string): boolean; indent(numId: string, ilvl: number): PropertyValue | undefined }
 	// Table styles with conditional formatting.
 	readonly conditionalTables: ReadonlySet<string>
 }
@@ -298,7 +300,7 @@ export class Lowering {
 		chains: new StyleChains(undefined),
 		paragraphStyles: new Map(),
 		characterStyles: new Map(),
-		lists: { has: () => false },
+		lists: { has: () => false, indent: () => undefined },
 		conditionalTables: new Set()
 	}
 	private links: PartLinks = { relationship: () => undefined }
@@ -873,7 +875,7 @@ export class Lowering {
 			else this.lossy.add("paragraphFormat")
 		}
 
-		out += this.fromStyle(styleId, numbered)
+		if (!numbered) out = this.numberedByStyle(styleId, out)
 
 		// A numbered paragraph with an outline level of its own: written as the list item it is (a heading, text:h, in a
 		// list does not show the list's label in LibreOffice); its outline level is not kept.
@@ -954,26 +956,43 @@ export class Lowering {
 		return `<w:${local}${[...kept].map(([name, value]) => ` ${name}="${escapeAttribute(value)}"`).join("")}/>`
 	}
 
-	// The numbering a paragraph's style gives, as its own (the emitter writes a paragraph's lists from its own
-	// properties). A style's outline level stays the style's (style:default-outline-level).
-	private fromStyle(styleId: string | undefined, numbered: boolean): string {
-		const chain = this.styles.chains.paragraph(styleId).pPr
-		let out = ""
+	// Properties `out` of a paragraph whose style may number it, with that numbering as its own (the emitter writes a
+	// paragraph's lists from its own properties), and the indents the style states over the list level's, which a
+	// numbering of its own would put under them. A style's outline level stays the style's (style:default-outline-level).
+	private numberedByStyle(styleId: string | undefined, out: string): string {
+		const { chains, lists } = this.styles
+		const numPr = chains.paragraph(styleId).pPr.get("numPr")
 
-		const numPr = numbered ? undefined : chain.get("numPr")
+		if (numPr === undefined) return out
 
-		if (numPr !== undefined) {
-			const numId = /<numId val="([^"]*)"/u.exec(numPr.children)?.[1]
-			const ilvl = /<ilvl val="([^"]*)"/u.exec(numPr.children)?.[1]
+		const numId = /<numId val="([^"]*)"/u.exec(numPr.children)?.[1]
+		const ilvl = /<ilvl val="([^"]*)"/u.exec(numPr.children)?.[1] ?? "0"
 
-			// Numbering the document does not define numbers nothing.
-			out +=
-				numId !== undefined && numId !== "0" && this.styles.lists.has(numId)
-					? `<w:numPr><w:ilvl w:val="${escapeAttribute(ilvl ?? "0")}"/><w:numId w:val="${escapeAttribute(numId)}"/></w:numPr>`
-					: '<w:numPr><w:numId w:val="0"/></w:numPr>'
+		// Numbering the document does not define numbers nothing.
+		if (numId === undefined || numId === "0" || !lists.has(numId)) return `${out}<w:numPr><w:numId w:val="0"/></w:numPr>`
+
+		const indent = chains.numberedIndent(styleId, lists.indent(numId, Number(ilvl)))
+		let properties = out
+
+		if (indent !== undefined) {
+			const own = INDENT.exec(out)?.[0] ?? ""
+			const attributes = new Map(indent.attributes)
+
+			for (const [, name = "", value = ""] of own.matchAll(/ w:([A-Za-z]+)="([^"]*)"/gu)) {
+				if (name === "hanging") attributes.set("firstLine", String(-Number(value)))
+				else if (name !== "firstLine" || !own.includes(" w:hanging=")) attributes.set(INDENT_SIDES[name] ?? name, value)
+			}
+
+			const firstLine = Number(attributes.get("firstLine") ?? "0")
+
+			if (firstLine < 0) attributes.delete("firstLine")
+
+			const markup = `<w:ind${[...attributes].map(([name, value]) => ` w:${name}="${escapeAttribute(value)}"`).join("")}${firstLine < 0 ? ` w:hanging="${String(-firstLine)}"` : ""}/>`
+
+			properties = own === "" ? `${out}${markup}` : out.replace(own, () => markup)
 		}
 
-		return out
+		return `${properties}<w:numPr><w:ilvl w:val="${escapeAttribute(ilvl)}"/><w:numId w:val="${escapeAttribute(numId)}"/></w:numPr>`
 	}
 
 	private runProperties(rPr: number, mark = false): string {

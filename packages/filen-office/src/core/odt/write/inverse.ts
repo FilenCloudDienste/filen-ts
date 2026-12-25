@@ -1,4 +1,4 @@
-import type { PropertyValue } from "./meaning"
+import { mergeTabs, SHARED, shows, type PropertyValue, type Props } from "./meaning"
 
 // WordprocessingML run and paragraph properties as the ODF attributes the translator reads them from (props.ts, in
 // reverse): each property element on its own, so a style can be patched where only some changed. A property with no
@@ -166,9 +166,11 @@ export function runAttributes(local: string, value: PropertyValue, fonts: FontFa
 		case "szCs":
 			return Number.isFinite(Number(val)) ? [["style:font-size-complex", `${round(Number(val) / 2)}pt`]] : undefined
 		case "u": {
+			// Without a kind (a colour alone) the styles' stays.
+			if (val === undefined) return []
 			if (val === "none") return [["style:text-underline-style", "none"]]
 
-			const form = UNDERLINES[val ?? "single"]
+			const form = UNDERLINES[val]
 
 			if (form === undefined) return undefined
 
@@ -221,13 +223,27 @@ export function runAttributes(local: string, value: PropertyValue, fonts: FontFa
 	}
 }
 
+// The property of `props` that states the ODF attributes of `local`: the one sharing them where it shows and `local` does
+// not, or where `local` is not there.
+export function statedBy(local: string, props: Props): string {
+	const other = SHARED[local]
+	const value = other === undefined ? undefined : props.get(other)
+	const own = props.get(local)
+
+	return other !== undefined && value !== undefined && (own === undefined || (shows(other, value) && !shows(local, own))) ? other : local
+}
+
+// The ODF attributes of run property `local` of text or a style with `props` of its own, `shown` being those over what
+// the styles below give: its own value or its partner's (statedBy), else what the styles below show there, else off.
+export function statedRun(local: string, props: Props, shown: Props, fonts: FontFaces, fontSize: number): [string, string][] | undefined {
+	const stating = statedBy(local, shown)
+	const value = props.get(stating) ?? shown.get(stating)
+
+	return value === undefined ? neutralRun(local, fonts, fontSize) : runAttributes(stating, value, fonts, fontSize)
+}
+
 // What turns a run property off: the attributes whose run property says what an absent one does.
-export function neutralRun(
-	local: string,
-	fonts: FontFaces,
-	inherited: PropertyValue | undefined,
-	fontSize: number
-): [string, string][] | undefined {
+function neutralRun(local: string, fonts: FontFaces, fontSize: number): [string, string][] | undefined {
 	switch (local) {
 		case "b":
 		case "bCs":
@@ -259,8 +275,8 @@ export function neutralRun(
 		case "em":
 			return [["style:text-emphasize", "none"]]
 		default:
-			// A value only a style below defines (a face, a size, a language): that style's own.
-			return inherited === undefined ? undefined : runAttributes(local, inherited, fonts, fontSize)
+			// A face, a size and a language have no off.
+			return undefined
 	}
 }
 
@@ -320,6 +336,30 @@ export function borderAttributes(children: string, withPadding: boolean): [strin
 	}
 
 	return out
+}
+
+const NO_STOPS: PropertyValue = { attributes: new Map(), children: "" }
+
+// The w:tabs to write where the edit moved the stops a style's own style:tab-stops had replaced (`own`: undefined where it
+// has none left). Without the element those of the styles below show, but where they count from its indent (`relative`).
+export function restatedTabs(own: PropertyValue | undefined, relative: boolean): PropertyValue | undefined {
+	return own ?? (relative ? NO_STOPS : undefined)
+}
+
+// The tab stops a paragraph or style shows: its own w:tabs over those the styles it is based on give (`inherited`), which
+// ODF states whole. Inherited kinds ODF has no form for are left out.
+export function effectiveTabs(inherited: PropertyValue | undefined, own: PropertyValue): PropertyValue {
+	if (inherited === undefined) return own
+
+	return mergeTabs(
+		{ attributes: inherited.attributes, children: inherited.children.replace(/<tab(?: [a-zA-Z:]+="[^"]*")* val="(?:bar|num)">/gu, "") },
+		own
+	)
+}
+
+// style:tab-stops of `tabs` markup: an empty one keeps a style's stops from showing, none leaves them.
+export function tabStopsMarkup(tabs: string | undefined): string {
+	return tabs === undefined ? "" : tabs === "" ? "<style:tab-stops/>" : `<style:tab-stops>${tabs}</style:tab-stops>`
 }
 
 // What one paragraph property is in ODF: style:paragraph-properties attributes, tab stops as `tabs` markup, and the

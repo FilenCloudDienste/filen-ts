@@ -150,21 +150,10 @@ export function mergeIndent(target: Mutable<IndentProps>, source: IndentProps): 
 	Object.assign(target, source)
 }
 
-// Tabs accumulate; a "clear" tab removes the inherited stop at its position.
+// Tabs accumulate; a "clear" tab removes the inherited stop at its position. It is kept: a style chain is merged on its
+// own first, and what it clears may come from the document defaults or a list level beneath it.
 function mergeTabs(target: readonly TabStop[] | undefined, source: readonly TabStop[]): TabStop[] {
-	const cleared = new Set<number>()
-
-	for (const tab of source) {
-		if (tab.alignment === "clear") cleared.add(tab.position)
-	}
-
-	const out = (target ?? []).filter(tab => !cleared.has(tab.position) && !source.some(next => next.position === tab.position))
-
-	for (const tab of source) {
-		if (tab.alignment !== "clear") out.push(tab)
-	}
-
-	return out
+	return [...(target ?? []).filter(tab => !source.some(next => next.position === tab.position)), ...source]
 }
 
 function mergeSides<T extends object>(target: T | undefined, source: T): T {

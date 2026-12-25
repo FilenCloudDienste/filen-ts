@@ -24,6 +24,7 @@ import {
 	StyleRegistry,
 	ListIds,
 	propsKey,
+	propsOfMarkup,
 	withoutNumbering,
 	elementMarkup,
 	writtenForm,
@@ -32,11 +33,15 @@ import {
 	type ParagraphSource
 } from "./emit"
 import {
+	effectiveTabs,
 	paragraphAttributes,
 	paragraphSources,
 	paragraphTextSources,
-	runAttributes,
+	restatedTabs,
 	runSources,
+	statedBy,
+	statedRun,
+	tabStopsMarkup,
 	twipsPoints,
 	type ParagraphAttributes
 } from "./inverse"
@@ -50,6 +55,8 @@ import {
 	customMarks,
 	descendant,
 	readProps,
+	sameTabs,
+	shownTabs,
 	type NoteNumbering,
 	type PropertyValue,
 	type Props,
@@ -59,7 +66,7 @@ import { translateRun, type SpanFrame } from "./span"
 import { odfDrawing, placedOnPage } from "./drawings"
 import { pictureSize, type PictureSize } from "../frames"
 import { KEPT_FIELDS, odfText, sourceTextOf, wmlText, type SourceText } from "./sourceText"
-import { runProperties } from "../props"
+import { runProperties, tabs as tabStops } from "../props"
 import type { OdtSource } from "./source"
 import { TableSpacing, withoutTableSpacing, type SpacingShift } from "./tableSpacing"
 import {
@@ -288,6 +295,8 @@ class OdtWrite {
 
 					if (family === "text" || family === "paragraph") {
 						for (const name of plan.sheet.automaticNames(family, scope)) {
+							if (stream.restyled.has(name)) continue
+
 							const style = plan.sheet.style(family, name, scope)
 							const form = style?.automatic === true ? writtenForm(style) : undefined
 							const key = form === undefined ? undefined : `${form.attributes}\u0000${form.properties}`
@@ -310,6 +319,7 @@ class OdtWrite {
 			sheet: plan.sheet,
 			mapper: plan.mapper,
 			chains,
+			sourceChains: doc.changedStyles.size === 0 ? undefined : new StyleChains(plan.translatedXml("word/styles.xml")),
 			registry: this.content.registry,
 			listIds: this.content.lists,
 			fonts: { face: family => this.face(family) },
@@ -482,7 +492,7 @@ class OdtWrite {
 		let outline = ""
 		const paragraph = new Map<string, string>()
 		const text = new Map<string, string>()
-		let tabs = ""
+		let tabs: string | undefined
 
 		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 			const local = document.localName(child)
@@ -513,7 +523,7 @@ class OdtWrite {
 						continue
 					}
 
-					const written = paragraphAttributesOrRefuse(property, value, this.plan.tabsRelativeToIndent)
+					const written = this.styleAttributes(id, property, value)
 
 					for (const [attribute, item] of written.attributes) paragraph.set(attribute, item)
 					for (const [attribute, item] of written.text ?? []) text.set(attribute, item)
@@ -525,21 +535,131 @@ class OdtWrite {
 
 				readProps(document, child, props)
 
-				for (const [property, value] of props) {
-					const written = runAttributesOrRefuse(property, value, this.stylesFonts)
-
-					for (const [attribute, item] of written) text.set(attribute, item)
+				for (const property of props.keys()) {
+					for (const [attribute, item] of this.styleRunAttributes(id, family, property, props)) text.set(attribute, item)
 				}
 			}
 		}
 
-		const properties = `${paragraph.size === 0 && tabs === "" ? "" : `<style:paragraph-properties${sorted(paragraph)}${tabs === "" ? "/>" : `><style:tab-stops>${tabs}</style:tab-stops></style:paragraph-properties>`}`}${text.size === 0 ? "" : `<style:text-properties${sorted(text)}/>`}`
+		const properties = `${paragraph.size === 0 && tabs === undefined ? "" : `<style:paragraph-properties${sorted(paragraph)}${tabs === undefined ? "/>" : `>${tabStopsMarkup(tabs)}</style:paragraph-properties>`}`}${text.size === 0 ? "" : `<style:text-properties${sorted(text)}/>`}`
 
 		this.newStylesMarkup.push(
 			`<style:style${this.styles.declarations} style:name="${esc(name)}" style:display-name="${esc(displayName === name ? name : displayName.replace(/^./u, letter => letter.toUpperCase()))}" style:family="${family}"${parent === undefined ? "" : ` style:parent-style-name="${esc(parent)}"`}${next === undefined ? "" : ` style:next-style-name="${esc(next)}"`}${outline}>${properties}</style:style>`
 		)
 
 		return name
+	}
+
+	// One paragraph property of the edited style `id` in ODF: tab stops whole, counted from the style's left margin.
+	private styleAttributes(id: string, local: string, value: PropertyValue): ParagraphAttributes {
+		const { pPr } = this.context.chains.paragraph(id)
+		const written = paragraphAttributes(local, local === "tabs" ? effectiveTabs(pPr.get("tabs"), value) : value, {
+			tabsRelativeToIndent: this.plan.tabsRelativeToIndent,
+			marginLeft: Number(pPr.get("ind")?.attributes.get("left") ?? "0") / 20
+		})
+
+		if (written === undefined) throw new OdtWriteRefusal("styles", `the paragraph property ${local} of a new style`)
+
+		return written
+	}
+
+	// One run property of the edited style `id` in ODF, `props` being the style's own.
+	private styleRunAttributes(id: string, family: "paragraph" | "text", local: string, props: Props): [string, string][] {
+		const { chains } = this.context
+		const shown = family === "paragraph" ? chains.paragraph(id).rPr : chains.character(id)
+		// A style's sizes are absolute: the size raised text is a share of does not matter here.
+		const written = statedRun(local, props, shown, this.stylesFonts, 12)
+
+		if (written === undefined) throw new OdtWriteRefusal("styles", `the run property ${local} of a style`)
+
+		return written
+	}
+
+	// The paragraph styles the edit left whose tab stops it moved (movesTabs).
+	private movedTabStyles(): Map<string, { before: number; after: number }> {
+		const { chains, sourceChains } = this.context
+		const out = new Map<string, { before: number; after: number }>()
+
+		if (sourceChains === undefined) return out
+
+		for (const { name } of this.plan.sheet.commonStyles("paragraph")) {
+			if (this.doc.changedStyles.has(name) || !this.movesTabs(name)) continue
+
+			const before = sourceChains.node(name)
+			const after = chains.node(name)
+
+			if (before >= 0 && after >= 0) out.set(name, { before, after })
+		}
+
+		return out
+	}
+
+	// Whether a source paragraph style has to state its tab stops anew: the edit moved them, and it states its own, which
+	// replace those of the style it is based on, or those would count from its indent (TabsRelativeToIndent).
+	private movesTabs(id: string): boolean {
+		const { chains, sourceChains, tabsRelativeToIndent } = this.context
+		const own = this.plan.sheet.commonStyle("paragraph", id)?.properties.get("paragraph")?.children
+		const now = chains.paragraph(id).pPr
+
+		if (sourceChains === undefined || sameTabs(sourceChains.paragraph(id).pPr, now, tabsRelativeToIndent)) return false
+		if (own?.some(item => item.name === "style:tab-stops") === true) return true
+
+		return tabsRelativeToIndent && shownTabs(now) !== "" && leftOf(now) !== leftOf(chains.paragraph(chains.basedOn(id)).pPr)
+	}
+
+	// The automatic paragraph styles likewise, for every paragraph of theirs.
+	private movedAutomaticTabs(): void {
+		const { chains, sourceChains, tabsRelativeToIndent } = this.context
+
+		if (sourceChains === undefined) return
+
+		for (const [stream, scope, document] of [
+			[this.content, "content", this.plan.prologueDocument],
+			[this.styles, "styles", this.plan.stylesDocument]
+		] as const) {
+			const namespaces = new Namespaces(document)
+
+			for (const name of this.plan.sheet.automaticNames("paragraph", scope)) {
+				const style = this.plan.mapper.paragraph(name, scope)
+				const now = chains.paragraph(style.styleId).pPr
+
+				if (sameTabs(sourceChains.paragraph(style.styleId).pPr, now, tabsRelativeToIndent)) continue
+
+				const { inheritedTabs, fontSize, ownIndent } = style
+				const own = style.children.find(item => item.name === "style:tab-stops")
+
+				if (own === undefined && !(tabsRelativeToIndent && ownIndent)) continue
+
+				const marginLeft = parseLength((ownIndent ? style.paragraph : style.resolvedParagraph).get("fo:margin-left")) ?? 0
+				// What the translation gave its paragraphs of their own (paragraphProperties).
+				const stops = own ?? (inheritedTabs?.marginLeft === marginLeft ? undefined : inheritedTabs?.stops)
+				const direct =
+					stops === undefined
+						? undefined
+						: propsOfMarkup(
+								tabStops(stops, { tabsRelativeToIndent, marginLeft, inheritedTabs, fontSize, indents: false }),
+								new Map()
+							).get("tabs")
+				const stated = restatedTabs(direct, tabsRelativeToIndent)
+				const written =
+					stated === undefined
+						? undefined
+						: paragraphAttributes("tabs", effectiveTabs(now.get("tabs"), stated), {
+								tabsRelativeToIndent,
+								marginLeft: ownIndent ? marginLeft : leftOf(now) / 20
+							})?.tabs
+				const element = this.styleElement(document, namespaces, "office:automatic-styles", "paragraph", name)
+				const properties = childElement(document, namespaces, element, "style:paragraph-properties")
+
+				if (properties < 0) continue
+
+				stream.restyled.add(name)
+				stream.replacements.push({
+					...tabsReplacement(document, namespaces, properties, written, stream.declarations),
+					segment: -1
+				})
+			}
+		}
 	}
 
 	private readonly newStylesMarkup: string[] = []
@@ -571,7 +691,7 @@ class OdtWrite {
 		this.editedSections = after
 		this.sourceSections = before
 
-		let layouts = this.plan.translation.sections
+		let layouts: readonly SectionLayout[] = this.plan.translation.sections
 		let split = new Set<number>()
 		// Each section's header and footer references, those it leaves out the previous section's (ECMA-376 Part 1
 		// §17.10.5); continuous sections take none.
@@ -650,13 +770,18 @@ class OdtWrite {
 				return
 			}
 
-			if (doc.tBody.attribute(childNamed(doc.tBody, section, "type"), "w:val") === "continuous" && k < before.length - 1) {
-				this.sectionColumns(section, edited)
+			// One that opens a page (columned, not continuous) has its page set up as any, its columns its own.
+			const opens = doc.tBody.attribute(childNamed(doc.tBody, section, "type"), "w:val") !== "continuous"
+			const recolumned =
+				k < before.length - 1 && layouts[k]?.columned === true && columns(doc.tBody, section) !== columns(doc.eBody, edited)
 
-				return
+			if (recolumned || (k < before.length - 1 && !opens)) {
+				const samePage = this.sectionColumns(section, edited, opens)
+
+				if (samePage) return
+			} else if (columns(doc.tBody, section) !== columns(doc.eBody, edited)) {
+				columnsChanged.add(layouts[k]?.layout ?? "")
 			}
-
-			if (columns(doc.tBody, section) !== columns(doc.eBody, edited)) columnsChanged.add(layouts[k]?.layout ?? "")
 
 			const layout = layouts[k]?.layout
 
@@ -677,7 +802,7 @@ class OdtWrite {
 				const spacers = this.spacers.length
 				// Each layout shows the headers of its own pages: the first page's, or the rest's.
 				const own = titled ? new Map([...refs].filter(([key]) => key.endsWith(":first") === first)) : refs
-				const patch = this.layoutPatch(doc.tBody, section, doc.eBody, edited, name, own, split.has(edited))
+				const patch = this.layoutPatch(doc.tBody, section, doc.eBody, edited, name, own, split.has(edited), recolumned)
 
 				targets.push({ k, edited, layout: name, first, patch, spacers: this.spacers.length > spacers })
 			}
@@ -710,6 +835,8 @@ class OdtWrite {
 		// is set up alike; otherwise each changed section takes copies of its master pages on copies of their layouts.
 		// A section of its own (an ODF text:section, continuous) shows the page; it takes its columns too (§16.9).
 		const copied = new Set<number>()
+		const continuous = (k: number): boolean =>
+			doc.tBody.attribute(childNamed(doc.tBody, before[k] ?? -1, "type"), "w:val") === "continuous"
 
 		for (let settled = false; !settled;) {
 			settled = true
@@ -720,12 +847,11 @@ class OdtWrite {
 				if (group.length === 0) continue
 
 				const others = left.filter(k => leftLayouts.get(k)?.includes(layout) === true)
-				const paged = others.filter(
-					k => doc.tBody.attribute(childNamed(doc.tBody, before[k] ?? -1, "type"), "w:val") !== "continuous"
-				)
+				const paged = others.filter(k => !continuous(k))
 
 				if (paged.length > 0 || this.sharedLayouts.has(layout) || new Set(group.map(item => item.patch.text)).size > 1) {
-					if (others.length > paged.length)
+					// A section of its own goes along with the one that opens its page; a copy can start only at that one.
+					if (others.length > paged.length && (columnsChanged.has(layout) || group.some(item => continuous(item.k))))
 						throw new OdtWriteRefusal(
 							"sections",
 							"a page layout a section of its own shares, set up apart from the pages around it"
@@ -944,7 +1070,7 @@ class OdtWrite {
 		const document = this.plan.stylesDocument
 		const namespaces = new Namespaces(document)
 
-		for (const [id, nodes] of doc.changedStyles) {
+		for (const [id, nodes] of [...doc.changedStyles, ...this.movedTabStyles()]) {
 			const paragraphStyle = after.attribute(nodes.after, "w:type") === "paragraph"
 			const family = paragraphStyle ? "paragraph" : "text"
 			const name = paragraphStyle ? id : id.startsWith("T_") ? id.slice(2) : undefined
@@ -994,29 +1120,33 @@ class OdtWrite {
 			}
 			const paragraph = new Map<string, string | undefined>()
 			const text = new Map<string, string | undefined>()
+			// Its tab stops as they are now: undefined where unchanged, "" where the style has none of its own any more.
 			let tabs: string | undefined
+			const tabsMoved = paragraphStyle && this.movesTabs(id)
 			const wasP = props(before, nodes.before, "pPr")
 			const nowP = props(after, nodes.after, "pPr")
 
-			for (const local of new Set([...wasP.keys(), ...nowP.keys()])) {
+			for (const local of new Set([...wasP.keys(), ...nowP.keys(), ...(tabsMoved ? ["tabs"] : [])])) {
 				const was = wasP.get(local)
 				const now = nowP.get(local)
 
-				if (was !== undefined && now !== undefined && samePropertyValue(was, now)) continue
+				if (was !== undefined && now !== undefined && samePropertyValue(was, now) && !(local === "tabs" && tabsMoved)) continue
 				if (local === "outlineLvl" || local === "numPr") throw new OdtWriteRefusal("styles", `the style ${id}'s ${local}`)
 
 				for (const attribute of paragraphSources(local)) paragraph.set(attribute, undefined)
 				for (const attribute of paragraphTextSources(local)) text.set(attribute, undefined)
 
 				if (local === "tabs") tabs = ""
-				if (now === undefined) continue
+				const stated = local === "tabs" && tabsMoved ? restatedTabs(now, this.plan.tabsRelativeToIndent) : now
 
-				const written = paragraphAttributesOrRefuse(local, now, this.plan.tabsRelativeToIndent)
+				if (stated === undefined) continue
+
+				const written = this.styleAttributes(id, local, stated)
 
 				for (const [attribute, value] of written.attributes) paragraph.set(attribute, value)
 				for (const [attribute, value] of written.text ?? []) text.set(attribute, value)
 
-				if (written.tabs !== undefined) tabs = written.tabs
+				if (written.tabs !== undefined) tabs = tabStopsMarkup(written.tabs)
 			}
 
 			const wasR = props(before, nodes.before, "rPr")
@@ -1030,12 +1160,12 @@ class OdtWrite {
 
 				for (const attribute of runSources(local)) text.set(attribute, undefined)
 
-				if (now === undefined) continue
+				if (!nowR.has(statedBy(local, nowR))) continue
 
-				for (const [attribute, value] of runAttributesOrRefuse(local, now, this.stylesFonts)) text.set(attribute, value)
+				for (const [attribute, value] of this.styleRunAttributes(id, family, local, nowR)) text.set(attribute, value)
 			}
 
-			const element = this.commonStyleElement(document, namespaces, family, name)
+			const element = this.styleElement(document, namespaces, "office:styles", family, name)
 
 			if (element < 0) throw new OdtWriteRefusal("styles", `the style ${name} in styles.xml`)
 
@@ -1072,7 +1202,7 @@ class OdtWrite {
 					inner += decodeUtf8(document.raw(child))
 				}
 
-				if (newTabs !== undefined && newTabs !== "") inner = `<style:tab-stops>${newTabs}</style:tab-stops>${inner}`
+				if (newTabs !== undefined) inner = newTabs + inner
 
 				return `<${tag}${this.styles.declarations}${[...attributes].map(([key, value]) => ` ${key}="${esc(value)}"`).join("")}${inner === "" ? "/>" : `>${inner}</${tag}>`}`
 			}
@@ -1127,11 +1257,11 @@ class OdtWrite {
 		}
 	}
 
-	private commonStyleElement(document: XmlDocument, namespaces: Namespaces, family: string, name: string): number {
+	private styleElement(document: XmlDocument, namespaces: Namespaces, within: string, family: string, name: string): number {
 		const root = document.documentElement()
 
 		for (let container = document.firstChildElement(root); container >= 0; container = document.nextSiblingElement(container)) {
-			if (elementName(document, namespaces, container) !== "office:styles") continue
+			if (elementName(document, namespaces, container) !== within) continue
 
 			for (let child = document.firstChildElement(container); child >= 0; child = document.nextSiblingElement(child)) {
 				if (
@@ -1414,7 +1544,7 @@ class OdtWrite {
 		after: readonly number[],
 		references: ReadonlyMap<number, ReadonlyMap<string, string>>,
 		moved: (section: number, edited: number) => boolean
-	): { before: number[]; after: number[]; layouts: { master: string; layout: string | undefined }[]; split: Set<number> } {
+	): { before: number[]; after: number[]; layouts: SectionLayout[]; split: Set<number> } {
 		const doc = this.doc
 		const sections = this.plan.translation.sections
 		// Sections pair by where each ends: the source's ending paragraph's place in the edit (through the blocks'
@@ -1471,6 +1601,8 @@ class OdtWrite {
 			for (let child = document.firstChildElement(sectPr); child >= 0; child = document.nextSiblingElement(child)) {
 				const local = document.localName(child)
 
+				// A new page is where a section starts without a w:type.
+				if (local === "type" && document.attribute(child, "w:val") === "nextPage") continue
 				if (local !== "headerReference" && local !== "footerReference" && !NOTE_PROPERTIES.has(local))
 					out += canonicalElement(document, child)
 			}
@@ -1523,12 +1655,13 @@ class OdtWrite {
 			const here = cost[a * width + b] ?? 0
 			const pair = distance(a, b) + (cost[(a + 1) * width + b + 1] ?? 0)
 
-			if (here === pair) {
+			// Of a section split in two the later part ends where it did: the earlier one is the new one.
+			if (here === skip + (cost[a * width + b + 1] ?? 0)) b++
+			else if (here === pair) {
 				match[sources[a] ?? -1] = targets[b] ?? -1
 				a++
 				b++
-			} else if (here === skip + (cost[(a + 1) * width + b] ?? 0)) a++
-			else b++
+			} else a++
 		}
 
 		const lastBefore = before.length - 1
@@ -1546,7 +1679,7 @@ class OdtWrite {
 		const paired = {
 			before: [] as number[],
 			after: [] as number[],
-			layouts: [] as { master: string; layout: string | undefined }[],
+			layouts: [] as SectionLayout[],
 			split: new Set<number>()
 		}
 		const paragraphOf = (document: XmlDocument, sectPr: number): number => document.parent(document.parent(sectPr))
@@ -1557,7 +1690,7 @@ class OdtWrite {
 			if (e >= 0) {
 				paired.before.push(node)
 				paired.after.push(after[e] ?? -1)
-				paired.layouts.push(sections[k] ?? { master: "", layout: undefined })
+				paired.layouts.push(sections[k] ?? { master: "", layout: undefined, columned: false })
 
 				return
 			}
@@ -1608,7 +1741,12 @@ class OdtWrite {
 				const number = pageStart(doc.eBody, section)
 
 				this.sectionRegions.set(section, regions)
-				doc.masters.set(start, regions.length === 0 ? (now.start ?? now.master) : this.startingAt(now, regions))
+				const named = now.start ?? now.master
+				const kept = sections[first - 1]
+				// Named again after a section on it, a master page without a first page of its own starts no section: a copy does.
+				const again = number === undefined && named === now.master && kept !== undefined && (kept.start ?? kept.master) === named
+
+				doc.masters.set(start, regions.length === 0 && !again ? named : this.startingAt(now, regions))
 				doc.forced.add(start)
 				this.pageChanged = true
 
@@ -2141,7 +2279,9 @@ class OdtWrite {
 		after: number,
 		name: string,
 		references: ReadonlyMap<string, string>,
-		splitSection: boolean
+		splitSection: boolean,
+		// Whether its columns are written elsewhere (a text:section's).
+		ownColumns = false
 	): Replacement {
 		const styles = this.plan.stylesDocument
 		const namespaces = new Namespaces(styles)
@@ -2291,6 +2431,7 @@ class OdtWrite {
 			return node < 0 ? "" : canonicalElement(document, node)
 		}
 		const columnsKept =
+			ownColumns ||
 			canonicalCols(tDoc, before) === canonicalCols(eDoc, after) ||
 			(wasCols?.get("equalWidth") === "0" &&
 				cols?.get("equalWidth") === "0" &&
@@ -2544,7 +2685,8 @@ class OdtWrite {
 		const namespaces = new Namespaces(styles)
 		const root = styles.documentElement()
 
-		for (const spacer of this.spacers) {
+		// Once in each header, however many sections are on the layout.
+		for (const spacer of new Map(this.spacers.map(item => [`${item.layout} ${item.kind}`, item])).values()) {
 			const markup = this.spacer(spacer.gap)
 
 			for (let container = styles.firstChildElement(root); container >= 0; container = styles.nextSiblingElement(container)) {
@@ -3462,6 +3604,7 @@ class OdtWrite {
 		this.pageSetup()
 		this.changedListStyles()
 		this.changedCommonStyles()
+		this.movedAutomaticTabs()
 
 		const tKeys = doc.keys(doc.tBody, doc.tBlocks, false)
 
@@ -5613,6 +5756,13 @@ class OdtWrite {
 	// Also a numbered list's in a save that writes those anew (WriteMode.plainLists).
 	private touchesDirty(block: number): boolean {
 		if (this.mode.plainLists && indexOf(this.doc.eBody.raw(block), NUMBERED, 0) >= 0) return true
+		// One that read back otherwise for tab stops its styles alone cannot place.
+		if (
+			this.mode.forced.size > 0 &&
+			this.context.sourceChains !== undefined &&
+			paragraphsIn(this.doc.eBody, block).some(paragraph => this.emitter.movesTabs(this.doc.eBody, paragraph))
+		)
+			return true
 
 		return this.doc.keys(this.doc.eBody, [block], true)[0]?.startsWith("dirty") === true
 	}
@@ -5773,8 +5923,9 @@ class OdtWrite {
 	private readonly unitPatches = new Map<number, Replacement[]>()
 
 	// A section on the page before it (an ODF text:section, Part 3 §5.4): its columns are its section style's
-	// (§17.12 style:columns), written as a style of its own; the page is the page's, and set up there.
-	private sectionColumns(section: number, edited: number): void {
+	// (§17.12 style:columns), written as a style of its own; the page is the page's, and set up there. `opens`: it opens
+	// its page, which may be set up otherwise too. Whether the page is as it was.
+	private sectionColumns(section: number, edited: number, opens: boolean): boolean {
 		const doc = this.doc
 		const tDoc = doc.tBody
 		const eDoc = doc.eBody
@@ -5793,7 +5944,9 @@ class OdtWrite {
 		// style:section-properties (Part 3) holds a section's columns, background and side indents: no page size,
 		// orientation, vertical margins or headers. A page set up otherwise is a page style, which starts a new page
 		// (style:master-page-name), and a continuous section has none.
-		if (page(tDoc, section) !== page(eDoc, edited)) {
+		const samePage = page(tDoc, section) === page(eDoc, edited)
+
+		if (!samePage && !opens) {
 			throw new OdtWriteRefusal(
 				"sections",
 				"page setup of a section that shares its page (an ODF text:section has no page of its own)"
@@ -5886,6 +6039,8 @@ class OdtWrite {
 
 		patches.push({ start: document.start(node) + tree.shift, end: document.openEnd(node) + tree.shift, text: tag })
 		this.unitPatches.set(unit.index, patches)
+
+		return samePage
 	}
 
 	// The width (points) a table shows its grid at: the one its columns' rounded widths came from (each its share of
@@ -7547,6 +7702,8 @@ function columnsMarkup(count: number, gapTwips: number, separator: boolean, equa
 		: ""
 }
 
+type SectionLayout = OdtTranslation["sections"][number]
+
 // A source cell as its translation's cells show it: its element (`node`: -1 where it repeats, for one to rewrite in
 // place).
 interface SourceCell {
@@ -7885,6 +8042,40 @@ function columnTexts(document: XmlDocument, row: number, columns: number): (stri
 	return out
 }
 
+// The first child element of `node` (-1: none) with the canonical name `name`, or -1.
+function childElement(document: XmlDocument, namespaces: Namespaces, node: number, name: string): number {
+	for (let child = node < 0 ? -1 : document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+		if (elementName(document, namespaces, child) === name) return child
+	}
+
+	return -1
+}
+
+// The left indent paragraph properties give, in twips.
+function leftOf(props: Props): number {
+	return Number(props.get("ind")?.attributes.get("left") ?? "0") || 0
+}
+
+// `tabs` as the style:tab-stops of a style:paragraph-properties element (its first child, ODF 1.3 Part 3 §17.6), in place
+// of the one it has.
+function tabsReplacement(
+	document: XmlDocument,
+	namespaces: Namespaces,
+	properties: number,
+	tabs: string | undefined,
+	declarations: string
+): Replacement {
+	const text = tabStopsMarkup(tabs).replace(/^<style:tab-stops/u, `$&${declarations}`)
+	const source = childElement(document, namespaces, properties, "style:tab-stops")
+
+	if (source >= 0) return { start: document.start(source), end: document.end(source), text }
+	if (!document.isSelfClosing(properties)) return { start: document.openEnd(properties), end: document.openEnd(properties), text }
+
+	const open = decodeUtf8(document.raw(properties)).replace(/\s*\/>$/u, ">")
+
+	return { start: document.start(properties), end: document.end(properties), text: `${open}${text}</${document.name(properties)}>` }
+}
+
 // The paragraphs in a table (or in one of its rows, cells or blocks), in order, its nested tables' too.
 function paragraphsIn(document: XmlDocument, node: number): number[] {
 	if (document.localName(node) === "p") return [node]
@@ -8055,7 +8246,8 @@ function paragraphSource(
 		styleName: attributeNamed(tree, node, "text:style-name"),
 		pPr: propsKey(withoutNumbering(direct)),
 		mark: propsKey(mark),
-		listed: direct.has("numPr") || inList(tree, node)
+		listed: direct.has("numPr") || inList(tree, node),
+		numPr: direct.get("numPr")
 	}
 }
 
@@ -8281,24 +8473,6 @@ function samePropertyValue(a: PropertyValue, b: PropertyValue): boolean {
 	return a.children === b.children && JSON.stringify([...a.attributes].sort()) === JSON.stringify([...b.attributes].sort())
 }
 
-function paragraphAttributesOrRefuse(local: string, value: PropertyValue, tabsRelativeToIndent: boolean): ParagraphAttributes {
-	const marginLeft = Number(value.attributes.get("left") ?? "0") / 20
-	const written = paragraphAttributes(local, value, { tabsRelativeToIndent, marginLeft })
-
-	if (written === undefined) throw new OdtWriteRefusal("styles", `the paragraph property ${local} of a new style`)
-
-	return written
-}
-
-function runAttributesOrRefuse(local: string, value: PropertyValue, fonts: { face(family: string): string }): [string, string][] {
-	// A style's sizes are absolute: the size raised text is a share of does not matter here.
-	const written = runAttributes(local, value, fonts, 12)
-
-	if (written === undefined) throw new OdtWriteRefusal("styles", `the run property ${local} of a new style`)
-
-	return written
-}
-
 // A list style for a w:num the edit added: the translation's own where it restarts one of its lists the text written
 // sees (`seen`), else written from its definition's levels (Part 3 §16.32), a level the w:num redefines (w:lvlOverride/w:lvl, §17.9.8) as it
 // gives it: ODF has no per-list level, so such a w:num takes a list style of its own.
@@ -8475,14 +8649,19 @@ export function levelStyle(
 
 	if (match === null) return undefined
 
-	const shown = (match[2] ?? "").match(/%\d/gu) ?? []
-	const display = shown.length
+	const label = match[2] ?? ""
+	const shown = Array.from(label.matchAll(/%(\d)/gu), marker => Number(marker[1]))
+	const display = shown.length === 0 ? 0 : ilvl + 2 - Math.max(1, Math.min(...shown))
 
-	if (shown.length > 0 && shown[shown.length - 1] !== `%${ilvl + 1}`) return undefined
+	if (shown.length > 0 && shown[shown.length - 1] !== ilvl + 1) return undefined
 
+	// Levels skipped or joined with anything but ".": the whole label as LibreOffice writes it. What is left without it is
+	// what prefix, suffix and levels shown can say.
+	const joined = shown.map((_level, k) => `%${ilvl + 2 - shown.length + k}`).join(".")
+	const whole = label === joined ? "" : ` loext:num-list-format="${esc(text.replace(/%\d/gu, "$&%"))}" xmlns:loext="${OdfNs.loext}"`
 	const tag = element === "text:outline-level-style" ? element : "text:list-level-style-number"
 
-	return `<${tag} text:level="${ilvl + 1}" style:num-format="${esc(numFormat)}"${sync}${match[1] === "" ? "" : ` style:num-prefix="${esc(match[1] ?? "")}"`}${match[3] === "" ? "" : ` style:num-suffix="${esc(match[3] ?? "")}"`}${display > 1 ? ` text:display-levels="${display}"` : ""}${start === "1" ? "" : ` text:start-value="${esc(start)}"`}>${properties}</${tag}>`
+	return `<${tag} text:level="${ilvl + 1}" style:num-format="${esc(numFormat)}"${sync}${match[1] === "" ? "" : ` style:num-prefix="${esc(match[1] ?? "")}"`}${match[3] === "" ? "" : ` style:num-suffix="${esc(match[3] ?? "")}"`}${display > 1 ? ` text:display-levels="${display}"` : ""}${whole}${start === "1" ? "" : ` text:start-value="${esc(start)}"`}>${properties}</${tag}>`
 }
 
 // Segments' spans in the written stream: each moved by the replacements of others before it, grown by its own (one

@@ -38,6 +38,8 @@ export class Stream {
 	readonly declarations: string
 	readonly registry: StyleRegistry
 	readonly lists: ListIds
+	// Automatic styles of the source written otherwise than it has them.
+	readonly restyled = new Set<string>()
 	readonly replacements: Replacement[] = []
 	private readonly automatic: { at: number; end: number; open: string; close: string }
 	readonly fontFaces: { at: number; end: number; open: string; close: string }

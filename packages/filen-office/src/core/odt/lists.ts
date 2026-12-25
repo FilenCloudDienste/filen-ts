@@ -284,7 +284,7 @@ export class Lists {
 			const style = list.levels.get(level)
 
 			starts.push(levelStart(style))
-			out += this.levelXml(style, level, scope, sink)
+			out += this.levelXml(style, level, list.levels, scope, sink)
 		}
 
 		this.starts[id] = starts
@@ -292,7 +292,13 @@ export class Lists {
 		return `${out}</w:abstractNum>`
 	}
 
-	private levelXml(level: OdfListLevel | undefined, number: number, scope: StyleScope, sink: PropsSink): string {
+	private levelXml(
+		level: OdfListLevel | undefined,
+		number: number,
+		levels: ReadonlyMap<number, OdfListLevel>,
+		scope: StyleScope,
+		sink: PropsSink
+	): string {
 		let format = "none"
 		let customFormat = ""
 		let text = ""
@@ -330,13 +336,7 @@ export class Lists {
 
 			if (numFormat === undefined) sink.lossy("listLevel")
 
-			const display = Math.max(1, Math.min(number, Number(level.attributes.get("text:display-levels") ?? "1") || 1))
-			const parts: string[] = []
-
-			// Levels shown before this one use their own formats (w:isLgl is not needed).
-			for (let k = number - display + 1; k <= number; k++) parts.push(k === number && format === "none" ? "" : `%${k}`)
-
-			text = `${level.attributes.get("style:num-prefix") ?? ""}${parts.filter(part => part !== "").join(".")}${level.attributes.get("style:num-suffix") ?? ""}`
+			text = levelLabel(level, number, levels)
 		}
 
 		const geometry = levelGeometry(level)
@@ -422,6 +422,49 @@ export class Lists {
 
 		return id
 	}
+}
+
+// Whether a level shows as a number in the labels of those below it: one with an empty style:num-format does not.
+function numbers(level: OdfListLevel | undefined): boolean {
+	return level?.kind !== "number" || level.attributes.get("style:num-format") !== ""
+}
+
+// A label (w:lvlText) as ODF shows it: a level above without a number format (`numbers` false) is left out with what
+// follows it up to the next.
+export function shownLabel(text: string, numbers: (level: number) => boolean): string {
+	// Text and level numbers in turn.
+	const parts = text.split(/%([1-9])/u)
+
+	return parts
+		.map((part, k) => {
+			if (k % 2 === 1) return numbers(Number(part)) ? `%${part}` : ""
+
+			return k === 0 || k === parts.length - 1 || numbers(Number(parts[k - 1])) ? part : ""
+		})
+		.join("")
+}
+
+// A numbered level's label as w:lvlText, the levels shown before it in their own formats (w:isLgl is not needed): its
+// whole pattern where it has one ("%1%-%2%)", LibreOffice's num-list-format), else the levels shown joined with "."
+// between its prefix and suffix. One above without a number format is left out (shownLabel).
+function levelLabel(level: OdfListLevel, number: number, levels: ReadonlyMap<number, OdfListLevel>): string {
+	const { attributes } = level
+	const pattern = attributes.get("loext:num-list-format") ?? attributes.get("style:num-list-format") ?? ""
+
+	if (pattern !== "" && numbers(level)) {
+		// Text and level numbers in turn.
+		const parts = pattern.split(/%(\d+)%/u)
+
+		if (parts.every((part, k) => (k % 2 === 1 ? Number(part) >= 1 && Number(part) <= number : !/%\d/u.test(part))))
+			return shownLabel(parts.map((part, k) => (k % 2 === 1 ? `%${Number(part)}` : part)).join(""), k => numbers(levels.get(k)))
+	}
+
+	const display = Math.max(1, Math.min(number, Number(attributes.get("text:display-levels") ?? "1") || 1))
+	const shown: string[] = []
+
+	for (let k = number - display + 1; k <= number; k++) if (numbers(levels.get(k))) shown.push(`%${k}`)
+
+	return `${attributes.get("style:num-prefix") ?? ""}${shown.join(".")}${attributes.get("style:num-suffix") ?? ""}`
 }
 
 const NO_ATTRIBUTES: Attributes = new Map()

@@ -1,6 +1,8 @@
 import { NodeKind, type XmlDocument } from "../../xml/index"
 import { levelNumberFormat } from "../../docx/numbering/numbering"
 import { capBefore, isAttachedCap, isLoneCap } from "../dropCap"
+import { shownLabel } from "../lists"
+import { NO_REGION } from "../pages"
 import { effectiveTable, tableProperties } from "./tables"
 import { blipEffects, drawingLook } from "./drawings"
 
@@ -50,16 +52,16 @@ const UNSHOWN = new Set(["noProof", "webHidden"])
 const REVISIONS = new Set(["ins", "del", "rPrChange"])
 // Values that say what an absent property says.
 const NEUTRAL = new Set([
-	'<color w:val="auto">',
-	'<u w:val="none">',
-	'<vertAlign w:val="baseline">',
-	'<position w:val="0">',
-	'<spacing w:val="0">',
-	'<w w:val="100">',
-	'<highlight w:val="none">',
-	'<kern w:val="0">',
-	'<em w:val="none">',
-	'<textAlignment w:val="auto">'
+	'<color val="auto">',
+	'<u val="none">',
+	'<vertAlign val="baseline">',
+	'<position val="0">',
+	'<spacing val="0">',
+	'<w val="100">',
+	'<highlight val="none">',
+	'<kern val="0">',
+	'<em val="none">',
+	'<textAlignment val="auto">'
 ])
 // Attributes merged one by one down the style chain (the rest of a property is replaced whole).
 const MERGED = new Set(["ind", "spacing", "rFonts", "lang"])
@@ -105,6 +107,91 @@ function revisionDate(value: string | undefined): string {
 		.replace(/\.\d+$/u, "")
 
 	return /^\d{4}-\d{2}-\d{2}$/u.test(trimmed) ? `${trimmed}T00:00:00` : trimmed
+}
+
+const CLEAR = ' val="clear"'
+
+// The stops of w:tabs (their canonical form, readProps) by position.
+function tabStops(children: string): Map<number, string> {
+	const out = new Map<number, string>()
+
+	for (const [stop] of children.matchAll(/<tab(?: [a-zA-Z:]+="[^"]*")*>/gu)) {
+		const at = Number(/ pos="([^"]*)"/u.exec(stop)?.[1] ?? "0")
+
+		// A stop cleared and set at once is set.
+		if (!out.has(at) || !stop.includes(CLEAR)) out.set(at, stop)
+	}
+
+	return out
+}
+
+// The stops of a paragraph's or style's properties that show: a "clear" with no stop to remove says nothing.
+export function shownTabs(props: Props): string {
+	const tabs = props.get("tabs")
+
+	return tabs === undefined ? "" : sortedStops(new Map([...tabStops(tabs.children)].filter(([, stop]) => !stop.includes(CLEAR))))
+}
+
+// Whether two styles' properties show the same tab stops, counted from the same indent (`relative`: TabsRelativeToIndent).
+export function sameTabs(a: Props, b: Props, relative: boolean): boolean {
+	const left = (props: Props): number => Number(props.get("ind")?.attributes.get("left") ?? "0")
+
+	return shownTabs(a) === shownTabs(b) && (!relative || left(a) === left(b))
+}
+
+function sortedStops(stops: ReadonlyMap<number, string>): string {
+	return [...stops]
+		.sort(([a], [b]) => a - b)
+		.map(([, stop]) => stop)
+		.join("")
+}
+
+// w:tabs over what the properties below give: stops add up, one at the position of another replaces it ("clear" removes
+// it, kept as such for what comes below still).
+export function mergeTabs(below: PropertyValue, over: PropertyValue): PropertyValue {
+	return { attributes: over.attributes, children: sortedStops(new Map([...tabStops(below.children), ...tabStops(over.children)])) }
+}
+
+// A property over what the properties below give.
+function mergeProperty(props: Props, local: string, value: PropertyValue): void {
+	const known = props.get(local)
+
+	if (known !== undefined && MERGED.has(local) && value.children === "")
+		props.set(local, { attributes: new Map([...known.attributes, ...value.attributes]), children: "" })
+	else props.set(local, known !== undefined && local === "tabs" ? mergeTabs(known, value) : value)
+}
+
+// Run properties ODF has one attribute for, two by two.
+export const SHARED: Readonly<Record<string, string>> = {
+	strike: "dstrike",
+	dstrike: "strike",
+	emboss: "imprint",
+	imprint: "emboss",
+	position: "vertAlign",
+	vertAlign: "position"
+}
+
+// Whether a run property of SHARED is on.
+export function shows(local: string, value: PropertyValue): boolean {
+	const val = value.attributes.get("val")
+
+	return local === "position"
+		? Number(val ?? "0") !== 0
+		: local === "vertAlign"
+			? val === "superscript" || val === "subscript"
+			: val !== "off"
+}
+
+// The run properties of one layer (a style, direct formatting) into those below it. One of SHARED that is on takes the
+// other's place, as the attribute both are does.
+function mergeRun(props: Props, over: Props): void {
+	for (const [local, value] of over) {
+		const other = SHARED[local]
+
+		if (other !== undefined && shows(local, value) && !over.has(other)) props.delete(other)
+
+		mergeProperty(props, local, value)
+	}
 }
 
 function attributesOf(document: XmlDocument, node: number): Map<string, string> {
@@ -227,19 +314,10 @@ export function readProps(document: XmlDocument, container: number, into: Props,
 			}
 		}
 
-		const known = into.get(local)
+		// A stop's leader of none is none.
+		if (local === "tabs") children = sortedStops(tabStops(children.replaceAll(' leader="none"', "")))
 
-		if (known !== undefined && MERGED.has(local) && children === "") {
-			const merged = new Map(known.attributes)
-
-			for (const [name, value] of attributes) merged.set(name, value)
-
-			if (local === "ind" && attributes.has("firstLine")) merged.set("firstLine", attributes.get("firstLine") ?? "0")
-
-			into.set(local, { attributes: merged, children: "" })
-		} else {
-			into.set(local, { attributes, children })
-		}
+		mergeProperty(into, local, { attributes, children })
 	}
 }
 
@@ -259,6 +337,14 @@ function propsText(props: Props): string {
 		if (local === "shd" && value.attributes.get("fill") === "auto" && value.attributes.get("val") === "clear") continue
 		if (local === "rFonts" && value.attributes.size === 0) continue
 		if (local === "ind" && [...value.attributes.values()].every(item => item === "0")) continue
+		if (local === "tabs") {
+			const stops = shownTabs(props)
+
+			if (stops !== "") out.push(`<tabs>${stops}`)
+
+			continue
+		}
+
 		// A row height of 0 sets none.
 		if (local === "trHeight" && Number(value.attributes.get("val") ?? "0") === 0) continue
 
@@ -349,6 +435,16 @@ export class StyleChains {
 		return this.entries.has(id)
 	}
 
+	// The style a style is based on.
+	basedOn(id: string): string | undefined {
+		return this.entries.get(id)?.basedOn
+	}
+
+	// The w:style of a style id; -1 for none.
+	node(id: string): number {
+		return this.entries.get(id)?.node ?? -1
+	}
+
 	// Whether a style is Word's own for a note's reference and mark.
 	notesReference(id: string | undefined): boolean {
 		const entry = id === undefined ? undefined : this.entries.get(id)
@@ -381,6 +477,37 @@ export class StyleChains {
 		this.paragraphCache.set(key, found)
 
 		return found
+	}
+
+	// The indents of a paragraph numbered by its style, where they are not the list level's (`level`) over the style's:
+	// what is stated from the style that numbers it on is over the level's. Undefined where they are.
+	numberedIndent(styleId: string | undefined, level: PropertyValue | undefined): PropertyValue | undefined {
+		const id = styleId !== undefined && this.entries.get(styleId)?.type === "paragraph" ? styleId : this.defaultParagraph
+		const own = this.chain(id).map(node => {
+			const props: Props = new Map()
+
+			this.read(node, "pPr", props)
+
+			return props
+		})
+		const numbers = own.findLastIndex(props => props.get("numPr")?.children.includes("<numId ") === true)
+
+		if (numbers < 0 || !own.slice(numbers).some(props => props.has("ind"))) return undefined
+
+		const attributes = new Map(this.defaultPPr.get("ind")?.attributes ?? [])
+
+		own.forEach((props, k) => {
+			if (k === numbers) for (const [name, value] of level?.attributes ?? []) attributes.set(name, value)
+			for (const [name, value] of props.get("ind")?.attributes ?? []) attributes.set(name, value)
+		})
+
+		const under = new Map([...(this.paragraph(id).pPr.get("ind")?.attributes ?? []), ...(level?.attributes ?? [])])
+
+		return [...new Set([...under.keys(), ...attributes.keys()])].every(
+			name => Number(under.get(name) ?? "0") === Number(attributes.get(name) ?? "0")
+		)
+			? undefined
+			: { attributes, children: "" }
 	}
 
 	// Table properties (tblPr) of a table style's chain, or the default table style's.
@@ -450,7 +577,13 @@ export class StyleChains {
 		if (document === undefined) return
 
 		for (let child = document.firstChildElement(style); child >= 0; child = document.nextSiblingElement(child)) {
-			if (document.localName(child) === local) readProps(document, child, into, local === "pPr" ? PARAGRAPH_SKIPPED : undefined)
+			if (document.localName(child) !== local) continue
+			if (local === "rPr") {
+				const own: Props = new Map()
+
+				readProps(document, child, own)
+				mergeRun(into, own)
+			} else readProps(document, child, into, local === "pPr" ? PARAGRAPH_SKIPPED : undefined)
 		}
 	}
 }
@@ -610,8 +743,18 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 			const id = document.attribute(child, "r:id") ?? ""
 			const type = document.attribute(child, "w:type") ?? "default"
 
-			inherited.set(`${local}:${type}`, type === "even" && parts.blank?.(id) === true ? BLANK_STORY : (parts.story?.(id) ?? id))
+			const story = type === "even" && parts.blank?.(id) === true ? BLANK_STORY : (parts.story?.(id) ?? id)
+
+			// An empty one is as none: it stands where the section before has one.
+			if (story === NO_REGION) inherited.delete(`${local}:${type}`)
+			else inherited.set(`${local}:${type}`, story)
 		}
+	}
+
+	// A blank one of even pages beside no other is as none.
+	for (const kind of ["headerReference", "footerReference"]) {
+		if (inherited.get(`${kind}:even`) === BLANK_STORY && !inherited.has(`${kind}:default`) && !inherited.has(`${kind}:first`))
+			inherited.delete(`${kind}:even`)
 	}
 
 	// A first page's headers and footers show only under w:titlePg (§17.10.6), even pages' only under
@@ -871,21 +1014,8 @@ export class Meaning {
 		const listLevel = numbered === undefined ? "0" : (/<ilvl val="([^"]*)">/u.exec(numbered.children)?.[1] ?? "0")
 		const levelPPr = listed === undefined ? undefined : this.levelProps.get(listed)?.get(listLevel)
 
-		for (const [local, value] of levelPPr ?? []) {
-			const known = pPr.get(local)
-
-			if (known !== undefined && MERGED.has(local) && value.children === "") {
-				pPr.set(local, { attributes: new Map([...known.attributes, ...value.attributes]), children: "" })
-			} else pPr.set(local, value)
-		}
-
-		for (const [local, value] of direct) {
-			const known = pPr.get(local)
-
-			if (known !== undefined && MERGED.has(local) && value.children === "") {
-				pPr.set(local, { attributes: new Map([...known.attributes, ...value.attributes]), children: "" })
-			} else pPr.set(local, value)
-		}
+		for (const [local, value] of levelPPr ?? []) mergeProperty(pPr, local, value)
+		for (const [local, value] of direct) mergeProperty(pPr, local, value)
 
 		const numPr = pPr.get("numPr")
 
@@ -899,7 +1029,7 @@ export class Meaning {
 			ilvl = level?.[1] ?? "0"
 		}
 
-		const markProps = merge(base.rPr, mark)
+		const markProps = mergeRuns(base.rPr, mark)
 		const numbering =
 			numId === undefined || numId === "0"
 				? ""
@@ -1090,7 +1220,7 @@ export class Meaning {
 			direct.delete("szCs")
 		}
 
-		let effective = merge(merge(base, this.chains.character(styleId)), direct)
+		let effective = mergeRuns(mergeRuns(base, this.chains.character(styleId)), direct)
 
 		// A drop cap's letters are sized by it.
 		if (this.capRun && (effective.has("sz") || effective.has("szCs"))) {
@@ -1219,7 +1349,7 @@ export class Meaning {
 		if (direct.has("vertAlign")) return own
 
 		const style = this.chains.notesReference(styleId) ? undefined : styleId
-		const props = merge(merge(base, this.chains.character(style)), new Map([...direct, ["vertAlign", SUPERSCRIPT]]))
+		const props = mergeRuns(mergeRuns(base, this.chains.character(style)), new Map([...direct, ["vertAlign", SUPERSCRIPT]]))
 
 		return runText(style, props)
 	}
@@ -1383,7 +1513,7 @@ export class Meaning {
 
 				const ilvl = document.attribute(level, "w:ilvl") ?? "0"
 
-				levels.set(ilvl, listLevel(document, level, Number(ilvl)))
+				levels.set(ilvl, listLevel(document, level))
 
 				for (let inner = document.firstChildElement(level); inner >= 0; inner = document.nextSiblingElement(inner)) {
 					if (document.localName(inner) !== "pPr") continue
@@ -1426,7 +1556,7 @@ export class Meaning {
 						if (name === "startOverride") {
 							restarts.set(Number(ilvl), Number(document.attribute(start, "w:val") ?? "0"))
 						} else if (name === "lvl") {
-							redefined.set(ilvl, listLevel(document, start, Number(ilvl)))
+							redefined.set(ilvl, listLevel(document, start))
 
 							const levelPPr = childNamed(document, start, "pPr")
 							const props: Props = new Map()
@@ -1444,9 +1574,17 @@ export class Meaning {
 				redefinedProps.size === 0 ? (abstractLevelProps ?? new Map()) : new Map([...(abstractLevelProps ?? []), ...redefinedProps])
 			)
 
-			const levels: (ListLevel | undefined)[] = []
+			const defined = Array.from({ length: 9 }, (_unused, level) => redefined.get(String(level)) ?? abstract?.get(String(level)))
+			const levels = defined.map((level, ilvl): ShownLevel | undefined => {
+				if (level === undefined) return undefined
 
-			for (let level = 0; level < 9; level++) levels.push(redefined.get(String(level)) ?? abstract?.get(String(level)))
+				// The levels above as this w:num has them.
+				const label =
+					level.format === "bullet" ? level.label : shownLabel(level.label, k => k > ilvl || defined[k - 1]?.format !== "none")
+				const numbers = level.format === "bullet" ? [] : [...label.matchAll(/%([1-9])/gu)].map(match => Number(match[1]) - 1)
+
+				return { text: `${label}|${level.look}`, start: level.start, shown: numbers.filter(shown => shown <= ilvl) }
+			})
 
 			this.numbered.set(document.attribute(child, "w:numId") ?? "", {
 				abstract: abstractId,
@@ -1462,26 +1600,31 @@ export class Meaning {
 interface NumberedList {
 	readonly abstract: string
 	readonly text: string
-	readonly levels: readonly (ListLevel | undefined)[]
+	readonly levels: readonly (ShownLevel | undefined)[]
 	readonly restarts: ReadonlyMap<number, number>
 }
 
-// A w:lvl: how it shows, its start value, and the levels, up to its own, its label shows the numbers of (%1 to %9 in its
-// w:lvlText; none for a bullet).
+// A w:lvl: its w:numFmt, its label (w:lvlText), how it shows besides (levelLook) and its start value.
 interface ListLevel {
+	readonly format: string
+	readonly label: string
+	readonly look: string
+	readonly start: number
+}
+
+// A level of a w:num: how it shows, its start value, and the levels, up to its own, its label shows the numbers of (%1 to
+// %9; none for a bullet).
+interface ShownLevel {
 	readonly text: string
 	readonly start: number
 	readonly shown: readonly number[]
 }
 
-function listLevel(document: XmlDocument, level: number, ilvl: number): ListLevel {
+function listLevel(document: XmlDocument, level: number): ListLevel {
 	const value = (local: string): string => document.attribute(childNamed(document, level, local), "w:val") ?? ""
-	const numbers =
-		document.attribute(levelNumberFormat(document, level), "w:val") === "bullet"
-			? []
-			: [...value("lvlText").matchAll(/%([1-9])/gu)].map(match => Number(match[1]) - 1)
+	const format = document.attribute(levelNumberFormat(document, level), "w:val") ?? "decimal"
 
-	return { text: levelText(document, level), start: Number(value("start")), shown: numbers.filter(shown => shown <= ilvl) }
+	return { format, label: value("lvlText"), look: levelLook(document, level, format), start: Number(value("start")) }
 }
 
 // What a note's text begins with that is not its text, as the translator writes it first: its number (or its custom mark)
@@ -1743,24 +1886,18 @@ function inlinePicture(document: XmlDocument, drawing: number, target: (id: stri
 	])}`
 }
 
-function merge(base: Props, over: Props): Props {
+export function mergeRuns(base: Props, over: Props): Props {
 	if (over.size === 0) return base
 
 	const out: Props = new Map(base)
 
-	for (const [local, value] of over) {
-		const known = out.get(local)
-
-		if (known !== undefined && MERGED.has(local) && value.children === "") {
-			out.set(local, { attributes: new Map([...known.attributes, ...value.attributes]), children: "" })
-		} else out.set(local, value)
-	}
+	mergeRun(out, over)
 
 	return out
 }
 
-// A level as it shows: format, text, start, label alignment and following, indents, a bullet's face and size.
-function levelText(document: XmlDocument, level: number): string {
+// A level as it shows but for its label: format, start, label alignment and following, indents, a bullet's face and size.
+function levelLook(document: XmlDocument, level: number, format: string): string {
 	const values = new Map<string, string>()
 	let indent = ""
 	let tab = ""
@@ -1770,7 +1907,7 @@ function levelText(document: XmlDocument, level: number): string {
 	for (let child = document.firstChildElement(level); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
 
-		if (local === "start" || local === "lvlText" || local === "suff" || local === "lvlJc" || local === "lvlRestart") {
+		if (local === "start" || local === "suff" || local === "lvlJc" || local === "lvlRestart") {
 			values.set(local, document.attribute(child, "w:val") ?? "")
 		} else if (local === "pPr") {
 			const props: Props = new Map()
@@ -1794,9 +1931,7 @@ function levelText(document: XmlDocument, level: number): string {
 		}
 	}
 
-	const format = document.attribute(levelNumberFormat(document, level), "w:val") ?? "decimal"
-
-	return `${format}|${values.get("lvlText") ?? ""}|${values.get("start") ?? "0"}|${values.get("suff") ?? "tab"}|${values.get("lvlJc") ?? "left"}|${indent}|${tab}|${format === "bullet" ? font : ""}|${size}`
+	return `${format}|${values.get("start") ?? "0"}|${values.get("suff") ?? "tab"}|${values.get("lvlJc") ?? "left"}|${indent}|${tab}|${format === "bullet" ? font : ""}|${size}`
 }
 
 function sectionOf(document: XmlDocument, paragraph: number): number {

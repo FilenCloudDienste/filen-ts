@@ -335,6 +335,138 @@ describe("ODT writer: page styles and sections", () => {
 		expect(content).toMatch(new RegExp(`<style:style style:name="${style}"[^>]*style:master-page-name="First_20_Page"`, "u"))
 	})
 
+	describe("a columned section the document starts with", () => {
+		const COLUMNED: OdtParts = {
+			styles: STYLES,
+			stylesAutomatic: LAYOUT("pm1", "2cm"),
+			automatic:
+				'<style:style style:name="Sect1" style:family="section"><style:section-properties><style:columns fo:column-count="2" fo:column-gap="18pt"/></style:section-properties></style:style>',
+			body: '<text:section text:name="S" text:style-name="Sect1"><text:p>In one</text:p><text:p>In two</text:p></text:section><text:p>After</text:p>'
+		}
+
+		it("takes new columns in its section style", async () => {
+			const { content, styles } = await save(
+				COLUMNED,
+				caret(0, { type: "page.setup", columns: { count: 3, space: 720, separator: false } } as DocxEditorCommand)
+			)
+			const name = /<text:section text:name="S" text:style-name="([^"]+)">/u.exec(content)?.[1]
+
+			expect(content).toMatch(
+				new RegExp(
+					`<style:style style:name="${name}" style:family="section"><style:section-properties><style:columns fo:column-count="3"`,
+					"u"
+				)
+			)
+			expect(styles).not.toContain("<style:columns")
+		})
+
+		it("takes new columns and a page setup at once", async () => {
+			const setups: Record<string, unknown>[] = [{ margins: { left: 1080 } }, { columns: { count: 3, space: 720, separator: false } }]
+
+			for (const order of [setups, [...setups].reverse(), [Object.assign({}, ...setups) as Record<string, unknown>]]) {
+				const { content, styles } = await save(
+					COLUMNED,
+					...order.map(setup => caret(0, { type: "page.setup", ...setup } as DocxEditorCommand))
+				)
+				const name = /<text:section text:name="S" text:style-name="([^"]+)">/u.exec(content)?.[1]
+
+				expect(content).toMatch(
+					new RegExp(
+						`<style:style style:name="${name}" style:family="section"><style:section-properties><style:columns fo:column-count="3"`,
+						"u"
+					)
+				)
+				expect(styles).toContain('fo:margin-left="54pt"')
+				expect(styles).not.toContain("<style:columns")
+			}
+		})
+
+		it("has its page set up, its columns kept", async () => {
+			const { content, styles } = await save(COLUMNED, caret(0, { type: "page.setup", margins: { left: 1080 } } as DocxEditorCommand))
+
+			expect(styles).toContain('fo:margin-left="54pt"')
+			expect(styles).not.toContain("<style:columns")
+			expect(content).toContain('<text:section text:name="S" text:style-name="Sect1">')
+		})
+	})
+
+	it("a page setup of every section on one page layout keeps the spacing of its header, once", async () => {
+		const e = await editOdt(
+			odtBytes({
+				styles: STYLES,
+				stylesAutomatic: LAYOUT(
+					"pm1",
+					"2cm",
+					'<style:header-style><style:header-footer-properties fo:min-height="1cm" fo:margin-bottom="0.5cm"/></style:header-style>'
+				),
+				masters:
+					'<style:master-page style:name="Standard" style:page-layout-name="pm1"><style:header><text:p>Running</text:p></style:header></style:master-page>' +
+					'<style:master-page style:name="First" style:page-layout-name="pm1" style:next-style-name="Standard"/>',
+				automatic: '<style:style style:name="P1" style:family="paragraph" style:master-page-name="First"/>',
+				body: '<text:p text:style-name="P1">One</text:p><text:p>Text</text:p><text:p text:style-name="P1">Two</text:p><text:p>End</text:p>'
+			})
+		)
+
+		for (const index of [0, 2]) await caret(index, { type: "page.setup", orientation: "landscape" } as DocxEditorCommand)(e)
+
+		const styles = await zipPartText((await writeOdt(e.source, await odtEditsOf(e))).bytes, "styles.xml")
+
+		expect(styles).toContain('style:print-orientation="landscape"')
+		expect(/<style:header>.*?<\/style:header>/su.exec(styles)?.[0].match(/<text:p[ >]/gu)).toHaveLength(2)
+	})
+
+	it.each([
+		["the paragraph after it starts", 0, "After", ["1080", "1080", "1134"]],
+		["the paragraph after it starts, set up from there", 2, "After", ["1134", "1134", "1080"]],
+		["its first paragraph starts", 0, "In", ["1080", "1134", "1134"]]
+	])("a page setup where a columned section shares its page layout with the pages %s", async (_name, index, named, margins) => {
+		const start = (words: string): string => `<text:p${words === named ? ' text:style-name="P1"' : ""}>${words}</text:p>`
+		const e = await editOdt(
+			odtBytes({
+				styles: STYLES,
+				stylesAutomatic: LAYOUT("pm1", "2cm"),
+				masters: '<style:master-page style:name="Standard" style:page-layout-name="pm1"/>',
+				automatic:
+					'<style:style style:name="S1" style:family="section"><style:section-properties><style:columns fo:column-count="2" fo:column-gap="1cm"/></style:section-properties></style:style>' +
+					'<style:style style:name="P1" style:family="paragraph" style:master-page-name="Standard"/>',
+				body: `<text:p>One</text:p><text:section text:style-name="S1" text:name="s1">${start("In")}</text:section>${start("After")}<text:p>End</text:p>`
+			})
+		)
+
+		await caret(index, { type: "page.setup", margins: { left: 1080 } } as DocxEditorCommand)(e)
+
+		const read = await translateOdt(bytesSource((await writeOdt(e.source, await odtEditsOf(e))).bytes))
+
+		if (!read.ok) throw new Error(read.message)
+
+		const xml = decodeUtf8(read.translation.parts.get("word/document.xml") as Uint8Array)
+
+		expect([...xml.matchAll(/<w:pgMar [^>]*w:left="(\d+)"/gu)].map(match => match[1])).toEqual(margins)
+		expect(xml.match(/<w:cols w:num="2"/gu)).toHaveLength(1)
+	})
+
+	it.each([{ margins: { left: 1080 } }, { orientation: "landscape" }])(
+		"a page setup of a document that opens with a section in columns of its own spacing: %o",
+		async setup => {
+			const column = (share: number, start: string, end: string): string =>
+				`<style:column style:rel-width="${share}*" fo:start-indent="${start}" fo:end-indent="${end}"/>`
+			const columns = `<style:columns fo:column-count="2">${column(32767, "0cm", "0.5cm")}${column(32768, "0.5cm", "0cm")}</style:columns>`
+			const { styles, content } = await save(
+				{
+					styles: STYLES,
+					stylesAutomatic: LAYOUT("pm1", "2cm"),
+					masters: '<style:master-page style:name="Standard" style:page-layout-name="pm1"/>',
+					automatic: `<style:style style:name="S1" style:family="section"><style:section-properties>${columns}</style:section-properties></style:style>`,
+					body: '<text:section text:style-name="S1" text:name="s1"><text:p>One</text:p><text:p>Two</text:p></text:section>'
+				},
+				caret(0, { type: "page.setup", ...setup } as DocxEditorCommand)
+			)
+
+			expect(content).toContain(columns)
+			expect(styles).toContain("margins" in setup ? 'fo:margin-left="54pt"' : 'style:print-orientation="landscape"')
+		}
+	)
+
 	describe("page columns a page setup leaves alone", () => {
 		const columned = (columns: string): OdtParts => ({
 			styles: STYLES,
@@ -544,13 +676,14 @@ describe("ODT writer: page styles and sections", () => {
 				}
 			}
 
+			// The later page style's are what the joined pages show, none where it has none.
 			it.each([
 				["the same header", "Head", "Head", "", "Head"],
 				["headers of their own", "First", "Then", "", "Then"],
 				["a header on the later only", "", "Then", "", "Then"],
-				["a header on the first only", "First", "", "", "First"],
-				["a header and a footer on the first only", "First", "", "Foot", "First|Foot"],
-				["a footer on the first, a header on the later", "", "Then", "Foot", "Then|Foot"]
+				["a header on the first only", "First", "", "", ""],
+				["a header and a footer on the first only", "First", "", "Foot", ""],
+				["a footer on the first, a header on the later", "", "Then", "Foot", "Then"]
 			])("%s", async (_name, first, second, footer, stories) => {
 				for (const spacing of ["", SPACED]) {
 					const saved = await joined(styled(first, second, footer, spacing))
@@ -625,7 +758,7 @@ describe("ODT writer: page styles and sections", () => {
 					)
 
 					expect(saved.document).toContain('w:left="1080"')
-					expect(saved.stories).toBe(second === "" ? first : second)
+					expect(saved.stories).toBe(second)
 				}
 			})
 			it("the later one's page numbers starting anew", async () => {
@@ -655,7 +788,48 @@ describe("ODT writer: page styles and sections", () => {
 					})
 
 					expect(saved.document).not.toContain("w:titlePg")
-					expect(saved.stories).toBe(second === "" ? "Every" : second)
+					expect(saved.stories).toBe(second)
+				}
+			})
+			it("one put into the last paragraph before it", async () => {
+				for (const second of ["Then", ""]) {
+					const { content } = await save(
+						styled("First", second),
+						caret(1, { type: "insert.sectionBreak", kind: "nextPage" } as DocxEditorCommand)
+					)
+
+					expect(content).toContain(">Chapter</text:p>")
+				}
+			})
+			it.each([
+				["", ""],
+				["", "Then"],
+				["First", ""]
+			])("the later of two, back on the page style of the first (headers %j and %j)", async (first, second) => {
+				const parts = styled(first, second)
+				const back = (number: string): OdtParts => ({
+					...parts,
+					automatic: `${parts.automatic ?? ""}<style:style style:name="S1" style:family="paragraph" style:parent-style-name="Standard" style:master-page-name="Standard">${number}</style:style>`,
+					body: `${parts.body}<text:p text:style-name="S1">Back</text:p><text:p>End</text:p>`
+				})
+
+				for (const [number, starts] of [
+					["", null],
+					['<style:paragraph-properties style:page-number="5"/>', ['<w:pgNumType w:start="5"/>']]
+				] as const) {
+					const e = await editOdt(odtBytes(back(number)))
+
+					await deleteBreak(2)(e)
+
+					const read = await translateOdt(bytesSource((await writeOdt(e.source, await odtEditsOf(e))).bytes))
+
+					if (!read.ok) throw new Error(read.message)
+
+					const xml = decodeUtf8(read.translation.parts.get("word/document.xml") as Uint8Array)
+
+					expect(xml.replace(/<[^>]*>/gu, "")).toContain("TextBack")
+					expect(xml.match(/<w:sectPr/gu)).toHaveLength(2)
+					expect(xml.match(/<w:pgNumType [^>]*>/gu)).toEqual(starts)
 				}
 			})
 			it("the second of three, and two of them", async () => {

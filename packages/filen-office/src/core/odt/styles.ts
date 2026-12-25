@@ -297,19 +297,27 @@ export class StyleMapper {
 		return common
 	}
 
-	// The tab stops a common paragraph style gives (its own or the nearest style's it is based on that sets them,
-	// ODF replacing them whole), with the left margin that style's w:style placed them from (paragraphStyleXml).
+	// The tab stops a common paragraph style gives (its own, the nearest style's it is based on that sets them or the
+	// default style's, ODF replacing them whole), with the left margin its w:style (paragraphStyleXml) or the
+	// w:docDefaults placed them from. `name` undefined: the default style's.
 	private inheritedTabs(name: string | undefined): InheritedTabs | undefined {
-		if (name === undefined) return undefined
-
-		let found = this.tabsCache.get(name)
+		const key = name ?? ""
+		let found = this.tabsCache.get(key)
 
 		if (found === undefined) {
-			found = null
+			const defaults = this.sheet.defaults
+				.get("paragraph")
+				?.properties.get("paragraph")
+				?.children.find(child => child.name === "style:tab-stops")
+
+			found = defaults === undefined ? null : { stops: defaults, marginLeft: 0 }
 
 			const seen = new Set<string>()
 
-			for (let style = this.sheet.commonStyle("paragraph", name); style !== undefined && !seen.has(style.name);) {
+			for (
+				let style = name === undefined ? undefined : this.sheet.commonStyle("paragraph", name);
+				style !== undefined && !seen.has(style.name);
+			) {
 				seen.add(style.name)
 
 				const stops = style.properties.get("paragraph")?.children.find(child => child.name === "style:tab-stops")
@@ -327,7 +335,7 @@ export class StyleMapper {
 				style = style.parent === undefined || style.parent === "" ? undefined : this.sheet.commonStyle("paragraph", style.parent)
 			}
 
-			this.tabsCache.set(name, found)
+			this.tabsCache.set(key, found)
 		}
 
 		return found ?? undefined
@@ -364,6 +372,7 @@ export class StyleMapper {
 		const resolvedText = resolved.properties("text").attributes
 		const own = style.properties.get("paragraph")
 		const ownIndent = own !== undefined && setsIndent(own.attributes)
+		const ownTabs = own?.children.some(child => child.name === "style:tab-stops") === true
 		const pPr = paragraphProperties(
 			ownResolved(own?.attributes, resolvedParagraph),
 			own?.children ?? [],
@@ -371,6 +380,9 @@ export class StyleMapper {
 			{
 				tabsRelativeToIndent: this.options.tabsRelativeToIndent,
 				marginLeft: parseLength(resolvedParagraph.get("fo:margin-left")) ?? 0,
+				// Its own stops replace those it is based on; those alone stay where the style setting them placed them, moved
+				// by each paragraph.
+				inheritedTabs: ownTabs ? this.inheritedTabs(style.parent) : undefined,
 				indents: ownIndent,
 				fontSize: parseLength(resolvedText.get("fo:font-size")) ?? DEFAULT_SIZE,
 				hyphenate: style.properties.get("text")?.attributes.get("fo:hyphenate"),

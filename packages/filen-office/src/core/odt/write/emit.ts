@@ -5,14 +5,17 @@ import { StyleMapper } from "../styles"
 import { esc, escText } from "../wml"
 import {
 	borderAttributes,
-	neutralRun,
+	effectiveTabs,
 	paragraphAttributes,
 	paragraphSources,
 	paragraphTextSources,
-	runAttributes,
 	runSources,
+	statedBy,
+	statedRun,
+	tabStopsMarkup,
 	twipsPoints,
-	type FontFaces
+	type FontFaces,
+	type ParagraphAttributes
 } from "./inverse"
 import {
 	PARAGRAPH_SKIPPED,
@@ -21,8 +24,10 @@ import {
 	canonicalElement,
 	customMarkOf,
 	descendant,
+	mergeRuns,
 	noteLead,
 	readProps,
+	sameTabs,
 	withoutLead,
 	type NoteLead,
 	type Props,
@@ -34,7 +39,7 @@ import type { CellSource } from "./cells"
 import { effectiveTable, gridSpan, type EffectiveTable } from "./tables"
 import { withoutTableSpacing, type SpacingShift } from "./tableSpacing"
 import { capBefore, isAttachedCap, isLoneCap, startsWithText, type DropCap } from "../dropCap"
-import { levelGeometry } from "../lists"
+import { levelGeometry, listIndent, type LevelGeometry } from "../lists"
 
 // WordprocessingML blocks written as ODF text (Part 3 §5, §9, §6): paragraphs and headings with their runs as
 // text:span, lists from their numbering, table rows and cells. What the source already says is reused rather than
@@ -196,7 +201,7 @@ function sortedAttributes(attributes: ReadonlyMap<string, string>): string {
 
 const NO_SINK = { lossy: (): void => undefined }
 
-function propsOfMarkup(markup: string, cache: Map<string, Props>): Props {
+export function propsOfMarkup(markup: string, cache: Map<string, Props>): Props {
 	let props = cache.get(markup)
 
 	if (props === undefined) {
@@ -396,6 +401,7 @@ export interface ParagraphSource {
 	readonly mark: string
 	// Its translation is numbered (it sits in a list).
 	readonly listed: boolean
+	readonly numPr: PropertyValue | undefined
 }
 
 // Numbering as the ODF writer sees it: the list style a w:num is an instance of.
@@ -556,6 +562,8 @@ export interface EmitContext {
 	readonly sheet: OdfStyleSheet
 	readonly mapper: StyleMapper
 	readonly chains: StyleChains
+	// The styles before the edit, where it changed them.
+	readonly sourceChains?: StyleChains | undefined
 	readonly registry: StyleRegistry
 	readonly listIds: ListIds
 	readonly fonts: FontFaces
@@ -743,14 +751,24 @@ class ParagraphStyling {
 	readonly baseKey: string
 	readonly baseText: Attributes
 	readonly fontSize: number
+	// The common style its text starts from.
+	readonly styleId: string | undefined
 	private readonly context: EmitContext
 	private readonly learning: RunLearning
 	private readonly shared: SpanLearning
 	private readonly baseProps: Props
 
-	constructor(context: EmitContext, learning: RunLearning, name: string | undefined, text?: Attributes, fontSize?: number) {
+	constructor(
+		context: EmitContext,
+		learning: RunLearning,
+		name: string | undefined,
+		styleId: string | undefined,
+		text?: Attributes,
+		fontSize?: number
+	) {
 		this.context = context
 		this.learning = learning
+		this.styleId = styleId
 
 		const style = context.mapper.paragraph(name, context.scope)
 
@@ -784,6 +802,14 @@ class ParagraphStyling {
 
 	get base(): Props {
 		return this.baseProps
+	}
+
+	// What text of run properties `props` shows: those over its character style's and the paragraph's common style's.
+	shown(props: Props): Props {
+		const { chains } = this.context
+		const below = mergeRuns(chains.paragraph(this.styleId).rPr, chains.character(props.get("rStyle")?.attributes.get("val")))
+
+		return mergeRuns(below, props)
 	}
 
 	// The span style giving text of this paragraph style the rPr `key`, among `candidates` (learned as asked).
@@ -837,8 +863,13 @@ function textProperties(attributes: ReadonlyMap<string, string>): string {
 
 // A paragraph style's properties as the writer writes them: paragraph properties (tab stops, then other children
 // as markup) and text properties.
-function paragraphMarkup(paragraph: ReadonlyMap<string, string>, tabs: string, others: string, text: ReadonlyMap<string, string>): string {
-	const inner = `${tabs === "" ? "" : `<style:tab-stops>${tabs}</style:tab-stops>`}${others}`
+function paragraphMarkup(
+	paragraph: ReadonlyMap<string, string>,
+	tabs: string | undefined,
+	others: string,
+	text: ReadonlyMap<string, string>
+): string {
+	const inner = `${tabStopsMarkup(tabs)}${others}`
 
 	return `${paragraph.size === 0 && inner === "" ? "" : `<style:paragraph-properties${sortedAttributes(paragraph)}${inner === "" ? "/>" : `>${inner}</style:paragraph-properties>`}`}${textProperties(text)}`
 }
@@ -895,7 +926,7 @@ export function writtenForm(style: OdfStyle): { readonly attributes: string; rea
 
 	if (style.properties.size > (text === undefined ? 0 : 1) + (paragraph === undefined ? 0 : 1)) return undefined
 
-	let tabs = ""
+	let tabs: string | undefined
 	let others = ""
 
 	for (const item of paragraph?.children ?? []) {
@@ -1211,7 +1242,9 @@ export class OdfEmitter {
 			candidate !== undefined &&
 			candidate.pPr === pPrKey &&
 			candidate.mark === markKey &&
-			(listed ? candidate.listed || !pPrKey.includes("<ind") : !candidate.listed)
+			(listed ? candidate.listed || !pPrKey.includes("<ind") : !candidate.listed) &&
+			!this.tabsMoved(direct, candidate) &&
+			!this.indentsMoved(direct, candidate)
 		// A paragraph starting a page style (its source style names a master page, Part 3 §19.501) keeps starting it.
 		const sourceStyle = source?.styleName === undefined ? undefined : context.sheet.style("paragraph", source.styleName, context.scope)
 		const capNode = capBefore(document, node)
@@ -1228,12 +1261,15 @@ export class OdfEmitter {
 		const pageNumber = (capNode >= 0 ? context.pageNumberOf?.(document, capNode) : undefined) ?? context.pageNumberOf?.(document, node)
 		// A paragraph whose style's tab stops would show elsewhere (they count from another indent) takes a style of
 		// its own that keeps them in place.
+		const other = context.paragraphSources.get(`${pPrKey}|${markKey}|${listed ? "listed" : "plain"}`)
 		const found =
-			master !== undefined || (listed && this.tabsMove(direct))
+			master !== undefined || (listed && this.tabsMove(direct)) || this.restyledTabs(direct)
 				? undefined
 				: fits(source)
 					? source
-					: context.paragraphSources.get(`${pPrKey}|${markKey}|${listed ? "listed" : "plain"}`)
+					: other !== undefined && (this.tabsMoved(direct, other) || this.indentsMoved(direct, other))
+						? undefined
+						: other
 		// Its drop cap (style:drop-cap, Part 3 §17.9): the paragraph before it that is one with it. Where it has none,
 		// a drop cap the style it would take gives is cancelled where the translator would show one (on text, out of
 		// lists).
@@ -1267,13 +1303,21 @@ export class OdfEmitter {
 				.filter(([name]) => known === source || !/(^|:)id$/u.test(name))
 				.map(([name, value]) => [name, value])
 			styleName = known.styleName
-			styling = this.stylingOf(styleName)
+			styling = this.stylingOf(styleName, styleId)
 		} else {
 			// A new paragraph's style follows from its properties alone: made once for each set of them.
-			// Tab stops kept in place count from the paragraph's indent: one style per indent they count from.
-			const tabsFrom = listed && this.tabsMove(direct) ? `\u0000${String(this.tabMargin(direct, styleId))}` : ""
+			// Tab stops written count from the paragraph's indent: one style per indent they count from.
+			const tabsFrom =
+				listed && (this.tabsMove(direct) || (context.tabsRelativeToIndent && direct.has("tabs")))
+					? `\u0000${String(this.tabMargin(direct, styleId))}`
+					: ""
+			// Indents of its own are written with the list level's they are over.
+			const under = direct.has("ind") ? this.levelOf(direct) : undefined
+			const indentsFrom = under === undefined ? "" : `\u0000${sortedAttributes(under.attributes)}`
 			const cacheKey =
-				source === undefined && master === undefined ? `${pPrKey}\u0000${markKey}\u0000${override ?? ""}${tabsFrom}` : undefined
+				source === undefined && master === undefined
+					? `${pPrKey}\u0000${markKey}\u0000${override ?? ""}${tabsFrom}${indentsFrom}`
+					: undefined
 			let made = cacheKey === undefined ? undefined : this.paragraphStyles.get(cacheKey)
 
 			if (made === undefined) {
@@ -1403,26 +1447,70 @@ export class OdfEmitter {
 	// (label-width-and-position, Part 3 §20.431): LibreOffice adds the style's margin to the level's, where
 	// WordprocessingML takes the level's over the style's. Its indents as they show are written as its own.
 	private listIndents(direct: Props): Props {
-		const numPr = direct.get("numPr")
-
-		if (numPr === undefined || direct.has("ind")) return direct
-
-		const numId = /<numId val="([^"]*)">/u.exec(numPr.children)?.[1]
-		const ilvl = Number(/<ilvl val="([^"]*)">/u.exec(numPr.children)?.[1] ?? "0")
-		const target = numId === undefined ? undefined : this.context.list(numId)
-
-		if (numId === undefined || target === undefined || target.outline) return direct
-
-		const level = this.context.sheet.listStyle(target.style, this.context.scope)?.levels.get(ilvl + 1)
-
-		if (level === undefined || levelGeometry(level).mode !== "label-width-and-position") return direct
+		if (direct.has("ind") || !this.labelFromMargin(direct)) return direct
 
 		const styleId = direct.get("pStyle")?.attributes.get("val")
 		const fromStyle = this.context.chains.paragraph(styleId).pPr.get("ind")
-		const fromLevel = this.context.levelIndent(numId, ilvl)
+		const fromLevel = this.levelOf(direct)
 		const attributes = new Map([...(fromStyle?.attributes ?? []), ...(fromLevel?.attributes ?? [])])
 
 		return attributes.size > 0 ? new Map([...direct, ["ind", { attributes, children: "" }]]) : direct
+	}
+
+	// Whether a paragraph is in a list level that places its label from the paragraph's margin (label-width-and-position).
+	private labelFromMargin(direct: Props): boolean {
+		return this.marginLevel(direct) !== undefined
+	}
+
+	// The geometry of that level; undefined where the paragraph is in no such one.
+	private marginLevel(direct: Props): LevelGeometry | undefined {
+		const numPr = direct.get("numPr")
+		const numId = numPr === undefined ? undefined : /<numId val="([^"]*)">/u.exec(numPr.children)?.[1]
+		const target = numId === undefined ? undefined : this.context.list(numId)
+
+		if (numPr === undefined || target === undefined || target.outline) return undefined
+
+		const list = this.context.sheet.listStyle(target.style, this.context.scope)
+		const ilvl = Number(/<ilvl val="([^"]*)">/u.exec(numPr.children)?.[1] ?? "0")
+
+		if (list === undefined) return undefined
+
+		// A level the list style leaves out is one of these, at 0.
+		const geometry = levelGeometry(list.levels.get(ilvl + 1))
+
+		return geometry.mode === "label-width-and-position" ? geometry : undefined
+	}
+
+	// The left indent a paragraph style gives, in points.
+	private styleLeft(styleId: string | undefined, chains: StyleChains = this.context.chains): number {
+		return Number(chains.paragraph(styleId).pPr.get("ind")?.attributes.get("left") ?? "0") / 20 || 0
+	}
+
+	// Whether indents the source paragraph has of its list, beside its style's margin, are not what the paragraph's list
+	// and style give it now: the edit changed its style, its list or its level. They are its own then.
+	private indentsMoved(direct: Props, source: ParagraphSource): boolean {
+		const { chains, mapper, scope, sourceChains } = this.context
+		const ind = direct.get("ind")
+
+		if (ind === undefined || !source.pPr.includes("<ind") || mapper.paragraph(source.styleName, scope).ownIndent) return false
+
+		const style = direct.get("pStyle")?.attributes.get("val")
+
+		// A list header, an item's later paragraph.
+		if (!direct.has("numPr")) {
+			const was = this.sourceProps(source.pPr).get("pStyle")?.attributes.get("val")
+
+			return this.styleLeft(style) !== this.styleLeft(was, sourceChains ?? chains)
+		}
+
+		const geometry = this.marginLevel(direct)
+
+		if (geometry === undefined) return true
+
+		const given = listIndent(geometry, this.styleLeft(style))
+		const differs = (name: string, points: number): boolean => Math.abs(Number(ind.attributes.get(name) ?? "0") - points * 20) > 1
+
+		return differs("left", given.left) || differs("firstLine", given.firstLine)
 	}
 
 	// Whether the style's tab stops would show elsewhere for the paragraph: they count from its indent
@@ -1433,17 +1521,17 @@ export class OdfEmitter {
 		const styleId = direct.get("pStyle")?.attributes.get("val")
 		const chain = this.context.chains.paragraph(styleId).pPr
 
-		return chain.has("tabs") && this.tabMargin(direct, styleId) !== (Number(chain.get("ind")?.attributes.get("left") ?? "0") / 20 || 0)
+		return chain.has("tabs") && this.tabMargin(direct, styleId) !== this.styleLeft(styleId)
 	}
 
-	// Where tab stops count from (TabsRelativeToIndent), in points: the paragraph's own left indent, else a label-alignment
-	// list level's, else its style's (as the translator reads them back).
-	private tabMargin(direct: Props, styleId: string | undefined): number {
-		const own = direct.get("ind")?.attributes.get("left")
+	// Where tab stops count from (TabsRelativeToIndent), in points: the left indent written with any indent of the
+	// paragraph's own (indentOf), else a label-alignment list level's, else its style's (as the translator reads them back).
+	private tabMargin(direct: Props, styleId: string | undefined, chains: StyleChains = this.context.chains): number {
+		const own = direct.get("ind")
 
-		if (own !== undefined) return Number(own) / 20 || 0
+		if (own !== undefined) return Number(this.indentOf(styleId, direct, own, chains).attributes.get("left") ?? "0") / 20 || 0
 
-		const chain = this.context.chains.paragraph(styleId).pPr
+		const chain = chains.paragraph(styleId).pPr
 		const numPr = direct.get("numPr") ?? chain.get("numPr")
 		const numId = numPr === undefined ? undefined : /<numId val="([^"]*)">/u.exec(numPr.children)?.[1]
 
@@ -1467,15 +1555,53 @@ export class OdfEmitter {
 			if (left !== undefined) return Number(left) / 20 || 0
 		}
 
-		return Number(chain.get("ind")?.attributes.get("left") ?? "0") / 20 || 0
+		return this.styleLeft(styleId, chains)
 	}
 
-	private stylingOf(name: string | undefined): ParagraphStyling {
-		const key = name ?? ""
+	// Whether tab stops of a paragraph's own count from another indent (TabsRelativeToIndent) than those of `source`: a
+	// list's or level's it was not in.
+	private tabsMoved(direct: Props, source: ParagraphSource): boolean {
+		const { chains, sourceChains, tabsRelativeToIndent } = this.context
+
+		if (!tabsRelativeToIndent || !direct.has("tabs")) return false
+
+		const was = this.sourceProps(source.pPr)
+		const from = source.numPr === undefined ? was : new Map([...was, ["numPr", source.numPr]])
+		const style = (props: Props): string | undefined => props.get("pStyle")?.attributes.get("val")
+
+		return this.tabMargin(direct, style(direct)) !== this.tabMargin(from, style(was), sourceChains ?? chains)
+	}
+
+	// Whether the edit moved the tab stops of a paragraph's common style where they count from the paragraph's indent
+	// (TabsRelativeToIndent): its own, a list level's; or the margin a list places it from.
+	movesTabs(document: XmlDocument, paragraph: number): boolean {
+		const { sourceChains } = this.context
+
+		if (sourceChains === undefined) return false
+
+		const direct = this.paragraphProps(document, child(document, paragraph, "pPr")).props
+		const styleId = direct.get("pStyle")?.attributes.get("val")
+
+		return this.restyledTabs(direct) || (direct.has("ind") && this.styleLeft(styleId) !== this.styleLeft(styleId, sourceChains))
+	}
+
+	private restyledTabs(direct: Props): boolean {
+		const { chains, sourceChains, tabsRelativeToIndent } = this.context
+		const styleId = direct.get("pStyle")?.attributes.get("val")
+
+		return (
+			sourceChains !== undefined &&
+			tabsRelativeToIndent &&
+			!sameTabs(sourceChains.paragraph(styleId).pPr, chains.paragraph(styleId).pPr, true)
+		)
+	}
+
+	private stylingOf(name: string | undefined, styleId: string | undefined): ParagraphStyling {
+		const key = `${styleId ?? ""}\u0000${name ?? ""}`
 		let styling = this.styling.get(key)
 
 		if (styling === undefined) {
-			styling = new ParagraphStyling(this.context, this.learning, name)
+			styling = new ParagraphStyling(this.context, this.learning, name, styleId)
 			this.styling.set(key, styling)
 		}
 
@@ -1502,8 +1628,30 @@ export class OdfEmitter {
 		const automatic = base?.automatic === true ? base : undefined
 		const paragraph = new Map<string, string>(automatic?.properties.get("paragraph")?.attributes ?? [])
 		let tabs: string | undefined
+		const chain = context.chains.paragraph(styleId).pPr
+		const written = (local: string, now: PropertyValue): ParagraphAttributes => {
+			const value =
+				local === "ind" ? this.indentOf(styleId, direct, now) : local === "tabs" ? effectiveTabs(chain.get("tabs"), now) : now
+
+			return (
+				paragraphAttributes(local, value, { tabsRelativeToIndent: context.tabsRelativeToIndent, marginLeft }) ??
+				this.refuseProperty("paragraph", local)
+			)
+		}
 		const sourceDirect = source === undefined ? new Map<string, PropertyValue>() : this.sourceProps(source.pPr)
-		const marginLeft = this.tabMargin(direct, styleId)
+		// Indents the source paragraph has of its list, not of its style, are not written: its tab stops count from what is.
+		const ind = direct.get("ind")
+		const wasInd = sourceDirect.get("ind")
+		const indentsMoved = source !== undefined && this.indentsMoved(direct, source)
+		const fromItsList =
+			automatic !== undefined &&
+			!indentsMoved &&
+			ind !== undefined &&
+			wasInd !== undefined &&
+			sameValue(ind, wasInd) &&
+			this.labelFromMargin(direct) &&
+			!context.mapper.paragraph(source?.styleName, context.scope).ownIndent
+		const marginLeft = this.tabMargin(fromItsList ? new Map([...direct].filter(([local]) => local !== "ind")) : direct, styleId)
 		const changed = new Set<string>()
 		// Paragraph properties that are the style's text properties in ODF (hyphenation): undefined to remove.
 		const paragraphText = new Map<string, string | undefined>()
@@ -1516,28 +1664,27 @@ export class OdfEmitter {
 
 			// A list paragraph's indents come from its list: out of it, they are the paragraph's own.
 			const fromList = local === "ind" && source?.listed === true && !direct.has("numPr")
+			const moved =
+				(local === "ind" && indentsMoved) ||
+				(local === "tabs" &&
+					source !== undefined &&
+					((context.tabsRelativeToIndent && indentsMoved) || this.tabsMoved(direct, source)))
 
-			if (automatic !== undefined && now !== undefined && was !== undefined && sameValue(now, was) && !fromList) continue
+			if (automatic !== undefined && now !== undefined && was !== undefined && sameValue(now, was) && !fromList && !moved) continue
 
 			changed.add(local)
 
 			for (const name of paragraphSources(local)) paragraph.delete(name)
 			for (const name of paragraphTextSources(local)) paragraphText.set(name, undefined)
 
-			if (local === "tabs") tabs = ""
 			if (now === undefined) continue
 
-			const written = paragraphAttributes(local, local === "ind" ? this.indentOf(styleId, now) : now, {
-				tabsRelativeToIndent: context.tabsRelativeToIndent,
-				marginLeft
-			})
+			const stated = written(local, now)
 
-			if (written === undefined) this.refuseProperty("paragraph", local)
+			for (const [name, value] of stated.attributes) paragraph.set(name, value)
+			for (const [name, value] of stated.text ?? []) paragraphText.set(name, value)
 
-			for (const [name, value] of written.attributes) paragraph.set(name, value)
-			for (const [name, value] of written.text ?? []) paragraphText.set(name, value)
-
-			if (written.tabs !== undefined) tabs = written.tabs
+			if (stated.tabs !== undefined) tabs = stated.tabs
 		}
 
 		if (automatic === undefined) {
@@ -1545,24 +1692,20 @@ export class OdfEmitter {
 			for (const [local, now] of direct) {
 				if (changed.has(local) || local === "pStyle" || local === "numPr" || local === "outlineLvl") continue
 
-				const written = paragraphAttributes(local, local === "ind" ? this.indentOf(styleId, now) : now, {
-					tabsRelativeToIndent: context.tabsRelativeToIndent,
-					marginLeft
-				})
+				const stated = written(local, now)
 
-				if (written === undefined) this.refuseProperty("paragraph", local)
+				for (const [name, value] of stated.attributes) paragraph.set(name, value)
+				for (const [name, value] of stated.text ?? []) paragraphText.set(name, value)
 
-				for (const [name, value] of written.attributes) paragraph.set(name, value)
-				for (const [name, value] of written.text ?? []) paragraphText.set(name, value)
-
-				if (written.tabs !== undefined) tabs = written.tabs
+				if (stated.tabs !== undefined) tabs = stated.tabs
 			}
 		}
 
 		const sourceChildren = automatic?.properties.get("paragraph")?.children ?? []
 		const sourceTabs = sourceChildren.find(item => item.name === "style:tab-stops")
 
-		if (tabs === undefined && sourceTabs !== undefined) {
+		// Not an empty one that hid none (no w:tabs): the stops of the style it has now show.
+		if (tabs === undefined && sourceTabs !== undefined && direct.has("tabs")) {
 			tabs = sourceTabs.children
 				.filter(stop => stop.name === "style:tab-stop")
 				.map(stop => `<style:tab-stop${sortedAttributes(stop.attributes)}/>`)
@@ -1572,11 +1715,9 @@ export class OdfEmitter {
 		// Tab stops count from the indent (TabsRelativeToIndent): a paragraph counting from another indent than its
 		// style's (its own, a list level's) keeps the style's stops where they show, as its own.
 		if (tabs === undefined && this.tabsMove(direct)) {
-			const inherited = context.chains.paragraph(styleId).pPr.get("tabs")
-			const written =
-				inherited === undefined ? undefined : paragraphAttributes("tabs", inherited, { tabsRelativeToIndent: true, marginLeft })
+			const inherited = chain.get("tabs")
 
-			if (written?.tabs !== undefined) tabs = written.tabs
+			if (inherited !== undefined) tabs = written("tabs", inherited).tabs
 		}
 
 		// What else the source's paragraph properties hold (a drop cap, a background image: Part 3 §17.9, §17.3),
@@ -1603,6 +1744,7 @@ export class OdfEmitter {
 		const sourceMark = source === undefined ? new Map<string, PropertyValue>() : this.sourceProps(source.mark)
 		const text = new Map<string, string>(automatic?.properties.get("text")?.attributes ?? [])
 		const fontSize = this.fontSizeOf(styleId, mark)
+		const shown = mergeRuns(context.chains.paragraph(styleId).rPr, mark)
 
 		for (const local of new Set([...mark.keys(), ...sourceMark.keys()])) {
 			const now = mark.get(local)
@@ -1612,9 +1754,9 @@ export class OdfEmitter {
 
 			for (const name of runSources(local)) text.delete(name)
 
-			if (now === undefined) continue
+			if (!mark.has(statedBy(local, mark))) continue
 
-			const written = runAttributes(local, now, context.fonts, fontSize)
+			const written = statedRun(local, mark, shown, context.fonts, fontSize)
 
 			if (written === undefined) this.refuseProperty("run", local)
 
@@ -1622,8 +1764,8 @@ export class OdfEmitter {
 		}
 
 		if (automatic === undefined) {
-			for (const [local, now] of mark) {
-				const written = runAttributes(local, now, context.fonts, fontSize)
+			for (const local of mark.keys()) {
+				const written = statedRun(local, mark, shown, context.fonts, fontSize)
 
 				if (written === undefined) this.refuseProperty("run", local)
 
@@ -1653,26 +1795,42 @@ export class OdfEmitter {
 			else text.set(name, value)
 		}
 
-		const properties = paragraphMarkup(paragraph, tabs ?? "", others, text)
+		const properties = paragraphMarkup(paragraph, tabs, others, text)
 
 		// Nothing of its own: the common style itself.
 		if (properties === "" && attributes.size <= 1 && parent !== undefined && master === undefined)
-			return { name: parent, styling: this.stylingOf(parent) }
+			return { name: parent, styling: this.stylingOf(parent, styleId) }
 
 		const name = context.registry.style("paragraph", "P", sortedAttributes(attributes), properties)
 		const resolvedText = new Map<string, string>()
 
 		for (const [key, value] of text) resolvedText.set(key, value)
 
-		return { name, styling: new ParagraphStyling(context, this.learning, name, resolvedText, this.fontSizeOf(styleId, mark)) }
+		return { name, styling: new ParagraphStyling(context, this.learning, name, styleId, resolvedText, fontSize) }
 	}
 
 	// A paragraph's indents as they take effect: an ODF automatic style's indents are one item (the sides it leaves
-	// out are 0), WordprocessingML's sides each fall back to the style's.
-	private indentOf(styleId: string | undefined, direct: PropertyValue): PropertyValue {
-		const inherited = this.context.chains.paragraph(styleId).pPr.get("ind")
+	// out are 0), WordprocessingML's sides each fall back to the list level's, then the style's.
+	private indentOf(
+		styleId: string | undefined,
+		direct: Props,
+		own: PropertyValue,
+		chains: StyleChains = this.context.chains
+	): PropertyValue {
+		const inherited = chains.paragraph(styleId).pPr.get("ind")
+		const level = this.levelOf(direct)
 
-		return inherited === undefined ? direct : { attributes: new Map([...inherited.attributes, ...direct.attributes]), children: "" }
+		return inherited === undefined && level === undefined
+			? own
+			: { attributes: new Map([...(inherited?.attributes ?? []), ...(level?.attributes ?? []), ...own.attributes]), children: "" }
+	}
+
+	// The indents of the list level a paragraph of properties `direct` is at.
+	private levelOf(direct: Props): PropertyValue | undefined {
+		const numPr = direct.get("numPr")?.children ?? ""
+		const numId = /<numId val="([^"]*)">/u.exec(numPr)?.[1]
+
+		return numId === undefined ? undefined : this.context.levelIndent(numId, Number(/<ilvl val="([^"]*)">/u.exec(numPr)?.[1] ?? "0"))
 	}
 
 	private readonly sourceCache = new Map<string, Props>()
@@ -2147,7 +2305,7 @@ export class OdfEmitter {
 		const fallback = this.context.mapper.defaultParagraphStyle
 
 		// Nothing of its own: the default paragraph style, which a paragraph naming none has.
-		if (direct.size === 0 && mark.size === 0) return { name: undefined, styling: this.stylingOf(fallback) }
+		if (direct.size === 0 && mark.size === 0) return { name: undefined, styling: this.stylingOf(fallback, fallback) }
 
 		const made = this.paragraphStyle(direct, mark, undefined)
 
@@ -2320,7 +2478,7 @@ export class OdfEmitter {
 	// them (properties WordprocessingML has no form for) stays. Undefined when it is no automatic style, or its
 	// character style changed.
 	private patchedSpan(style: string, props: Props, key: string, styling: ParagraphStyling): string | undefined {
-		const cacheKey = `${styling.baseKey}\u0000${styling.fontSize}\u0000${style}\u0000${key}`
+		const cacheKey = `${styling.styleId ?? ""}\u0000${styling.baseKey}\u0000${styling.fontSize}\u0000${style}\u0000${key}`
 
 		if (this.patched.has(cacheKey)) return this.patched.get(cacheKey)
 
@@ -2335,6 +2493,7 @@ export class OdfEmitter {
 			if (styleId === was.get("rStyle")?.attributes.get("val")) {
 				const attributes = new Map<string, string>(source.properties.get("text")?.attributes ?? [])
 				const fontSize = Number(props.get("sz")?.attributes.get("val") ?? "NaN") / 2 || styling.fontSize
+				const shown = styling.shown(props)
 
 				for (const local of new Set([...props.keys(), ...was.keys()])) {
 					if (local === "rStyle") continue
@@ -2346,15 +2505,10 @@ export class OdfEmitter {
 
 					for (const item of runSources(local)) attributes.delete(item)
 
-					let written: ReadonlyMap<string, string> | readonly (readonly [string, string])[] | undefined
+					// Neither the span's nor the paragraph's own: what the styles below give shows.
+					if (!props.has(statedBy(local, props)) && !styling.base.has(local)) continue
 
-					if (now !== undefined) written = runAttributes(local, now, context.fonts, fontSize)
-					else if (styling.base.has(local)) {
-						// What shows without it: the character style's or the paragraph style's value, or nothing.
-						const inherited = context.chains.character(styleId).get(local) ?? context.chains.paragraph(undefined).rPr.get(local)
-
-						written = neutralRun(local, context.fonts, inherited, fontSize)
-					} else written = []
+					const written = statedRun(local, props, shown, context.fonts, fontSize)
 
 					if (written === undefined) this.refuseProperty("run", local)
 
@@ -2387,7 +2541,7 @@ export class OdfEmitter {
 	private readonly spanStyles = new Map<string, string>()
 
 	private spanStyle(props: Props, styling: ParagraphStyling, key: string): string {
-		const cacheKey = `${styling.baseKey}\u0000${String(styling.fontSize)}\u0000${key}`
+		const cacheKey = `${styling.styleId ?? ""}\u0000${styling.baseKey}\u0000${String(styling.fontSize)}\u0000${key}`
 		let name = this.spanStyles.get(cacheKey)
 
 		if (name === undefined) {
@@ -2411,13 +2565,14 @@ export class OdfEmitter {
 
 		const fontSize = Number(props.get("sz")?.attributes.get("val") ?? "NaN") / 2 || styling.fontSize
 		const base = styling.base
+		const shown = styling.shown(props)
 
 		for (const [local, value] of props) {
 			const known = base.get(local)
 
 			if (known !== undefined && sameValue(known, value)) continue
 
-			const written = runAttributes(local, value, context.fonts, fontSize)
+			const written = statedRun(local, props, shown, context.fonts, fontSize)
 
 			if (written === undefined) this.refuseProperty("run", local)
 
@@ -2427,9 +2582,7 @@ export class OdfEmitter {
 		for (const [local] of base) {
 			if (props.has(local) || local === "rStyle") continue
 
-			// What shows without it: the character style's or the paragraph style's value, or nothing.
-			const inherited = context.chains.character(styleId).get(local) ?? context.chains.paragraph(undefined).rPr.get(local)
-			const written = neutralRun(local, context.fonts, inherited, fontSize)
+			const written = statedRun(local, props, shown, context.fonts, fontSize)
 
 			if (written === undefined) this.refuse("run", `turning off the run property ${local}`)
 

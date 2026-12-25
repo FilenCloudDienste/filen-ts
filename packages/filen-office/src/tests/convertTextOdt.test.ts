@@ -9,6 +9,8 @@ import { decodeUtf8, encodeUtf8, parseXml } from "../core/xml/index"
 import { docxConvertServer } from "../dom/docx/convert"
 import { buildDoc, plc, prl } from "./docFixtures"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
+import { layOut, pageLines } from "./layoutFixtures"
+import { odtLayout } from "./odtFixtures"
 
 const WML = "application/vnd.openxmlformats-officedocument.wordprocessingml"
 // A 1×1 PNG.
@@ -962,5 +964,193 @@ describe("odt → docx: the paragraph-padding setting", () => {
 			lossOf('<w:p><w:pPr><w:pBdr><w:top w:val="single" w:sz="4" w:space="1" w:color="000000"/></w:pBdr></w:pPr></w:p>')
 		).not.toContain("paragraphPadding")
 		expect(lossOf('<w:p><w:pPr><w:ind w:left="720"/></w:pPr><w:r><w:t>plain</w:t></w:r></w:p>')).not.toContain("paragraphPadding")
+	})
+})
+
+describe("convertText docx → odt: what ODF states whole", () => {
+	// `spec` with more styles, and w:num 7 of `levels`.
+	const styled = (body: string, styles: string, levels = ""): SyntheticDocx => ({
+		...spec(body),
+		parts: [
+			{ name: "word/styles.xml", contentType: `${WML}.styles+xml`, data: STYLES.replace("</w:styles>", `${styles}</w:styles>`) },
+			{
+				name: "word/numbering.xml",
+				contentType: `${WML}.numbering+xml`,
+				data: NUMBERING.replace('<w:num w:numId="1">', `<w:abstractNum w:abstractNumId="7">${levels}</w:abstractNum>$&`).replace(
+					"</w:numbering>",
+					'<w:num w:numId="7"><w:abstractNumId w:val="7"/></w:num>$&'
+				)
+			}
+		]
+	})
+	const tabs = (...stops: readonly (readonly [string, number])[]): string =>
+		`<w:tabs>${stops.map(([kind, at]) => `<w:tab w:val="${kind}" w:pos="${at}"/>`).join("")}</w:tabs>`
+	const style = (id: string, basedOn: string, properties: string): string =>
+		`<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${id}"/><w:basedOn w:val="${basedOn}"/>${properties}</w:style>`
+	const styleOf = (xml: string, name: string): string =>
+		new RegExp(`<style:style [^>]*style:name="${name}".*?</style:style>`, "u").exec(xml)?.[0] ?? ""
+	const stops = (markup: string): string[] | undefined => {
+		const found = /<style:tab-stops\/>|<style:tab-stops>.*?<\/style:tab-stops>/u.exec(markup)?.[0]
+
+		return found === undefined ? undefined : [...found.matchAll(/style:position="([^"]+)"/gu)].map(match => match[1] ?? "")
+	}
+
+	it("writes a style's and a paragraph's tab stops with those of the styles they are based on", async () => {
+		const { parts } = await converted(
+			styled(
+				p("Own", `<w:pStyle w:val="A"/>${tabs(["left", 720])}`) + p("None", `<w:pStyle w:val="A"/>${tabs(["clear", 1440])}`),
+				style("A", "Normal", `<w:pPr>${tabs(["center", 1440])}</w:pPr>`) +
+					style("B", "A", `<w:pPr>${tabs(["left", 2880])}</w:pPr>`) +
+					style("C", "A", `<w:pPr>${tabs(["clear", 1440])}</w:pPr>`)
+			)
+		)
+		const content = parts.get("content.xml") ?? ""
+		const styles = parts.get("styles.xml") ?? ""
+		const shown = (text: string): string[] | undefined =>
+			stops(styleOf(content, new RegExp(`<text:p text:style-name="([^"]+)">${text}`, "u").exec(content)?.[1] ?? ""))
+
+		expect(["A", "B", "C"].map(name => stops(styleOf(styles, name)))).toEqual([["72pt"], ["72pt", "144pt"], []])
+		expect([shown("Own"), shown("None")]).toEqual([["36pt", "72pt"], []])
+	})
+
+	// Where each line starts: in the DOCX, and in the ODT it is converted to.
+	const starts = async (source: SyntheticDocx): Promise<[string[], string[]]> => {
+		const bytes = buildDocx(source)
+		const result = await convertText(bytes, "docx", "odt")
+
+		if (!result.ok) throw new Error(result.refusal.message)
+
+		const [docx, odt] = [await layOut(bytes), (await odtLayout(result.bytes)).layout].map(layout =>
+			pageLines(layout, 0).map(line => `${line.text} ${String(Math.round(line.x))}`)
+		)
+
+		return [docx ?? [], odt ?? []]
+	}
+	const levels = (left: number, hanging: number): string =>
+		`<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="${String(left)}" w:hanging="${String(hanging)}"/></w:pPr></w:lvl>`
+	const listed = (numId: number): string => `<w:numPr><w:ilvl w:val="0"/><w:numId w:val="${String(numId)}"/></w:numPr>`
+
+	it("gives paragraphs of one indent of their own each the rest of their own list's, or none", async () => {
+		const own = '<w:ind w:left="1200"/>'
+		const items = [p("plain", own), p("item", listed(2) + own), p("other", listed(7) + own)]
+
+		for (const body of [items, [...items].reverse()]) {
+			const [docx, odt] = await starts(styled(p("First") + body.join(""), "", levels(1440, 700)))
+
+			expect(new Set(docx.slice(1).map(line => line.split(" ")[1])).size).toBe(3)
+			expect(odt).toEqual(docx)
+		}
+	})
+
+	it("keeps a style's indents over its list level's, whole or beside one of the paragraph's own", async () => {
+		const numbered = `<w:pPr>${listed(7)}<w:ind w:left="851" w:hanging="851"/></w:pPr>`
+		const styles =
+			style("LB", "Normal", numbered) +
+			style("Below", "LB", '<w:pPr><w:ind w:left="1300"/></w:pPr>') +
+			style("Under", "Indented", `<w:pPr>${listed(7)}</w:pPr>`) +
+			style("Indented", "Normal", '<w:pPr><w:ind w:left="300" w:right="600"/></w:pPr>')
+		const body = ["LB", "Below", "Under"].flatMap(id =>
+			["", '<w:ind w:right="400"/>', '<w:ind w:left="1200"/>', '<w:ind w:hanging="500"/>', '<w:ind w:firstLine="200"/>'].map(
+				(own, k) => p(`${id}${String(k)}`, `<w:pStyle w:val="${id}"/>${own}`)
+			)
+		)
+		const [docx, odt] = await starts(styled(p("First") + body.join(""), styles, levels(1440, 360)))
+
+		expect(docx).toHaveLength(16)
+		expect(odt).toEqual(docx)
+	})
+
+	it("keeps the sides a style's indents leave to the styles it is based on", async () => {
+		const styles =
+			style("Body", "Normal", '<w:pPr><w:ind w:left="1440" w:right="700" w:hanging="300"/></w:pPr>') +
+			style("First", "Body", '<w:pPr><w:ind w:firstLine="210"/></w:pPr>') +
+			style("Right", "First", '<w:pPr><w:ind w:right="500"/></w:pPr>') +
+			style("Left", "Right", '<w:pPr><w:ind w:left="900"/></w:pPr>') +
+			style("Numbered", "First", `<w:pPr>${listed(7)}</w:pPr>`)
+		const ids = ["Body", "First", "Right", "Left", "Numbered"]
+		const text = " more words to fill the line".repeat(6)
+		const source = styled(
+			ids.map(id => p(id, `<w:pStyle w:val="${id}"/>`) + p(`${id}${text}`, `<w:pStyle w:val="${id}"/>`)).join(""),
+			styles,
+			levels(1440, 360)
+		)
+		const [docx, odt] = await starts(source)
+
+		expect(docx.length).toBeGreaterThan(ids.length * 2)
+		expect(odt).toEqual(docx)
+
+		const written = (await converted(source)).parts.get("styles.xml") ?? ""
+
+		expect(
+			["Body", "First", "Right", "Left"].map(id =>
+				styleOf(written, id).match(/(?<=(?:margin-left|margin-right|text-indent)=")[^"]*/gu)
+			)
+		).toEqual([
+			["72pt", "35pt", "-15pt"],
+			["72pt", "35pt", "10.5pt"],
+			["72pt", "25pt", "10.5pt"],
+			["45pt", "25pt", "10.5pt"]
+		])
+	})
+
+	it("writes an underline only where its kind is given", async () => {
+		const source = styled(
+			p("Plain") +
+				'<w:p><w:r><w:rPr><w:u w:color="FF0000"/></w:rPr><w:t>Coloured</w:t></w:r></w:p>' +
+				p("Styled", '<w:pStyle w:val="U"/>'),
+			style("U", "Normal", '<w:rPr><w:u w:val="double" w:color="00FF00"/></w:rPr>')
+		)
+		const [styles] = source.parts ?? []
+
+		if (styles === undefined) throw new Error("no styles part")
+
+		const { parts, features } = await converted({
+			...source,
+			parts: [
+				{ ...styles, data: String(styles.data).replace('<w:name w:val="Normal"/>', '$&<w:rPr><w:u w:color="000000"/></w:rPr>') },
+				...(source.parts ?? []).slice(1)
+			]
+		})
+		const written = parts.get("styles.xml") ?? ""
+
+		expect(`${written}${parts.get("content.xml") ?? ""}`.match(/style:text-underline-[^=]+="[^"]*"/gu)).toEqual([
+			'style:text-underline-color="#00ff00"',
+			'style:text-underline-style="solid"',
+			'style:text-underline-type="double"'
+		])
+		expect(styleOf(written, "U")).toContain('style:text-underline-type="double"')
+		expect(features).toEqual([])
+	})
+
+	it("keeps what turns a property on beside one off that shares its attribute", async () => {
+		const { parts } = await converted(
+			styled(p("x"), style("S", "Normal", '<w:rPr><w:strike/><w:dstrike w:val="0"/><w:emboss/><w:imprint w:val="0"/></w:rPr>'))
+		)
+		const written = styleOf(parts.get("styles.xml") ?? "", "S")
+
+		expect(written).toContain('style:text-line-through-style="solid"')
+		expect(written).toContain('style:font-relief="embossed"')
+	})
+
+	it("keeps the separators and the levels a list label shows", async () => {
+		const level = (ilvl: number, text: string): string =>
+			`<w:lvl w:ilvl="${ilvl}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="${text}"/></w:lvl>`
+		const { parts } = await converted(
+			styled(
+				p("x", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr>'),
+				"",
+				level(0, "%1.") + level(1, "%1-%2)") + level(2, "%1.%3") + level(3, "%1.%2.%3.%4")
+			)
+		)
+		const patterns = [
+			...(parts.get("styles.xml") ?? "").matchAll(
+				/<text:list-level-style-number text:level="(\d)"[^>]*loext:num-list-format="([^"]*)"/gu
+			)
+		]
+
+		expect(patterns.map(([, at, pattern]) => [at, pattern])).toEqual([
+			["2", "%1%-%2%)"],
+			["3", "%1%.%3%"]
+		])
 	})
 })

@@ -76,19 +76,20 @@ function underline(attributes: Attributes): string | undefined {
 	return `<w:u w:val="${value}"${hex === undefined ? "" : ` w:color="${hex}"`}/>`
 }
 
-// style:text-position: "super"|"sub"|percent, then an optional size percent (§20.384).
-function textPosition(value: string, fontSize: number | undefined): string {
+// style:text-position: "super"|"sub"|percent, then an optional size percent (§20.384). It sets both w:position and
+// w:vertAlign, so neither shows through from a style below.
+function textPosition(value: string, fontSize: number | undefined): { readonly position: string; readonly vertAlign: string } {
 	const [raise = "0%", size] = value.trim().split(/\s+/)
 	const percent = raise === "super" ? 33 : raise === "sub" ? -33 : (parsePercent(raise) ?? 0)
 	const scale = size === undefined ? (raise === "super" || raise === "sub" ? 58 : 100) : (parsePercent(size) ?? 100)
-
-	if (percent === 0) return ""
-	if (scale < 100 && (raise === "super" || raise === "sub" || Math.abs(percent) === 33)) {
-		return `<w:vertAlign w:val="${percent > 0 ? "superscript" : "subscript"}"/>`
-	}
-
+	const script = percent !== 0 && scale < 100 && (raise === "super" || raise === "sub" || Math.abs(percent) === 33)
 	// A raise without shrinking: a position in half-points of the font size.
-	return fontSize === undefined ? "" : `<w:position w:val="${Math.round((fontSize * percent) / 50)}"/>`
+	const halfPoints = script || percent === 0 ? 0 : fontSize === undefined ? undefined : Math.round((fontSize * percent) / 50)
+
+	return {
+		position: halfPoints === undefined ? "" : `<w:position w:val="${halfPoints}"/>`,
+		vertAlign: `<w:vertAlign w:val="${!script ? "baseline" : percent > 0 ? "superscript" : "subscript"}"/>`
+	}
 }
 
 function language(attributes: Attributes, kind: "" | "-asian" | "-complex"): string | undefined {
@@ -143,7 +144,7 @@ export function runProperties(sheet: OdfStyleSheet, attributes: Attributes, sink
 	if (strike !== undefined || strikeType !== undefined) {
 		const on = strike !== "none" && strikeType !== "none"
 
-		out += on && strikeType === "double" ? "<w:dstrike/>" : onOff("strike", on)
+		out += onOff("strike", on && strikeType !== "double") + onOff("dstrike", on && strikeType === "double")
 	}
 
 	const outline = attributes.get("style:text-outline")
@@ -152,10 +153,11 @@ export function runProperties(sheet: OdfStyleSheet, attributes: Attributes, sink
 
 	if (outline !== undefined) out += onOff("outline", outline === "true")
 	if (shadow !== undefined) out += onOff("shadow", shadow !== "none")
-	if (relief === "embossed") out += "<w:emboss/>"
-	else if (relief === "engraved") out += "<w:imprint/>"
+	if (relief !== undefined) out += onOff("emboss", relief === "embossed") + onOff("imprint", relief === "engraved")
 
-	if (attributes.get("text:display") === "none") out += "<w:vanish/>"
+	const display = attributes.get("text:display")
+
+	if (display === "none" || display === "true") out += onOff("vanish", display === "none")
 
 	const fontColor = color(attributes.get("fo:color"))
 
@@ -168,13 +170,13 @@ export function runProperties(sheet: OdfStyleSheet, attributes: Attributes, sink
 
 	const scale = parsePercent(attributes.get("style:text-scale"))
 
-	if (scale !== undefined && scale !== 100) out += `<w:w w:val="${Math.max(1, Math.min(600, Math.round(scale)))}"/>`
+	if (scale !== undefined) out += `<w:w w:val="${Math.max(1, Math.min(600, Math.round(scale)))}"/>`
 
 	const size = parseLength(attributes.get("fo:font-size"))
 	const position = attributes.get("style:text-position")
-	const raised = position === undefined ? "" : textPosition(position, size ?? fontSize)
+	const raised = position === undefined ? undefined : textPosition(position, size ?? fontSize)
 
-	if (raised.startsWith("<w:position")) out += raised
+	if (raised !== undefined) out += raised.position
 	if (size !== undefined) out += `<w:sz w:val="${Math.max(1, Math.round(size * 2))}"/>`
 
 	const sizeComplex = parseLength(attributes.get("style:font-size-complex"))
@@ -189,11 +191,11 @@ export function runProperties(sheet: OdfStyleSheet, attributes: Attributes, sink
 
 	if (background === "transparent") out += '<w:shd w:val="clear" w:color="auto" w:fill="auto"/>'
 	else if (color(background) !== undefined) out += `<w:shd w:val="clear" w:color="auto" w:fill="${color(background)}"/>`
-	if (raised.startsWith("<w:vertAlign")) out += raised
+	if (raised !== undefined) out += raised.vertAlign
 
 	const emphasis = attributes.get("style:text-emphasize")
 
-	if (emphasis !== undefined && emphasis !== "none") out += `<w:em w:val="${emphasis.startsWith("circle") ? "circle" : "dot"}"/>`
+	if (emphasis !== undefined) out += `<w:em w:val="${emphasis === "none" ? "none" : emphasis.startsWith("circle") ? "circle" : "dot"}"/>`
 
 	const lang = language(attributes, "")
 	const langAsian = language(attributes, "-asian")
@@ -509,7 +511,7 @@ export interface ParagraphOptions {
 	// Indents of the list level the paragraph is in, written when its own do not win.
 	readonly listIndent?: { readonly left: number; readonly firstLine: number }
 	// The tab stops the paragraph style gives (its nearest style that sets them), and the left margin its w:style
-	// placed them from: with no stops of its own, a paragraph whose margin in effect differs moves them.
+	// placed them from: a paragraph's own stops replace them; with none, one whose margin in effect differs moves them.
 	readonly inheritedTabs?: { readonly stops: OdfElement; readonly marginLeft: number } | undefined
 	// fo:hyphenate of the same style's own text properties, where ODF has it: WordprocessingML has it per
 	// paragraph (w:suppressAutoHyphens).
@@ -523,18 +525,25 @@ export interface ParagraphOptions {
 
 const LEADERS: Readonly<Record<string, string>> = { ".": "dot", "-": "hyphen", _: "underscore", "·": "middleDot" }
 
-// `cleared`: the left margin the stops were placed from by a style, whose positions are cleared where they move.
-function tabs(stops: OdfElement | undefined, options: ParagraphOptions, cleared?: number): string {
-	if (stops === undefined) return ""
+// Where a tab stop of a paragraph whose left margin is `marginLeft` shows, in twips.
+function stopPosition(stop: OdfElement, marginLeft: number, options: ParagraphOptions): number {
+	return twips((parseLength(stop.attributes.get("style:position")) ?? 0) + (options.tabsRelativeToIndent ? marginLeft : 0))
+}
 
-	let out = ""
+// style:tab-stops as w:tabs. ODF replaces the inherited stops whole, w:tabs adds to them: those not set again are cleared.
+export function tabs(stops: OdfElement, options: ParagraphOptions): string {
+	const inherited = options.inheritedTabs
+	const cleared = new Set<number>()
+	let set = ""
+
+	for (const stop of inherited?.stops.children ?? [])
+		if (stop.name === "style:tab-stop") cleared.add(stopPosition(stop, inherited?.marginLeft ?? 0, options))
 
 	for (const stop of stops.children) {
 		if (stop.name !== "style:tab-stop") continue
 
 		const type = stop.attributes.get("style:type") ?? "left"
 		const alignment = type === "center" ? "center" : type === "right" ? "right" : type === "char" ? "decimal" : "left"
-		const position = parseLength(stop.attributes.get("style:position")) ?? 0
 		const leaderText = stop.attributes.get("style:leader-text")
 		const leaderStyle = stop.attributes.get("style:leader-style")
 		const leader =
@@ -547,13 +556,13 @@ function tabs(stops: OdfElement | undefined, options: ParagraphOptions, cleared?
 						: leaderStyle === "solid"
 							? "underscore"
 							: undefined
-		const at = twips(position + (options.tabsRelativeToIndent ? options.marginLeft : 0))
-		const from = cleared === undefined ? at : twips(position + cleared)
+		const at = stopPosition(stop, options.marginLeft, options)
 
-		if (from !== at) out += `<w:tab w:val="clear" w:pos="${from}"/>`
-
-		out += `<w:tab w:val="${alignment}"${leader === undefined ? "" : ` w:leader="${leader}"`} w:pos="${at}"/>`
+		cleared.delete(at)
+		set += `<w:tab w:val="${alignment}"${leader === undefined ? "" : ` w:leader="${leader}"`} w:pos="${at}"/>`
 	}
+
+	const out = [...cleared].map(at => `<w:tab w:val="clear" w:pos="${at}"/>`).join("") + set
 
 	return out === "" ? "" : `<w:tabs>${out}</w:tabs>`
 }
@@ -622,7 +631,7 @@ export function paragraphProperties(
 
 	if (stops !== undefined) tail += tabs(stops, options)
 	else if (inherited !== undefined && options.tabsRelativeToIndent && inherited.marginLeft !== options.marginLeft)
-		tail += tabs(inherited.stops, options, inherited.marginLeft)
+		tail += tabs(inherited.stops, options)
 
 	// On paragraph properties fo:hyphenate is no ODF attribute; earlier saves of this writer put it there.
 	const hyphenate = options.hyphenate ?? own.get("fo:hyphenate")
