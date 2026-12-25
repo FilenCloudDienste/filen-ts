@@ -25,6 +25,7 @@ import { turn, type RtfJob } from "../../rtf/turns"
 import type { XmlDocument } from "../../xml/index"
 import { fieldCode, hyperlinkTarget } from "./lower"
 import { TextConversionError, type LossyCounts } from "./report"
+import { ownDescendants } from "./shared"
 
 // A WordprocessingML document read into the plain structure the text, HTML and RTF exporters write: paragraphs with
 // their resolved alignment, indents, outline level and list label, runs with their resolved character formatting,
@@ -193,18 +194,6 @@ function descendants(document: XmlDocument, node: number, local: string, out: nu
 	for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at)) {
 		if (document.localName(at) === local) out.push(at)
 		else descendants(document, at, local, out)
-	}
-
-	return out
-}
-
-// descendants outside the text boxes the node holds (their content is read as the boxes' blocks).
-function ownDescendants(document: XmlDocument, node: number, local: string, out: number[] = []): number[] {
-	for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at)) {
-		const name = document.localName(at)
-
-		if (name === local) out.push(at)
-		else if (name !== "txbxContent") ownDescendants(document, at, local, out)
 	}
 
 	return out

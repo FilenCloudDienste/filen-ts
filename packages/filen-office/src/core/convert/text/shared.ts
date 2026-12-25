@@ -32,3 +32,16 @@ export function relsName(part: string): string {
 
 	return `${part.slice(0, at + 1)}_rels/${part.slice(at + 1)}.rels`
 }
+
+// Elements named `local` under `node`, in document order (not looking inside a match), outside the text boxes it holds
+// (their content is read as the boxes' blocks).
+export function ownDescendants(document: XmlDocument, node: number, local: string, out: number[] = []): number[] {
+	for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at)) {
+		const name = document.localName(at)
+
+		if (name === local) out.push(at)
+		else if (name !== "txbxContent") ownDescendants(document, at, local, out)
+	}
+
+	return out
+}

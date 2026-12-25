@@ -1,7 +1,6 @@
 import type { DocxPackage } from "../../docx/package"
 import { DEFAULT_COLOR_SCHEME_MAPPING, parseTheme } from "../../docx/theme/index"
-import { drawingTheme, readColorIn, type DrawingTheme } from "../../drawingml/color"
-import { rgbaHex } from "../../drawingml/displayList"
+import { drawingTheme, type DrawingTheme } from "../../drawingml/color"
 import { isHidden } from "../../drawingml/nonVisual"
 import { D, MIN_LINE_END_BASE, drawingReader } from "../../drawingml/reader"
 import { odfCustomAttributes } from "../../odf/presetShapes"
@@ -137,10 +136,8 @@ export class OdtDrawings {
 		this.themeDocument = document
 	}
 
-	// Reads what the drawings lowered since the last call need: the theme (once), their charts and SmartArt drawings.
-	async read(pkg: DocxPackage, ids: LoweredIds, slicing?: Slicing): Promise<void> {
-		if (!ids.drawn) return
-
+	// The theme the drawings and text boxes take their colours from, read once.
+	colors(pkg: DocxPackage): DrawingTheme {
 		if (this.theme === undefined) {
 			const document = this.themeDocument
 			const theme = document === undefined ? undefined : parseTheme(document)
@@ -149,6 +146,15 @@ export class OdtDrawings {
 			this.theme = drawingTheme(document, name => theme?.schemeColor(name, mapping))
 			this.themeDocument = undefined
 		}
+
+		return this.theme
+	}
+
+	// Reads what the drawings lowered since the last call need: the theme (once), their charts and SmartArt drawings.
+	async read(pkg: DocxPackage, ids: LoweredIds, slicing?: Slicing): Promise<void> {
+		if (!ids.drawn) return
+
+		this.colors(pkg)
 
 		for (const [part, uses] of ids.charts) {
 			const held = this.charts.get(part)
@@ -283,7 +289,7 @@ export class OdtDrawings {
 		if (content >= 0 && kind === "custom-shape") {
 			const body = child(document, node, "bodyPr")
 			const anchor = document.attribute(body, "anchor") ?? "t"
-			const color = readColorIn(reader, child(document, child(document, node, "style"), "fontRef"), theme)
+			const color = writer.fontColor(child(document, node, "style"))
 
 			own.set("draw:textarea-vertical-align", anchor === "ctr" ? "middle" : anchor === "b" ? "bottom" : "top")
 			own.set("draw:auto-grow-height", "false")
@@ -299,7 +305,7 @@ export class OdtDrawings {
 				own.set(`fo:padding-${side}`, cmLength(number(document, body, attribute, fallback)))
 
 			// The style's font colour (a:fontRef) is the text's own unless a run says otherwise.
-			if (color !== undefined) textProperties = `<style:text-properties fo:color="#${rgbaHex(color).slice(0, 6).toLowerCase()}"/>`
+			if (color !== undefined) textProperties = `<style:text-properties fo:color="${color}"/>`
 
 			text = host.text(document, content)
 		}

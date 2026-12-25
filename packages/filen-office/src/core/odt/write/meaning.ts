@@ -152,12 +152,21 @@ export function mergeTabs(below: PropertyValue, over: PropertyValue): PropertyVa
 	return { attributes: over.attributes, children: sortedStops(new Map([...tabStops(below.children), ...tabStops(over.children)])) }
 }
 
+// w:numPr over what the properties below give: its list and its level each its own where it states one, else theirs.
+function mergeNumbering(below: PropertyValue, over: PropertyValue): PropertyValue {
+	const kept = (local: "ilvl" | "numId"): string =>
+		over.children.includes(`<${local} `) ? "" : (new RegExp(`<${local} val="[^"]*">`, "u").exec(below.children)?.[0] ?? "")
+
+	return { attributes: over.attributes, children: `${kept("ilvl")}${over.children}${kept("numId")}` }
+}
+
 // A property over what the properties below give.
 function mergeProperty(props: Props, local: string, value: PropertyValue): void {
 	const known = props.get(local)
 
 	if (known !== undefined && MERGED.has(local) && value.children === "")
 		props.set(local, { attributes: new Map([...known.attributes, ...value.attributes]), children: "" })
+	else if (known !== undefined && local === "numPr") props.set(local, mergeNumbering(known, value))
 	else props.set(local, known !== undefined && local === "tabs" ? mergeTabs(known, value) : value)
 }
 
@@ -243,10 +252,13 @@ function attributeText(attributes: ReadonlyMap<string, string>): string {
 }
 
 export function readProps(document: XmlDocument, container: number, into: Props, skip?: ReadonlySet<string>): void {
+	// Highlighting covers the shading stated beside it.
+	let highlighted = false
+
 	for (let child = document.firstChildElement(container); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
 
-		if (skip?.has(local) === true || UNSHOWN.has(local)) continue
+		if (skip?.has(local) === true || UNSHOWN.has(local) || (highlighted && local === "shd")) continue
 
 		const attributes = attributesOf(document, child)
 		let children = ""
@@ -301,6 +313,7 @@ export function readProps(document: XmlDocument, container: number, into: Props,
 			const hex = HIGHLIGHTS[attributes.get("val") ?? ""]
 
 			if (hex !== undefined) {
+				highlighted = true
 				into.set("shd", {
 					attributes: new Map([
 						["val", "clear"],
@@ -1009,7 +1022,9 @@ export class Meaning {
 
 		const base = this.chains.paragraph(styleId)
 		const pPr: Props = new Map(base.pPr)
-		const numbered = direct.get("numPr") ?? base.pPr.get("numPr")
+		const own = direct.get("numPr")
+		const inherited = base.pPr.get("numPr")
+		const numbered = own === undefined || inherited === undefined ? (own ?? inherited) : mergeNumbering(inherited, own)
 		const listed = numbered === undefined ? undefined : /<numId val="([^"]*)">/u.exec(numbered.children)?.[1]
 		const listLevel = numbered === undefined ? "0" : (/<ilvl val="([^"]*)">/u.exec(numbered.children)?.[1] ?? "0")
 		const levelPPr = listed === undefined ? undefined : this.levelProps.get(listed)?.get(listLevel)

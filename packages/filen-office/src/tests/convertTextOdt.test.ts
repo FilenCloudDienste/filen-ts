@@ -1154,3 +1154,553 @@ describe("convertText docx → odt: what ODF states whole", () => {
 		])
 	})
 })
+
+describe("convertText docx → odt: what Word states in more than one place", () => {
+	const comments = (...ids: readonly number[]): Partial<SyntheticDocx> => ({
+		parts: [
+			{
+				name: "word/comments.xml",
+				contentType: `${WML}.comments+xml`,
+				data: `<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${ids.map(id => `<w:comment w:id="${String(id)}" w:author="Ann">${p(`Remark ${String(id)}`, '<w:pStyle w:val="Heading1"/>')}</w:comment>`).join("")}</w:comments>`
+			}
+		],
+		relationships: [{ id: "rIdC", type: "comments", target: "comments.xml" }]
+	})
+	const from = (id = 0): string => `<w:commentRangeStart w:id="${String(id)}"/>`
+	const to = (id = 0): string => `<w:commentRangeEnd w:id="${String(id)}"/>`
+	const reference = (id = 0): string => `<w:r><w:commentReference w:id="${String(id)}"/></w:r>`
+	const bold = (text: string): string => `<w:r><w:rPr><w:b/></w:rPr><w:t>${text}</w:t></w:r>`
+	const listed = (ilvl: number | undefined, numId: number | undefined): string =>
+		`<w:numPr>${ilvl === undefined ? "" : `<w:ilvl w:val="${String(ilvl)}"/>`}${numId === undefined ? "" : `<w:numId w:val="${String(numId)}"/>`}</w:numPr>`
+	const style = (id: string, basedOn: string, properties: string, name = id): string =>
+		`<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${name}"/><w:basedOn w:val="${basedOn}"/>${properties}</w:style>`
+	const styled = (body: string, styles: string, extra: Partial<SyntheticDocx> = {}): SyntheticDocx => {
+		const source = spec(body, extra)
+
+		return {
+			...source,
+			parts: (source.parts ?? []).map(part =>
+				part.name === "word/styles.xml"
+					? { ...part, data: STYLES.replace("</w:styles>", `${styles}</w:styles>`) }
+					: part.name === "word/numbering.xml"
+						? {
+								...part,
+								data: NUMBERING.replace(
+									'<w:num w:numId="1">',
+									`<w:abstractNum w:abstractNumId="7">${[0, 1, 2].map(ilvl => `<w:lvl w:ilvl="${String(ilvl)}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%${String(ilvl + 1)}."/></w:lvl>`).join("")}</w:abstractNum>$&`
+								).replace("</w:numbering>", '<w:num w:numId="7"><w:abstractNumId w:val="7"/></w:num>$&')
+							}
+						: part
+			)
+		}
+	}
+	const body = (parts: Map<string, string>): string =>
+		/<office:text>([\s\S]*)<\/office:text>/u.exec(parts.get("content.xml") ?? "")?.[1] ?? ""
+	// The text of the body's paragraphs and headings, tags left out.
+	const texts = (parts: Map<string, string>): string[] =>
+		[...body(parts).matchAll(/<text:(p|h)\b[^>]*?(?:\/>|>([\s\S]*?)<\/text:\1>)/gu)].map(match =>
+			(match[2] ?? "").replace(/<[^>]*>/gu, "")
+		)
+	const automatic = (parts: Map<string, string>, name: string): string =>
+		new RegExp(`<style:style style:name="${name}"[^>]*(?:/>|>.*?</style:style>)`, "u").exec(parts.get("content.xml") ?? "")?.[0] ?? ""
+	// The automatic style of the span or paragraph `text` starts, past a comment.
+	const textStyle = (parts: Map<string, string>, text: string): string =>
+		automatic(
+			parts,
+			new RegExp(
+				`text:style-name="([^"]*)">(?:<office:annotation(?:-end)?\\b(?:[^>]*/>|.*?</office:annotation>))?${text}<`,
+				"u"
+			).exec(body(parts))?.[1] ?? "none"
+		)
+
+	it("keeps a comment range whose marks stand between blocks", async () => {
+		const cell = (text: string): string => `<w:tc><w:p>${bold(text)}</w:p></w:tc>`
+		const row = (...texts: readonly string[]): string => `<w:tr>${texts.map(cell).join("")}</w:tr>`
+		const table = (content: string, columns = 1): string =>
+			`<w:tbl><w:tblGrid>${'<w:gridCol w:w="2000"/>'.repeat(columns)}</w:tblGrid>${content}</w:tbl>`
+		const annotated =
+			/<office:annotation office:name="([^"]*)">.*?Remark (\d).*?<\/office:annotation>(.*?)<office:annotation-end office:name="\1"\/>/gu
+		const cases: readonly (readonly [string, string])[] = [
+			[`${from()}<w:p>${bold("one")}${to()}${reference()}</w:p>`, "one"],
+			[`<w:p>${from()}${bold("one")}</w:p>${to()}<w:p>${reference()}<w:r><w:t>two</w:t></w:r></w:p>`, "one"],
+			[`${from()}<w:p>${bold("one")}</w:p>${to()}<w:p>${reference()}<w:r><w:t>two</w:t></w:r></w:p>`, "one"],
+			[
+				`${from()}<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p>${bold("one")}</w:p></w:tc></w:tr></w:tbl><w:p>${to()}${reference()}</w:p>`,
+				"one"
+			],
+			// A table long enough to be written a few rows at a time.
+			[
+				`${from()}<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p>${bold("one")}${to()}${reference()}</w:p></w:tc></w:tr>${`<w:tr><w:tc>${p("row")}</w:tc></w:tr>`.repeat(300)}</w:tbl>`,
+				"one"
+			],
+			// Marks among a table's rows and cells, in an element holding rows too.
+			[`${table(`${from()}${row("one", "two")}${to()}${row("three", "four")}`, 2)}<w:p>${reference()}</w:p>`, "onetwo"],
+			[
+				`${table(`${row("zero")}<w:customXml w:element="rows">${from()}${row("one")}</w:customXml>`)}${to()}<w:p>${reference()}</w:p>`,
+				"one"
+			],
+			[`${table(`<w:tr>${cell("zero")}${from()}${cell("one")}${to()}${cell("two")}</w:tr>`, 3)}<w:p>${reference()}</w:p>`, "one"],
+			// Marks between a text box's blocks.
+			[
+				`<w:p><w:r>${TEXT_BOX.replace("<w:txbxContent>", `$&${from()}<w:p>${bold("one")}</w:p>${to()}<w:p>${reference()}</w:p>`)}</w:r></w:p>`,
+				"one"
+			],
+			// The last row of those written together, and the mark after it.
+			[`${table(`${row("row").repeat(255)}${from()}${row("one")}${to()}${row("row").repeat(45)}`)}<w:p>${reference()}</w:p>`, "one"]
+		]
+
+		for (const [blocks, ranged] of cases) {
+			const { parts, features } = await converted(spec(`${blocks}${p("After")}`, comments(0)))
+			const found = [...body(parts).matchAll(annotated)]
+
+			expect(found.map(match => [match[2], (match[3] ?? "").replace(/<[^>]*>/gu, "")])).toEqual([["0", ranged]])
+			expect(textStyle(parts, "one")).toContain('fo:font-weight="bold"')
+			expect(features).toEqual([])
+		}
+	})
+
+	it("keeps a comment whose marks stand in or beside cells that continue a vertical merge", async () => {
+		const bare = (content: string, merge?: string): string =>
+			`<w:tc>${merge === undefined ? "" : `<w:tcPr><w:vMerge${merge}/></w:tcPr>`}<w:p>${content}</w:p></w:tc>`
+		const table = (above: string, middle: string, below = ""): string =>
+			`<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>${bare(bold("m"), ' w:val="restart"')}${bare(above)}</w:tr>${middle}<w:tr>${bare(bold("y"))}${bare(below)}</w:tr></w:tbl>`
+		const row = (inside: string, content: string, beside = ""): string => `<w:tr>${beside}${bare(inside, "")}${bare(content)}</w:tr>`
+		const referred = `<w:p>${reference()}</w:p>`
+		const cases: readonly (readonly [string, string])[] = [
+			[table(bold("x"), `${from()}${row("", bold("one"))}${to()}`) + referred, "one"],
+			[table(bold("x"), row("", bold("one"), from()) + to(), reference()), "one"],
+			[table(bold("x"), row(from(), bold("one") + to() + reference())), "one"],
+			[table(from() + bold("one"), row(to() + reference(), bold("x"))), "one"],
+			[table(from() + bold("one"), to() + row("", bold("x"))) + referred, "one"]
+		]
+
+		for (const [blocks, ranged] of cases) {
+			const { parts, features } = await converted(spec(`${blocks}${p("After")}`, comments(0)))
+			const content = body(parts)
+
+			expect(content).toMatch(
+				new RegExp(
+					`<office:annotation office:name="([^"]*)">(?:(?!</office:annotation>).)*Remark 0.*?</office:annotation>(?:<[^>]*>)*${ranged}(?:<[^>]*>)*<office:annotation-end office:name="\\1"/>`,
+					"u"
+				)
+			)
+			expect(content.match(/<office:annotation-end\b/gu)).toHaveLength(1)
+			expect(content).toContain('table:number-rows-spanned="2"')
+			expect(textStyle(parts, "one")).toContain('fo:font-weight="bold"')
+			expect(features).toEqual([])
+		}
+
+		// A range within such a cell, nothing of which is written: a point at its reference.
+		const { parts } = await converted(spec(`${table("", row(`${from()}${bold("z")}${to()}`, bold("one")))}${referred}`, comments(0)))
+
+		expect(body(parts)).toContain("Remark 0")
+		expect(body(parts)).not.toContain("annotation-end")
+	})
+
+	it("writes a comment range that is there twice as two comments, each ended once", async () => {
+		const once = `<w:p>${from()}${bold("one")}${to()}${reference()}</w:p>`
+		const between = `${from()}<w:p>${bold("one")}</w:p>${to()}`
+
+		for (const [blocks, count] of [
+			[once.repeat(2), 2],
+			[between.repeat(2) + `<w:p>${reference()}</w:p>`, 2],
+			// An end and a start more than there are ranges.
+			[`<w:p>${from()}${from()}${bold("one")}${to()}${to()}${reference()}</w:p>`, 1]
+		] as const) {
+			const { parts, features } = await converted(spec(`${blocks}${p("After")}`, comments(0)))
+			const names = (pattern: RegExp): (string | undefined)[] => [...body(parts).matchAll(pattern)].map(match => match[1])
+			const started = names(/<office:annotation office:name="([^"]*)"/gu)
+
+			expect(new Set(started).size).toBe(count)
+			expect(names(/<office:annotation-end office:name="([^"]*)"/gu)).toEqual(started)
+			expect(features).toEqual([])
+		}
+	})
+
+	it("ends a comment's range once where the comment is there again with an empty range", async () => {
+		const { parts } = await converted(
+			spec(
+				`<w:p>${from()}${bold("one")}${to()}${reference()}</w:p><w:p>${from()}${to()}${reference()}</w:p>${p("After")}`,
+				comments(0)
+			)
+		)
+
+		expect(body(parts).match(/<office:annotation[ >]/gu)).toHaveLength(2)
+		expect(body(parts).match(/<office:annotation-end\b/gu)).toHaveLength(1)
+	})
+
+	it("ends a comment's range after the last paragraph of the body or a text box", async () => {
+		const ranged = `<w:p>${from()}${bold("one")}</w:p><w:p>${reference()}<w:r><w:t>two</w:t></w:r></w:p>`
+		const table = `<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>${`<w:tr><w:tc>${p("row")}</w:tc></w:tr>`.repeat(300)}</w:tbl>`
+		const boxed = `<w:p><w:r>${TEXT_BOX.replace("</w:txbxContent>", `${ranged}${to()}$&`)}</w:r></w:p>`
+		// Paragraphs before the range that fill a run of the body's blocks: the end is no run of its own.
+		const filled = "<w:p/>".repeat(62)
+		const cases: readonly (readonly [blocks: string, paragraphs: number])[] = [
+			[`${ranged}${to()}`, 2],
+			[`${ranged}${to()}<w:bookmarkStart w:id="9" w:name="last"/><w:bookmarkEnd w:id="9"/>`, 2],
+			[`${filled}${ranged}${to()}`, 64],
+			[`${filled}${ranged}<w:bookmarkStart w:id="9" w:name="last"/><w:bookmarkEnd w:id="9"/>${to()}`, 64],
+			// A table ends the body, written a few rows at a time.
+			[`${ranged}${table}${to()}`, 303],
+			[boxed, 5]
+		]
+
+		for (const [blocks, paragraphs] of cases) {
+			const { parts, features } = await converted(spec(blocks, comments(0)))
+			const content = body(parts)
+
+			expect(content).toMatch(/<office:annotation office:name="([^"]*)">.*one.*two.*<office:annotation-end office:name="\1"\/>/u)
+			expect(content.match(/<office:annotation-end\b/gu)).toHaveLength(1)
+			expect(content.replace(/<office:annotation\b.*?<\/office:annotation>/gu, "").match(/<text:p\b/gu)).toHaveLength(paragraphs)
+			expect(textStyle(parts, "one")).toContain('fo:font-weight="bold"')
+			expect(features).toEqual([])
+		}
+	})
+
+	it("ends a comment's range after the blocks of a text box written after its paragraph", async () => {
+		const marked = '<w:p><w:bookmarkStart w:id="9" w:name="last"/><w:r><w:t>box</w:t></w:r></w:p><w:bookmarkEnd w:id="9"/>'
+		const table = `<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>${p("cell")}</w:tc></w:tr></w:tbl>`
+		const vml = (content: string): string =>
+			`<w:pict><v:shape style="width:100pt;height:50pt"><v:textbox><w:txbxContent>${content}</w:txbxContent></v:textbox></v:shape></w:pict>`
+		const line = (content: string): string =>
+			TEXT_BOX.replace('prst="rect"', 'prst="line"').replace(/(<w:txbxContent>).*(<\/w:txbxContent>)/u, `$1${content}$2`)
+
+		for (const box of [vml, line])
+			for (const [content, end] of [
+				[marked, /box.*?<office:annotation-end\b[^>]*\/>.*?<\/text:p>/u],
+				[`${p("box")}${table}`, /cell.*<\/table:table><text:p\b[^>]*><office:annotation-end\b[^>]*\/><\/text:p>/u]
+			] as const) {
+				const { parts } = await converted(
+					spec(`<w:p>${from()}${bold("one")}${reference()}<w:r>${box(content)}</w:r></w:p>${to()}`, comments(0))
+				)
+				const written = body(parts)
+
+				expect(written).toMatch(end)
+				expect(written.match(/<office:annotation-end\b/gu)).toHaveLength(1)
+				expect(textStyle(parts, "one")).toContain('fo:font-weight="bold"')
+			}
+	})
+
+	it("keeps a comment's range whose ends are in the result of a field or a ruby's guide", async () => {
+		const char = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`
+		const text = (value: string): string => `<w:r><w:t>${value}</w:t></w:r>`
+		const field = (code: string, result: string): string =>
+			`${char("begin")}<w:r><w:instrText xml:space="preserve"> ${code} </w:instrText></w:r>${char("separate")}${result}${char("end")}`
+		const simple = (code: string, result: string): string => `<w:fldSimple w:instr=" ${code} ">${result}</w:fldSimple>`
+		const deleted = (content: string): string =>
+			`<w:del w:id="7" w:author="Ann" w:date="2025-01-01T00:00:00Z">${content.replaceAll("w:t>", "w:delText>").replaceAll("instrText", "delInstrText")}</w:del>`
+		const ruby = (guide: string): string => `<w:r><w:ruby><w:rt>${guide}</w:rt><w:rubyBase>${text("base")}</w:rubyBase></w:ruby></w:r>`
+		const result = `${text("x")}${from()}${text("y")}`
+		const rest = `${deleted(text("gone"))}${bold("one")}`
+		const START = '<office:annotation office:name="([^"]*)">(?:(?!</office:annotation>).)*Remark 0.*?</office:annotation>'
+		const END = '<office:annotation-end office:name="\\1"/>'
+		const cases: readonly (readonly [blocks: string, written: string])[] = [
+			[`<w:p>${deleted(field("REF bm1", result))}${rest}${to()}${reference()}</w:p>`, `${START}<text:bookmark-ref\\b.*one.*${END}`],
+			[`<w:p>${field("DATE", result)}${rest}${to()}${reference()}</w:p>`, `${START}(?:<[^>]*>)*<text:date\\b.*one.*${END}`],
+			[`<w:p>${field("DATE", result)}${rest}${reference()}</w:p>${to()}`, `${START}(?:<[^>]*>)*<text:date\\b.*one.*${END}`],
+			[`<w:p>${field("PAGE", result)}${rest}${reference()}</w:p>${to()}`, `${START}(?:<[^>]*>)*<text:page-number\\b.*one.*${END}`],
+			[`<w:p>${simple("PAGE", result)}${rest}${reference()}</w:p>${to()}`, `${START}(?:<[^>]*>)*<text:page-number\\b.*one.*${END}`],
+			[`<w:p>${simple("DATE", result)}${rest}${reference()}</w:p>${to()}`, `${START}(?:<[^>]*>)*<text:date\\b.*one.*${END}`],
+			[`<w:p>${ruby(result)}${rest}${reference()}</w:p>${to()}`, `${START}(?:<[^>]*>)*<text:ruby\\b.*one.*${END}`],
+			// The end in it, and both ends.
+			[
+				`<w:p>${from()}${rest}${field("DATE", `${text("x")}${to()}${text("y")}`)}${reference()}</w:p>`,
+				`${START}.*one.*</text:date>(?:<[^>]*>)*${END}`
+			],
+			[
+				`<w:p>${rest}${field("DATE", `${result}${to()}`)}${reference()}</w:p>`,
+				`one.*${START}(?:<[^>]*>)*<text:date\\b.*</text:date>(?:<[^>]*>)*${END}`
+			]
+		]
+
+		for (const [blocks, written] of cases) {
+			const { parts } = await converted(spec(blocks, comments(0)))
+			const content = body(parts)
+
+			expect(content, blocks).toMatch(new RegExp(written, "u"))
+			expect(content.match(/<office:annotation-end\b/gu)).toHaveLength(1)
+			expect(content).toMatch(/<text:deletion>.*gone.*<\/text:deletion>/u)
+			expect(textStyle(parts, "one")).toContain('fo:font-weight="bold"')
+		}
+	})
+
+	it("marks a point for a comment range that holds no paragraph or never starts, its paragraph's formatting kept", async () => {
+		for (const [before, inside] of [
+			["", to()],
+			[`${from()}${to()}`, ""],
+			[to(), to()]
+		] as const) {
+			const { parts, features } = await converted(
+				spec(`${before}<w:p>${bold("one")}${inside}${reference()}<w:r><w:t>two</w:t></w:r></w:p>`, comments(0))
+			)
+
+			expect(body(parts)).toMatch(/one<\/text:span><office:annotation\b.*?Remark 0.*?<\/office:annotation>/u)
+			expect(textStyle(parts, "one")).toContain('fo:font-weight="bold"')
+			expect(features).toEqual([])
+		}
+	})
+
+	it("leaves out the marks of a comment the document does not hold, the formatting beside them kept", async () => {
+		const table = `<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr>${from()}<w:tc><w:p>${bold("one")}</w:p></w:tc></w:tr></w:tbl>`
+		const blocks = `${from()}${table}${to()}<w:p>${from()}${bold("two")}${to()}${reference()}</w:p>${from()}<w:p>${bold("three")}</w:p>`
+
+		for (const extra of [{}, comments(1)]) {
+			const { parts, features } = await converted(spec(blocks, extra))
+
+			expect(texts(parts)).toEqual(["one", "two", "three"])
+			expect(body(parts)).toMatch(/<table:table\b[^>]*table:style-name=/u)
+			expect(body(parts)).not.toContain("annotation")
+
+			for (const text of ["one", "two", "three"]) expect(textStyle(parts, text)).toContain('fo:font-weight="bold"')
+
+			expect(features).toEqual([])
+		}
+	})
+
+	it("holds many comment marks between blocks in time linear in their number", () => {
+		const count = 50_000
+		const ids = Array.from({ length: count }, (_, id) => id)
+		const wrap = (root: string, content: string): ReturnType<typeof parseXml> =>
+			parseXml(encodeUtf8(`<w:${root} ${LOWERED_NAMESPACES}>${content}</w:${root}>`))
+		const links = { relationship: () => undefined }
+		const lowering = new Lowering(new LossyCounts(), new LoweredIds(), undefined)
+
+		lowering.notes(wrap("comments", ids.map(id => `<w:comment w:id="${String(id)}"/>`).join("")), links, "comments")
+
+		const document = wrap("document", `<w:body>${ids.map(from).join("")}${ids.slice(1).map(to).join("")}${p("x")}</w:body>`)
+		const { blocks } = lowering.openBody(document, links)
+		const started = performance.now()
+		const { xml } = lowering.lowerBlocks(blocks, true)
+
+		expect(performance.now() - started).toBeLessThan(2000)
+		expect(xml.match(/<w:commentRange[^>]*>/gu)).toEqual(['<w:commentRangeStart w:id="0"/>'])
+	})
+
+	it("reads Strict measures beside the East Asian ones given way", async () => {
+		const { parts } = await converted(
+			spec(
+				p("first", '<w:ind w:firstLineChars="200" w:firstLine="24pt"/>') +
+					p("hanging", '<w:ind w:startChars="150" w:start="36pt" w:hangingChars="100" w:hanging="18pt"/>') +
+					p("lines", '<w:spacing w:beforeLines="50" w:before="6pt" w:after="6pt" w:line="18pt" w:lineRule="exact"/>')
+			)
+		)
+		const styles = [...body(parts).matchAll(/<text:p text:style-name="([^"]*)">/gu)].map(match => automatic(parts, match[1] ?? ""))
+
+		expect(styles).toHaveLength(3)
+		expect(styles[0]).toContain('fo:text-indent="24pt"')
+		expect(styles[1]).toContain('fo:margin-left="36pt"')
+		expect(styles[1]).toContain('fo:text-indent="-18pt"')
+		expect(styles[2]).toContain('fo:line-height="18pt"')
+		expect(styles[2]).toContain('fo:margin-top="6pt"')
+		expect(parts.get("content.xml")).not.toContain("NaN")
+	})
+
+	it("takes the list or the level a paragraph or style leaves out from the styles below", async () => {
+		const styles =
+			style("Top", "Normal", `<w:pPr>${listed(undefined, 7)}</w:pPr>`) +
+			style("Sub", "Top", `<w:pPr>${listed(1, undefined)}</w:pPr>`) +
+			style("Other", "Sub", `<w:pPr>${listed(undefined, 2)}</w:pPr>`) +
+			style("Off", "Sub", `<w:pPr>${listed(undefined, 0)}</w:pPr>`) +
+			style("Subtitle", "Normal", `<w:pPr>${listed(1, undefined)}</w:pPr>`)
+		const of = (id: string, own = ""): string => p(id, `<w:pStyle w:val="${id}"/>${own}`)
+		// How deep in lists each paragraph is.
+		const depths = async (blocks: string): Promise<number[]> => {
+			const { parts, features } = await converted(styled(blocks, styles))
+			const out: number[] = []
+			let depth = 0
+
+			for (const [tag] of body(parts).matchAll(/<\/?text:list(?: [^>]*)?>|<text:p\b/gu)) {
+				if (tag.startsWith("<text:p")) out.push(depth)
+				else depth += tag.startsWith("</") ? -1 : 1
+			}
+
+			expect(features).toEqual([])
+
+			return out
+		}
+
+		expect(await depths(of("Top") + of("Sub"))).toEqual([1, 2])
+		expect(await depths(of("Top") + of("Top", listed(2, undefined)) + of("Top", listed(1, 0)))).toEqual([1, 3, 0])
+		expect(await depths(of("Other") + of("Sub", listed(undefined, 7)) + of("Sub", listed(0, 7)))).toEqual([2, 2, 1])
+		expect(await depths(of("Off") + of("Subtitle") + of("Subtitle", listed(undefined, 9)))).toEqual([0, 0, 0])
+	})
+
+	it("writes a paragraph as a heading of the outline level its styles give", async () => {
+		const { parts, features } = await converted(
+			styled(
+				p("One", '<w:pStyle w:val="Heading1"/>') +
+					p("Two", '<w:pStyle w:val="Heading2"/>') +
+					p("Kept", '<w:pStyle w:val="Mine"/>') +
+					p("Text", '<w:pStyle w:val="Heading1"/><w:outlineLvl w:val="9"/>') +
+					'<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Split</w:t><w:br w:type="page"/><w:t>rest</w:t></w:r></w:p>' +
+					p("Plain"),
+				style("Heading2", "Heading1", '<w:pPr><w:outlineLvl w:val="1"/></w:pPr>', "heading 2") + style("Mine", "Heading2", "")
+			)
+		)
+
+		expect(
+			[...body(parts).matchAll(/<text:h\b[^>]*text:outline-level="(\d)"[^>]*>([^<]*)<\/text:h>/gu)].map(match => match.slice(1))
+		).toEqual([
+			["1", "One"],
+			["2", "Two"],
+			["2", "Kept"],
+			// One heading, though a page break makes two paragraphs of it.
+			["1", "Split"]
+		])
+		expect(texts(parts)).toEqual(["One", "Two", "Kept", "Text", "Split", "rest", "Plain"])
+		expect(features).toEqual([])
+	})
+
+	it("keeps a heading its style numbers a list item, its level counted, and one in a comment a paragraph", async () => {
+		const { parts, features } = await converted(
+			styled(
+				p("One", '<w:pStyle w:val="Numbered"/>') + `<w:p>${from()}<w:r><w:t>x</w:t></w:r>${to()}${reference()}</w:p>`,
+				style("Numbered", "Heading1", `<w:pPr>${listed(0, 7)}</w:pPr>`),
+				comments(0)
+			)
+		)
+
+		expect(body(parts)).toMatch(/<text:list-item><text:p\b[^>]*>One<\/text:p>/u)
+		expect(body(parts)).not.toContain("<text:h")
+		expect(features).toEqual([{ kind: "paragraphFormat", count: 1 }])
+	})
+
+	it("shows highlighting over the shading beside it, of a run and of a style", async () => {
+		const run = (text: string, properties: string): string => `<w:p><w:r><w:rPr>${properties}</w:rPr><w:t>${text}</w:t></w:r></w:p>`
+		const shading = (fill: string, val = "clear"): string => `<w:shd w:val="${val}" w:color="auto" w:fill="${fill}"/>`
+		const { parts, features } = await converted(
+			styled(
+				run("white", `<w:highlight w:val="yellow"/>${shading("FFFFFF")}`) +
+					run("auto", `<w:highlight w:val="yellow"/>${shading("auto")}`) +
+					run("pattern", `<w:highlight w:val="yellow"/>${shading("00FF00", "pct25")}`) +
+					run("none", `<w:highlight w:val="none"/>${shading("FF0000")}`) +
+					run("char", '<w:rStyle w:val="Marked"/>'),
+				`<w:style w:type="character" w:styleId="Marked"><w:name w:val="Marked"/><w:rPr><w:highlight w:val="yellow"/>${shading("FFFFFF")}</w:rPr></w:style>`
+			)
+		)
+		const background = (markup: string): (string | undefined)[] =>
+			[...markup.matchAll(/fo:background-color="([^"]*)"/gu)].map(match => match[1])
+
+		for (const text of ["white", "auto", "pattern"]) expect(background(textStyle(parts, text))).toEqual(["#ffff00"])
+
+		expect(background(textStyle(parts, "none"))).toEqual(["#ff0000"])
+		expect(background(/<style:style style:name="Marked".*?<\/style:style>/u.exec(parts.get("styles.xml") ?? "")?.[0] ?? "")).toEqual([
+			"#ffff00"
+		])
+		expect(features).toEqual([])
+	})
+
+	it("ends a field nothing separates or ends with its paragraph, counted", async () => {
+		const table = `<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>${p("cell")}</w:tc></w:tr></w:tbl>`
+		const open = `<w:p><w:r><w:t>Before</w:t></w:r>${BEGIN}${instruction("MERGEFIELD x")}</w:p>`
+		const page = `<w:p>${BEGIN}${instruction("PAGE")}${SEPARATE}<w:r><w:t>4</w:t></w:r>${END}</w:p>`
+		const { parts, features } = await converted(spec(`${open}${p("two")}${table}${page}${p("last")}`))
+
+		expect(texts(parts)).toEqual(["Before", "two", "cell", "4", "last"])
+		expect(body(parts)).toContain("<text:page-number")
+		expect(features).toEqual([{ kind: "field", count: 1 }])
+
+		// A field begun after it in its paragraph goes on: its code spans paragraphs, and stays hidden.
+		const spanning = await converted(
+			spec(
+				`<w:p>${BEGIN}${instruction("x")}${BEGIN}${instruction("SEQ a")}</w:p>${p("CODE")}<w:p><w:r><w:t>CODE</w:t></w:r>${SEPARATE}<w:r><w:t>shown</w:t></w:r>${END}</w:p>${p("last")}`
+			)
+		)
+
+		expect(texts(spanning.parts)).toEqual(["", "", "shown", "last"])
+	})
+
+	it("ends an unclosed field of a note or text box in it", async () => {
+		const note = (id: number, content: string): string => `<w:footnote w:id="${String(id)}"><w:p>${content}</w:p></w:footnote>`
+		const { parts } = await converted(
+			spec(
+				`<w:p><w:r><w:t>a</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:footnoteReference w:id="2"/></w:r></w:p><w:p><w:r>${TEXT_BOX.replace("<w:txbxContent>", `$&<w:p>${BEGIN}${instruction("x")}</w:p>`)}</w:r></w:p>${p("last")}`,
+				{
+					footnotes:
+						note(1, `<w:r><w:t>First</w:t></w:r>${BEGIN}${instruction("x")}`) + note(2, `<w:r><w:t>Second</w:t></w:r>${END}`)
+				}
+			)
+		)
+		const content = body(parts)
+
+		for (const text of ["First", "Second", "item a", "item b", "last"]) expect(content).toContain(text)
+	})
+
+	it("releases many unclosed fields in time linear in their number", () => {
+		const document = parseXml(
+			encodeUtf8(
+				`<w:document ${LOWERED_NAMESPACES}><w:body>${`<w:p>${'<w:r><w:fldChar w:fldCharType="begin"/></w:r>'.repeat(50)}</w:p>`.repeat(2000)}${p("x")}</w:body></w:document>`
+			)
+		)
+		const lossy = new LossyCounts()
+		const lowering = new Lowering(lossy, new LoweredIds(), undefined)
+		const { blocks } = lowering.openBody(document, { relationship: () => undefined })
+		const started = performance.now()
+		const { xml } = lowering.lowerBlocks(blocks, true)
+
+		expect(performance.now() - started).toBeLessThan(2000)
+		expect(xml).toContain(">x</w:t>")
+		expect(lossy.report("docx", "odt").features).toEqual([{ kind: "field", count: 100_000 }])
+	})
+
+	it("finds the unclosed fields of many alternatives and of deep nesting in time linear in their number", () => {
+		const begin = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+		const closed = `${begin}<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>x</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>`
+
+		for (const [content, count] of [
+			[
+				`<mc:AlternateContent>${`<mc:Choice Requires="x">${begin}</mc:Choice>`.repeat(10_000)}<mc:Fallback>${begin}</mc:Fallback></mc:AlternateContent>`,
+				1
+			],
+			[`${"<w:smartTag>".repeat(1000)}${begin.repeat(50_000)}${"</w:smartTag>".repeat(1000)}`, 50_000]
+		] as const) {
+			const document = parseXml(
+				encodeUtf8(
+					`<w:document ${LOWERED_NAMESPACES} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p>${closed}${content}</w:p>${p("last")}</w:body></w:document>`
+				)
+			)
+			const lossy = new LossyCounts()
+			const lowering = new Lowering(lossy, new LoweredIds(), undefined)
+			const { blocks } = lowering.openBody(document, { relationship: () => undefined })
+			const started = performance.now()
+			const { xml } = lowering.lowerBlocks(blocks, true)
+
+			expect(performance.now() - started).toBeLessThan(2000)
+			expect(xml).toContain(">last</w:t>")
+			expect(lossy.report("docx", "odt").features).toEqual([{ kind: "field", count }])
+		}
+	}, 120_000)
+
+	it("writes a picture and WordArt in a VML text box once, in the box", async () => {
+		const shape = (content: string): string => `<w:pict><v:shape style="width:100pt;height:50pt">${content}</v:shape></w:pict>`
+		const { parts } = await converted(
+			spec(
+				`<w:p><w:r><w:t>anchor</w:t></w:r><w:r>${shape(`<v:textbox><w:txbxContent><w:p><w:r>${shape('<v:imagedata r:id="rIdImg"/>')}</w:r></w:p><w:p><w:r>${shape('<v:textpath string="DRAFT"/>')}</w:r></w:p>${p("Caption")}</w:txbxContent></v:textbox>`)}</w:r></w:p>`
+			)
+		)
+		const content = body(parts)
+
+		expect(content.match(/<draw:image\b/gu)).toHaveLength(1)
+		expect(content.match(/DRAFT/gu)).toHaveLength(1)
+		expect(content.indexOf("<draw:image")).toBeGreaterThan(content.indexOf("anchor</text:p>"))
+	})
+
+	it("keeps ids and names that look like a measure, and reads Strict measures", async () => {
+		const { parts } = await converted(
+			styled(
+				'<w:p><w:pPr><w:pStyle w:val="12pt"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rStyle w:val="10in"/></w:rPr><w:t>char</w:t></w:r></w:p>',
+				style("12pt", "Normal", '<w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:sz w:val="14pt"/></w:rPr>') +
+					style("Derived", "12pt", "") +
+					'<w:style w:type="character" w:styleId="10in"><w:name w:val="10in"/><w:rPr><w:b/></w:rPr></w:style>'
+			)
+		)
+		const styles = parts.get("styles.xml") ?? ""
+		const named = /<style:style style:name="([^"]*)" style:display-name="12pt"/u.exec(styles)?.[1] ?? "none"
+		const char = /<style:style style:name="([^"]*)" style:display-name="10in"/u.exec(styles)?.[1] ?? "none"
+
+		expect(styles).toMatch(new RegExp(`style:name="Derived"[^>]*style:parent-style-name="${named}"`, "u"))
+		expect(styles).toContain('fo:font-size="14pt"')
+		expect(parts.get("content.xml")).toMatch(new RegExp(`style:family="paragraph"[^>]* style:parent-style-name="${named}"`, "u"))
+		expect(textStyle(parts, "char")).toContain(`style:parent-style-name="${char}"`)
+	})
+})

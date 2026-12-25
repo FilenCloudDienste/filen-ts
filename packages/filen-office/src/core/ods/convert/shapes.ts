@@ -133,8 +133,13 @@ export class ShapeWriter {
 		return formats === undefined || line === undefined ? DEFAULT_LINE : formats.reader.emu(line, "w", DEFAULT_LINE)
 	}
 
+	// The colour a shape's style gives its text (a:fontRef, §20.1.4.1.17), as #rrggbb.
+	fontColor(style: number): string | undefined {
+		return this.color(this.child(style, "fontRef"))
+	}
+
 	// The fill and outline of spPr, falling back to the shape's style references (xdr:style, §20.1.4.2.10).
-	private graphic(spPr: number, style: number, line: boolean): [string, string | undefined][] {
+	graphic(spPr: number, style: number, line: boolean): [string, string | undefined][] {
 		const out: [string, string | undefined][] = []
 		const fillRef = this.child(style, "fillRef")
 		const lnRef = this.child(style, "lnRef")
@@ -193,8 +198,7 @@ export class ShapeWriter {
 	private text(body: number, style: number): { paragraphs: string; graphic: [string, string | undefined][] } {
 		const document = this.document
 		const bodyPr = this.child(body, "bodyPr")
-		const fontRef = this.child(style, "fontRef")
-		const defaultColor = this.color(fontRef) ?? "#000000"
+		const defaultColor = this.fontColor(style) ?? "#000000"
 		const anchor = document.attribute(bodyPr, "anchor") ?? "t"
 		const graphic: [string, string | undefined][] = [
 			["draw:textarea-vertical-align", anchor === "ctr" ? "middle" : anchor === "b" ? "bottom" : "top"],

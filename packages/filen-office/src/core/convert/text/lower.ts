@@ -2,10 +2,12 @@ import { appendAll } from "../../arrays"
 import { anchorAxis } from "../../docx/model/drawings"
 import { levelNumberFormat } from "../../docx/numbering/numbering"
 import { MAX_TABLE_COLUMNS } from "../../docx/props/parse"
+import { drawingTheme, type DrawingTheme } from "../../drawingml/color"
 import { isHidden } from "../../drawingml/nonVisual"
-import { parseFraction } from "../../drawingml/reader"
+import { drawingReader, parseFraction } from "../../drawingml/reader"
 import { symbolTable, symbolToUnicode } from "../../fonts/symbols"
 import { ommlToMathTreeChecked } from "../../math/index"
+import { EMU_PER_PT, ShapeStyles, ShapeWriter } from "../../ods/convert/shapes"
 import { ByteKeyMap } from "../../odt/write/byteKeys"
 import { paragraphAttributes, runAttributes } from "../../odt/write/inverse"
 import { readProps, StyleChains, type PropertyValue, type Props } from "../../odt/write/meaning"
@@ -14,7 +16,7 @@ import { encodeUtf8, escapeAttribute, escapeText, NodeKind, parseXml, type XmlDo
 import { odfFieldKept, odfToc } from "./odtFields"
 import { formulaDrawing, formulaText, mathMarkup } from "./odtMath"
 import { TextConversionError, type LossyCounts, type TextLossyKind } from "./report"
-import { OFF } from "./shared"
+import { OFF, ownDescendants } from "./shared"
 
 // A WordprocessingML story (the body, a header or footer, the notes, the comments) lowered to what the ODF emitter
 // (core/odt/write/emit.ts) writes: content controls, smart tags and custom XML unwrapped to their content; complex
@@ -160,6 +162,8 @@ const BREAK_BEFORE_HEAD = new RegExp(
 	`^(?:${emptyElement("pStyle")})?(?:${emptyElement("keepNext")})?(?:${emptyElement("keepLines")})?`,
 	"u"
 )
+const COMMENT_MARKS: ReadonlySet<string> = new Set(["commentRangeStart", "commentRangeEnd"])
+const LOWERED_COMMENT_MARK = /<w:commentRange(Start|End) w:id="([^"]*)"\/>/gu
 const OUTLINE_LEVEL = new RegExp(emptyElement("outlineLvl"), "u")
 const INDENT = new RegExp(emptyElement("ind"), "u")
 const INDENT_SIDES: Readonly<Record<string, string>> = { start: "left", end: "right" }
@@ -168,6 +172,32 @@ const JUSTIFICATION = new RegExp(emptyElement("jc"), "u")
 // A lowered start tag (`empty`: an empty element), its quoted values stepped over as emptyElement does.
 function startTag(name: string, empty: boolean): string {
 	return `<${name}(?: [^\\s="]+="[^"]*")*${empty ? "\\/" : ""}>`
+}
+
+// Markup the emitter writes only the text of (`content`, put in an element by `wrap`), with the comment ranges begun in
+// it begun before it and those ended in it ended after it.
+function textOnly(content: string, wrap: (content: string) => string): string {
+	if (!content.includes("<w:commentRange")) return wrap(content)
+
+	const marks = new Map<string, { readonly first: string; last: string }>()
+	const text = content.replace(LOWERED_COMMENT_MARK, (_, mark: string, id: string) => {
+		const known = marks.get(id)
+
+		if (known === undefined) marks.set(id, { first: mark, last: mark })
+		else known.last = mark
+
+		return ""
+	})
+	let before = ""
+	let after = ""
+
+	// One ended and begun again in it goes on.
+	for (const [id, { first, last }] of marks) {
+		if (first === "Start") before += `<w:commentRangeStart w:id="${id}"/>`
+		if (last === "End") after += `<w:commentRangeEnd w:id="${id}"/>`
+	}
+
+	return `${before}${wrap(text)}${after}`
 }
 
 // The runs a display equation is lowered to (math): its a:formula marked display="block". An inline equation's
@@ -187,6 +217,39 @@ const EAST_ASIAN = new Set(["autoSpaceDE", "autoSpaceDN", "kinsoku", "wordWrap",
 const PARAGRAPH_OWN = new Set(["pStyle", "numPr", "outlineLvl", "rPr"])
 const MARK_REVISIONS = new Set(["ins", "del", "moveFrom", "moveTo", "rPrChange"])
 const UNWRAPPED = new Set(["smartTag", "customXml", "dir", "bdo", "sdtContent"])
+// What holds field characters: the elements whose runs are lowered, and those with fields of their own.
+const FIELD_HOLDERS = new Set([
+	...UNWRAPPED,
+	"body",
+	"p",
+	"r",
+	"hyperlink",
+	"fldSimple",
+	"ins",
+	"del",
+	"moveFrom",
+	"moveTo",
+	"sdt",
+	"ruby",
+	"rt",
+	"rubyBase",
+	"tbl",
+	"tr",
+	"tc",
+	"AlternateContent"
+])
+const FIELD_STORIES = new Set(["txbxContent", "footnote", "endnote", "comment"])
+
+type CommentMark = "Start" | "End"
+
+// The fields open where an element's field characters are lowered (undefined: they are not lowered as runs), and
+// whether it is in a deletion.
+interface FieldScope {
+	readonly open: { readonly node: number; code: boolean }[] | undefined
+	readonly deleted: boolean
+}
+
+const NO_FIELDS: FieldScope = { open: undefined, deleted: false }
 const DROPPED_INLINE = new Set([
 	"proofErr",
 	"permEnd",
@@ -240,6 +303,8 @@ interface FieldFrame {
 	// "code" until the separator, then "result".
 	phase: "code" | "result"
 	code: string
+	// Its code in w:delInstrText: the code of a field deleted whole, which has no other.
+	deletedCode: string
 	// Where its result starts in the paragraph's output (-1: another paragraph), and the inline element (a change, a
 	// hyperlink...) its separator sits in: the result is wrapped only when the end sits in that same element.
 	resultAt: number
@@ -247,6 +312,8 @@ interface FieldFrame {
 	scope: number
 	// A table of contents written as an ODF index around its paragraphs (tocEvents).
 	toc: boolean
+	// Nothing separates or ends it: it ends with its paragraph.
+	unclosed: boolean
 }
 
 // Where a table of contents starts or ends among the blocks one lowerBlocks call made: `at` is the index of its first
@@ -266,6 +333,8 @@ interface ParagraphOut {
 	id: number
 	// The inline element being written into (each change, hyperlink or field written as an element has its own).
 	scope: number
+	// The colour the text box's style gives runs that state none (undefined: none, or the paragraph's style states one).
+	color?: string | undefined
 	// A display equation's alignment (Word aligns it, not its paragraph).
 	displayAlign?: "left" | "center" | "right"
 }
@@ -296,6 +365,7 @@ export class Lowering {
 	private lossy: Counts
 	private readonly ids: LoweredIds
 	private readonly theme: Theme | undefined
+	private drawingTheme: () => DrawingTheme = () => drawingTheme(undefined, () => undefined)
 	private styles: LoweringStyles = {
 		chains: new StyleChains(undefined),
 		paragraphStyles: new Map(),
@@ -308,9 +378,15 @@ export class Lowering {
 	private fields: FieldFrame[] = []
 	// Fields on the stack still in their code (output is held back while any is).
 	private codeFields = 0
+	// The document's field begins nothing separates or ends (unclosedFields, read when the first field begins), and
+	// where on the stack the first one the paragraph being lowered began is (-1: none).
+	private unclosed: ReadonlySet<number> | undefined
+	private unclosedFrom = -1
 	private paragraphs = 0
 	private scopes = 0
+	// Comments an annotation is written for, and those whose range is written up to here.
 	private readonly startedComments = new Set<string>()
+	private readonly openComments = new Set<string>()
 	private readonly fonts = { face: (family: string) => family }
 
 	private readonly memos = new Map<string, ByteKeyMap<Memo>>()
@@ -325,8 +401,21 @@ export class Lowering {
 	// Lowering notes, comments, headers or footers: a note referenced in one is written as text there (ODF notes hold
 	// no notes, and LibreOffice opens no note in a header or footer).
 	private inNotes = false
+	// Lowering what may hold headings: a shape and a comment hold paragraphs and lists only (ODF 1.3 Part 3 §10.6.1, §14.1).
+	private headings = true
+	// The colour a text box's style (a:fontRef) gives its text, RRGGBB.
+	private boxColor: string | undefined
 	// A page (column) break that ended the last paragraph: a break before the next.
 	private pendingBreak: "page" | "column" | undefined
+	// The comments the document holds (undefined: not known yet, the comments part is lowered after the notes).
+	private comments: Set<string> | undefined
+	// Comment range marks met between blocks, rows and cells, by comment, in order: they go at the start of the next
+	// paragraph written.
+	private pendingComments = new Map<string, readonly CommentMark[]>()
+	// Lowering a cell that continues a vertical merge: the emitter writes nothing of it.
+	private covered = false
+	// The marks after a table's row, by it.
+	private readonly rowComments = new Map<number, number[]>()
 	// Tables of contents among the body's top-level blocks (collected while lowerBlocks runs), and the paragraphs
 	// (ParagraphOut.id) one started or ended in.
 	private tocEvents: TocEvent[] | undefined
@@ -401,6 +490,11 @@ export class Lowering {
 		this.styles = styles
 	}
 
+	// The theme text boxes take their colours from, asked for when one states any.
+	useDrawingTheme(theme: () => DrawingTheme): void {
+		this.drawingTheme = theme
+	}
+
 	// A part (styles, numbering) as the lowered stories have their markup: measures as numbers, language tags as
 	// BCP 47, only the prefixes the converter declares.
 	normalize(document: XmlDocument): XmlDocument {
@@ -417,14 +511,24 @@ export class Lowering {
 		this.made = 0
 		this.document = document
 		this.links = links
-		this.fields = []
-		this.codeFields = 0
+		this.unclosed = undefined
+		this.startStory()
 		this.startedComments.clear()
+		this.openComments.clear()
+		this.rowComments.clear()
 		this.pendingBreak = undefined
 		this.tocStart = undefined
 		this.tocEnd = undefined
 		this.tocEndDeferred = false
 		this.tocInside = false
+	}
+
+	// Nothing a story (a part, or a note or comment of one) left open goes on into the next.
+	private startStory(): void {
+		this.fields = []
+		this.codeFields = 0
+		this.unclosedFrom = -1
+		this.pendingComments = new Map()
 	}
 
 	// --- Stories ---
@@ -437,6 +541,7 @@ export class Lowering {
 		links: PartLinks
 	): { readonly blocks: readonly number[]; readonly sections: readonly LoweredSection[] } {
 		this.reset(document, links)
+		this.comments ??= new Set()
 
 		const body = this.child(document.documentElement(), "body")
 		const blocks: number[] = []
@@ -520,7 +625,10 @@ export class Lowering {
 			this.tocEvents = undefined
 		}
 
-		if (last) appendAll(blocks, this.flushBreak())
+		if (last) {
+			this.endComments(blocks)
+			appendAll(blocks, this.flushBreak())
+		}
 
 		return { xml: `<w:document ${LOWERED_NAMESPACES}><w:body>${blocks.join("")}</w:body></w:document>`, firsts, tocs }
 	}
@@ -543,6 +651,8 @@ export class Lowering {
 		try {
 			for (let node = document.firstChildElement(document.documentElement()); node >= 0; node = document.nextSiblingElement(node))
 				this.block(node, blocks, () => this.lossy.add("sectionLayout"))
+
+			this.endComments(blocks)
 		} finally {
 			this.inNotes = false
 		}
@@ -554,16 +664,19 @@ export class Lowering {
 	notes(document: XmlDocument, links: PartLinks, kind: "footnotes" | "endnotes" | "comments"): string {
 		this.reset(document, links)
 		this.inNotes = true
+		this.headings = kind !== "comments"
 
 		try {
 			return this.notesOf(document, kind)
 		} finally {
 			this.inNotes = false
+			this.headings = true
 		}
 	}
 
 	private notesOf(document: XmlDocument, kind: "footnotes" | "endnotes" | "comments"): string {
 		const item = kind === "footnotes" ? "footnote" : kind === "endnotes" ? "endnote" : "comment"
+		const comments = kind === "comments" ? (this.comments = new Set<string>()) : undefined
 		let out = ""
 
 		for (let node = document.firstChildElement(document.documentElement()); node >= 0; node = document.nextSiblingElement(node)) {
@@ -576,10 +689,14 @@ export class Lowering {
 
 			const blocks: string[] = []
 
+			this.startStory()
+
 			for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
 				this.block(child, blocks, () => undefined)
 
+			this.endComments(blocks)
 			out += `<w:${item}${this.attributes(node)}>${blocks.join("")}</w:${item}>`
+			comments?.add(document.attribute(node, "w:id") ?? "")
 		}
 
 		return `<w:${kind} ${LOWERED_NAMESPACES}>${out}</w:${kind}>`
@@ -669,14 +786,71 @@ export class Lowering {
 			case "sectPr":
 			case "proofErr":
 			case "permEnd":
+				break
 			case "commentRangeStart":
 			case "commentRangeEnd":
+				this.commentMark(node)
 				break
 			default:
 				if (document.textContent(node).trim() !== "") {
 					this.lossy.add("unknownElement")
 					out.push(`<w:p><w:r><w:t xml:space="preserve">${escapeText(document.textContent(node))}</w:t></w:r></w:p>`)
 				}
+		}
+	}
+
+	// Whether the document holds a comment: the emitter refuses a mark of one it does not hold.
+	private hasComment(id: string): boolean {
+		return this.comments?.has(id) ?? true
+	}
+
+	// A comment range's start or end, in a paragraph (`state`) or between blocks. Only what opens or closes the range is
+	// written, and a held start whose end comes first holds no paragraph: the comment's reference marks a point.
+	private commentMark(node: number, state?: ParagraphOut): void {
+		const id = this.document.attribute(node, "w:id") ?? ""
+		const start = this.document.localName(node) === "commentRangeStart"
+		const held = this.pendingComments.get(id) ?? []
+		const open = held.length === 0 ? this.openComments.has(id) : held.at(-1) === "Start"
+
+		if (open === start || !this.hasComment(id)) return
+
+		const marks: readonly CommentMark[] = start ? [...held, "Start"] : held.length > 0 ? held.slice(0, -1) : ["End"]
+
+		this.pendingComments.delete(id)
+
+		if (marks.length === 0) return
+		if (state === undefined || this.covered) this.pendingComments.set(id, marks)
+		else this.commentMarks(id, marks, state)
+	}
+
+	// Comment ranges a story ends after its last paragraph end in it: in one of their own after a table. Each of `blocks`
+	// is one block.
+	private endComments(blocks: string[]): void {
+		const state = { out: "" }
+
+		for (const [id, marks] of this.pendingComments) if (marks[0] === "End") this.commentMarks(id, ["End"], state)
+
+		this.pendingComments.clear()
+
+		if (state.out === "") return
+
+		const at = blocks.findLastIndex(block => !block.startsWith("<w:bookmark"))
+		const block = blocks[at] ?? ""
+
+		this.spend(state.out.length)
+
+		if (block.startsWith("<w:p>")) blocks[at] = `${block.slice(0, -"</w:p>".length)}${state.out}</w:p>`
+		else blocks.push(`<w:p>${state.out}</w:p>`)
+	}
+
+	private commentMarks(id: string, marks: readonly CommentMark[], state: { out: string }): void {
+		for (const mark of marks) {
+			if (mark === "Start") {
+				this.startedComments.add(id)
+				this.openComments.add(id)
+			} else this.openComments.delete(id)
+
+			state.out += `<w:commentRange${mark} w:id="${escapeAttribute(id)}"/>`
 		}
 	}
 
@@ -699,25 +873,44 @@ export class Lowering {
 	}
 
 	private paragraph(node: number, out: string[], sectionEnd: (sectPr: string) => void): void {
+		const document = this.document
 		const pPr = this.child(node, "pPr")
 		const sectPr = pPr < 0 ? -1 : this.child(pPr, "sectPr")
 		const state: ParagraphOut = { out: "", depth: 0, splits: [], after: [], id: ++this.paragraphs, scope: ++this.scopes }
 		const first = out.length
 
+		if (this.boxColor !== undefined) {
+			const styleId = document.attribute(this.child(pPr, "pStyle"), "w:val")
+
+			if (!this.styles.chains.paragraph(styleId).rPr.has("color")) state.color = this.boxColor
+		}
+
+		if (this.pendingComments.size > 0 && !this.suppressed() && !this.covered) {
+			for (const [id, marks] of this.pendingComments) this.commentMarks(id, marks, state)
+
+			this.pendingComments.clear()
+		}
+
 		this.inline(node, state)
+		this.endUnclosed()
 
 		// The paragraph mark's run properties (w:pPr/w:rPr) format the mark itself: they show in an empty paragraph only
 		// (ODF has no mark; the emitter gives them to the paragraph's text).
 		const empty = !/<w:(?:t|tab|br|cr|drawing|sym|footnoteReference|endnoteReference)\b/u.test(state.out)
 		const properties = this.displayAligned(
-			pPr < 0 ? "" : this.memo(empty ? "p" : "q", pPr, () => this.paragraphProperties(pPr, empty)),
+			pPr < 0 ? "" : this.memo(`${empty ? "p" : "q"}${this.headings ? "h" : ""}`, pPr, () => this.paragraphProperties(pPr, empty)),
 			state
 		)
 
 		// Pieces between page (column) breaks, as LibreOffice reads them: a break before anything visible is a break
 		// before the paragraph; one after everything visible, a break before the next paragraph. A piece after a break
-		// continues the paragraph on a new page, not numbered again.
-		const continued = properties.replace(/<w:numPr>[\s\S]*?<\/w:numPr>|<w:numPr\/>/u, '<w:numPr><w:numId w:val="0"/></w:numPr>')
+		// continues the paragraph on a new page, not numbered again and no heading of its own.
+		const continued =
+			state.splits.length === 0
+				? ""
+				: properties
+						.replace(/<w:numPr>[\s\S]*?<\/w:numPr>|<w:numPr\/>/u, '<w:numPr><w:numId w:val="0"/></w:numPr>')
+						.replace(OUTLINE_LEVEL, "")
 		const pieces: { markup: string; kind: "page" | "column" | undefined; properties: string }[] = []
 		let from = 0
 		let kind = this.pendingBreak
@@ -793,7 +986,7 @@ export class Lowering {
 		let props: Props | undefined
 		let out = ""
 		let styleId: string | undefined
-		let numbered = false
+		let numbering = -1
 
 		for (let child = document.firstChildElement(pPr); child >= 0; child = document.nextSiblingElement(child)) {
 			const local = document.localName(child)
@@ -827,13 +1020,7 @@ export class Lowering {
 			}
 
 			if (local === "numPr") {
-				const numId = document.attribute(this.child(child, "numId"), "w:val")
-
-				numbered = true
-
-				// Numbering the document does not define numbers nothing.
-				if (numId === undefined || numId === "0" || this.styles.lists.has(numId)) out += this.clean(child)
-				else out += '<w:numPr><w:numId w:val="0"/></w:numPr>'
+				numbering = child
 
 				continue
 			}
@@ -875,10 +1062,18 @@ export class Lowering {
 			else this.lossy.add("paragraphFormat")
 		}
 
-		if (!numbered) out = this.numberedByStyle(styleId, out)
+		out = this.numbered(styleId, out, numbering)
 
-		// A numbered paragraph with an outline level of its own: written as the list item it is (a heading, text:h, in a
-		// list does not show the list's label in LibreOffice); its outline level is not kept.
+		// The outline level a style gives, as the paragraph's own (the emitter writes a heading, text:h, from it).
+		if (!this.headings) out = out.replace(OUTLINE_LEVEL, "")
+		else if (!OUTLINE_LEVEL.test(out)) {
+			const level = this.styles.chains.paragraph(styleId).pPr.get("outlineLvl")?.attributes.get("val") ?? ""
+
+			if (/^[0-8]$/u.test(level)) out += `<w:outlineLvl w:val="${level}"/>`
+		}
+
+		// A numbered paragraph with an outline level: written as the list item it is (a heading, text:h, in a list does
+		// not show the list's label in LibreOffice); its outline level is not kept.
 		if (/<w:outlineLvl\b/u.test(out) && /<w:numPr>(?![\s\S]*?<w:numId w:val="0"\/>)/u.test(out)) {
 			this.lossy.add("paragraphFormat")
 			out = out.replace(OUTLINE_LEVEL, "")
@@ -932,7 +1127,7 @@ export class Lowering {
 
 			if (!attribute.name.startsWith("w:") || lines.includes(name) || automatic.includes(name)) continue
 
-			kept.set(attribute.name, attribute.value)
+			kept.set(attribute.name, valueOf(local, attribute.name, attribute.value) ?? attribute.value)
 		}
 
 		for (const name of lines) {
@@ -956,22 +1151,26 @@ export class Lowering {
 		return `<w:${local}${[...kept].map(([name, value]) => ` ${name}="${escapeAttribute(value)}"`).join("")}/>`
 	}
 
-	// Properties `out` of a paragraph whose style may number it, with that numbering as its own (the emitter writes a
-	// paragraph's lists from its own properties), and the indents the style states over the list level's, which a
-	// numbering of its own would put under them. A style's outline level stays the style's (style:default-outline-level).
-	private numberedByStyle(styleId: string | undefined, out: string): string {
+	// Properties `out` of a paragraph with its numbering, its own (`direct`, a w:numPr) or its style's as its own (the
+	// emitter writes a paragraph's lists from its own properties): the list or the level its own leaves out is its
+	// style's. With a list the style gives, the indents the style states over the list level's, which a numbering of
+	// its own would put under them.
+	private numbered(styleId: string | undefined, out: string, direct: number): string {
 		const { chains, lists } = this.styles
+		const document = this.document
 		const numPr = chains.paragraph(styleId).pPr.get("numPr")
 
-		if (numPr === undefined) return out
+		if (numPr === undefined && direct < 0) return out
 
-		const numId = /<numId val="([^"]*)"/u.exec(numPr.children)?.[1]
-		const ilvl = /<ilvl val="([^"]*)"/u.exec(numPr.children)?.[1] ?? "0"
+		const directId = document.attribute(this.child(direct, "numId"), "w:val")
+		const numId = directId ?? /<numId val="([^"]*)"/u.exec(numPr?.children ?? "")?.[1]
+		const ilvl =
+			document.attribute(this.child(direct, "ilvl"), "w:val") ?? /<ilvl val="([^"]*)"/u.exec(numPr?.children ?? "")?.[1] ?? "0"
 
 		// Numbering the document does not define numbers nothing.
 		if (numId === undefined || numId === "0" || !lists.has(numId)) return `${out}<w:numPr><w:numId w:val="0"/></w:numPr>`
 
-		const indent = chains.numberedIndent(styleId, lists.indent(numId, Number(ilvl)))
+		const indent = directId === undefined ? chains.numberedIndent(styleId, lists.indent(numId, Number(ilvl))) : undefined
 		let properties = out
 
 		if (indent !== undefined) {
@@ -999,8 +1198,8 @@ export class Lowering {
 		const document = this.document
 		let props: Props | undefined
 		let out = ""
-		let shading = false
-		let highlight: string | undefined
+		// Highlighting as a background colour (ODF has one text background, fo:background-color), over any shading.
+		const highlight = HIGHLIGHTS[document.attribute(this.child(rPr, "highlight"), "w:val") ?? ""]
 
 		for (let child = document.firstChildElement(rPr); child >= 0; child = document.nextSiblingElement(child)) {
 			const local = document.localName(child)
@@ -1025,13 +1224,7 @@ export class Lowering {
 				continue
 			}
 
-			if (local === "highlight") {
-				const color = HIGHLIGHTS[document.attribute(child, "w:val") ?? ""]
-
-				if (color !== undefined) highlight = color
-
-				continue
-			}
+			if (local === "highlight" || (local === "shd" && highlight !== undefined)) continue
 
 			if (local === "rFonts") {
 				const fonts = this.fontsOf(child)
@@ -1041,7 +1234,6 @@ export class Lowering {
 				continue
 			}
 
-			if (local === "shd") shading = true
 			if (SILENT.has(local)) continue
 
 			props ??= readAll(document, rPr)
@@ -1052,8 +1244,7 @@ export class Lowering {
 			else this.lossy.add("runFormat")
 		}
 
-		// Highlighting as a background colour (ODF has one text background, fo:background-color).
-		if (highlight !== undefined && !shading) out += `<w:shd w:val="clear" w:color="auto" w:fill="${highlight}"/>`
+		if (highlight !== undefined) out += `<w:shd w:val="clear" w:color="auto" w:fill="${highlight}"/>`
 
 		return out
 	}
@@ -1156,14 +1347,13 @@ export class Lowering {
 					break
 				case "bookmarkStart":
 				case "bookmarkEnd":
-				case "commentRangeEnd":
 					if (this.suppressed()) break
 
 					state.out += this.clean(node)
 					break
 				case "commentRangeStart":
-					this.startedComments.add(document.attribute(node, "w:id") ?? "")
-					state.out += this.clean(node)
+				case "commentRangeEnd":
+					this.commentMark(node, state)
 					break
 				case "subDoc":
 					this.lossy.add("subDocument")
@@ -1235,19 +1425,12 @@ export class Lowering {
 		const instruction = this.document.attribute(node, "w:instr") ?? ""
 		const code = fieldCode(instruction)
 
-		if (code === "PAGE" || code === "NUMPAGES") {
-			state.out += `<w:fldSimple w:instr=" ${code} ">`
-			this.within(node, state)
-			state.out += "</w:fldSimple>"
-
-			return
-		}
-
 		// A field ODF has a field for (odtFields.ts), its result its text.
-		if (odfFieldKept(instruction)) {
-			state.out += `<w:fldSimple w:instr="${escapeAttribute(` ${instruction.trim()} `)}">`
+		if (code === "PAGE" || code === "NUMPAGES" || odfFieldKept(instruction)) {
+			const at = state.out.length
+
 			this.within(node, state)
-			state.out += "</w:fldSimple>"
+			this.leafField(instruction, at, state)
 
 			return
 		}
@@ -1267,10 +1450,28 @@ export class Lowering {
 		this.inline(node, state)
 	}
 
+	// What is written from `at` on as the result of a field the emitter writes as one element.
+	private leafField(instruction: string, at: number, state: ParagraphOut): void {
+		const code = fieldCode(instruction)
+		const written = code === "PAGE" || code === "NUMPAGES" ? code : instruction.trim()
+
+		state.out =
+			state.out.slice(0, at) +
+			textOnly(state.out.slice(at), result => `<w:fldSimple w:instr="${escapeAttribute(` ${written} `)}">${result}</w:fldSimple>`)
+	}
+
 	private run(node: number, state: ParagraphOut): void {
 		const document = this.document
 		const rPrNode = this.child(node, "rPr")
-		const rPr = rPrNode < 0 ? "" : this.memo("r", rPrNode, () => this.runProperties(rPrNode))
+		let rPr = rPrNode < 0 ? "" : this.memo("r", rPrNode, () => this.runProperties(rPrNode))
+
+		if (
+			state.color !== undefined &&
+			!/<w:color\b/u.test(rPr) &&
+			!this.styles.chains.character(document.attribute(this.child(rPrNode, "rStyle"), "w:val")).has("color")
+		)
+			rPr += `<w:color w:val="${state.color}"/>`
+
 		const open = `<w:r>${rPr === "" ? "" : `<w:rPr>${rPr}</w:rPr>`}`
 		let content = ""
 		const flush = (): void => {
@@ -1296,12 +1497,19 @@ export class Lowering {
 				continue
 			}
 
+			if (local === "delInstrText") {
+				const field = this.fields.at(-1)
+
+				if (field !== undefined && field.phase === "code") field.deletedCode += document.textContent(child)
+
+				continue
+			}
+
 			if (this.suppressed()) continue
 
 			switch (local) {
 				case "rPr":
 				case "lastRenderedPageBreak":
-				case "delInstrText":
 				case "separator":
 				case "continuationSeparator":
 					break
@@ -1342,9 +1550,12 @@ export class Lowering {
 				case "commentReference": {
 					const id = document.attribute(child, "w:id") ?? ""
 
+					if (!this.hasComment(id) || this.covered) break
+
 					// A comment with no range: a point comment where its mark is.
 					if (!this.startedComments.has(id)) {
 						flush()
+						this.pendingComments.delete(id)
 						state.out += `<w:commentRangeStart w:id="${escapeAttribute(id)}"/>`
 						this.startedComments.add(id)
 					}
@@ -1395,7 +1606,8 @@ export class Lowering {
 							splits: [],
 							after: state.after,
 							id: state.id,
-							scope: ++this.scopes
+							scope: ++this.scopes,
+							color: state.color
 						}
 
 						if (container >= 0) this.inline(container, inner)
@@ -1403,7 +1615,10 @@ export class Lowering {
 						return inner.out
 					}
 
-					state.out += `${open}<w:ruby><w:rt>${piece("rt")}</w:rt><w:rubyBase>${piece("rubyBase")}</w:rubyBase></w:ruby></w:r>`
+					state.out += textOnly(
+						piece("rt"),
+						guide => `${open}<w:ruby><w:rt>${guide}</w:rt><w:rubyBase>${piece("rubyBase")}</w:rubyBase></w:ruby></w:r>`
+					)
 
 					break
 				}
@@ -1432,7 +1647,20 @@ export class Lowering {
 		const type = this.document.attribute(node, "w:fldCharType")
 
 		if (type === "begin") {
-			this.fields.push({ phase: "code", code: "", resultAt: -1, paragraph: state.id, scope: -1, toc: false })
+			const unclosed = (this.unclosed ??= this.unclosedFields()).has(node)
+
+			if (unclosed && this.unclosedFrom < 0) this.unclosedFrom = this.fields.length
+
+			this.fields.push({
+				phase: "code",
+				code: "",
+				deletedCode: "",
+				resultAt: -1,
+				paragraph: state.id,
+				scope: -1,
+				toc: false,
+				unclosed
+			})
 			this.codeFields++
 
 			return
@@ -1487,7 +1715,8 @@ export class Lowering {
 
 		if (this.suppressed()) return
 
-		const code = fieldCode(field.code)
+		const instruction = field.code.trim() === "" ? field.deletedCode : field.code
+		const code = fieldCode(instruction)
 		// The result is wrapped only within the element its separator sat in: a slice across a change's or hyperlink's
 		// tags (the separator in one w:ins, the end in another) would not be well formed; kept as plain runs, counted.
 		// Nor across a break that splits the paragraph: the splice would shift the split's offset into a tag.
@@ -1498,19 +1727,13 @@ export class Lowering {
 			field.resultAt <= state.out.length &&
 			!state.splits.some(split => split.at > field.resultAt)
 
-		if (local && (code === "PAGE" || code === "NUMPAGES")) {
-			state.out = `${state.out.slice(0, field.resultAt)}<w:fldSimple w:instr=" ${code} ">${state.out.slice(field.resultAt)}</w:fldSimple>`
+		if (local && (code === "PAGE" || code === "NUMPAGES" || odfFieldKept(instruction))) {
+			this.leafField(instruction, field.resultAt, state)
 
 			return
 		}
 
-		if (local && odfFieldKept(field.code)) {
-			state.out = `${state.out.slice(0, field.resultAt)}<w:fldSimple w:instr="${escapeAttribute(` ${field.code.trim()} `)}">${state.out.slice(field.resultAt)}</w:fldSimple>`
-
-			return
-		}
-
-		const target = code === "HYPERLINK" ? hyperlinkTarget(field.code) : undefined
+		const target = code === "HYPERLINK" ? hyperlinkTarget(instruction) : undefined
 
 		if (local && target !== undefined) {
 			const id = this.linkId(target)
@@ -1524,7 +1747,7 @@ export class Lowering {
 
 		// MACROBUTTON and GOTOBUTTON show the text their instruction ends with: as text.
 		if ((code === "MACROBUTTON" || code === "GOTOBUTTON") && field.resultAt < 0) {
-			const shown = field.code
+			const shown = instruction
 				.trim()
 				.split(/\s+/u)
 				.slice(2)
@@ -1541,6 +1764,79 @@ export class Lowering {
 		if (code !== "" && field.resultAt >= 0) this.lossy.add("field")
 	}
 
+	// The fields begun in the paragraph just lowered that nothing separates or ends end with it, counted: what follows
+	// is no field's code.
+	private endUnclosed(): void {
+		if (this.unclosedFrom < 0) return
+
+		const began = this.fields.splice(this.unclosedFrom)
+		const open = began.filter(field => !field.unclosed || field.phase !== "code")
+
+		this.unclosedFrom = -1
+		this.codeFields -= began.length - open.length
+		this.lossy.add("field", began.length - open.length)
+		appendAll(this.fields, open)
+	}
+
+	// The document's field begins with neither a separator nor an end in their story, paired as fieldChar pairs them.
+	private unclosedFields(): ReadonlySet<number> {
+		const document = this.document
+		const scopes = new Map<number, FieldScope>([[document.documentElement(), { open: [], deleted: false }]])
+
+		for (let node = 0; node < document.count; node++) {
+			if (document.kind(node) !== NodeKind.Element || document.localName(node) !== "fldChar") continue
+
+			const open = this.fieldScope(node, scopes).open
+
+			if (open === undefined) continue
+
+			const type = document.attribute(node, "w:fldCharType")
+			const last = open.at(-1)
+
+			if (type === "begin") open.push({ node, code: true })
+			else if (type === "separate" && last !== undefined) last.code = false
+			else if (type === "end") open.pop()
+		}
+
+		const unclosed = new Set<number>()
+
+		for (const open of new Set([...scopes.values()].map(scope => scope.open)))
+			for (const field of open ?? []) if (field.code) unclosed.add(field.node)
+
+		return unclosed
+	}
+
+	// What a field character is lowered in: the text box, note or comment holding it, else the part. `scopes`: that of
+	// each element above the field characters read so far, so that each is looked at once.
+	private fieldScope(node: number, scopes: Map<number, FieldScope>): FieldScope {
+		const document = this.document
+		const path: number[] = []
+		let at = document.parent(node)
+
+		if (document.localName(at) !== "r" && document.localName(at) !== "Choice" && document.localName(at) !== "Fallback") return NO_FIELDS
+
+		for (; at >= 0 && !scopes.has(at); at = document.parent(at)) path.push(at)
+
+		let scope = scopes.get(at) ?? NO_FIELDS
+
+		for (const holder of path.reverse()) {
+			const local = document.localName(holder)
+
+			if (FIELD_STORIES.has(local)) scope = { open: [], deleted: false }
+			// The branch lowered is known from its mc:AlternateContent.
+			else if (local === "Choice" || local === "Fallback") scope = scopes.get(holder) ?? NO_FIELDS
+			// A block-level deletion is lowered as its text.
+			else if (!FIELD_HOLDERS.has(local) || (local === "p" && scope.deleted)) scope = NO_FIELDS
+			else if ((local === "del" || local === "moveFrom") && !scope.deleted) scope = { open: scope.open, deleted: true }
+
+			scopes.set(holder, scope)
+
+			if (local === "AlternateContent") scopes.set(this.alternate(holder), scope)
+		}
+
+		return scope
+	}
+
 	// A link target's package id, as a URI; undefined (counted) for a target no URI names.
 	private linkId(target: string): string | undefined {
 		const uri = linkUri(target)
@@ -1554,7 +1850,9 @@ export class Lowering {
 	private text(text: string, state: ParagraphOut): void {
 		if (text === "" || this.suppressed()) return
 
-		state.out += `<w:r><w:t xml:space="preserve">${escapeText(text)}</w:t></w:r>`
+		const color = state.color === undefined ? "" : `<w:rPr><w:color w:val="${state.color}"/></w:rPr>`
+
+		state.out += `<w:r>${color}<w:t xml:space="preserve">${escapeText(text)}</w:t></w:r>`
 	}
 
 	// Office Math (m:oMath, m:oMathPara) as a formula object in a frame of its own, inline:
@@ -1730,9 +2028,10 @@ export class Lowering {
 			(preset === undefined || preset === "rect") &&
 			this.descendant(holder, "custGeom") < 0
 		) {
-			const content = this.boxBlocks(boxes[0] ?? -1)
+			const { look, color } = this.boxLook(holder, top)
+			const content = this.boxBlocks(boxes[0] ?? -1, color).join("")
 
-			state.out += `${runOpen}<w:drawing><wp:${placement}${attributes}>${inner}${this.boxLook(holder)}<w:txbxContent>${content}</w:txbxContent></wp:${placement}></w:drawing></w:r>`
+			state.out += `${runOpen}<w:drawing><wp:${placement}${attributes}>${inner}${look}<w:txbxContent>${content}</w:txbxContent></wp:${placement}></w:drawing></w:r>`
 
 			return
 		}
@@ -1749,7 +2048,7 @@ export class Lowering {
 		// Anything else (ink, a 3D model, a part that is missing): not drawn; the text it holds written after the paragraph.
 		this.lossy.add("drawing")
 
-		for (const box of boxes) state.after.push(this.boxBlocks(box))
+		for (const box of boxes) appendAll(state.after, this.boxBlocks(box))
 	}
 
 	// A drawing's graphic in the lowered form the converter's shape writer reads, "" for one it has none for:
@@ -1894,8 +2193,8 @@ export class Lowering {
 			// A line holds no text: written after the paragraph.
 			if (line) {
 				this.lossy.add("drawing")
-				state.after.push(this.boxBlocks(box))
-			} else text = `<w:txbxContent>${this.boxBlocks(box)}</w:txbxContent>`
+				appendAll(state.after, this.boxBlocks(box))
+			} else text = `<w:txbxContent>${this.boxBlocks(box, undefined, false).join("")}</w:txbxContent>`
 		} else if (drawingText >= 0 && !line) {
 			let inner = ""
 
@@ -1968,7 +2267,7 @@ export class Lowering {
 
 				this.lossy.add("drawing")
 
-				for (const box of this.descendants(child, "txbxContent")) state.after.push(this.boxBlocks(box))
+				for (const box of this.descendants(child, "txbxContent")) appendAll(state.after, this.boxBlocks(box))
 			}
 		}
 
@@ -2076,43 +2375,47 @@ export class Lowering {
 		return `<a:blip r:embed="${this.ids.picture(part)}"${effects === "" ? "/>" : `>${effects}</a:blip>`}${crop === "" ? "" : `<a:srcRect${crop}/>`}${turn === "" && flips === "" ? "" : `<a:xfrm${turn}${flips}/>`}`
 	}
 
-	// A text box shape's insets (wps:bodyPr), outline (a:ln) and fill (a:solidFill) as the
-	// converter's frame writer reads them: a:bodyPr insets, a:line value (an fo:border), a:fill color.
-	private boxLook(holder: number): string {
+	// A text box shape's insets (wps:bodyPr), fill and outline (its wps:spPr's, else its wps:style's) as the converter's
+	// frame writer reads them: a:bodyPr insets, a:fill color (opacity, when not opaque), a:line value (an fo:border); and
+	// the colour its style gives its text. A gradient's first colour stands for it, a dashed line is written solid, each
+	// counted.
+	private boxLook(holder: number, shape: number): { readonly look: string; readonly color: string | undefined } {
 		const document = this.document
 		const body = this.descendant(holder, "bodyPr")
-		let out = `<a:bodyPr${this.attributes(body, ["lIns", "tIns", "rIns", "bIns"])}/>`
-		const shape = this.descendant(holder, "spPr")
-		const rgb = (node: number): string | undefined => {
-			const value = document.attribute(this.child(node, "srgbClr"), "val")
+		const properties = this.child(shape, "spPr")
+		const style = this.child(shape, "style")
+		let look = `<a:bodyPr${this.attributes(body, ["lIns", "tIns", "rIns", "bIns"])}/>`
 
-			return value !== undefined && /^[0-9A-Fa-f]{6}$/u.test(value) ? `#${value.toLowerCase()}` : undefined
+		if (style < 0 && !["solidFill", "gradFill", "blipFill", "pattFill", "ln"].some(local => this.child(properties, local) >= 0))
+			return { look, color: undefined }
+
+		const writer = new ShapeWriter(document, drawingReader(document), this.drawingTheme(), new ShapeStyles())
+		const graphic = new Map(writer.graphic(properties, style, false))
+		const fill = graphic.get("draw:fill-color")
+		const opacity = graphic.get("draw:opacity")
+		const line = graphic.get("svg:stroke-color")
+
+		this.lossy.add("drawing", writer.lost)
+
+		if (fill !== undefined) look += `<a:fill color="${fill}"${opacity === undefined ? "" : ` opacity="${opacity}"`}/>`
+
+		if (line !== undefined) {
+			const width = writer.lineWidth(properties, style) / EMU_PER_PT
+
+			look += `<a:line value="${String(Math.round(width * 100) / 100)}pt solid ${line}"/>`
 		}
 
-		if (shape < 0) return out
+		const color = writer.fontColor(style)
 
-		const fill = this.child(shape, "solidFill")
-		const fillColor = fill < 0 ? undefined : rgb(fill)
-
-		if (fillColor !== undefined) out += `<a:fill color="${fillColor}"/>`
-
-		const line = this.child(shape, "ln")
-
-		if (line >= 0 && this.child(line, "noFill") < 0) {
-			const lineFill = this.child(line, "solidFill")
-			const color = lineFill < 0 ? undefined : rgb(lineFill)
-			const width = Number(document.attribute(line, "w") ?? "9525") / 12_700
-
-			if (color !== undefined) out += `<a:line value="${String(Math.round(width * 100) / 100)}pt solid ${color}"/>`
-		}
-
-		return out
+		// Black is what text without a colour shows in.
+		return { look, color: color === "#000000" ? undefined : color?.slice(1).toUpperCase() }
 	}
 
 	// VML: an image's data as a picture; a text box's text after the paragraph; anything else not drawn.
 	private vml(node: number, runOpen: string, state: ParagraphOut): void {
 		const document = this.document
-		const image = this.descendant(node, "imagedata")
+		// A text box's own pictures and WordArt are lowered with its text.
+		const image = ownDescendants(document, node, "imagedata")[0] ?? -1
 		const id = image < 0 ? undefined : (document.attribute(image, "r:id") ?? document.attribute(image, "r:pict"))
 		const relationship = id === undefined ? undefined : this.links.relationship(id)
 		const boxes = this.descendants(node, "txbxContent")
@@ -2146,10 +2449,10 @@ export class Lowering {
 		} else if (document.textContent(node).trim() !== "" || boxes.length > 0 || this.descendants(node, "shape").length > 0)
 			this.lossy.add("drawing")
 
-		for (const box of boxes) state.after.push(this.boxBlocks(box))
+		for (const box of boxes) appendAll(state.after, this.boxBlocks(box))
 
 		// WordArt (v:textpath: a watermark's "DRAFT"...): its text in a text box where the shape is.
-		for (const path of this.descendants(node, "textpath")) {
+		for (const path of ownDescendants(document, node, "textpath")) {
 			const text = document.attribute(path, "string") ?? ""
 
 			if (text.trim() === "") continue
@@ -2208,13 +2511,17 @@ export class Lowering {
 		)
 	}
 
-	private boxBlocks(content: number): string {
-		if (content < 0) return ""
+	// `color`: what the box's style gives its text; `headings`: whether what it is written as holds them.
+	private boxBlocks(content: number, color?: string, headings = this.headings): string[] {
+		if (content < 0) return []
 
 		const document = this.document
 		const saved = this.fields
 		const savedCode = this.codeFields
 		const pending = this.pendingBreak
+		const pendingComments = this.pendingComments
+		const outerColor = this.boxColor
+		const outerHeadings = this.headings
 		// A text box's paragraphs are not the body's blocks: no table of contents is written around them.
 		const tocs = this.tocEvents
 		const blocks: string[] = []
@@ -2222,19 +2529,27 @@ export class Lowering {
 		this.fields = []
 		this.codeFields = 0
 		this.pendingBreak = undefined
+		this.pendingComments = new Map()
+		this.boxColor = color
+		this.headings = headings
 		this.tocEvents = undefined
 
 		try {
 			for (let child = document.firstChildElement(content); child >= 0; child = document.nextSiblingElement(child))
 				this.block(child, blocks, () => undefined)
+
+			this.endComments(blocks)
 		} finally {
 			this.fields = saved
 			this.codeFields = savedCode
 			this.pendingBreak = pending
+			this.pendingComments = pendingComments
+			this.boxColor = outerColor
+			this.headings = outerHeadings
 			this.tocEvents = tocs
 		}
 
-		return blocks.join("")
+		return blocks
 	}
 
 	// --- Tables ---
@@ -2283,7 +2598,20 @@ export class Lowering {
 				if (this.styles.conditionalTables.has(document.attribute(this.child(child, "tblStyle"), "w:val") ?? ""))
 					this.lossy.add("tableStyle")
 			} else if (local === "tr") rows.push(child)
-			else if (local === "sdt" || local === "customXml") appendAll(rows, this.wrapped(child, "tr"))
+			else if (local === "sdt" || local === "customXml" || COMMENT_MARKS.has(local)) {
+				for (const item of this.wrapped(child, "tr", true)) {
+					const row = rows.at(-1)
+
+					if (document.localName(item) === "tr") rows.push(item)
+					else if (row === undefined) this.commentMark(item)
+					else {
+						const marks = this.rowComments.get(row)
+
+						if (marks === undefined) this.rowComments.set(row, [item])
+						else marks.push(item)
+					}
+				}
+			}
 		}
 
 		this.tableWidth = 0
@@ -2433,19 +2761,19 @@ export class Lowering {
 	}
 
 	// Rows (cells) a row-level (cell-level) content control or custom XML element holds, at any depth; the element
-	// itself when it is one.
-	private wrapped(node: number, local: string): number[] {
+	// itself when it is one. `marks`: comment range marks among them too.
+	private wrapped(node: number, local: string, marks = false): number[] {
 		const name = node < 0 ? "" : this.document.localName(node)
 
-		if (name === local) return [node]
+		if (name === local || (marks && COMMENT_MARKS.has(name))) return [node]
 		if (name === "permStart") this.lossy.add("documentProtection")
 		if (name === "sdt") {
 			this.lossy.add("contentControl")
 
-			return this.wrapped(this.child(node, "sdtContent"), local)
+			return this.wrapped(this.child(node, "sdtContent"), local, marks)
 		}
 
-		return name === "customXml" || name === "sdtContent" ? this.children(node).flatMap(child => this.wrapped(child, local)) : []
+		return name === "customXml" || name === "sdtContent" ? this.children(node).flatMap(child => this.wrapped(child, local, marks)) : []
 	}
 
 	private children(node: number): number[] {
@@ -2499,8 +2827,14 @@ export class Lowering {
 					else if (name === "ins" || name === "del" || name === "trPrChange") this.lossy.add("trackedChange")
 					else if (name !== "wBefore" && name !== "wAfter" && name !== "cantSplit") this.lossy.add("tableLayout")
 				}
-			} else for (const cell of this.wrapped(child, "tc")) cells += this.cell(cell)
+			} else
+				for (const item of this.wrapped(child, "tc", true)) {
+					if (document.localName(item) === "tc") cells += this.cell(item)
+					else this.commentMark(item)
+				}
 		}
+
+		for (const mark of this.rowComments.get(node) ?? []) this.commentMark(mark)
 
 		// Grid columns a row skips (w:gridBefore, w:gridAfter): empty cells without borders spanning them.
 		const empty = (span: number): string =>
@@ -2526,9 +2860,12 @@ export class Lowering {
 		let properties = ""
 		const blocks: string[] = []
 		const pending = this.pendingBreak
+		const covered = this.covered
+		const merge = this.child(this.child(node, "tcPr"), "vMerge")
 
 		// A break ending a cell's last paragraph starts nothing outside the cell.
 		this.pendingBreak = undefined
+		this.covered ||= merge >= 0 && document.attribute(merge, "w:val") !== "restart"
 
 		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 			const local = document.localName(child)
@@ -2538,6 +2875,7 @@ export class Lowering {
 		}
 
 		this.pendingBreak = pending
+		this.covered = covered
 
 		if (!blocks.some(block => block.startsWith("<w:p>") || block.startsWith("<w:p "))) blocks.push("<w:p/>")
 
@@ -2612,8 +2950,8 @@ export class Lowering {
 		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 			const local = document.localName(child)
 
-			// The Office 2010 drawing branch (wps, wpg, wp14) is what the converter reads; others fall back.
-			if (local === "Choice" && /^(?:wps|wpg|wp14|w14)(?:\s|$)/u.test(document.attribute(child, "Requires") ?? "")) return child
+			// The Office 2010 drawing branch (wps, wpg, wpc, wp14) is what the converter reads; others fall back.
+			if (local === "Choice" && /^(?:wps|wpg|wpc|wp14|w14)(?:\s|$)/u.test(document.attribute(child, "Requires") ?? "")) return child
 			if (local === "Fallback" && fallback < 0) fallback = child
 		}
 
@@ -2814,6 +3152,20 @@ const MEASURES = new Set([
 	"w:pos",
 	"w:space"
 ])
+// Elements whose w:val is an id, a name or text, never a measure.
+const NAMING = new Set([
+	"pStyle",
+	"rStyle",
+	"tblStyle",
+	"basedOn",
+	"next",
+	"link",
+	"name",
+	"aliases",
+	"styleLink",
+	"numStyleLink",
+	"lvlText"
+])
 // A language tag ST_Lang holds that BCP 47 does not (Word writes "es-ES_tradnl"): its language and region.
 const LANGUAGE = /^([A-Za-z]{2,3})(?:-([A-Za-z]{2}|\d{3}))?/u
 
@@ -2825,7 +3177,7 @@ function valueOf(element: string, name: string, value: string): string | undefin
 		return match === null ? undefined : `${match[1] ?? ""}${match[2] === undefined ? "" : `-${match[2]}`}`
 	}
 
-	if (!MEASURES.has(name)) return value
+	if (!MEASURES.has(name) || (name === "w:val" && NAMING.has(element))) return value
 
 	const unit = UNIT.exec(value)
 

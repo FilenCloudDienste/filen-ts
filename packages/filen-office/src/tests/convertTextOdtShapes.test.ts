@@ -145,6 +145,20 @@ describe("DOCX → ODT shapes, groups, charts and SmartArt", () => {
 		expect(lossy).toEqual([])
 	})
 
+	it("writes a heading in a shape as the paragraph a shape holds", async () => {
+		const shape = wsp(
+			box(0, 0, 1_800_000, 900_000),
+			'<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>',
+			'<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>',
+			"Inside"
+		).replace("<w:p>", '<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr>')
+		const { content, lossy } = await converted(`<w:p>${inline(SHAPE_URI, shape, 1_800_000, 900_000)}</w:p>`)
+
+		expect(shape).toContain("<w:outlineLvl")
+		expect(content).toMatch(/<text:p[^>]*>Inside<\/text:p><draw:enhanced-geometry/u)
+		expect(lossy).toEqual([])
+	})
+
 	it("places a shape Word positions by a percentage where its fallback offsets put it", async () => {
 		const percent = (axis: "H" | "V", offset: number): string =>
 			`<mc:AlternateContent><mc:Choice Requires="wp14"><wp:position${axis} relativeFrom="page"><wp14:pctPos${axis}Offset>45500</wp14:pctPos${axis}Offset></wp:position${axis}></mc:Choice>` +
@@ -515,6 +529,95 @@ describe("DOCX → ODT shapes, groups, charts and SmartArt", () => {
 		expect(names).toContain("paragraph:Shape1_2")
 		expect(names).toContain("graphic:Shape1")
 		expect(new Set(names).size).toBe(names.length)
+		expect(lossy).toEqual([])
+	})
+
+	it("draws a canvas its markup compatibility names wpc", async () => {
+		const canvas =
+			`<wpc:wpc xmlns:wpc="${CANVAS_URI}"><wpc:bg/><wpc:whole/>` +
+			wsp(box(0, 0, 900_000, 900_000), '<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>', "", "Member") +
+			"</wpc:wpc>"
+		const { content, lossy } = await converted(
+			`<w:p><w:r><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="wpc">${/<w:drawing>.*<\/w:drawing>/u.exec(inline(CANVAS_URI, canvas, 1_800_000, 900_000))?.[0] ?? ""}</mc:Choice>` +
+				`<mc:Fallback><w:pict><v:group><v:shape><v:textbox><w:txbxContent>${p("Member")}</w:txbxContent></v:textbox></v:shape></v:group></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>`
+		)
+
+		expect(content).toMatch(/<draw:g [^>]*>.*<draw:custom-shape [^>]*>.*Member.*<\/draw:g>/u)
+		expect(content.split("Member")).toHaveLength(2)
+		expect(lossy).toEqual([])
+	})
+
+	it("writes a text box with its fill and line, its own over its style's, and its style's text colour", async () => {
+		const textBox = (rest: string, shapeStyle: string, content: string): string =>
+			`<w:p>${inline(
+				SHAPE_URI,
+				wsp(box(0, 0, 1_800_000, 900_000), '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>', rest, "TEXT")
+					.replace(p("TEXT"), content)
+					.replace("<wps:bodyPr", `${shapeStyle}<wps:bodyPr`),
+				1_800_000,
+				900_000
+			)}</w:p>`
+		const refs = (line: number, fill: number): string =>
+			`<wps:style><a:lnRef idx="${String(line)}"><a:prstClr val="red"/></a:lnRef><a:fillRef idx="${String(fill)}"><a:srgbClr val="4472C4"/></a:fillRef><a:effectRef idx="0"><a:srgbClr val="000000"/></a:effectRef><a:fontRef idx="minor"><a:prstClr val="white"/></a:fontRef></wps:style>`
+		const solid = (color: string): string => `<a:solidFill><a:prstClr val="${color}"/></a:solidFill>`
+		const cases: readonly (readonly [string, string, string | undefined, string, number])[] = [
+			[`${solid("white")}<a:ln w="6350">${solid("black")}</a:ln>`, "", "#ffffff", "0.5pt solid #000000", 0],
+			['<a:ln w="9525"/>', refs(1, 1), "#4472c4", "0.75pt solid #ff0000", 0],
+			["", refs(0, 0), undefined, "none", 0],
+			['<a:noFill/><a:ln w="25400"/>', refs(1, 1), undefined, "2pt solid #ff0000", 0],
+			["<a:ln><a:noFill/></a:ln>", refs(1, 1), "#4472c4", "none", 0],
+			[
+				`<a:gradFill><a:gsLst><a:gs pos="0"><a:prstClr val="lime"/></a:gs><a:gs pos="100000"><a:prstClr val="blue"/></a:gs></a:gsLst></a:gradFill><a:ln>${solid("black")}<a:prstDash val="dash"/></a:ln>`,
+				"",
+				"#00ff00",
+				"0.75pt solid #000000",
+				2
+			]
+		]
+
+		for (const [rest, shapeStyle, fill, line, lost] of cases) {
+			const { content, lossy } = await converted(textBox(rest, shapeStyle, p("Inside")))
+			const own = style(content, /<draw:frame draw:style-name="([^"]+)"[^>]*><draw:text-box>/u.exec(content)?.[1] ?? "")
+
+			expect(own).toContain(fill === undefined ? 'draw:fill="none"' : `draw:fill="solid" draw:fill-color="${fill}"`)
+			expect(own).toContain(`fo:border="${line}"`)
+			expect(lossy).toEqual(lost === 0 ? [] : [{ kind: "drawing", count: lost }])
+		}
+
+		// The style's text colour, for the text that states none: the same runs outside the box have none.
+		const runs =
+			'<w:p><w:r><w:t>plain</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r><w:r><w:rPr><w:b/><w:color w:val="00FF00"/></w:rPr><w:t>green</w:t></w:r></w:p>'
+		const { content } = await converted(`${runs}${textBox("", refs(1, 1), runs)}${runs}`)
+		const colours = ["plain", "bold", "green"].map(text =>
+			[...content.matchAll(new RegExp(`<text:(?:span|p)(?: text:style-name="([^"]*)")?>(?:<text:span>)?${text}<`, "gu"))].map(
+				match =>
+					new RegExp(`style:name="${match[1] ?? "none"}"[^>]*><style:text-properties [^>]*fo:color="([^"]*)"`, "u").exec(
+						content
+					)?.[1]
+			)
+		)
+
+		expect(colours).toEqual([
+			[undefined, "#ffffff", undefined],
+			[undefined, "#ffffff", undefined],
+			["#00ff00", "#00ff00", "#00ff00"]
+		])
+	})
+
+	it("takes a text box's fill, line and text colour from the theme", async () => {
+		const textBox = wsp(
+			box(0, 0, 1_800_000, 900_000),
+			'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>',
+			'<a:solidFill><a:schemeClr val="accent1"><a:alpha val="50000"/></a:schemeClr></a:solidFill>',
+			"Inside"
+		).replace("<wps:bodyPr", `${STYLE.replace('lnRef idx="2"', 'lnRef idx="1"')}<wps:bodyPr`)
+		const { content, lossy } = await converted(`<w:p>${inline(SHAPE_URI, textBox, 1_800_000, 900_000)}</w:p>`)
+		const own = style(content, /<draw:frame draw:style-name="([^"]+)"[^>]*><draw:text-box>/u.exec(content)?.[1] ?? "")
+		const text = /style-name="([^"]*)">(?:<text:span>)?Inside</u.exec(content)?.[1] ?? "none"
+
+		expect(own).toContain('draw:fill="solid" draw:fill-color="#4472c4" draw:opacity="50%"')
+		expect(own).toMatch(/fo:border="0.5pt solid #(?!4472c4)[0-9a-f]{6}"/u)
+		expect(style(content, text)).toContain('fo:color="#ffffff"')
 		expect(lossy).toEqual([])
 	})
 })
