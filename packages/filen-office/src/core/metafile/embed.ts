@@ -313,6 +313,7 @@ export async function expandMetafiles(
 
 	out.width = list.width
 	out.height = list.height
+	out.elementBounds = list.elementBounds
 
 	const host = new ListCopier(out, list, [1, 0, 0, 1, 0, 0], -1)
 

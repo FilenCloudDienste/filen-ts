@@ -9,10 +9,11 @@ import {
 	ItemKind,
 	PATH_COMMAND_COORDS,
 	PathCommand,
+	multiply,
 	type ElementEffects
 } from "./displayList"
 import type { ShapeEffect } from "./fill"
-import { index, MAX_COORD } from "./paintShared"
+import { index, invert, matrixOf, MAX_COORD } from "./paintShared"
 
 // DrawingML outer effects (ECMA-376 §20.1.8: outer shadows, glows, reflections) on a 2D canvas, for every canvas path
 // that draws them: around a slide layer, and around an element nested in a drawing (a grouped shape, picture or
@@ -166,6 +167,25 @@ function union(into: EffectsBox | undefined, box: EffectsBox): EffectsBox {
 		width: Math.max(into.x + into.width, box.x + box.width) - x,
 		height: Math.max(into.y + into.height, box.y + box.height) - y
 	}
+}
+
+// The axis-aligned bounds of `box` placed by `m`.
+function placed(box: EffectsBox, m: ArrayLike<number>): EffectsBox {
+	const [a, b, c, d, e, f] = [m[0] ?? 1, m[1] ?? 0, m[2] ?? 0, m[3] ?? 1, m[4] ?? 0, m[5] ?? 0]
+	const x = a * box.x + c * box.y + e
+	const y = b * box.x + d * box.y + f
+	const [ax, ay, cx, cy] = [a * box.width, b * box.width, c * box.height, d * box.height]
+
+	return {
+		x: x + Math.min(0, ax) + Math.min(0, cx),
+		y: y + Math.min(0, ay) + Math.min(0, cy),
+		width: Math.abs(ax) + Math.abs(cx),
+		height: Math.abs(ay) + Math.abs(cy)
+	}
+}
+
+function finiteBox(box: EffectsBox): boolean {
+	return Number.isFinite(box.x + box.y + box.width + box.height)
 }
 
 function grown(box: EffectsBox, by: number): EffectsBox {
@@ -395,96 +415,176 @@ export function miterReach(
 	return reach
 }
 
-// What an item's vectors paint in drawing space: a path's coordinates (control points bound its curves) widened by its
-// stroke, joins and caps included, an image's box; undefined for a hidden item, null where it cannot be bounded (text,
-// whose glyphs may overflow its box, or malformed data).
-function itemReach(data: DrawingData, item: number): EffectsBox | null | undefined {
-	const ints = data.itemInts
-	const floats = data.itemFloats
-	const i = item * ITEM_INTS
-	const f = item * ITEM_FLOATS
-	const flags = ints[i + ItemInt.FLAGS] ?? 0
-
-	if ((flags & ItemFlag.HIDDEN) !== 0) return undefined
-
-	const kind = ints[i + ItemInt.KIND]
-	const [a = 1, b = 0, c = 0, d = 1, e = 0, ff = 0] = floats.subarray(f, f + 6)
+// The bounds of a path placed by `m` (control points bound its curves): undefined for one without coordinates, null for
+// malformed data.
+function pathReach(
+	data: DrawingData,
+	m: ArrayLike<number>,
+	first: number,
+	count: number,
+	firstCoord: number
+): EffectsBox | null | undefined {
+	const [a, b, c, d, e, f] = [m[0] ?? 1, m[1] ?? 0, m[2] ?? 0, m[3] ?? 1, m[4] ?? 0, m[5] ?? 0]
+	let at = firstCoord
 	let minX = Infinity
 	let minY = Infinity
 	let maxX = -Infinity
 	let maxY = -Infinity
-	const add = (x: number, y: number): void => {
-		const tx = a * x + c * y + e
-		const ty = b * x + d * y + ff
 
-		minX = Math.min(minX, tx)
-		maxX = Math.max(maxX, tx)
-		minY = Math.min(minY, ty)
-		maxY = Math.max(maxY, ty)
-	}
+	if (first < 0 || count < 0 || at < 0 || first + count > data.commands.length) return null
 
-	if (kind === ItemKind.IMAGE) {
-		const x = floats[f + ItemFloat.X] ?? 0
-		const y = floats[f + ItemFloat.Y] ?? 0
-		const w = floats[f + ItemFloat.WIDTH] ?? 0
-		const h = floats[f + ItemFloat.HEIGHT] ?? 0
+	for (let command = first; command < first + count; command++) {
+		const coords = PATH_COMMAND_COORDS[data.commands[command] ?? -1]
 
-		add(x, y)
-		add(x + w, y)
-		add(x, y + h)
-		add(x + w, y + h)
-	} else if (kind === ItemKind.PATH) {
-		const first = index(ints[i + ItemInt.FIRST_COMMAND])
-		const count = index(ints[i + ItemInt.COMMAND_COUNT])
-		let at = index(ints[i + ItemInt.FIRST_COORD])
+		if (coords === undefined || at + coords > data.coords.length) return null
 
-		if (first < 0 || count < 0 || at < 0 || first + count > data.commands.length) return null
+		for (let k = 0; k < coords; k += 2) {
+			const x = data.coords[at + k] ?? 0
+			const y = data.coords[at + k + 1] ?? 0
+			const tx = a * x + c * y + e
+			const ty = b * x + d * y + f
 
-		for (let command = first; command < first + count; command++) {
-			const coords = PATH_COMMAND_COORDS[data.commands[command] ?? -1]
-
-			if (coords === undefined || at + coords > data.coords.length) return null
-
-			for (let k = 0; k < coords; k += 2) add(data.coords[at + k] ?? 0, data.coords[at + k + 1] ?? 0)
-
-			at += coords
+			minX = Math.min(minX, tx)
+			maxX = Math.max(maxX, tx)
+			minY = Math.min(minY, ty)
+			maxY = Math.max(maxY, ty)
 		}
-	} else {
-		return null
+
+		at += coords
 	}
 
-	if (minX === Infinity) return undefined
+	return minX === Infinity ? undefined : { x: minX, y: minY, width: maxX - minX, height: maxY - minY }
+}
+
+// An item's local box (an image's destination, a text's rectangle) in drawing space.
+function boxReach(data: DrawingData, item: number): EffectsBox {
+	const f = item * ITEM_FLOATS
+	const floats = data.itemFloats
+
+	return placed(
+		{
+			x: floats[f + ItemFloat.X] ?? 0,
+			y: floats[f + ItemFloat.Y] ?? 0,
+			width: floats[f + ItemFloat.WIDTH] ?? 0,
+			height: floats[f + ItemFloat.HEIGHT] ?? 0
+		},
+		floats.subarray(f, f + 6)
+	)
+}
+
+// What an item's vectors paint in drawing space: a path's coordinates widened by its stroke, joins and caps included, an
+// image's box; undefined for a hidden item, null where it cannot be bounded (text, whose glyphs may overflow its box, or
+// malformed data).
+function itemReach(data: DrawingData, item: number): EffectsBox | null | undefined {
+	const ints = data.itemInts
+	const i = item * ITEM_INTS
+
+	if (((ints[i + ItemInt.FLAGS] ?? 0) & ItemFlag.HIDDEN) !== 0) return undefined
+
+	const kind = ints[i + ItemInt.KIND]
+	const first = index(ints[i + ItemInt.FIRST_COMMAND])
+	const count = index(ints[i + ItemInt.COMMAND_COUNT])
+	const firstCoord = index(ints[i + ItemInt.FIRST_COORD])
+	const matrix = data.itemFloats.subarray(item * ITEM_FLOATS, item * ITEM_FLOATS + 6)
+	const reach =
+		kind === ItemKind.IMAGE ? boxReach(data, item) : kind === ItemKind.PATH ? pathReach(data, matrix, first, count, firstCoord) : null
+
+	if (reach === null || reach === undefined) return reach
 
 	const stroke = data.strokes[index(ints[i + ItemInt.STROKE])]
 	const width = stroke === undefined || stroke === null ? 0 : (extent(stroke.width, 0) ?? MAX_EXTENT)
 	const join =
 		stroke?.join === "miter" && kind === ItemKind.PATH
-			? miterReach(
-					data.commands,
-					data.coords,
-					index(ints[i + ItemInt.FIRST_COMMAND]),
-					index(ints[i + ItemInt.COMMAND_COUNT]),
-					index(ints[i + ItemInt.FIRST_COORD]),
-					Math.max(1, extent(stroke.miterLimit, 0) ?? MAX_EXTENT)
-				)
+			? miterReach(data.commands, data.coords, first, count, firstCoord, Math.max(1, extent(stroke.miterLimit, 0) ?? MAX_EXTENT))
 			: 1
+	const [a = 1, b = 0, c = 0, d = 1] = matrix
 	const box = grown(
-		{ x: minX, y: minY, width: maxX - minX, height: maxY - minY },
+		reach,
 		(width / 2) * Math.max(join, stroke?.cap === "square" ? Math.SQRT2 : 1) * Math.max(Math.hypot(a, b), Math.hypot(c, d))
 	)
 
-	return Number.isFinite(box.x + box.y + box.width + box.height) ? box : null
+	return finiteBox(box) ? box : null
 }
 
-// What an item adds to the box its effects are cast from: undefined where it cannot be bounded, or lies under a clip
-// (which holds it to its picture's frame); the frame around it stands for it then.
+const clipFrames = new WeakMap<DrawingData, readonly (EffectsBox | undefined)[]>()
+
+// Per clip, the bounds of its outermost one (the frame of the picture a metafile's items are drawn in, however far their
+// own coordinates go); undefined where it cannot be bounded. Measured once per drawing.
+function clipFramesOf(data: DrawingData): readonly (EffectsBox | undefined)[] {
+	const held = clipFrames.get(data)
+
+	if (held !== undefined) return held
+
+	const frames: (EffectsBox | undefined)[] = []
+
+	for (const clip of Array.isArray(data.clips) ? data.clips : []) {
+		const parent = index(clip?.parent)
+		let frame = parent < frames.length ? frames[parent] : undefined
+
+		if (frame === undefined && clip !== undefined && clip !== null) {
+			for (const shape of [clip, ...(Array.isArray(clip.shapes) ? clip.shapes : [])]) {
+				const box = Array.isArray(shape?.matrix)
+					? pathReach(data, shape.matrix, index(shape.firstCommand), index(shape.commandCount), index(shape.firstCoord))
+					: undefined
+
+				if (box !== undefined && box !== null && finiteBox(box)) frame = union(frame, box)
+			}
+		}
+
+		frames.push(frame)
+	}
+
+	clipFrames.set(data, frames)
+
+	return frames
+}
+
+// What an item adds to the box its effects are cast from: its vectors, a text's rectangle, or the frame of the clip it
+// lies under; undefined where it cannot be bounded (the frame around it stands for it then).
 function paintedReach(data: DrawingData, item: number): EffectsBox | undefined {
-	return index(data.itemClips?.[item]) >= 0 ? undefined : (itemReach(data, item) ?? undefined)
+	const clip = index(data.itemClips?.[item])
+
+	if (clip >= 0) return clipFramesOf(data)[clip]
+
+	const reach = itemReach(data, item)
+
+	if (reach !== null || data.itemInts[item * ITEM_INTS + ItemInt.KIND] !== ItemKind.TEXT) return reach ?? undefined
+
+	const box = boxReach(data, item)
+
+	return finiteBox(box) ? box : undefined
+}
+
+// paintedReach with the outer shadow the item carries (a clipped item's stays under the clip).
+function shadowedReach(data: DrawingData, item: number): EffectsBox | undefined {
+	const reach = paintedReach(data, item)
+	const shadow = data.shadows[index(data.itemInts[item * ITEM_INTS + ItemInt.SHADOW])]
+
+	if (reach === undefined || shadow === undefined || shadow === null || index(data.itemClips?.[item]) >= 0) return reach
+
+	let cast = reach
+
+	if (Array.isArray(shadow.matrix)) {
+		const matrix = matrixOf(data.itemFloats, item * ITEM_FLOATS)
+		const inverse = invert(matrix)
+
+		// The shadow's own shape is a transform of the item's local space.
+		if (inverse !== null) cast = placed(reach, multiply(multiply(matrix, shadow.matrix), inverse))
+	}
+
+	const offset = { ...cast, x: cast.x + (extent(shadow.dx, -MAX_EXTENT) ?? 0), y: cast.y + (extent(shadow.dy, -MAX_EXTENT) ?? 0) }
+	const box = union(reach, grown(offset, (extent(shadow.blur, 0) ?? 0) * BLUR_REACH))
+
+	return finiteBox(box) ? box : reach
 }
 
 // What each run's items paint, its nested runs' among them; undefined where nothing of them is bounded. One pass over
 // the items: runs nest, and open in item order.
-function runBoxes(data: DrawingData, runs: readonly ElementEffectRun[]): (EffectsBox | undefined)[] {
+function runBoxes(
+	data: DrawingData,
+	runs: readonly ElementEffectRun[],
+	reachOf: (data: DrawingData, item: number) => EffectsBox | undefined = paintedReach
+): (EffectsBox | undefined)[] {
 	const boxes: (EffectsBox | undefined)[] = runs.map(() => undefined)
 	const open: number[] = []
 	const add = (box: EffectsBox | undefined): void => {
@@ -502,7 +602,7 @@ function runBoxes(data: DrawingData, runs: readonly ElementEffectRun[]): (Effect
 
 		while (runs[next]?.start === item) open.push(next++)
 
-		if (open.length > 0) add(paintedReach(data, item))
+		if (open.length > 0) add(reachOf(data, item))
 	}
 
 	return boxes
@@ -699,6 +799,64 @@ function entryBounds(
 	}
 
 	return out
+}
+
+// `box`, what an element's items paint, with what the element's own blur spreads past it.
+function blurredBox(entry: ElementEffects | undefined, box: EffectsBox | undefined): EffectsBox | undefined {
+	if (box === undefined || typeof entry !== "object" || entry === null || !Array.isArray(entry.effects)) return box
+
+	let radius = 0
+
+	for (const effect of entry.effects as readonly ShapeEffect[])
+		if (effect?.kind === "blur") radius = Math.max(radius, extent(effect.radius, 0) ?? 0)
+
+	// As CSS blur(radius): a deviation of the radius, where a shadow's is half of it.
+	return radius > 0 ? grown(box, radius * 2 * BLUR_REACH) : box
+}
+
+export interface EffectContents {
+	readonly drawing: EffectsBox
+	// By entry of elementEffects; none for an element nothing of which is bounded.
+	readonly elements: ReadonlyMap<number, EffectsBox>
+}
+
+// What a filter around a drawing, or around one of its nested elements, is applied to, in drawing space: what its items
+// paint, the shadows they carry, and the blur and outer effects of the elements nested in it.
+export function effectContents(data: DrawingData): EffectContents {
+	const entries = Array.isArray(data.elementEffects) ? data.elementEffects : []
+	const count = paintedItemCount(data)
+	const runs = elementEffectRuns(data, count)
+	const painted = runBoxes(data, runs, shadowedReach)
+	const elements = new Map<number, EffectsBox>()
+	let drawing: EffectsBox = { x: 0, y: 0, width: coord(data.width, 0) ?? 0, height: coord(data.height, 0) ?? 0 }
+
+	for (let item = 0; item < count; item++) {
+		const reach = shadowedReach(data, item)
+
+		if (reach !== undefined) drawing = union(drawing, reach)
+	}
+
+	// Enclosing elements' runs come first: from the last on, each is whole before it adds to the one around it.
+	for (let k = runs.length - 1; k >= 0; k--) {
+		const at = runs[k]?.entry ?? -1
+		const entry = entries[at]
+		const own = painted[k]
+
+		if (own !== undefined) elements.set(at, union(elements.get(at), own))
+
+		const inside = elements.get(at)
+		// What the element shows, with where its effects land.
+		const lands = entryBounds(entry, inside, blurredBox(entry, inside))
+
+		if (lands === undefined) continue
+
+		const parent = index(entry?.parent)
+
+		if (parent >= 0) elements.set(parent, union(elements.get(parent), lands))
+		else drawing = union(drawing, lands)
+	}
+
+	return { drawing, elements }
 }
 
 // Where the outer effects of a drawing's nested elements land, in drawing space, cast from each element's frame and what

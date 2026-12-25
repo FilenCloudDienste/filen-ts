@@ -535,8 +535,9 @@ export type DrawingText =
 	// Text laid out by the renderer in a rectangle from the local origin (`width` x `height`; 0 for an
 	// unbounded side): lines split at "\n" in `run.text`, wrapped greedily at the width unless `wrap` is off,
 	// cut to the height (whole lines only with `lineLimit`) and trimmed as `trimming` says, aligned per
-	// `align` and `lineAlign`, `lineHeight` apart (local units), each baseline `ascent` (fraction of the em)
-	// below its line's top; clipped to the rectangle when `clip`.
+	// `align` (start is the left side, in right-to-left text too) and `lineAlign`, `lineHeight` apart (local
+	// units), each baseline `ascent` (fraction of the em) below its line's top; clipped to the rectangle when
+	// `clip`.
 	| {
 			readonly kind: "block"
 			readonly run: TextRun
@@ -569,16 +570,20 @@ export interface Shadow {
 	readonly matrix?: readonly number[]
 }
 
-// The effects of an element nested in a drawing (a grouped shape, picture or group: §20.1.8), drawn around the items
-// it gave as one group, inside its enclosing element's (`parent`, an earlier entry, or -1). x, y, width, height: the
-// element's frame in drawing space (its axis-aligned bounds), which a reflection mirrors below.
-export interface ElementEffects {
-	readonly effects: readonly ShapeEffect[]
-	readonly parent: number
+// An element's axis-aligned bounds in drawing space.
+export interface ElementBounds {
 	readonly x: number
 	readonly y: number
 	readonly width: number
 	readonly height: number
+}
+
+// The effects of an element nested in a drawing (a grouped shape, picture or group: §20.1.8), drawn around the items
+// it gave as one group, inside its enclosing element's (`parent`, an earlier entry, or -1). x, y, width, height: the
+// element's frame in drawing space (its axis-aligned bounds), which a reflection mirrors below.
+export interface ElementEffects extends ElementBounds {
+	readonly effects: readonly ShapeEffect[]
+	readonly parent: number
 }
 
 // A clip region: path commands in the list's command and coordinate arrays, placed into drawing space by
@@ -755,6 +760,8 @@ export class DrawingList {
 	// The surface the drawing starts on (a metafile with raster operations composites with it), or undefined
 	// for a transparent one.
 	background: Rgba | undefined = undefined
+	// The axis-aligned bounds of the drawing's own element where it is turned in the frame (see DrawingData).
+	elementBounds: ElementBounds | undefined = undefined
 	private readonly paintIndex = new Map<string, number>()
 	private readonly strokeIndex = new Map<string, number>()
 
@@ -1134,6 +1141,7 @@ export class DrawingList {
 		out.width = this.width
 		out.height = this.height
 		out.background = this.background
+		out.elementBounds = this.elementBounds
 
 		return out
 	}

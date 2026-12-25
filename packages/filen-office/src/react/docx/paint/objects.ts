@@ -287,7 +287,7 @@ async function paintDrawingObject(
 		}
 	})
 
-	paintDrawingEffects(svg, data.effects, data.drawing.width, data.drawing.height, idPrefix)
+	paintDrawingEffects(svg, data.effects, data.drawing.width, data.drawing.height, idPrefix, data.drawing)
 	object.element.appendChild(svg)
 }
 

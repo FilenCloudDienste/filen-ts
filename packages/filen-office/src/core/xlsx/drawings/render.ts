@@ -1,6 +1,6 @@
 import { drawingTheme, type DrawingTheme } from "../../drawingml/color"
 import { DEFAULT_THEME_STYLES } from "../../drawingml/defaultTheme"
-import { DrawingList } from "../../drawingml/displayList"
+import { DrawingList, type ElementBounds } from "../../drawingml/displayList"
 import { carriesShadow, elementEffects } from "../../drawingml/elementEffects"
 import type { ShapeEffect } from "../../drawingml/fill"
 import type { ImageResolver } from "../../drawingml/picture"
@@ -40,6 +40,8 @@ export interface SheetDrawingData {
 	readonly itemClips?: Int32Array
 	readonly elementEffects?: DrawingList["elementEffects"]
 	readonly itemEffects?: Int32Array
+	// The bounds of a turned object, which its effects are drawn around; absent for the frame.
+	readonly elementBounds?: ElementBounds
 	// What is drawn around the whole drawing (glow, soft edge, reflection, further shadows), absent for none.
 	readonly effects?: readonly ShapeEffect[]
 }
@@ -165,6 +167,7 @@ export function compact(list: DrawingList, effects?: readonly ShapeEffect[]): Sh
 		shadows: out.shadows,
 		...(out.itemClips === null ? {} : { clips: out.clips, itemClips: out.itemClips }),
 		...(out.itemEffects === null ? {} : { elementEffects: out.elementEffects, itemEffects: out.itemEffects }),
+		...(out.elementBounds === undefined ? {} : { elementBounds: out.elementBounds }),
 		...(effects === undefined || effects.length === 0 ? {} : { effects })
 	}
 }

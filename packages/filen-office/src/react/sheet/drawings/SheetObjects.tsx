@@ -1599,7 +1599,7 @@ function ObjectDrawing(props: {
 				...(themed ? { ink: OBJECT_INK } : {})
 			})
 
-			paintDrawingEffects(svg, rendered.drawing.effects, rendered.drawing.width, rendered.drawing.height, idPrefix)
+			paintDrawingEffects(svg, rendered.drawing.effects, rendered.drawing.width, rendered.drawing.height, idPrefix, rendered.drawing)
 
 			host.current?.replaceChildren(svg)
 			release(shownMedia.current)

@@ -1,7 +1,18 @@
 import type { XmlDocument } from "../xml/index"
 import { BEVEL_DEFAULT, CAMERAS, MIN_DEPTH, presetTurns } from "./camera3d"
 import { readColor, colorChild } from "./color"
-import { DrawingList, IDENTITY, ItemFlag, ItemKind, PathCommand, boxMatrix, multiply, type Rgba, type TextBodyProps } from "./displayList"
+import {
+	DrawingList,
+	IDENTITY,
+	ItemFlag,
+	ItemKind,
+	PathCommand,
+	boxMatrix,
+	multiply,
+	type ElementBounds,
+	type Rgba,
+	type TextBodyProps
+} from "./displayList"
 import {
 	GROUP_PAINT,
 	NO_PAINT,
@@ -295,7 +306,7 @@ function bodyPrOf(reader: DrawingReader, node: number): number {
 }
 
 // The axis-aligned bounds in drawing space of a `width` x `height` px box placed by `matrix`.
-function placedBounds(matrix: readonly number[], width: number, height: number): { x: number; y: number; width: number; height: number } {
+function placedBounds(matrix: readonly number[], width: number, height: number): ElementBounds {
 	const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = matrix
 	const xs = [e, a * width + e, c * height + e, a * width + c * height + e]
 	const ys = [f, b * width + f, d * height + f, b * width + d * height + f]
@@ -1219,6 +1230,17 @@ export function convertGraphic(
 			const inset = turned ? (xfrm.h * scaleY - xfrm.w * scaleX) / 2 : 0
 
 			frame = { ...frame, scaleX, scaleY, offsetX: inset - xfrm.x * scaleX, offsetY: -inset - xfrm.y * scaleY }
+
+			if (xfrm.rotation !== 0) {
+				const boxWidth = turned ? list.height : list.width
+				const boxHeight = turned ? list.width : list.height
+
+				list.elementBounds = placedBounds(
+					boxMatrix((list.width - boxWidth) / 2, (list.height - boxHeight) / 2, boxWidth, boxHeight, xfrm.rotation, false, false),
+					boxWidth,
+					boxHeight
+				)
+			}
 		}
 
 		walker.element(reader, element, frame)

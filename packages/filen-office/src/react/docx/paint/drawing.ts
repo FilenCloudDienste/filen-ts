@@ -20,6 +20,7 @@ import {
 	type TextRun
 } from "../../../core/drawingml/index"
 import { patternMask } from "../../../core/drawingml/canvas"
+import { effectContents } from "../../../core/drawingml/canvasEffects"
 import { compoundBands, compoundMask, openLineSide, type MaskStroke } from "../../../core/drawingml/compoundLine"
 import { multiply, pathGradientCircle, type Stroke } from "../../../core/drawingml/displayList"
 import { lumTransfer } from "../../../core/drawingml/lum"
@@ -135,6 +136,14 @@ function fmt(value: number): string {
 	const rounded = Math.round(v * 1000) / 1000
 
 	return rounded === 0 ? "0" : String(rounded)
+}
+
+// As fmt, for what multiplies a coordinate (a matrix's scales and skews, a crop of the unit image): single precision's
+// seven significant digits, the noise of a turn as 0.
+function fmtFactor(value: number): string {
+	const v = clamp(value, -MAX_COORD, MAX_COORD, 0)
+
+	return Math.abs(v) < 1e-9 ? "0" : String(Number(v.toPrecision(7)))
 }
 
 function hex(color: number): string {
@@ -432,6 +441,7 @@ class Painter {
 		}
 
 		const entries = Array.isArray(data.elementEffects) ? data.elementEffects : []
+		const contents = effected.length === 0 ? undefined : effectContents(data)
 
 		for (const { entry, group, outermost } of effected) {
 			const effects = entries[entry]
@@ -440,7 +450,15 @@ class Painter {
 			if (effectsOnly && !outermost) continue
 
 			if (effects !== undefined && effects !== null && typeof effects === "object")
-				paintElementEffects(group, effects.effects, effects, `${this.id("e")}-`, this.defs(), effectsOnly)
+				paintElementEffects(
+					group,
+					effects.effects,
+					effects,
+					`${this.id("e")}-`,
+					this.defs(),
+					effectsOnly,
+					contents?.elements.get(entry)
+				)
 		}
 	}
 
@@ -680,7 +698,7 @@ class Painter {
 
 		if (a === 1 && b === 0 && c === 0 && d === 1 && e === 0 && f === 0) return ""
 
-		return `matrix(${fmt(a)} ${fmt(b)} ${fmt(c)} ${fmt(d)} ${fmt(e)} ${fmt(f)})`
+		return `matrix(${fmtFactor(a)} ${fmtFactor(b)} ${fmtFactor(c)} ${fmtFactor(d)} ${fmt(e)} ${fmt(f)})`
 	}
 
 	private transform(f: number): string {
@@ -1418,7 +1436,7 @@ class Painter {
 		viewport.setAttribute("y", fmt(y))
 		viewport.setAttribute("width", fmt(width))
 		viewport.setAttribute("height", fmt(height))
-		viewport.setAttribute("viewBox", `${fmt(left)} ${fmt(top)} ${fmt(cropWidth)} ${fmt(cropHeight)}`)
+		viewport.setAttribute("viewBox", [left, top, cropWidth, cropHeight].map(fmtFactor).join(" "))
 		viewport.setAttribute("preserveAspectRatio", "none")
 		element.setAttribute("width", "1")
 		element.setAttribute("height", "1")
@@ -1841,6 +1859,7 @@ class Painter {
 		const top = blockTop(text.lineAlign, height, total)
 		const anchor = text.align === "middle" ? "middle" : text.align === "end" ? "end" : "start"
 		const x = anchor === "middle" ? width / 2 : anchor === "end" ? width : 0
+		const rtl = text.rtl === true
 		const ascent = clamp(text.ascent, 0, 3, 0.9) * size
 		const group = this.el("g")
 		const transform = this.transform(f)
@@ -1873,8 +1892,9 @@ class Painter {
 			line.setAttribute("y", fmt(top + k * lineHeight + ascent))
 			line.setAttributeNS(XML_NS, "xml:space", "preserve")
 
-			if (anchor !== "start") line.setAttribute("text-anchor", anchor)
-			if (text.rtl === true) line.setAttribute("direction", "rtl")
+			// `align` is a side of the rectangle, text-anchor an end of the text in its direction.
+			if (anchor !== (rtl ? "end" : "start")) line.setAttribute("text-anchor", rtl && anchor === "start" ? "end" : anchor)
+			if (rtl) line.setAttribute("direction", "rtl")
 
 			if (widest > 0 && natural > 0) {
 				line.setAttribute("textLength", fmt((natural * width) / widest))

@@ -565,3 +565,61 @@ describe("WordArt warps on screen", () => {
 		expect(svgWarp(warped("textPlain", "vert"))).toBeUndefined()
 	})
 })
+
+describe("text laid out in its rectangle", () => {
+	// The physical extent of a `length` px line placed at `x` by an SVG text-anchor in `direction`.
+	const extentOf = (line: Element | null, length: number): readonly [number, number] => {
+		const x = Number(line?.getAttribute("x"))
+		const anchor = line?.getAttribute("text-anchor") ?? "start"
+		const rtl = line?.getAttribute("direction") === "rtl"
+
+		if (anchor === "middle") return [x - length / 2, x + length / 2]
+
+		return (anchor === "start") === rtl ? [x - length, x] : [x, x + length]
+	}
+
+	it.each([
+		["start", false, 0],
+		["middle", false, 30],
+		["end", false, 60],
+		["start", true, 0],
+		["middle", true, 30],
+		["end", true, 60]
+	] as const)("places a line at its %s in the rectangle, right to left: %s", (align, rtl, left) => {
+		const target = list()
+		const text = target.text({
+			kind: "block",
+			run: {
+				text: "abcd",
+				size: 10,
+				font: "",
+				color: rgba("000000"),
+				bold: false,
+				italic: false,
+				underline: "none",
+				strike: "noStrike",
+				baseline: 0,
+				spacing: 0,
+				caps: "none",
+				lineBreak: false
+			},
+			width: 80,
+			height: 20,
+			align,
+			lineAlign: "start",
+			wrap: false,
+			clip: true,
+			lineLimit: false,
+			trimming: "none",
+			lineHeight: 12,
+			ascent: 0.9,
+			rtl
+		})
+
+		target.addItem(ItemKind.TEXT, IDENTITY, 0, 0, 80, 20, 0, 0, -1, -1, text, -1, 0, 0)
+
+		const svg = paintDrawing(data(target), { ...context(), measureText: () => 20 })
+
+		expect(extentOf(svg.querySelector("text"), 20)).toEqual([left, left + 20])
+	})
+})

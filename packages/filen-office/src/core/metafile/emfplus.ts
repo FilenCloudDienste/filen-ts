@@ -1537,10 +1537,11 @@ export class EmfPlus {
 		const [x, y, w, h] = layout
 		const position = (value: number): "start" | "middle" | "end" => (value === 1 ? "middle" : value === 2 ? "end" : "start")
 		const trims = ["none", "character", "word", "ellipsisCharacter", "ellipsisWord", "ellipsisPath"] as const
-		const rtl = (formatFlags & 0x1) !== 0
 		// DirectionVertical: lines run down the rectangle and advance right to left, so the block is laid out
 		// with the sides swapped and turned a quarter clockwise about the rectangle's top-right corner.
 		const vertical = (formatFlags & 0x2) !== 0
+		// DirectionRightToLeft turns horizontal lines; of vertical text it only orders the columns.
+		const rtl = !vertical && (formatFlags & 0x1) !== 0
 		const width = Math.max(0, vertical ? h : w)
 		const height = Math.max(0, vertical ? w : h)
 		// GDI+ pads each line by the format's margins, 1/6 em each without a format (GenericDefault).
@@ -1550,7 +1551,9 @@ export class EmfPlus {
 		const after = rtl ? lead : trail
 		const padded = width <= 0 || width > before + after
 		const inner = padded && width > 0 ? width - before - after : width
-		const blockAlign = position(align)
+		const side = position(align)
+		// Near is where a line starts, the right side in right-to-left text; a block's align is a side of its rectangle.
+		const blockAlign = !rtl || side === "middle" ? side : side === "start" ? "end" : "start"
 		// An unbounded line is placed at the origin per its alignment, with the margins outside its text.
 		const shift = !padded ? 0 : width > 0 || blockAlign === "start" ? before : blockAlign === "end" ? -after : (before - after) / 2
 		const clip = (formatFlags & 0x4000) === 0 && width > 0 && height > 0

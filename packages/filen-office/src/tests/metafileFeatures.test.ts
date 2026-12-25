@@ -642,6 +642,62 @@ describe("EMF+ paints, pens and text", () => {
 		expect([0, 1, 2, 3, 4, 5].map(field => vertical.itemFloat(0, field))).toEqual([0, 1, -1, 0, 45, 5])
 	})
 
+	it("aligns right-to-left DrawString text from the right side of the layout rectangle", () => {
+		const font = plusRecord(0x4008, 0x0602, writer => writer.u32(0xdbc01002).f32(12).u32(2).i32(0).u32(0).u32(5).utf16("Arial"))
+		// StringFormatFlags, StringAlignment, margins of 1/2 em (leading) and 1/4 em.
+		const draw = (flags: number, align: number, width: number): readonly [string | undefined, number] => {
+			const format = plusRecord(0x4008, 0x0703, writer => {
+				writer.u32(0xdbc01002).u32(flags).u32(0).u32(align).u32(0).u32(0).u32(0).f32(0).u32(0).f32(0.5).f32(0.25).f32(1)
+				writer.u32(0).u32(0).u32(0)
+			})
+			const text = plusRecord(0x401c, 0x8002, writer =>
+				writer.u32(0xff000000).u32(3).u32(2).f32(5).f32(5).f32(width).f32(20).utf16("Hi")
+			)
+			const list = converted(
+				new EmfBuilder()
+					.plus([plusHeader(false)])
+					.plus([font, format, text])
+					.build()
+			).list
+			const block = list.texts[0]
+
+			return [block?.kind === "block" ? block.align : undefined, list.itemFloat(0, ItemFloat.E)]
+		}
+
+		expect([0, 1, 2].map(align => draw(0, align, 40)[0])).toEqual(["start", "middle", "end"])
+		expect([0, 1, 2].map(align => draw(1, align, 40)[0])).toEqual(["end", "middle", "start"])
+		// Without a width the line runs from the origin, its margin on the side it starts from.
+		expect(draw(0, 0, 0)).toEqual(["start", 11])
+		expect(draw(1, 0, 0)).toEqual(["end", -1])
+	})
+
+	it("starts vertical DrawString lines at the top when their columns run right to left", () => {
+		const font = plusRecord(0x4008, 0x0602, writer => writer.u32(0xdbc01002).f32(12).u32(2).i32(0).u32(0).u32(5).utf16("Arial"))
+		const draw = (align: number): ReturnType<typeof converted>["list"] => {
+			// Both direction flags, margins of 1/2 em (leading) and 1/4 em.
+			const format = plusRecord(0x4008, 0x0703, writer => {
+				writer.u32(0xdbc01002).u32(0x3).u32(0).u32(align).u32(0).u32(0).u32(0).f32(0).u32(0).f32(0.5).f32(0.25).f32(1)
+				writer.u32(0).u32(0).u32(0)
+			})
+			const text = plusRecord(0x401c, 0x8002, writer =>
+				writer.u32(0xff000000).u32(3).u32(2).f32(5).f32(5).f32(20).f32(80).utf16("Hi")
+			)
+
+			return converted(
+				new EmfBuilder()
+					.plus([plusHeader(false)])
+					.plus([font, format, text])
+					.build()
+			).list
+		}
+
+		expect([0, 1, 2].map(align => draw(align).texts[0])).toMatchObject(
+			["start", "middle", "end"].map(align => ({ kind: "block", width: 71, align, rtl: false }))
+		)
+		// The first column at the right edge, the leading margin above it.
+		expect([0, 1, 2, 3, 4, 5].map(field => draw(0).itemFloat(0, field))).toEqual([0, 1, -1, 0, 25, 11])
+	})
+
 	it("strokes only DrawCurve's segments from Offset, shaped by the hidden points", () => {
 		const pen = plusRecord(0x4008, 0x0200, writer =>
 			writer.u32(0xdbc01002).u32(0).u32(0).u32(0).f32(1).u32(0xdbc01002).u32(0).u32(0xff000000)

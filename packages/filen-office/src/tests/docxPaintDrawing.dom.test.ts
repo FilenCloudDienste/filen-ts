@@ -495,6 +495,42 @@ describe("paintDrawing", () => {
 		expect(drawn?.getAttribute("height")).toBe("50")
 	})
 
+	it("keeps the digits of fine scales and crops, which multiply large extents", () => {
+		const target = list(960, 480)
+		const whole = target.image(image())
+		const strip = target.image(image({ crop: { left: 96 / 2048, top: 0, right: 1 - 128 / 2048, bottom: 0 } }))
+		const scale = 1 / 15
+
+		target.addItem(ItemKind.IMAGE, [scale, 0, 0, scale, 0, 0], 0, 0, 14400, 7200, 0, 0, -1, -1, whole, -1, 0, 0)
+		// A quarter turn, whose cosine is only noise.
+		target.addItem(
+			ItemKind.IMAGE,
+			[Math.cos(Math.PI / 2), 1, -1, Math.cos(Math.PI / 2), 50, 0],
+			0,
+			0,
+			32,
+			32,
+			0,
+			0,
+			-1,
+			-1,
+			strip,
+			-1,
+			0,
+			0
+		)
+
+		const svg = paintDrawing(data(target), context({ "/word/media/image1.png": "blob:x" }))
+		const [fine, turned] = Array.from(svg.querySelectorAll("[transform]")).map(element => element.getAttribute("transform") ?? "")
+		const matrix = /^matrix\((.*)\)$/.exec(fine ?? "")?.[1]?.split(" ") ?? []
+
+		expect(matrix).toHaveLength(6)
+		expect(Math.abs(Number(matrix[0]) * 14400 - 960)).toBeLessThan(0.01)
+		expect(Math.abs(Number(matrix[3]) * 7200 - 480)).toBeLessThan(0.01)
+		expect(turned).toBe("matrix(0 1 -1 0 50 0)")
+		expect(svg.querySelector("svg")?.getAttribute("viewBox")).toBe("0.046875 0 0.015625 1")
+	})
+
 	it("adds one drop-shadow filter per distinct shadow", () => {
 		const target = list()
 		const fill = target.paint({ kind: "solid", color: rgba("000000") })

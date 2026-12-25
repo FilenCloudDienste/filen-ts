@@ -153,7 +153,7 @@ async function drawingMarkup(job: PrintJob, drawing: SheetDrawingData, width: nu
 		imageUrl: image => inline?.get(image) ?? urls.get(image.svgPartName ?? image.partName ?? "")
 	})
 
-	paintDrawingEffects(svg, drawing.effects, drawing.width, drawing.height, idPrefix)
+	paintDrawingEffects(svg, drawing.effects, drawing.width, drawing.height, idPrefix, drawing)
 
 	svg.setAttribute("width", String(width))
 	svg.setAttribute("height", String(height))
