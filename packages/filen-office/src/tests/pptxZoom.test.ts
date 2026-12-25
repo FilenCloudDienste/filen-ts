@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { openPptx } from "../core/pptx/package"
-import type { Deck, ShapeNode, SlideNode } from "../core/presentation/model"
+import { importedSlideParts } from "../core/pptx/write/importSlide"
+import { parseXml } from "../core/xml/index"
+import { isRefused } from "../core/presentation/refusal"
+import type { DeckOp } from "../core/presentation/edit/ops"
+import type { Deck, ShapeNode, SlideNode, SlideRef } from "../core/presentation/model"
+import { review } from "../dom/presentation/engine/review"
 import { DEFAULT_SHOW_OPTIONS, ShowNavigator, type ShowPosition } from "../react/presentation/show/timeline"
 import { presentationActions, type PresentationJump } from "../react/presentation/links"
+import { modelVsFile } from "./modelVsFile"
+import { driveSession } from "./odpWriteDrive"
 import { editHarness } from "./presentationEditFixtures"
 import { buildPptx, type FixtureOptions } from "./pptxFixtures"
 import { partsOf, saveEdits, text } from "./pptxWriteFixtures"
@@ -381,5 +388,101 @@ describe("a zoom moved and resized", () => {
 			[0, 0, 2000000, 1500000],
 			[2000000, 1500000, 2000000, 1500000]
 		])
+	})
+})
+
+describe("a zoom on a slide pasted into another deck", () => {
+	// The slide's markup as pasted, its Zooms and jumps naming slides of the deck it was copied from.
+	async function pasted(shapes: string): Promise<string> {
+		const parts = await partsOf(buildPptx(options(shapes)))
+		const out = importedSlideParts(
+			[
+				{
+					name: "/ppt/slides/slide1.xml",
+					contentType: "application/vnd.openxmlformats-officedocument.presentationml.slide+xml",
+					bytes: parts.get("ppt/slides/slide1.xml") ?? new Uint8Array(0),
+					rels: parts.get("ppt/slides/_rels/slide1.xml.rels") ?? new Uint8Array(0)
+				}
+			],
+			{ layout: "/ppt/slideLayouts/slideLayout1.xml", placeholders: [] }
+		)
+
+		if (isRefused(out)) throw new Error(out.detail)
+
+		const bytes = out[0]?.bytes ?? new Uint8Array(0)
+
+		// Well formed, every prefix bound.
+		parseXml(bytes)
+
+		return new TextDecoder().decode(bytes)
+	}
+
+	it("becomes its Fallback's pictures with next slide jumps, whatever kind of zoom it is", async () => {
+		const xml = await pasted(SLIDE_ZOOM(undefined) + SECTION_ZOOM + SUMMARY_ZOOM)
+
+		expect(xml).not.toMatch(/ZmObj|AlternateContent|hlinksldjump/u)
+		expect(xml.match(/<p:pic>|<p:pic /gu)).toHaveLength(4)
+		expect(xml.match(/<p:grpSp[ >]/gu)).toHaveLength(1)
+		expect(xml.match(/jump=nextslide/gu)).toHaveLength(4)
+	})
+
+	it("carries the declarations of the wrapper and its Fallback to the pictures", async () => {
+		const zoom = SLIDE_ZOOM(undefined)
+			.replace("<mc:AlternateContent ", '<mc:AlternateContent xmlns:q="urn:q" xmlns:w="urn:wrapper" ')
+			.replace("<mc:Fallback>", '<mc:Fallback xmlns:w="urn:fallback">')
+			.replace(
+				'<mc:Fallback xmlns:w="urn:fallback"><p:pic>',
+				'<mc:Fallback xmlns:w="urn:fallback"><p:pic xmlns:q="urn:own" q:a="1" w:b="2">'
+			)
+		const xml = await pasted(zoom)
+
+		expect(xml).not.toContain("AlternateContent")
+		expect(xml).toMatch(/<p:pic [^>]*xmlns:w="urn:fallback"[^>]*>/u)
+		expect(xml.match(/xmlns:q=/gu)).toHaveLength(1)
+		expect(xml).toContain('xmlns:q="urn:own"')
+	})
+
+	it("stays without a Fallback to show, and other alternate content stays as it is", async () => {
+		const bare = SLIDE_ZOOM(undefined).replace(/<mc:Fallback>.*<\/mc:Fallback>/u, "<mc:Fallback/>")
+		const other = SLIDE_ZOOM(undefined).replace(new RegExp(PSLZ, "gu"), "urn:other")
+
+		expect(await pasted(bare)).toContain("sldZmObj")
+		expect(await pasted(other)).toContain("AlternateContent")
+	})
+})
+
+describe("a zoom's slide deleted by a save, the zoom's slide copied before it lands", () => {
+	it("writes the copy, its jump the next slide as the save wrote it", async () => {
+		const d = await driveSession(buildPptx(options(SUMMARY_ZOOM)), "pptx")
+		const slides = [...d.session.deck.slides] as [SlideRef, SlideRef, SlideRef]
+		const run = async (op: DeckOp): Promise<void> => {
+			expect(await d.command(op)).toMatchObject({ ok: true })
+		}
+
+		for (const slide of slides) await review(d.context, slide)
+
+		await run({ family: "slide", kind: "delete", slides: [slides[2]] })
+
+		const release = d.drive.hold()
+		const saving = d.save()
+
+		while (d.drive.received === 0) await new Promise(resolve => setTimeout(resolve, 1))
+
+		// Its reads of the package may wait for the save.
+		const copied = run({ family: "slide", kind: "duplicate", slide: slides[0] })
+
+		await new Promise(resolve => setTimeout(resolve, 0))
+		release()
+		await copied
+		expect((await saving).result).toMatchObject({ kind: "written" })
+
+		for (const again of [false, true]) {
+			if (again) await run({ family: "slide", kind: "hide", slides: [d.session.deck.slides[1] as SlideRef], hidden: true })
+
+			const { result, bytes } = await d.save()
+
+			expect(result).toMatchObject({ kind: "written" })
+			expect(await modelVsFile(d, bytes as Uint8Array, "pptx")).toBe("")
+		}
 	})
 })

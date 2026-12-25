@@ -16,10 +16,11 @@ import {
 	type SlideNode,
 	type Xfrm
 } from "../../../presentation/model"
-import { NodeKind, decodeUtf8, encodeUtf8, escapeAttribute, escapeText } from "../../../xml/index"
+import { NodeKind, decodeUtf8, encodeUtf8, escapeAttribute, escapeText, type XmlDocument } from "../../../xml/index"
+import { concatBytes } from "../../../xml/bytes"
 import { inScope, rootScope } from "../../../anim/prune"
 import type { Fragment } from "../../read/context"
-import type { OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
+import type { GivenIds, OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
 import { odpTargetId } from "../../../anim/odf"
 import { connectorRoute, connectorType, isStraightConnector, odpNamedShapes, type ConnectorRoute } from "./connector"
 import { boxPoint, odfGlueAt, shownShapes, siteAt, type ShownShape } from "../../../presentation/connectors"
@@ -27,6 +28,7 @@ import {
 	OdpStyles,
 	WRITTEN_NAMESPACES,
 	bodyChanges,
+	clearedBodyChanges,
 	declared,
 	cm,
 	effectChanges,
@@ -46,14 +48,20 @@ import {
 	resizedTypeModifiers
 } from "../../../odf/presetShapes"
 import { canonicalName, parseLength } from "../../../odf/index"
-import { isRawPart } from "../../../presentation/edit/ops"
-import { forEachShape } from "../../../presentation/shapes"
 import { DECORATIVE, transformMatrix, xfrmOf } from "../../read/shapes"
 import { resourceFillChanges, resourceLineChanges } from "../resources"
 import { BOXED, LENGTHS, LINES, changedLengths, cornerRadiusOn, emuOf } from "./box"
-import { textScaleOf } from "../../../presentation/edit/apply/design"
+import {
+	keptTextNames,
+	markWrittenText,
+	odpKeptTextMarkup,
+	odpResourceFill,
+	odpResourceLine,
+	odpScaledTextChanges,
+	unmarkWrittenText,
+	type KeptTextNames
+} from "./design"
 import { odpLayoutBox } from "../../../presentation/odpLayoutBox"
-import { keptTextNames, odpKeptTextMarkup, odpResourceFill, odpResourceLine, odpScaledTextChanges, type KeptTextNames } from "./design"
 import { isRefused } from "../../../presentation/refusal"
 import { FORMULA_MEDIA_TYPE } from "../../../convert/text/odtMath"
 import { packagePart } from "../../read/fills"
@@ -241,6 +249,8 @@ export interface Aspects {
 	readonly bodyPr?: boolean
 	readonly geometry?: boolean
 	readonly text?: boolean
+	// Of its text only the text area (text.bodyPr): the paragraphs are the source's.
+	readonly textArea?: boolean
 	readonly alt?: boolean
 	readonly name?: boolean
 	readonly hidden?: boolean
@@ -307,7 +317,7 @@ export const emitOdpShape: OdpEmitFamily = {
 			() => undefined
 		)
 		const aspects = aspectsOfDirt(request)
-		const pieces = writer.element(shape, IDENTITY, aspects, true)
+		const pieces = writer.element(shape, context.mapping ?? IDENTITY, aspects, true)
 
 		return isRefused(pieces) ? pieces : { kind: "markup", pieces }
 	}
@@ -346,6 +356,11 @@ const FILL_ATTRIBUTES: readonly string[] = [...FILL_PROPERTIES, "draw:transparen
 // A start tag: its name (group 1) and its attributes.
 const START_TAG = /^(<[^\s/>]+)(?:\s+[^\s=]+\s*=\s*(?:"[^"]*"|'[^']*'))*/u
 
+// A shape's line: none for a picture without one of its own (written so: it takes none of the deck's default style).
+export function lineOf(shape: ShapeNode): LineProps | "none" | undefined {
+	return shape.props?.ln ?? (shape.kind === "pic" ? "none" : undefined)
+}
+
 // The markup a family (picture, table, chart) writes a shape from: the page's, else the fragment the shape's source is in
 // (markup an undo held, another page), which the writer of that markup hands the family the page's context for.
 export function familyFragment(styles: OdpStyles, context: OdpEmitContext, shape: ShapeNode): Fragment | undefined {
@@ -358,17 +373,42 @@ export function familyFragment(styles: OdpStyles, context: OdpEmitContext, shape
 	return styles.env.sourceFragment(src) ?? page
 }
 
-// The id a shape's source element has, wherever that is (a connector put back from held markup is glued to a shape of the
-// page).
-export function sourceId(shape: ShapeNode, styles: OdpStyles, context: OdpEmitContext): string | undefined {
-	const src = shape.src
-	const fragment = src?.format === "odp" ? familyFragment(styles, context, shape) : undefined
+// A source span with the ids a save gives elements in it (OdpEmitContext.givenIds) on their start tags.
+export function sourceSpan(document: XmlDocument, node: number, given: GivenIds | undefined): Uint8Array {
+	const start = document.start(node)
+	const end = document.end(node)
+	const edits: { readonly from: number; readonly to: number; readonly text: string }[] = []
 
-	if (src === undefined || fragment?.holds(src) !== true) return undefined
+	for (const [element, ids] of given?.get(document) ?? []) {
+		if (document.start(element) < start || document.end(element) > end) continue
 
-	const attributes = fragment.attributes(src.node)
+		const spans = document.attributeSpans(element)
+		const tagEnd = document.openEnd(element) - (document.isSelfClosing(element) ? 2 : 1)
 
-	return attributes.get("xml:id") ?? attributes.get("draw:id")
+		for (const [name, value] of ids) {
+			let k = 0
+
+			while (k < spans.length && decodeUtf8(document.bytes, spans[k] ?? 0, spans[k + 1] ?? 0) !== name) k += 4
+
+			edits.push(
+				k < spans.length
+					? { from: spans[k + 2] ?? 0, to: spans[k + 3] ?? 0, text: escapeAttribute(value) }
+					: { from: tagEnd, to: tagEnd, text: ` ${name}="${escapeAttribute(value)}"` }
+			)
+		}
+	}
+
+	if (edits.length === 0) return document.raw(node)
+
+	const chunks: Uint8Array[] = []
+	let from = start
+
+	for (const edit of edits.sort((a, b) => a.from - b.from)) {
+		chunks.push(document.bytes.subarray(from, edit.from), encodeUtf8(edit.text))
+		from = edit.to
+	}
+
+	return concatBytes([...chunks, document.bytes.subarray(from, end)])
 }
 
 // Writes the shapes of one page (or of a notes page) as markup: patched source elements, copies by span, new ones.
@@ -387,7 +427,9 @@ export class OdpShapeWriter {
 	// The slide's shapes by id with their boxes on the slide (walked once a writer, for glued connector ends).
 	private shown: ReadonlyMap<number, ShownShape> | undefined = undefined
 	// The scaled copies of kept shapes' text styles this writer made (odpKeptTextMarkup).
-	private readonly keptNames: KeptTextNames = keptTextNames()
+	private keptNames: KeptTextNames = keptTextNames()
+	// How many shapes kept as written at a text scale the one being written is in (itself included).
+	private keeping = 0
 
 	constructor(
 		context: OdpEmitContext,
@@ -429,16 +471,22 @@ export class OdpShapeWriter {
 	// `extraStyle`: style changes a family of its own adds to the source element's (a picture's crop and adjustments),
 	// derived in one style with the writer's own (a picture's mirror).
 	element(shape: ShapeNode, m: Affine, aspects?: Aspects, force = false, extraStyle?: StyleChanges): EmitPiece[] | Refused {
+		const { env } = this.styles
+		// The scale of the markup the shape is written from: the page's, or what an undo put it back from.
+		const scale =
+			shape.lock === undefined || shape.synthetic === true
+				? 1
+				: env.textScale(shape.src === undefined ? this.fragment : (env.sourceFragment(shape.src) ?? this.fragment))
+
+		if (scale === 1 || !this.textChanged(shape)) return this.shapeElement(shape, m, aspects, force, extraStyle)
+
+		this.keeping++
+
 		const pieces = this.shapeElement(shape, m, aspects, force, extraStyle)
 
-		if (
-			isRefused(pieces) ||
-			shape.lock === undefined ||
-			shape.synthetic === true ||
-			textScaleOf(this.context.deck) === 1 ||
-			!holdsText(shape)
-		)
-			return pieces
+		this.keeping--
+
+		if (isRefused(pieces)) return pieces
 
 		// A shape kept as written holds its text at the text scale the content took through scaled copies of its styles.
 		const fragment = this.fragment
@@ -451,14 +499,27 @@ export class OdpShapeWriter {
 						? decodeUtf8(piece)
 						: fragment === undefined
 							? undefined
-							: decodeUtf8(fragment.document.raw(piece.hole))
+							: decodeUtf8(sourceSpan(fragment.document, piece.hole, this.context.givenIds))
 
 			if (markup === undefined) return piece
 
-			const scaled = odpKeptTextMarkup(markup, this.context.deck, this.styles, this.keptNames)
+			const scaled = odpKeptTextMarkup(markup, scale, this.styles, this.keptNames)
+			const written = this.keeping === 0 ? unmarkWrittenText(scaled) : scaled
 
-			return scaled === markup ? piece : scaled
+			return written === markup ? piece : written
 		})
+	}
+
+	// Whether a shape holds text (its own or a member's) other than its markup reads: markup an undo put back from
+	// before a scaled size change reads as the session has it, and is written as it is.
+	private textChanged(shape: ShapeNode): boolean {
+		if (shape.text !== undefined) {
+			const aspects = this.aspectsOf(shape)
+
+			if (aspects === undefined || aspects.text === true) return true
+		}
+
+		return (shape.children ?? []).some(child => this.textChanged(child))
 	}
 
 	private shapeElement(shape: ShapeNode, m: Affine, aspects?: Aspects, force = false, extraStyle?: StyleChanges): EmitPiece[] | Refused {
@@ -478,17 +539,18 @@ export class OdpShapeWriter {
 
 			if (foreign === undefined || foreign === this.fragment) return this.whole(shape, m)
 
-			const pieces = new OdpShapeWriter(this.context, foreign, this.slide, this.aspectsOf).element(
-				shape,
-				m,
-				aspects,
-				force,
-				extraStyle
-			)
+			const writer = new OdpShapeWriter(this.context, foreign, this.slide, this.aspectsOf)
+
+			writer.keptNames = this.keptNames
+			writer.keeping = this.keeping
+
+			const pieces = writer.element(shape, m, aspects, force, extraStyle)
 
 			if (isRefused(pieces)) return pieces
 
-			const out = pieces.map(piece => (typeof piece === "object" && "hole" in piece ? foreign.document.raw(piece.hole) : piece))
+			const out = pieces.map(piece =>
+				typeof piece === "object" && "hole" in piece ? sourceSpan(foreign.document, piece.hole, this.context.givenIds) : piece
+			)
 			const first = out[0]
 
 			// Held markup carries the declarations in scope where it was on its start tag (to be read on its own): those in
@@ -508,82 +570,32 @@ export class OdpShapeWriter {
 		// Content a family of its own writes (a table's cells; a picture's image, crop and adjustments): that family writes
 		// the element, patching the frame through this writer for the rest.
 		if (own.frame === true || (own.fill === true && shape.kind === "pic")) {
-			// The families write a shape's box as the page has it: placed by the groups it is in.
 			const request: EmitRequest = {
 				slide: this.slide,
-				shape: moved && shape.xfrm !== undefined ? { ...shape, xfrm: placed(shape.xfrm, m) } : shape,
+				shape,
 				touch: { kind: "shape", slide: this.slide.ref, shape: shape.id, dirt: { kind: "node" } }
 			}
 			const family = this.styles.env.familyOf(request)
 
 			if (family === "table" || family === "picture" || family === "chart") {
-				const look = { ln: own.ln === true, effects: own.effects === true }
-				const markup = markupOf(this.styles.env.dispatch(family, request, { ...this.context, look }))
+				const markup = markupOf(this.styles.env.dispatch(family, request, { ...this.context, aspects: own, mapping: m }))
 
 				return isRefused(markup) ? markup : [this.withTargetId(shape, markup)]
 			}
 		}
 
-		// Kept ink given a fill since it was saved (fillsOpenStroke), or read back from its saved outline, whose units are not
-		// the stroke's own (an undo after the save that took it off).
-		if (
-			shape.ink === true &&
-			shape.lock === undefined &&
-			this.fragment?.name(node) === "draw:path" &&
-			(own.geometry === true || fillsOpenStroke(shape))
-		)
-			return this.whole(shape, m)
+		// Kept ink given a fill since it was saved (fillsOpenStroke).
+		if (shape.lock === undefined && this.fragment?.name(node) === "draw:path" && fillsOpenStroke(shape)) return this.whole(shape, m)
 
-		const changed =
-			hasAspects(own) || moved || force || extraStyle !== undefined || this.unnamed(shape) || this.looseEnds(shape).length > 0
+		const changed = hasAspects(own) || moved || force || extraStyle !== undefined
 
 		if (!changed && (shape.kind !== "grpSp" || !this.membersChanged(shape))) return [{ hole: this.outerNode(node) }]
 
 		return this.patch(shape, node, m, moved ? { ...own, xfrm: true } : own, extraStyle)
 	}
 
-	// Whether the page names a shape whose source has no id.
-	private unnamed(shape: ShapeNode): boolean {
-		const fragment = this.fragment
-		const node = this.sourceNode(shape)
-
-		if (this.context.namedShapes?.has(shape.id) !== true || fragment === undefined || node === undefined) return false
-
-		const ids = fragment.attributes(node)
-
-		return !ids.has("xml:id") && !ids.has("draw:id")
-	}
-
-	// The ends a connector's held markup (a copy's, an undo's) glues to a shape the page does not have.
-	private looseEnds(shape: ShapeNode): AttributeChange[] {
-		const node = this.sourceNode(shape)
-
-		if (shape.kind !== "cxnSp" || shape.src === undefined || !isRawPart(shape.src.part) || node === undefined) return []
-
-		const attributes = this.fragment?.attributes(node)
-
-		return (["start", "end"] as const).flatMap(which => {
-			const ref = attributes?.get(`draw:${which}-shape`)
-
-			if (ref === undefined || shape.connection?.[which] !== undefined) return []
-
-			let found = false
-
-			forEachShape(this.slide.shapes, each => {
-				if ((this.context.targetIds?.get(each.id) ?? sourceId(each, this.styles, this.context)) === ref) found = true
-			})
-
-			return found
-				? []
-				: [
-						{ name: `draw:${which}-shape`, value: null },
-						{ name: `draw:${which}-glue-point`, value: null }
-					]
-		})
-	}
-
-	// Whether a group's members (or their order) differ from its source.
-	private membersChanged(group: ShapeNode): boolean {
+	// Whether a group's members (or their order) differ from its source, or were read from other markup than the page's.
+	membersChanged(group: ShapeNode): boolean {
 		const fragment = this.fragment as Fragment
 		const node = this.sourceNode(group)
 
@@ -601,13 +613,7 @@ export class OdpShapeWriter {
 
 		if (outer.length !== shapeChildren.length || outer.some((at, k) => at !== shapeChildren[k])) return true
 
-		return members.some(
-			member =>
-				hasAspects(this.aspectsOf(member)) ||
-				this.unnamed(member) ||
-				this.looseEnds(member).length > 0 ||
-				(member.kind === "grpSp" && this.membersChanged(member))
-		)
+		return members.some(member => hasAspects(this.aspectsOf(member)) || (member.kind === "grpSp" && this.membersChanged(member)))
 	}
 
 	// --- A source element patched. ---
@@ -633,10 +639,12 @@ export class OdpShapeWriter {
 
 		if (this.grouping && drawId !== undefined && !ids.has("xml:id")) changes.push({ name: "xml:id", value: drawId })
 
-		// The id the save gives a shape without one that the page names (OdpEmitContext.targetIds) goes into its rewritten tag.
+		// The id the save gives a shape whose element has none, or another's (OdpEmitContext.targetIds), goes into its
+		// rewritten tag.
 		const target = this.context.targetIds?.get(shape.id)
 
-		if (target !== undefined && this.unnamed(shape)) changes.push({ name: "xml:id", value: target }, { name: "draw:id", value: target })
+		if (target !== undefined && target !== (ids.get("xml:id") ?? drawId))
+			changes.push({ name: "xml:id", value: target }, { name: "draw:id", value: target })
 
 		// A connector's outline is its route, written with its ends.
 		const route = aspects.geometry === true && LINES.has(name)
@@ -648,8 +656,6 @@ export class OdpShapeWriter {
 
 			appendAll(changes, this.lengthSpellings(shape, changedLengths(box, fragment.attributes(node)), fragment.attributes(node)))
 		}
-
-		appendAll(changes, this.looseEnds(shape))
 
 		// A connector's glued ends that changed; a line glued to a shape becomes a connector (draw:line has no ends to glue).
 		let renamed: string | undefined
@@ -1201,9 +1207,10 @@ export class OdpShapeWriter {
 		flags: readonly AttributeChange[],
 		extra?: StyleChanges
 	): AttributeChange | Refused | undefined {
-		const groups = (["fill", "ln", "effects", "bodyPr"] as const).filter(group => aspects[group] === true)
+		const groups = (["fill", "ln", "effects"] as const).filter(group => aspects[group] === true)
+		const area = aspects.text === true || aspects.textArea === true
 
-		if (groups.length === 0 && aspects.text !== true && flags.length === 0 && extra === undefined) return undefined
+		if (groups.length === 0 && aspects.bodyPr !== true && !area && flags.length === 0 && extra === undefined) return undefined
 
 		const changes = styleChanges()
 
@@ -1223,23 +1230,24 @@ export class OdpShapeWriter {
 				group === "fill"
 					? this.fillAgain(shape, node, aspects, changes)
 					: group === "ln"
-						? this.lineAgain(changes, props.ln, aspects.pristine?.props?.ln)
-						: group === "effects"
-							? effectChanges(changes, props.effects)
-							: bodyChanges(changes, props.bodyPr ?? {}, frame)
+						? this.lineAgain(changes, lineOf(shape), aspects.pristine?.props?.ln)
+						: effectChanges(changes, props.effects)
 
 			if (failed !== undefined) return failed
 		}
 
-		// A body's text area travels with its text (text.bodyPr is what the shape's style says).
-		if (aspects.text === true && aspects.bodyPr !== true && shape.text !== undefined) {
-			const before = aspects.pristine?.text?.bodyPr
+		// A body's text area: the shape's own, else what travels with its text (text.bodyPr is what the shape's style says).
+		const before = aspects.pristine
+		const said = shape.text?.bodyPr
+		const changed = area && JSON.stringify(before?.text?.bodyPr) !== JSON.stringify(said) ? said : undefined
+		const body = aspects.bodyPr === true ? (props.bodyPr ?? changed ?? {}) : changed
 
-			if (before === undefined || JSON.stringify(before) !== JSON.stringify(shape.text.bodyPr)) {
-				const failed = bodyChanges(changes, shape.text.bodyPr, frame)
+		if (body !== undefined) {
+			clearedBodyChanges(changes, { ...before?.text?.bodyPr, ...before?.props?.bodyPr }, { ...said, ...props.bodyPr }, frame)
 
-				if (failed !== undefined) return failed
-			}
+			const failed = bodyChanges(changes, body, frame)
+
+			if (failed !== undefined) return failed
 		}
 
 		const fragment = this.fragment as Fragment
@@ -1247,11 +1255,12 @@ export class OdpShapeWriter {
 		const presentation = attributes.get("presentation:style-name")
 		const graphic = attributes.get("draw:style-name")
 
-		// The style's own text sizes at the text scale the content took (a scaled slide size change, emit/design.ts).
-		if (aspects.text === true)
+		// The style's own text sizes at the text scale the content took (a scaled slide size change, emit/design.ts); notes
+		// keep theirs.
+		if (aspects.text === true && this.slide.kind !== "notes")
 			odpScaledTextChanges(
 				changes,
-				this.context.deck,
+				this.styles.env.textScale(this.fragment),
 				presentation !== undefined
 					? this.styles.style("presentation", presentation)
 					: graphic === undefined
@@ -1354,8 +1363,12 @@ export class OdpShapeWriter {
 		const ended = (end: LineEnd | undefined): boolean => end !== undefined && end.type !== "none"
 		const dashKept =
 			!preset && !(resized && line.custDash !== undefined) && line.dash === before?.dash && same(line.custDash, before?.custDash)
+		// (A style without a line may hold the ends of one it had: they would show with it again.)
 		const endsKept =
-			!(resized && (ended(line.head) || ended(line.tail))) && same(line.head, before?.head) && same(line.tail, before?.tail)
+			kept !== "none" &&
+			!(resized && (ended(line.head) || ended(line.tail))) &&
+			same(line.head, before?.head) &&
+			same(line.tail, before?.tail)
 
 		if (dashKept && endsKept) return lineChanges(changes, line, kept)
 
@@ -1575,7 +1588,9 @@ export class OdpShapeWriter {
 			return isRefused(enhanced) ? enhanced : { attributes: [], enhanced }
 		}
 
-		return refused("unsupported", `a new outline for ${name}`)
+		// No op gives another element an outline (apply/shape.ts odpOutlineRefusal): the session's own of the element (ink it
+		// drew) is what the file holds, on another scale. Any other the check of the written page refuses.
+		return { attributes: [] }
 	}
 
 	// --- Text. ---
@@ -1586,9 +1601,9 @@ export class OdpShapeWriter {
 			shape,
 			touch: { kind: "shape", slide: this.slide.ref, shape: shape.id, dirt: { kind: "text" } }
 		}
-		const result = this.styles.env.dispatch("text", request, this.context)
+		const markup = markupOf(this.styles.env.dispatch("text", request, this.context))
 
-		return markupOf(result)
+		return isRefused(markup) || this.keeping === 0 ? markup : markWrittenText(markup)
 	}
 
 	// The draw:object of a frame showing a formula object (its manifest type, or one a save took out that an undo names
@@ -1642,16 +1657,10 @@ export class OdpShapeWriter {
 		})
 
 		if (family !== "shape") {
-			// A family writes the box as the page has it, and a frame holds no flip (a freeform's places it itself).
-			const box = shape.xfrm === undefined || family === "ink" ? undefined : canonicalBox(shape, placed(shape.xfrm, m))
 			const result = this.styles.env.dispatch(
 				family,
-				{
-					slide: this.slide,
-					shape: box === undefined || box === shape.xfrm ? shape : { ...shape, xfrm: box },
-					touch: { kind: "shape", slide: this.slide.ref, shape: shape.id, dirt: { kind: "node" } }
-				},
-				this.context
+				{ slide: this.slide, shape, touch: { kind: "shape", slide: this.slide.ref, shape: shape.id, dirt: { kind: "node" } } },
+				{ ...this.context, mapping: m }
 			)
 			const markup = markupOf(result)
 
@@ -1710,7 +1719,7 @@ export class OdpShapeWriter {
 						if (typeof piece === "string") members += piece
 						else if (piece instanceof Uint8Array) members += decodeUtf8(piece, 0, piece.length)
 						else if (this.fragment !== undefined) {
-							const raw = this.fragment.document.raw(piece.hole)
+							const raw = sourceSpan(this.fragment.document, piece.hole, this.context.givenIds)
 
 							members += decodeUtf8(raw, 0, raw.length)
 						} else return refused("failed", "a group member copied without its source")
@@ -1878,7 +1887,8 @@ export class OdpShapeWriter {
 		const found = this.shown.get(glued.id)
 		const target = found?.shape
 
-		if (target === undefined || target === shape) return undefined
+		// (A master's field shown on the slide is no element of its page.)
+		if (target === undefined || target === shape || target.synthetic === true) return undefined
 
 		const ref = this.targetIdOf(target)
 
@@ -1936,11 +1946,7 @@ export class OdpShapeWriter {
 
 		if (!this.targets.has(shape.id)) return undefined
 
-		return (
-			this.context.targetIds?.get(shape.id) ??
-			sourceId(shape, this.styles, this.context) ??
-			odpTargetId(shape, this.fragment, this.idPrefix)
-		)
+		return this.context.targetIds?.get(shape.id) ?? odpTargetId(shape, this.fragment, this.idPrefix)
 	}
 
 	// A frame another family wrote whole (a picture, table, chart, medium): its start tag named by the id the slide's
@@ -1992,7 +1998,7 @@ export class OdpShapeWriter {
 	}
 
 	// `frame`: the style is a text frame's (draw:frame), which writes its wrap as draw:auto-grow-width (bodyChanges).
-	private propsChanges(shape: ShapeNode, frame = false): StyleChanges | Refused {
+	propsChanges(shape: ShapeNode, frame = false): StyleChanges | Refused {
 		const changes = styleChanges()
 		const props = shape.props
 
@@ -2043,11 +2049,6 @@ export function isShapeElement(name: string): boolean {
 	return name === "draw:a" || BOXED.has(name) || LINES.has(name) || name === "draw:g" || name === "draw:page-thumbnail"
 }
 
-// Whether a shape holds text (LibreOffice's presentation:placeholder="true" is a placeholder without any).
-function holdsText(shape: ShapeNode): boolean {
-	return shape.text !== undefined || (shape.children ?? []).some(holdsText)
-}
-
 // Whether a path holds a figure without a close.
 export function hasOpenFigure(path: CustomPath): boolean {
 	let open = false
@@ -2074,6 +2075,7 @@ export function fillsOpenStroke(shape: ShapeNode): boolean {
 	)
 }
 
+// Whether a shape holds text (LibreOffice's presentation:placeholder="true" is a placeholder without any).
 function hasText(shape: ShapeNode): boolean {
 	return shape.text?.paragraphs.some(paragraph => paragraph.runs.some(run => run.kind !== "r" || run.text !== "")) ?? false
 }
@@ -2182,6 +2184,11 @@ export function boxAttributes(box: Xfrm): AttributeChange[] {
 		}
 
 	return [{ name: "svg:x", value: null }, { name: "svg:y", value: null }, ...size, { name: "draw:transform", value: transform }]
+}
+
+// The box attributes of a new frame of a family of its own, where its groups put it.
+export function frameBox(shape: ShapeNode, xfrm: Xfrm, context: OdpEmitContext): string {
+	return boxMarkup(canonicalBox(shape, placed(xfrm, context.mapping ?? IDENTITY)))
 }
 
 // A new element's box attributes (boxAttributes, those it writes).
@@ -2312,9 +2319,10 @@ export function markupOf(result: EmitResult): string | Refused {
 	let out = ""
 
 	for (const piece of result.pieces) {
-		if (typeof piece !== "string") return refused("failed", "nested markup with source spans")
-
-		out += piece
+		// (Bytes of other markup the shape was read from.)
+		if (piece instanceof Uint8Array) out += decodeUtf8(piece)
+		else if (typeof piece === "string") out += piece
+		else return refused("failed", "nested markup with source spans")
 	}
 
 	return out

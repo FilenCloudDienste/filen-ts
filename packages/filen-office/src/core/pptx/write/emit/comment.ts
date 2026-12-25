@@ -59,7 +59,7 @@ function declare(scope: Scope, bindings: readonly (readonly [string, string])[])
 }
 
 // `raw` (one element) with the declarations of `from` the target scope lacks added to its start tag.
-function inScope(raw: Uint8Array, from: Scope, target: Scope): Uint8Array {
+export function inScope(raw: Uint8Array, from: Scope, target: Scope): Uint8Array {
 	const missing = [...from].filter(([prefix, uri]) => uri !== "" && target.get(prefix) !== uri)
 
 	if (missing.length === 0) return raw

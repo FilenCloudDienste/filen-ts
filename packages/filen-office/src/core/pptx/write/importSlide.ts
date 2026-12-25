@@ -1,53 +1,35 @@
 import { relationshipKind } from "../../docx/index"
 import { parseRelationships, partKey } from "../../opc/index"
 import type { RawPart } from "../../presentation/edit/ops"
-import { refused, type PlaceholderType, type Refused } from "../../presentation/model"
+import { claimedIndex, claimPlaceholders, freeIdx, MAX_IDX, sameIndex } from "../../presentation/inherit"
+import { refused, type Placeholder, type PlaceholderType, type Refused } from "../../presentation/model"
+import { concatBytes } from "../../xml/bytes"
 import { NodeKind, parseXml, XmlEditor } from "../../xml/index"
-import { G, partReader } from "../read/xml"
-import { relationshipsPartBytes, type PendingRelationship } from "./parts"
+import { G, partReader, type PartReader } from "../read/xml"
+import { zoomObjects } from "../read/zoom"
+import { linkToNextSlide } from "./carry"
+import { inScope } from "./emit/comment"
+import { copiedKind, PART_CONTENT_TYPES, relationshipsPartBytes, type PendingRelationship } from "./parts"
 
 // A slide of another deck pasted with this deck's theme (PowerPoint's "Use Destination Theme"), or onto its own layout
 // held here with its master ("Keep Source Formatting"): the parts its copy holds (splice.ts exportSlides) made this
 // deck's. The slide is related to `layout` and its placeholders take the
 // layout's placeholder indices by type (a placeholder whose written idx the layout lacks would inherit nothing:
-// MS-OI29500 §2.1.1127(b)); its jumps to slides of its deck become "next slide" jumps, as a removal writes them; its
-// notes are related to this deck's notes master, or left out where the deck has none in its package.
+// MS-OI29500 §2.1.1127(b)); its jumps to slides of its deck become "next slide" jumps, as a removal writes them; a
+// PowerPoint Zoom, whose mc:Choice names a slide or section of that deck, becomes its Fallback's pictures; its notes
+// are related to this deck's notes master, or left out where the deck has none in its package.
 
 export interface ImportTarget {
 	// Model part names.
 	readonly layout: string
 	readonly placeholders: readonly { readonly type: PlaceholderType; readonly idx: number }[]
 	readonly notesMaster?: string
+	// The name this deck gives a part the slide came with (its own when not given); `owned`: one no two slides share.
+	readonly partName?: (part: RawPart, owned: boolean) => string
 }
-
-const NEXT_SLIDE = "ppaction://hlinkshowjump?jump=nextslide"
-// p:ph@idx is an xsd:unsignedInt (ECMA-376 Part 1 §19.3.1.36).
-const MAX_IDX = 4_294_967_295
 
 function zip(name: string): string {
 	return name.startsWith("/") ? name.slice(1) : name
-}
-
-// Placeholders that stand in for one another on another layout (PowerPoint: a title for a centred title, a body or
-// content placeholder for any other content one).
-function family(type: PlaceholderType): string {
-	switch (type) {
-		case "title":
-		case "ctrTitle":
-			return "title"
-		case "body":
-		case "obj":
-		case "subTitle":
-		case "chart":
-		case "tbl":
-		case "clipArt":
-		case "dgm":
-		case "media":
-		case "pic":
-			return "body"
-		default:
-			return type
-	}
 }
 
 function relationshipsOf(part: RawPart): PendingRelationship[] {
@@ -60,12 +42,48 @@ function relationshipsOf(part: RawPart): PendingRelationship[] {
 	})
 }
 
-// The slide's markup with its jumps to `jumps` made "next slide" and its placeholders given the layout's indices.
-function slideMarkup(bytes: Uint8Array, jumps: ReadonlySet<string>, target: ImportTarget): Uint8Array {
-	const document = parseXml(bytes)
-	const r = partReader(document)
+const SHAPES: ReadonlySet<string> = new Set(["sp", "pic", "grpSp", "graphicFrame", "cxnSp"])
+
+// The slide's markup with each Zoom object that has a Fallback replaced by the Fallback's shapes; undefined with none.
+function withoutZooms(r: PartReader): Uint8Array | undefined {
+	const document = r.document
 	const editor = new XmlEditor(document)
-	const placeholders: { readonly node: number; readonly type: PlaceholderType; readonly idx: number; readonly written: boolean }[] = []
+	let done = 0
+
+	for (let node = 1; node < document.count; node++) {
+		if (document.start(node) < done || !r.is(node, G.MC, "AlternateContent") || zoomObjects(r, node).length === 0) continue
+
+		const fallback = r.child(node, G.MC, "Fallback")
+		const outer = r.namespaces.inScope(document.parent(node))
+		const shapes: Uint8Array[] = []
+		let drawn = false
+
+		for (let child = r.first(fallback); child >= 0; child = r.next(child)) {
+			const own = new Set(document.attributes(child).map(attribute => attribute.name))
+			const scope = [...r.namespaces.inScope(fallback)].filter(([prefix]) => !own.has(prefix === "" ? "xmlns" : `xmlns:${prefix}`))
+
+			drawn ||= r.group(child) === G.P && SHAPES.has(r.local(child))
+			shapes.push(inScope(document.raw(child), new Map(scope), outer))
+		}
+
+		if (!drawn) continue
+
+		editor.replace(node, concatBytes(shapes))
+		done = document.end(node)
+	}
+
+	return editor.changed ? editor.serialize() : undefined
+}
+
+// The slide's markup with its Zooms their pictures, its jumps to `jumps` made "next slide" and its placeholders given
+// the layout's indices.
+function slideMarkup(source: Uint8Array, jumps: ReadonlySet<string>, target: ImportTarget): Uint8Array {
+	const read = partReader(parseXml(source))
+	const bytes = withoutZooms(read) ?? source
+	const r = bytes === source ? read : partReader(parseXml(bytes))
+	const document = r.document
+	const editor = new XmlEditor(document)
+	const placeholders: (Pick<Placeholder, "type" | "idx" | "idxWritten"> & { readonly node: number })[] = []
 
 	for (let node = 1; node < document.count; node++) {
 		if (document.kinds[node] !== NodeKind.Element) continue
@@ -75,10 +93,7 @@ function slideMarkup(bytes: Uint8Array, jumps: ReadonlySet<string>, target: Impo
 
 			if (id === undefined || !jumps.has(id)) continue
 
-			for (const attribute of document.attributes(node))
-				if (attribute.value === id && attribute.name.endsWith(":id")) editor.setAttribute(node, attribute.name, "")
-
-			editor.setAttribute(node, "action", NEXT_SLIDE)
+			linkToNextSlide(editor, document, node, id)
 
 			continue
 		}
@@ -91,51 +106,81 @@ function slideMarkup(bytes: Uint8Array, jumps: ReadonlySet<string>, target: Impo
 
 			if (!valid && r.attr(node, "idx") !== undefined) editor.removeAttribute(node, "idx")
 
-			placeholders.push({ node, type: (r.attr(node, "type") ?? "obj") as PlaceholderType, idx: valid ? idx : 0, written: valid })
+			placeholders.push({
+				node,
+				type: (r.attr(node, "type") ?? "obj") as PlaceholderType,
+				...(valid ? { idx, idxWritten: true } : { idx: 0 })
+			})
 		}
 	}
 
-	// Kept where the layout has its index for the same kind of placeholder; else the first unused one of its type, then
-	// of its family.
-	const used = new Set<number>()
-	const pending = placeholders.filter(ph => {
-		const same = target.placeholders.find(each => each.idx === ph.idx && family(each.type) === family(ph.type))
-
-		if (same === undefined || used.has(same.idx)) return true
-
-		used.add(same.idx)
-
-		return false
-	})
+	// Kept where the layout has its index for the same kind of placeholder; else an unused one of its type, then of its
+	// class.
+	const claims = claimPlaceholders(placeholders, target.placeholders, sameIndex)
 
 	// An index for one the layout has nothing for: none of the layout's (a written idx matches by idx alone, whatever
-	// its type) nor the slide's. Counted past the highest below MAX_IDX, which PowerPoint writes for a placeholder with no
-	// layout counterpart: one past it is no xsd:unsignedInt.
-	let spare = Math.max(
-		0,
-		...target.placeholders.map(each => each.idx).filter(idx => idx < MAX_IDX),
-		...placeholders.map(each => each.idx).filter(idx => idx < MAX_IDX)
-	)
+	// its type) nor the slide's.
+	let spare = freeIdx([...target.placeholders, ...placeholders])
 
-	for (const ph of pending) {
-		const match =
-			target.placeholders.find(each => !used.has(each.idx) && each.type === ph.type) ??
-			target.placeholders.find(each => !used.has(each.idx) && family(each.type) === family(ph.type))
+	for (const [k, ph] of placeholders.entries()) {
+		const match = claims[k]
 
 		if (match === undefined) {
 			// Inherits from the master by type instead.
-			if (target.placeholders.some(each => each.idx === ph.idx)) editor.setAttribute(ph.node, "idx", String(++spare))
+			if (target.placeholders.some(each => each.idx === ph.idx)) editor.setAttribute(ph.node, "idx", String(spare++))
 
 			continue
 		}
 
-		used.add(match.idx)
+		const index = claimedIndex(ph, match, target.placeholders)
 
-		// An implied index falls back by type (title, the footers): written only where the layout's differs.
-		if (match.idx !== ph.idx || ph.written) editor.setAttribute(ph.node, "idx", String(match.idx))
+		if (index?.idxWritten === true) editor.setAttribute(ph.node, "idx", String(index.idx))
+		else if (index !== undefined) editor.removeAttribute(ph.node, "idx")
 	}
 
 	return editor.changed ? editor.serialize() : bytes
+}
+
+// The parts under the names this deck gives them, their relationships with them: a part of another paste, or of the
+// package, never goes by the same name. The slide and its notes are named with their nodes.
+function named(parts: readonly RawPart[], partName: NonNullable<ImportTarget["partName"]>): RawPart[] {
+	const owned = new Set<string>()
+
+	for (const part of parts)
+		for (const { type, target, external } of relationshipsOf(part)) if (!external && copiedKind(type)) owned.add(partKey(target))
+
+	const names = new Map<string, string>()
+
+	for (const part of parts.slice(1)) {
+		if (part.contentType === PART_CONTENT_TYPES.notesSlide) continue
+
+		const name = partName(part, owned.has(partKey(part.name)))
+
+		if (partKey(name) !== partKey(part.name)) names.set(partKey(part.name), name)
+	}
+
+	if (names.size === 0) return [...parts]
+
+	return parts.map(part => {
+		const name = names.get(partKey(part.name)) ?? part.name
+		const relationships = relationshipsOf(part)
+		const moved = name !== part.name || relationships.some(({ target, external }) => !external && names.has(partKey(target)))
+
+		if (!moved || part.rels === undefined) return name === part.name ? part : { ...part, name }
+
+		return {
+			...part,
+			name,
+			rels: relationshipsPartBytes(
+				zip(name),
+				relationships.map(relationship =>
+					relationship.external
+						? relationship
+						: { ...relationship, target: zip(names.get(partKey(relationship.target)) ?? relationship.target) }
+				)
+			)
+		}
+	})
 }
 
 export function importedSlideParts(parts: readonly RawPart[], target: ImportTarget): RawPart[] | Refused {
@@ -190,7 +235,7 @@ export function importedSlideParts(parts: readonly RawPart[], target: ImportTarg
 			out.push({ ...part, rels: relationshipsPartBytes(zip(part.name), retargeted) })
 		}
 
-		return out
+		return target.partName === undefined ? out : named(out, target.partName)
 	} catch {
 		return refused("malformed", "a pasted slide's markup")
 	}

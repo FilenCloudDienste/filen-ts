@@ -363,6 +363,33 @@ export function bodyChanges(changes: StyleChanges, body: Partial<TextBodyProps>,
 	return undefined
 }
 
+// The text area attributes of what a body held (`before`) and does not say any more (`now`) taken out: its style chain
+// gives them. Before bodyChanges, which writes what it says.
+export function clearedBodyChanges(
+	changes: StyleChanges,
+	before: Partial<TextBodyProps>,
+	now: Partial<TextBodyProps>,
+	frame = false
+): void {
+	const gone = (key: keyof TextBodyProps): boolean => before[key] !== undefined && now[key] === undefined
+	const clear = (...names: readonly string[]): void => {
+		for (const name of names) setProperty(changes, "graphic", name, null)
+	}
+
+	if (gone("insets")) clear("fo:padding", "fo:padding-left", "fo:padding-right", "fo:padding-top", "fo:padding-bottom")
+	if (gone("anchor")) clear("draw:textarea-vertical-align")
+	// A frame that grows with its text is written left-aligned (bodyChanges).
+	if (gone("anchorCenter") || (frame && gone("wrap"))) clear("draw:textarea-horizontal-align")
+	if (gone("wrap")) clear(frame ? "draw:auto-grow-width" : "fo:wrap-option")
+
+	if (gone("vertical")) {
+		clear("style:writing-mode")
+		setProperty(changes, "paragraph", "style:writing-mode", null)
+	}
+
+	if (gone("columns")) setChild(changes, "graphic", "style:columns", null)
+}
+
 const UNDERLINES: Readonly<Record<string, readonly [string, string | undefined, string | undefined]>> = {
 	none: ["none", undefined, undefined],
 	sng: ["solid", undefined, undefined],
@@ -734,6 +761,8 @@ export interface OdpWriteEnv {
 	fragmentOf(document: XmlDocument): Fragment | undefined
 	// The fragment any source ref names (another page, held markup), for a shape copied from there.
 	sourceFragment(src: SourceRef): Fragment | undefined
+	// The text scale the content took since the markup of `fragment` was a page of the file (a scaled slide size change).
+	textScale(fragment: Fragment | undefined): number
 	// The family emit nested markup goes to (emit.ts emitOdp by emitFamilyOf): given by the writers, never imported by
 	// a family (the hub imports the families).
 	dispatch(family: DeckOpFamily, request: EmitRequest, context: OdpEmitContext): EmitResult

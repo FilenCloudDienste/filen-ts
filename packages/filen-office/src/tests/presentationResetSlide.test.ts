@@ -6,7 +6,8 @@ import type { DeckOp } from "../core/presentation/edit/ops"
 import type { ShapeNode, SlideRef, Xfrm } from "../core/presentation/model"
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
-import { odpBytes } from "./odpFixtures"
+import type { TextBodyProps } from "../core/drawingml/index"
+import { DEFAULT_MASTER, DEFAULT_STYLES_AUTOMATIC, odpBytes, page, type OdpFixture } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
 import { entriesOf, openOdpDeck, slideAt, text } from "./odpWriteFixtures"
 import { editHarness, shapeById, type EditHarness } from "./presentationEditFixtures"
@@ -161,6 +162,201 @@ describe("reset slide on pptx", () => {
 		expect(xml).not.toContain("scene3d")
 		expect(xml).not.toContain("sp3d")
 		expect(xml).not.toContain("horzOverflow")
+	})
+})
+
+// A setText of the shape's own text with `bodyPr` set over its box attributes, as the text area controls send it.
+function withBody(slide: SlideRef, node: ShapeNode, bodyPr: Partial<TextBodyProps>): DeckOp {
+	const text = node.text ?? never()
+
+	return { family: "text", kind: "setText", target: { slide, id: node.id }, body: { ...text, bodyPr: { ...text.bodyPr, ...bodyPr } } }
+}
+
+describe("reset slide on a placeholder without source formatting", () => {
+	it("drops the box attributes set after an earlier reset; undo and redo", async () => {
+		const h = await editHarness(deck(), EDIT)
+		const slide = (await h.slide(0)).ref
+
+		await h.command({ family: "slide", kind: "reset", slide })
+		await h.command(withBody(slide, await shape(h, 2), { anchor: "b" }))
+		expect(await h.command({ family: "slide", kind: "reset", slide })).toMatchObject({ ok: true, dirty: true })
+		expect((await shape(h, 2)).text?.bodyPr).toEqual({ autofit: "normal", fontScale: 0.9, lineSpacingReduction: 0 })
+		// Nothing left to reset: no step, so the undo is the one before's.
+		await h.command({ family: "slide", kind: "reset", slide })
+		await h.undo()
+		expect((await shape(h, 2)).text?.bodyPr).toMatchObject({ anchor: "b" })
+		h.close()
+	})
+
+	it("drops them on a slide added in the session; an undo brings them back", async () => {
+		const h = await editHarness(deck(), EDIT)
+		const layout = h.session.deck.layouts[0] ?? never()
+
+		await h.command({ family: "slide", kind: "add", at: 1, layout })
+
+		const added = await h.slide(1)
+		const title = (): ShapeNode => added.shapes.find(each => each.ph?.type === "title") ?? never()
+
+		await h.command(withBody(added.ref, title(), { anchor: "b" }))
+		expect(title().text?.bodyPr.anchor).toBe("b")
+		expect(await h.command({ family: "slide", kind: "reset", slide: added.ref })).toMatchObject({ ok: true, dirty: true })
+		expect(title().text?.bodyPr.anchor).toBeUndefined()
+		await h.undo()
+		expect(title().text?.bodyPr.anchor).toBe("b")
+		h.close()
+	})
+})
+
+describe("reset slide on odp", () => {
+	const OWN =
+		'draw:textarea-vertical-align="bottom" draw:textarea-horizontal-align="center" fo:padding-left="3cm" fo:padding-top="1cm" ' +
+		'draw:auto-grow-width="true" style:writing-mode="tb-rl"'
+	const odp = (own: string, children = "", type = "title", more: Partial<OdpFixture> = {}): Uint8Array =>
+		odpBytes({
+			...more,
+			automatic: `<style:style style:name="pr1" style:family="presentation"><style:graphic-properties ${own}>${children}</style:graphic-properties></style:style>`,
+			body: page(
+				`<draw:frame draw:name="T" presentation:style-name="pr1" presentation:class="${type}" svg:x="2cm" svg:y="1cm" svg:width="24cm" svg:height="3cm"><draw:text-box><text:p>Hi</text:p></draw:text-box></draw:frame>`
+			)
+		})
+
+	async function open(bytes: Uint8Array) {
+		const h = await driveSession(bytes)
+		const ref = h.session.deck.slides[0] ?? never()
+
+		await odpParts(h.session.deck)?.slide(ref)
+
+		const title = (): ShapeNode => h.session.deck.nodes.get(ref)?.shapes[0] ?? never()
+
+		return { h, ref, title, shown: (): TextBodyProps => resolveShape(h.session.deck, ref, title()).bodyPr }
+	}
+
+	it("puts the text area back to the master's, on screen and in the file", async () => {
+		const plain = (await open(odp(""))).shown()
+		const { h, ref, title, shown } = await open(odp(OWN, '<style:columns fo:column-count="2" fo:column-gap="1cm"/>'))
+		const before = structuredClone(title())
+
+		expect(shown()).toMatchObject({ anchor: "b", anchorCenter: true, wrap: false, vertical: "vert", columns: 2 })
+		expect(await h.command({ family: "slide", kind: "reset", slide: ref })).toMatchObject({ ok: true, dirty: true })
+		expect(shown()).toEqual(plain)
+
+		const saved = await h.save()
+
+		expect(saved.result.kind).toBe("written")
+		expect((await open(saved.bytes ?? never())).shown()).toEqual(plain)
+
+		// An undo after the save puts it all back, and the next save writes it.
+		expect(await h.undo()).toMatchObject({ ok: true })
+		expect(title().text?.bodyPr).toEqual(before.text?.bodyPr)
+
+		const again = await h.save()
+
+		expect(again.result.kind).toBe("written")
+		expect((await open(again.bytes ?? never())).shown()).toMatchObject({
+			anchor: "b",
+			anchorCenter: true,
+			wrap: false,
+			vertical: "vert",
+			columns: 2,
+			insets: before.text?.bodyPr.insets
+		})
+	})
+
+	it("saves after an anchor set in the session was reset", async () => {
+		const { h, ref, title, shown } = await open(odp('draw:fill="solid" draw:fill-color="#ff0000"'))
+		const anchor = shown().anchor
+
+		await h.command(withBody(ref, title(), { anchor: "b" }))
+		await h.command({ family: "slide", kind: "reset", slide: ref })
+		expect(shown().anchor).toBe(anchor)
+
+		const saved = await h.save()
+
+		expect(saved.result.kind).toBe("written")
+		expect((await open(saved.bytes ?? never())).shown().anchor).toBe(anchor)
+	})
+
+	it("states what the master's frame has of its own, which the named style does not give", async () => {
+		const master = DEFAULT_MASTER.replace('presentation:class="title"', 'presentation:class="title" presentation:style-name="Mt"')
+		const { h, ref, shown } = await open(
+			odp('draw:textarea-vertical-align="top"', "", "title", {
+				masters: master,
+				stylesAutomatic: `${DEFAULT_STYLES_AUTOMATIC}<style:style style:name="Mt" style:family="presentation"><style:graphic-properties draw:textarea-vertical-align="bottom" fo:padding-left="0.25cm"/></style:style>`
+			})
+		)
+
+		expect(shown()).toMatchObject({ anchor: "t", insets: { left: 0 } })
+		await h.command({ family: "slide", kind: "reset", slide: ref })
+		expect(shown()).toMatchObject({ anchor: "b", insets: { left: expect.closeTo(9.449, 3) as number } })
+
+		const saved = await h.save()
+
+		expect(saved.result.kind).toBe("written")
+		expect((await open(saved.bytes ?? never())).shown()).toMatchObject({
+			anchor: "b",
+			insets: { left: expect.closeTo(9.449, 3) as number }
+		})
+	})
+
+	it("leaves the text area of a placeholder the master has nothing for, on screen and in the file", async () => {
+		const { h, ref, shown } = await open(odp(`${OWN} draw:fill="solid" draw:fill-color="#ff0000"`, "", "header"))
+		const before = shown()
+
+		await h.command({ family: "slide", kind: "reset", slide: ref })
+		expect(shown()).toEqual(before)
+
+		const saved = await h.save()
+
+		expect(saved.result.kind).toBe("written")
+		expect((await open(saved.bytes ?? never())).shown()).toEqual(before)
+	})
+
+	it.each([
+		["before a save", [], []],
+		["undone after its save", ["save", "undo"], []],
+		["saved, the copy too", ["save"], ["save"]]
+	] as const)("a copy of the slide can be edited and saved, the reset %s", async (_name, between, after) => {
+		const { h, ref } = await open(odp(OWN))
+		const step = async (steps: readonly ("save" | "undo")[]): Promise<void> => {
+			for (const each of steps)
+				if (each === "save") expect((await h.save()).result.kind).toBe("written")
+				else expect(await h.undo()).toMatchObject({ ok: true })
+		}
+
+		await h.command({ family: "slide", kind: "reset", slide: ref })
+		await step(between)
+		await h.command({ family: "slide", kind: "duplicate", slide: ref })
+		await step(after)
+
+		const copy = h.session.deck.slides[1] ?? never()
+		const copied = (): ShapeNode => h.session.deck.nodes.get(copy)?.shapes[0] ?? never()
+		const looks = resolveShape(h.session.deck, copy, copied()).bodyPr
+
+		expect(
+			await h.command({ family: "shape", kind: "setAlt", target: { slide: copy, id: copied().id }, alt: { descr: "A title" } })
+		).toMatchObject({ ok: true })
+
+		const saved = await h.save()
+
+		expect(saved.result.kind).toBe("written")
+
+		const file = await open(saved.bytes ?? never())
+		const written = file.h.session.deck.slides[1] ?? never()
+
+		await odpParts(file.h.session.deck)?.slide(written)
+
+		const read = file.h.session.deck.nodes.get(written)?.shapes[0] ?? never()
+
+		expect(read.alt?.descr).toBe("A title")
+		expect(resolveShape(file.h.session.deck, written, read).bodyPr).toEqual(looks)
+	})
+
+	it("leaves a text area that is the master's as it reads", async () => {
+		const { h, ref, title } = await open(odp('draw:fill="solid" draw:fill-color="#ff0000"'))
+		const bodyPr = title().text?.bodyPr
+
+		await h.command({ family: "slide", kind: "reset", slide: ref })
+		expect(title().text?.bodyPr).toBe(bodyPr)
 	})
 })
 
@@ -530,3 +726,7 @@ describe("reset slide on an ODP", () => {
 		expect(await h.saved()).toMatchObject([box(2, 1, 24, 3), box(2, 5, 11, 9), box(15, 5, 11, 9)])
 	})
 })
+
+function never(): never {
+	throw new Error("unreachable")
+}

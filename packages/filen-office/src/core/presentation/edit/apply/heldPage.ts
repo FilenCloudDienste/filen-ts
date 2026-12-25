@@ -2,12 +2,12 @@ import type { Deck, ShapeNode, SlideNode, SourceRef } from "../../model"
 import type { TimeNode, TimingTree } from "../../../anim/model"
 import { moveTimeNodes, timeNodes } from "../../../anim/prune"
 import type { ApplyContext } from "../apply"
+import { sameMarkup } from "../../../pptx/sourcePath"
+import { heldBytes, isRawPart } from "../ops"
+import { onOwnMarkup } from "./shape"
 import { overlayNode, type SlideSourceReading } from "./slide"
-import { heldBytes, isRawPart, type RawPart } from "../ops"
 import { isRefused } from "../../refusal"
 import { sameBytes } from "../../../docx/write/bytes"
-import { sameDocument, visitSources } from "../../../pptx/sourcePath"
-import { decodeUtf8 } from "../../../xml/index"
 
 // An ODP page's source markup held by an inverse: an undo after a save puts the page back on that markup (as a
 // deleted page's restore does), so the next save writes the page as the file had it, edits since then aside.
@@ -16,62 +16,92 @@ export function sourceReading(context: ApplyContext): SlideSourceReading | undef
 	return "readSlides" in context ? (context as SlideSourceReading) : undefined
 }
 
+// The shapes of a page as its markup was held, by id.
+interface HeldShapes {
+	// The element of its page each shape read from it is: an edit since the page was read may have moved the shapes about.
+	readonly places: ReadonlyMap<number, number>
+	// The markup of its own each other shape read from (one an undo put back), which a save since writes to the page.
+	readonly own: ReadonlyMap<number, Uint8Array>
+}
+
+const HELD_SHAPES = new WeakMap<Uint8Array, HeldShapes>()
+
 // An ODP page's source markup as it is now (undefined: a page an op made, or no reading here).
 export function pageMarkup(node: SlideNode, reading: SlideSourceReading | undefined): Uint8Array | undefined {
+	const markup = markupOf(node, reading)
+	const own = node.src
+
+	if (markup === undefined || own === undefined) return markup
+
+	const places = new Map<number, number>()
+	const apart = new Map<number, Uint8Array>()
+	const note = (shapes: readonly ShapeNode[], within: SourceRef | undefined): void => {
+		for (const { id, src, children } of shapes) {
+			if (src !== undefined && sameMarkup(src, own)) places.set(id, src.node)
+			// (A member read from its group's markup is held with it.)
+			else if (src !== undefined && reading !== undefined && (within === undefined || !sameMarkup(src, within))) {
+				const bytes = heldBytes(reading, src)
+
+				if (bytes instanceof Uint8Array) apart.set(id, bytes)
+			}
+
+			if (children !== undefined) note(children, src)
+		}
+	}
+
+	note(node.shapes, undefined)
+	HELD_SHAPES.set(markup, { places, own: apart })
+
+	return markup
+}
+
+function markupOf(node: SlideNode, reading: SlideSourceReading | undefined): Uint8Array | undefined {
 	const parts = node.src === undefined || reading === undefined ? undefined : reading.rawParts(node)
 
 	return parts === undefined || isRefused(parts) ? undefined : parts[0]?.bytes
 }
 
 // The page put back on held markup a save since took out of the file: the slide and its notes read their sources
-// there, and what that markup does not hold (a shape grouped or ungrouped before, an effect added before) reads from the
-// page as it is now. A refusal's reason when the markup does not read.
+// there. A refusal's reason when the markup does not read.
 export function onHeldPage(deck: Deck, node: SlideNode, raw: Uint8Array, reading: SlideSourceReading): string | undefined {
-	const live = pageMarkup(node, reading)
+	const live = markupOf(node, reading)
 
 	if (live !== undefined && sameBytes(live, raw)) return undefined
 
-	const held = (bytes: Uint8Array): readonly RawPart[] => [{ name: `/content.xml#${String(node.ref)}`, contentType: "", bytes }]
-	const read = reading.readSlides(node.ref, held(raw))
+	const read = reading.readSlides(node.ref, [{ name: `/content.xml#${String(node.ref)}`, contentType: "", bytes: raw }])
 
 	if (isRefused(read)) return read.detail ?? read.reason
 
-	const from = node.src
-	// The page as it is now, held too once a shape needs it.
-	let now: SourceRef | undefined
-	const unmatched = (shape: ShapeNode): SourceRef | undefined => {
-		const src = shape.src
+	const shapes = HELD_SHAPES.get(raw)
 
-		if (src === undefined || from === undefined || isRawPart(src.part)) return src
-		if (live === undefined || !sameDocument(src, from)) return undefined
+	// A shape that read from markup of its own as the page was held, which a save since wrote to the page, does so again:
+	// the page as held has none of it.
+	if (shapes !== undefined) {
+		const { places, own } = shapes
+		// (The page may read from held markup now, which another undo put it on.)
+		const written = (src: SourceRef): boolean => !isRawPart(src.part) || (node.src !== undefined && sameMarkup(src, node.src))
+		const apart = (shapes: readonly ShapeNode[]): ShapeNode[] =>
+			shapes.map(shape => {
+				if (!places.has(shape.id) && shape.src !== undefined && written(shape.src)) {
+					const bytes = own.get(shape.id)
+					const read = bytes === undefined ? undefined : reading.readShape(node, bytes)
 
-		if (now === undefined) {
-			const page = reading.readSlides(node.ref, held(live))
+					if (read === undefined || isRefused(read) || read.src === undefined) return onOwnMarkup(node, shape, reading)
 
-			now = isRefused(page) ? undefined : page[0]?.src
-		}
+					overlayNode({ ...node, shapes: [shape] }, { ...node, shapes: [read] }, false, new Map([[shape.id, read.src.node]]))
+				}
 
-		const to = now
+				if (shape.children !== undefined) shape.children = apart(shape.children)
 
-		if (to === undefined) return undefined
+				return shape
+			})
 
-		const { children: _children, ...own } = shape
-
-		visitSources(own, ref => (sameDocument(ref, from) ? { ...to, node: ref.node } : ref))
-
-		return own.src
-	}
-
-	// An element's bytes, without the declarations it is given to be read on its own.
-	const markup = ({ src }: ShapeNode): string | undefined => {
-		const bytes = src === undefined ? undefined : reading.sourceBytes(src)
-
-		return bytes instanceof Uint8Array ? decodeUtf8(bytes).replace(/\sxmlns(?::[\w.-]+)?="[^"]*"/gu, "") : undefined
+		node.shapes = apart(node.shapes)
 	}
 
 	if (node.timing !== undefined) ontoHeldTiming(node.timing, read[0]?.timing, reading)
 
-	const page = overlayNode(node, read[0], { unmatched, markup })
+	const page = overlayNode(node, read[0], false, shapes?.places)
 
 	if (page.src === undefined) delete node.src
 	else node.src = page.src
@@ -79,7 +109,7 @@ export function onHeldPage(deck: Deck, node: SlideNode, raw: Uint8Array, reading
 	const notes = node.notes === undefined ? undefined : deck.nodes.get(node.notes)
 
 	if (notes !== undefined && read[1] !== undefined) {
-		const held = overlayNode(notes, read[1], { unmatched, markup })
+		const held = overlayNode(notes, read[1], false)
 
 		if (held.src === undefined) delete notes.src
 		else notes.src = held.src
@@ -111,7 +141,7 @@ function ontoHeldTiming(timing: TimingTree, held: TimingTree | undefined, readin
 		for (const each of timeNodes(sequence)) {
 			const src = each.ctn.src
 
-			if (src !== undefined && sameDocument(src, from)) places.set(each, { ...to, node: to.node + src.node - from.node })
+			if (src !== undefined && sameMarkup(src, from)) places.set(each, { ...to, node: to.node + src.node - from.node })
 		}
 	})
 

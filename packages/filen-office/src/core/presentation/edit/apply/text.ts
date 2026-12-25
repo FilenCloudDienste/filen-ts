@@ -13,7 +13,8 @@ import {
 	type TextBody
 } from "../../model"
 import type { ApplyContext, ApplyFamily, ApplyResult, Inverse, Touch } from "../apply"
-import { cloneModel, digestOf, findShape, sameDigest } from "../changes"
+import { copyMarkup } from "../markupScale"
+import { cloneModel, digestOf, fieldless, findShape, sameDigest } from "../changes"
 import { matcherOf, replaceInBody } from "../find"
 import type { DeckOp, OpOf, TextOp } from "../ops"
 import { applyShape, moveLock, type SourceReading } from "./shape"
@@ -184,17 +185,22 @@ function rawOf(shape: ShapeNode, context: ApplyContext): Uint8Array | Refused | 
 
 	if (shape.src === undefined || text === undefined) return undefined
 
-	const sourced = text.paragraphs.some(paragraph => paragraph.src !== undefined || paragraph.runs.some(run => run.kind === "opaque"))
+	// (An ODP equation is a formula object of the frame: no paragraph of its own.)
+	const sourced = text.paragraphs.some(
+		paragraph =>
+			paragraph.src !== undefined ||
+			paragraph.runs.some(run => run.kind === "opaque" || (run.kind === "math" && shape.src?.format === "odp"))
+	)
 
 	if (!sourced) return undefined
 
 	const bytes = context.sourceBytes(shape.src)
 
-	return isRefused(bytes) ? bytes : bytes.slice()
+	return isRefused(bytes) ? bytes : copyMarkup(bytes)
 }
 
 // The inverse of a body change on one shape: its body as it is now (none: an empty one), with its source bytes.
-function bodyInverse(target: ShapeRef, shape: ShapeNode, context: ApplyContext): SetText | Refused {
+export function bodyInverse(target: ShapeRef, shape: ShapeNode, context: ApplyContext): SetText | Refused {
 	const raw = rawOf(shape, context)
 
 	if (isRefused(raw)) return raw
@@ -303,7 +309,9 @@ function heldBody(node: SlideNode, shape: ShapeNode, op: SetText, body: TextBody
 	if (shape.src.format === "odp" && !heldIdsCover(op.raw, read.text.paragraphs.length, odpParagraphTargets(node.timing), shape.id))
 		return undefined
 
-	return sameDigest(read.text, body) ? { body: read.text, src: read.src } : undefined
+	const same = shape.src.format === "odp" ? sameDigest(fieldless(read.text), fieldless(body)) : sameDigest(read.text, body)
+
+	return same ? { body: read.text, src: read.src } : undefined
 }
 
 // Content kept as source that was read back from held markup, bound to the same content in the shape's live source

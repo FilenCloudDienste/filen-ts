@@ -6,6 +6,7 @@ import type {
 	ListStyle,
 	Paragraph,
 	ParaProps,
+	Placeholder,
 	PlaceholderType,
 	RunProps,
 	ShapeNode,
@@ -88,23 +89,122 @@ function placeholders(node: SlideNode | undefined): ShapeNode[] {
 	return node === undefined ? [] : node.shapes.filter(shape => shape.ph !== undefined)
 }
 
-function byType(candidates: readonly ShapeNode[], type: PlaceholderType): ShapeNode | undefined {
-	const exact = candidates.find(shape => shape.ph?.type === type)
-
-	if (exact !== undefined) return exact
-
+// The first of `candidates` of type `type`, else of its class: in the body class a body, then an obj, then any content
+// placeholder, so that text does not take a picture's.
+function nearestType<C>(
+	candidates: Iterable<C>,
+	type: PlaceholderType,
+	typeOf: (candidate: C) => PlaceholderType | undefined
+): C | undefined {
 	const wanted = placeholderClass(type)
+	let nearest: C | undefined
+	let rank = Infinity
 
-	// Within the body class an exact type is preferred, then body, then any content placeholder.
-	if (wanted === "body") {
-		return (
-			candidates.find(shape => shape.ph?.type === "body") ??
-			candidates.find(shape => shape.ph?.type === "obj") ??
-			candidates.find(shape => shape.ph !== undefined && placeholderClass(shape.ph.type) === "body")
-		)
+	for (const candidate of candidates) {
+		const own = typeOf(candidate)
+
+		if (own === type) return candidate
+		if (own === undefined || placeholderClass(own) !== wanted) continue
+
+		const at = own === "body" ? 1 : own === "obj" ? 2 : 3
+
+		if (at < rank) {
+			nearest = candidate
+			rank = at
+		}
 	}
 
-	return candidates.find(shape => shape.ph !== undefined && placeholderClass(shape.ph.type) === wanted)
+	return nearest
+}
+
+function byType(candidates: readonly ShapeNode[], type: PlaceholderType): ShapeNode | undefined {
+	return nearestType(candidates, type, shape => shape.ph?.type)
+}
+
+type IndexedPlaceholder = Pick<Placeholder, "type" | "idx" | "idxWritten">
+
+// Whether a slide placeholder finds a layout's by its idx: a written one by idx alone, an implied one within its class.
+export function matchesIdx(ph: IndexedPlaceholder, candidate: IndexedPlaceholder): boolean {
+	return candidate.idx === ph.idx && (ph.idxWritten === true || placeholderClass(candidate.type) === placeholderClass(ph.type))
+}
+
+// Whether two placeholders have the same index and are of one class.
+export function sameIndex(ph: IndexedPlaceholder, candidate: IndexedPlaceholder): boolean {
+	return candidate.idx === ph.idx && placeholderClass(candidate.type) === placeholderClass(ph.type)
+}
+
+// The index a slide placeholder takes to find `claimed`, one of its class among a layout's `candidates`; undefined
+// where its own finds it. An index 0 is left out: every layout placeholder without one has it, and a written one would
+// find the first of them, the title.
+export function claimedIndex(
+	ph: IndexedPlaceholder,
+	claimed: IndexedPlaceholder,
+	candidates: readonly IndexedPlaceholder[]
+): Pick<Placeholder, "idx" | "idxWritten"> | undefined {
+	if (claimed.idx === ph.idx) {
+		const found = candidates.find(candidate => matchesIdx(ph, candidate))
+
+		if (found !== undefined && sameIndex(ph, found)) return undefined
+	}
+
+	return claimed.idx === 0 ? { idx: 0 } : { idx: claimed.idx, idxWritten: true }
+}
+
+// The highest p:ph@idx (an xsd:unsignedInt, ECMA-376 Part 1 §19.3.1.36): PowerPoint writes it for a placeholder with no
+// layout counterpart.
+export const MAX_IDX = 4_294_967_295
+
+// An index none of `placeholders` has: one past the highest, MAX_IDX not counted.
+export function freeIdx(placeholders: readonly Pick<Placeholder, "idx">[]): number {
+	return placeholders.reduce((highest, { idx }) => (idx < MAX_IDX ? Math.max(highest, idx) : highest), 0) + 1
+}
+
+// The layout placeholder (`candidates`) each of a slide's placeholders (`wanted`) takes when the slide is put on that
+// layout, no two the same: first the one it finds by index (`indexed`), the first asking for it getting it; then, for
+// the rest in order, the first left of its type; then, for those still without, the nearest left of its class
+// (nearestType). Undefined where the layout has none left.
+export function claimPlaceholders<W extends Pick<Placeholder, "type">, C extends Pick<Placeholder, "type">>(
+	wanted: readonly W[],
+	candidates: readonly C[],
+	indexed: (ph: W, candidate: C) => boolean
+): (C | undefined)[] {
+	const free = new Set(candidates)
+	const claim = (found: C | undefined): C | undefined => {
+		if (found !== undefined) free.delete(found)
+
+		return found
+	}
+	const byIdx = wanted.map(ph => claim(candidates.find(candidate => free.has(candidate) && indexed(ph, candidate))))
+	const exact = wanted.map((ph, k) => byIdx[k] ?? claim(candidates.find(candidate => free.has(candidate) && candidate.type === ph.type)))
+
+	return wanted.map((ph, k) => exact[k] ?? claim(nearestType(free, ph.type, candidate => candidate.type)))
+}
+
+// The slide placeholders among `shapes` that inherit from the layout's or master's placeholder another of them
+// inherits from already (one found by index before one that falls back by type, else the earlier): with no box of
+// their own they lie on it.
+export function stackedPlaceholders(
+	layout: SlideNode,
+	master: SlideNode | undefined,
+	shapes: readonly ShapeNode[]
+): ReadonlySet<ShapeNode> {
+	const found = shapes.map(shape => ({ shape, parent: layoutPlaceholder(layout, shape) }))
+	const taken = new Set<ShapeNode>()
+	const out = new Set<ShapeNode>()
+
+	for (const byIdx of [true, false]) {
+		for (const { shape, parent } of found) {
+			if ((parent.match === "idx") !== byIdx) continue
+
+			const anchor = parent.shape ?? masterPlaceholder(master, shape)
+
+			if (anchor === undefined) continue
+			if (taken.has(anchor)) out.add(shape)
+			else taken.add(anchor)
+		}
+	}
+
+	return out
 }
 
 // The layout placeholder a slide placeholder inherits from, and how it was found.
@@ -114,10 +214,7 @@ export function layoutPlaceholder(layout: SlideNode | undefined, shape: ShapeNod
 	if (ph === undefined || layout === undefined) return { match: "none" }
 
 	const candidates = placeholders(layout)
-	const wanted = placeholderClass(ph.type)
-	const indexed = candidates.find(
-		candidate => candidate.ph?.idx === ph.idx && (ph.idxWritten === true || placeholderClass(candidate.ph.type) === wanted)
-	)
+	const indexed = candidates.find(candidate => candidate.ph !== undefined && matchesIdx(ph, candidate.ph))
 
 	if (indexed !== undefined) return { shape: indexed, match: "idx" }
 

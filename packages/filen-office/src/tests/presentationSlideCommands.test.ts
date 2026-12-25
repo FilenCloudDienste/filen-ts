@@ -15,12 +15,17 @@ import {
 	toggleHiddenOp,
 	type SlideLayoutChoice
 } from "../core/presentation/edit/commands/slide"
-import { slideRef, type Section, type SlideRef } from "../core/presentation/model"
+import { digestOf } from "../core/presentation/edit/changes"
+import { resolveShape } from "../core/presentation/inherit"
+import { slideRef, type Section, type ShapeNode, type SlideNode, type SlideRef } from "../core/presentation/model"
+import { blankPptx } from "../core/templates/pptx"
 import { sessionEdits } from "../dom/presentation/engine/edit"
+import { pptxParts } from "../dom/presentation/engine/open/pptx"
 import { emitPptx } from "../core/pptx/write/emit"
-import { editDeck, editHarness, shapeById } from "./presentationEditFixtures"
-import { body, buildPptx, para, sp } from "./pptxFixtures"
-import { saveEdits } from "./pptxWriteFixtures"
+import { driveSession } from "./odpWriteDrive"
+import { editDeck, editHarness, shapeById, type EditHarness } from "./presentationEditFixtures"
+import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
+import { partsOf, saveEdits } from "./pptxWriteFixtures"
 import { budget, cpuMs } from "./timing"
 
 const refs = (...values: number[]): SlideRef[] => values.map(value => slideRef(value))
@@ -335,6 +340,319 @@ describe("slide commands on a deck", () => {
 		expect(deck.nodes.get(slide.ref)?.shapes[0]?.ph).toMatchObject({ type: "body", idx: 12 })
 		expect(sessionEdits(harness.session).history.dirty).toBe(false)
 		harness.close()
+	})
+
+	const LAYOUTS = [
+		{ name: "Two", type: "twoObj", shapes: columns(1, 2) },
+		{ name: "One", type: "obj", shapes: sp(2, "Content", 'idx="1"', xfrm(100, 200, 4000, 900)) },
+		{ name: "Own columns", type: "cust", shapes: columns(13, 14) },
+		{ name: "Title only", type: "titleOnly", shapes: sp(2, "Title", 'type="title"', xfrm(100, 10, 4000, 100)) }
+	]
+
+	function columns(left: number, right: number): string {
+		return (
+			sp(2, "Left", `sz="half" idx="${String(left)}"`, xfrm(100, 200, 1900, 900)) +
+			sp(3, "Right", `sz="half" idx="${String(right)}"`, xfrm(2000, 200, 1900, 900))
+		)
+	}
+
+	// A slide of `shapes` on the first layout; `to` puts it on another.
+	async function columnDeck(shapes: string): Promise<{
+		readonly harness: EditHarness
+		readonly slide: SlideNode
+		to(layout: number): Promise<void>
+		places(): string[]
+	}> {
+		const harness = await editHarness(buildPptx({ layouts: LAYOUTS, slides: [{ shapes }] }), { emit: emitPptx } as never)
+		const deck = harness.session.deck
+		const slide = await harness.slide(0)
+
+		return {
+			harness,
+			slide,
+			to: async layout => {
+				for (const op of setLayoutOps(deck.slides, [slide.ref], deck.layouts[layout] ?? fail()))
+					expect(await harness.command(op)).toMatchObject({ ok: true })
+			},
+			places: () => (deck.nodes.get(slide.ref) ?? fail()).shapes.map(shape => placeOf(harness, slide.ref, shape.id))
+		}
+	}
+
+	function placeOf(harness: EditHarness, slide: SlideRef, id: number): string {
+		const shape = shapeById(harness.session.deck.nodes.get(slide)?.shapes ?? [], id) ?? fail()
+		const box = resolveShape(harness.session.deck, slide, shape).xfrm
+
+		return `${String(shape.ph?.idx)}@${String(box?.x)}+${String(box?.cx)}`
+	}
+
+	const TWO = sp(2, "Left", 'idx="1"', "", body(para("L"))) + sp(3, "Right", 'idx="2"', "", body(para("R")))
+
+	it("keeps the placeholder a layout has no room for in its place and index, and a layout with room takes it back", async () => {
+		const { harness, slide, to, places } = await columnDeck(TWO)
+		const before = digestOf(harness.session.deck.nodes.get(slide.ref)?.shapes)
+
+		await to(1)
+		expect(places()).toEqual(["1@100+4000", "2@2000+1900"])
+
+		const between = digestOf(harness.session.deck.nodes.get(slide.ref)?.shapes)
+
+		await to(0)
+		expect(places()).toEqual(["1@100+1900", "2@2000+1900"])
+		expect(await harness.undo()).toMatchObject({ ok: true })
+		expect(digestOf(harness.session.deck.nodes.get(slide.ref)?.shapes)).toBe(between)
+		expect(await harness.undo()).toMatchObject({ ok: true })
+		expect(digestOf(harness.session.deck.nodes.get(slide.ref)?.shapes)).toBe(before)
+		expect(await harness.redo()).toMatchObject({ ok: true })
+		expect(digestOf(harness.session.deck.nodes.get(slide.ref)?.shapes)).toBe(between)
+		harness.close()
+	})
+
+	it("gives each placeholder one of its own on a layout with other indices, also after a save", async () => {
+		const { harness, slide, to, places } = await columnDeck(TWO)
+		const before = digestOf(harness.session.deck.nodes.get(slide.ref)?.shapes)
+
+		await to(2)
+		expect(places()).toEqual(["13@100+1900", "14@2000+1900"])
+
+		const xml = new TextDecoder().decode((await partsOf(await saveEdits(harness, 1))).get("ppt/slides/slide1.xml"))
+
+		expect([...xml.matchAll(/<p:ph [^>]*idx="(\d+)"/gu)].map(match => match[1])).toEqual(["13", "14"])
+		expect(await harness.undo()).toMatchObject({ ok: true })
+		expect(digestOf(harness.session.deck.nodes.get(slide.ref)?.shapes)).toBe(before)
+		harness.close()
+	})
+
+	it("writes the place of a placeholder left without one, and an undo after the save takes it out again", async () => {
+		const h = await driveSession(buildPptx({ layouts: LAYOUTS, slides: [{ shapes: TWO }] }), "pptx")
+		const deck = h.session.deck
+		const ref = deck.slides[0] ?? fail()
+
+		await pptxParts(deck)?.slide(ref)
+
+		const before = digestOf(deck.nodes.get(ref)?.shapes)
+
+		for (const op of setLayoutOps(deck.slides, [ref], deck.layouts[1] ?? fail())) await h.command(op)
+
+		const saved = await h.save()
+
+		expect(saved.result.kind).toBe("written")
+		expect(new TextDecoder().decode((await partsOf(saved.bytes ?? fail())).get("ppt/slides/slide1.xml"))).toMatch(
+			/idx="2"(?:(?!<\/p:sp>).)*<a:off x="2000" y="200"\/>/su
+		)
+		expect(await h.undo()).toMatchObject({ ok: true })
+		expect(digestOf(deck.nodes.get(ref)?.shapes)).toBe(before)
+		expect((await h.save()).result.kind).toBe("written")
+	})
+
+	it("separates placeholders a file gives one index on the next layout with room", async () => {
+		const { harness, to, places } = await columnDeck(
+			sp(2, "Left", 'idx="1"', "", body(para("L"))) + sp(3, "Right", 'idx="1"', "", body(para("R")))
+		)
+
+		await to(2)
+		expect(places()).toEqual(["13@100+1900", "14@2000+1900"])
+		await to(0)
+		expect(places()).toEqual(["1@100+1900", "2@2000+1900"])
+		harness.close()
+	})
+
+	it("moves one placeholder to the master's box and leaves the other where it was on a layout without either", async () => {
+		const { harness, slide, to, places } = await columnDeck(TWO)
+
+		await to(3)
+
+		const [left, right] = places()
+
+		expect(right).toBe("2@2000+1900")
+		expect(left?.startsWith("1@")).toBe(true)
+		expect(left).not.toBe("1@100+1900")
+
+		// Reset does not lay it on the other one either.
+		for (const op of resetSlideOps(harness.session.deck.slides, [slide.ref])) await harness.command(op)
+
+		expect(places()).toEqual([left, right])
+		await harness.undo()
+		harness.close()
+	})
+
+	function pageNumber(idx: number, x?: number): string {
+		return sp(4, "Number", `type="sldNum" sz="quarter" idx="${String(idx)}"`, x === undefined ? "" : xfrm(x, 950, 200, 50))
+	}
+
+	it("gives a placeholder one of its class on a layout where another class has its index", async () => {
+		const picture = sp(2, "Picture", 'type="pic" idx="12"', xfrm(700, 200, 4000, 900))
+		const harness = await editHarness(
+			buildPptx({
+				layouts: [
+					{
+						name: "Own",
+						type: "obj",
+						shapes: sp(2, "Body", 'type="body" idx="2"', xfrm(100, 200, 4000, 900)) + pageNumber(12, 300)
+					},
+					{
+						name: "Date at 2",
+						type: "cust",
+						shapes:
+							sp(2, "Date", 'type="dt" sz="half" idx="2"', xfrm(10, 950, 200, 50)) +
+							sp(3, "Body", 'type="body" idx="1"', xfrm(500, 200, 4000, 900))
+					},
+					{ name: "Picture at 12", type: "cust", shapes: picture + pageNumber(4, 900) },
+					{ name: "Picture only", type: "cust", shapes: picture }
+				],
+				slides: [{ shapes: sp(2, "Body", 'type="body" idx="2"', "", body(para("Text"))) + pageNumber(12) }]
+			}),
+			{ emit: emitPptx } as never
+		)
+		const deck = harness.session.deck
+		const slide = await harness.slide(0)
+		const shapes = (): ShapeNode[] => deck.nodes.get(slide.ref)?.shapes ?? fail()
+		const places = (): string[] => shapes().map(shape => placeOf(harness, slide.ref, shape.id))
+		const before = digestOf(shapes())
+		const to = async (layout: number): Promise<void> => {
+			for (const op of setLayoutOps(deck.slides, [slide.ref], deck.layouts[layout] ?? fail()))
+				expect(await harness.command(op)).toMatchObject({ ok: true })
+		}
+		const back = async (): Promise<void> => {
+			expect(await harness.undo()).toMatchObject({ ok: true })
+			expect(digestOf(shapes())).toBe(before)
+		}
+
+		await to(1)
+		expect(places()[0]).toBe("1@500+4000")
+		await back()
+
+		await to(2)
+		expect(places()).toEqual(["12@700+4000", "4@900+200"])
+		await back()
+
+		// None of its class there: an index of its own, not the picture's.
+		await to(3)
+		expect(places()[0]).toBe("12@700+4000")
+		expect(places()[1]).toMatch(/^13@(?!700\+)/u)
+
+		const xml = new TextDecoder().decode((await partsOf(await saveEdits(harness, 1))).get("ppt/slides/slide1.xml"))
+
+		expect([...xml.matchAll(/<p:ph [^>]*idx="(\d+)"/gu)].map(match => match[1])).toEqual(["12", "13"])
+		await back()
+		harness.close()
+	})
+
+	// The kind and own xfrm of what each placeholder of a slide on the first of `layouts` shows, put on the second.
+	async function relaid(layouts: readonly string[], shapes: string): Promise<{ places: string[]; own: boolean[]; saved: string[] }> {
+		const harness = await editHarness(
+			buildPptx({
+				layouts: layouts.map((each, k) => ({ name: `Layout ${String(k)}`, type: "cust", shapes: each })),
+				slides: [{ shapes }]
+			}),
+			{ emit: emitPptx } as never
+		)
+		const deck = harness.session.deck
+		const slide = await harness.slide(0)
+		const placed = (): ShapeNode[] => deck.nodes.get(slide.ref)?.shapes ?? fail()
+		const before = digestOf(placed())
+
+		for (const op of setLayoutOps(deck.slides, [slide.ref], deck.layouts[1] ?? fail()))
+			expect(await harness.command(op)).toMatchObject({ ok: true })
+
+		const places = placed().map(shape => placeOf(harness, slide.ref, shape.id))
+		const own = placed().map(shape => shape.xfrm !== undefined)
+		const xml = new TextDecoder().decode((await partsOf(await saveEdits(harness, 1))).get("ppt/slides/slide1.xml"))
+
+		expect(await harness.undo()).toMatchObject({ ok: true })
+		expect(digestOf(placed())).toBe(before)
+		harness.close()
+
+		return { places, own, saved: [...xml.matchAll(/<p:ph\b[^>]*>/gu)].map(match => match[0]) }
+	}
+
+	const TITLE = sp(2, "Title", 'type="title"', xfrm(100, 10, 4000, 100))
+	const SLIDE_TITLE = sp(2, "Title", 'type="title"', "", body(para("T")))
+
+	it("gives text the text placeholder of a layout, not the picture one before it", async () => {
+		const picture = sp(3, "Picture", 'type="pic" idx="1"', xfrm(500, 200, 1900, 900))
+
+		for (const [own, text] of [
+			['idx="13"', 'type="body" sz="half" idx="2"'],
+			['type="body" idx="13"', 'sz="half" idx="2"'],
+			['type="subTitle" idx="13"', 'type="body" idx="2"']
+		] as const) {
+			const { places } = await relaid(
+				[TITLE + sp(3, "Content", own, xfrm(100, 200, 4000, 900)), TITLE + picture + sp(4, "Text", text, xfrm(900, 200, 700, 900))],
+				SLIDE_TITLE + sp(3, "Content", own, "", body(para("Text")))
+			)
+
+			expect(places).toEqual(["0@100+4000", "2@900+700"])
+		}
+	})
+
+	it("leaves a layout placeholder to the one of its type before one of its class", async () => {
+		const { places } = await relaid(
+			[
+				sp(2, "Table", 'type="tbl" idx="13"', xfrm(100, 200, 1900, 900)) + sp(3, "Content", 'idx="14"', xfrm(2000, 200, 1900, 900)),
+				sp(2, "Content", 'idx="1"', xfrm(500, 200, 1900, 900)) + sp(3, "Picture", 'type="pic" idx="2"', xfrm(2500, 200, 700, 900))
+			],
+			sp(2, "Table", 'type="tbl" idx="13"', "", body(para("A"))) + sp(3, "Content", 'idx="14"', "", body(para("B")))
+		)
+
+		expect(places).toEqual(["2@2500+700", "1@500+1900"])
+	})
+
+	it("gives a body the layout's body, not its title, where neither has a written index", async () => {
+		for (const own of ['idx="1"', 'type="body" idx="0"', 'type="subTitle" idx="1"']) {
+			const {
+				places,
+				own: boxes,
+				saved
+			} = await relaid(
+				[
+					TITLE + sp(3, "Content", 'idx="1"', xfrm(100, 200, 4000, 900)),
+					sp(2, "Title", 'type="title"', xfrm(7, 7, 70, 70)) + sp(3, "Body", 'type="body"', xfrm(500, 200, 2900, 900))
+				],
+				SLIDE_TITLE + sp(3, "Content", own, "", body(para("Text")))
+			)
+
+			expect(places).toEqual(["0@7+70", "0@500+2900"])
+			expect(boxes).toEqual([false, false])
+			expect(saved.join("")).not.toContain("idx=")
+		}
+	})
+
+	it("never takes the layout placeholder a locked one has", async () => {
+		const { harness, slide, to, places } = await columnDeck(TWO)
+		const right = shapeById(harness.session.deck.nodes.get(slide.ref)?.shapes ?? [], 3) ?? fail()
+
+		right.lock = "proofFailed"
+		if (right.ph !== undefined) right.ph = { ...right.ph, idx: 13 }
+
+		await to(2)
+		expect(places()).toEqual(["14@2000+1900", "13@100+1900"])
+		harness.close()
+	})
+
+	it("keeps the columns of the blank deck's Two Content and Comparison apart through each other and back", async () => {
+		for (const [first, second] of [
+			["twoObj", "obj"],
+			["twoTxTwoObj", "twoObj"]
+		] as const) {
+			const harness = await editHarness(await blankPptx(), { emit: emitPptx } as never)
+			const deck = harness.session.deck
+			const layout = (type: string): SlideRef => deck.layouts.find(ref => deck.nodes.get(ref)?.layoutType === type) ?? fail()
+
+			await harness.command(addSlideOp(1, layout(first)))
+
+			const slide = await harness.slide(1)
+			const places = (): string[] => (deck.nodes.get(slide.ref)?.shapes ?? []).map(shape => placeOf(harness, slide.ref, shape.id))
+			const before = places()
+
+			for (const op of setLayoutOps(deck.slides, [slide.ref], layout(second))) await harness.command(op)
+
+			expect(new Set(places()).size).toBe(before.length)
+
+			for (const op of setLayoutOps(deck.slides, [slide.ref], layout(first))) await harness.command(op)
+
+			expect(places()).toEqual(before)
+			harness.close()
+		}
 	})
 
 	it("adds, renames and removes a section", async () => {

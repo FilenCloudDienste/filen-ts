@@ -3,6 +3,7 @@ import { digestOf, sameDigest } from "../../presentation/edit/changes"
 import type {
 	Action,
 	Bullet,
+	Deck,
 	EffectList,
 	FrameRef,
 	Geometry,
@@ -18,6 +19,7 @@ import type {
 	TextBody,
 	Xfrm
 } from "../../presentation/model"
+import { boxesMovedSinceBase, textScaleOf } from "../../presentation/edit/apply/design"
 import { odfCustomCommands } from "../../odf/presetShapes"
 import { bulletSize, jumpIndex, paragraphNumbers } from "./emit/text"
 import { IDENTITY, canonicalBox, compose, fillsOpenStroke, groupAffine, hasOpenFigure, lineEnds, placed, type Affine } from "./emit/shape"
@@ -31,6 +33,8 @@ import { isRefused } from "../../presentation/refusal"
 //   - shape ids (the reader numbers shapes in page order), field ids, source refs and locks;
 //   - a box in EMU within 2 (lengths go through centimetres), a group's own box (it is its members' bounds), a
 //     line by its ends, a routed connector by its route (its outline drawn on the page);
+//   - a tab stop in EMU within 2 (its position and the left margin round apart), and after a scaled size change every
+//     text length and size within what scaling once instead of change by change leaves (scaledTolerance);
 //   - what the session leaves to inheritance (an undefined property group, bullet, margin or indent of a paragraph)
 //     against whatever the file inherits;
 //   - a numbered paragraph's start by the number it shows (a run that goes on in another list starts there at its number);
@@ -194,6 +198,67 @@ function runsOf(runs: readonly Run[]): unknown[] {
 // Paragraph fields a list level fills in: left to inheritance in the session, the file's level decides them.
 const LEVEL_FIELDS: readonly (keyof ParaProps)[] = ["bullet", "buClr", "buSz", "buFont", "marL", "indent"]
 
+// What a text length (EMU) or size (hundredths of a point) may differ by after scaled size changes, undefined without
+// one (changes that cancel out leave the scale at 1, the boxes moved). The model rounds after each change, the writer
+// scales the source once: half a unit of an earlier result grows with what follows it, 56 times at most between two
+// slide sizes (1 to 56 inches). A tab stop is read as a sum of two lengths, its own position and the left margin, whose
+// rounding (1 EMU between them) grows with the whole scale. The rest is what rounds in the results and the written
+// decimals.
+// A deck keeps the widest it had: the session's own rounded values stay beside the file's once the scaled save lands.
+const TOLERANCES = new WeakMap<Deck, number>()
+
+export function scaledTolerance(deck: Deck): number | undefined {
+	const scale = textScaleOf(deck)
+	const held = TOLERANCES.get(deck)
+
+	if (scale === 1 && !boxesMovedSinceBase(deck)) return held
+
+	const within = Math.max(scale + 32, held ?? 0)
+
+	TOLERANCES.set(deck, within)
+
+	return within
+}
+
+let scaledWithin: number | undefined
+
+const SCALED_KEYS: ReadonlySet<string> = new Set(["marL", "marR", "indent", "defTabSz", "sz", "pts"])
+
+// A read paragraph's or run's properties with each length and size as `want` has it where they differ within
+// scaledTolerance.
+function rounded(got: unknown, want: unknown): unknown {
+	const within = scaledWithin
+
+	if (within === undefined || got === null || want === null || typeof got !== "object" || typeof want !== "object") return got
+	if (ArrayBuffer.isView(got)) return got
+	if (Array.isArray(got)) return Array.isArray(want) ? got.map((item, k) => rounded(item, want[k])) : got
+
+	const wanted = want as Record<string, unknown>
+
+	return Object.fromEntries(
+		Object.entries(got).map(([key, value]) => {
+			const other = wanted[key]
+
+			if (typeof value !== "number" || typeof other !== "number") return [key, rounded(value, other)]
+
+			return [key, SCALED_KEYS.has(key) && near(value, other, within) ? other : value]
+		})
+	)
+}
+
+function tabsDiffer(want: ParaProps["tabs"], got: ParaProps["tabs"]): boolean {
+	if (want === undefined || got === undefined) return want !== got
+
+	return (
+		want.length !== got.length ||
+		want.some((tab, k) => {
+			const other = got[k]
+
+			return other === undefined || tab.algn !== other.algn || !near(tab.pos, other.pos, scaledWithin)
+		})
+	)
+}
+
 // `sameNumber`: whether both show the same number.
 function paragraphDiffers(expected: Paragraph, read: Paragraph, sameNumber: () => boolean): string | undefined {
 	const want: Record<string, unknown> = { ...expected.pPr }
@@ -233,7 +298,12 @@ function paragraphDiffers(expected: Paragraph, read: Paragraph, sameNumber: () =
 		}
 	}
 
-	if (!same(want, got)) return "pPr"
+	if (tabsDiffer(expected.pPr.tabs, read.pPr.tabs)) return "pPr"
+
+	delete want["tabs"]
+	delete got["tabs"]
+
+	if (!same(want, rounded(got, want))) return "pPr"
 	jumps = sides?.expected
 
 	const wantRuns = runsOf(expected.runs)
@@ -244,16 +314,33 @@ function paragraphDiffers(expected: Paragraph, read: Paragraph, sameNumber: () =
 
 	jumps = undefined
 
-	if (!same(wantRuns, gotRuns)) return "runs"
+	if (!same(wantRuns, rounded(gotRuns, wantRuns))) return "runs"
 
 	const end = (rPr: RunProps | undefined): RunProps => rPr ?? {}
 
 	// ODF holds no paragraph mark properties of its own (LibreOffice drops an empty span; the reader reads the paragraph
 	// style's): a paragraph with text whose runs differ from its mark is written with its runs, only an empty
 	// paragraph's mark is compared.
-	if (expected.runs.length === 0 && !same(end(expected.endRPr), end(read.endRPr))) return "endRPr"
+	if (expected.runs.length === 0 && !same(end(expected.endRPr), rounded(end(read.endRPr), end(expected.endRPr)))) return "endRPr"
 
 	return undefined
+}
+
+// A read body's insets and column gap (px) as `want` has them where they differ by the writer's rounding alone (it
+// writes lengths to 1/10,000 pt).
+function roundedLengths(got: Record<string, unknown>, want: Record<string, unknown>): Record<string, unknown> {
+	const rounded = (value: unknown, wanted: unknown): unknown =>
+		typeof value === "number" && typeof wanted === "number" && near(value, wanted, 0.001) ? wanted : value
+	const insets = got["insets"] as Record<string, unknown> | undefined
+	const wanted = want["insets"] as Record<string, unknown> | undefined
+
+	return {
+		...got,
+		columnSpacing: rounded(got["columnSpacing"], want["columnSpacing"]),
+		...(insets === undefined
+			? {}
+			: { insets: Object.fromEntries(Object.entries(insets).map(([side, value]) => [side, rounded(value, wanted?.[side])])) })
+	}
 }
 
 function bodyDiffers(expected: TextBody, read: TextBody | undefined): string | undefined {
@@ -268,7 +355,7 @@ function bodyDiffers(expected: TextBody, read: TextBody | undefined): string | u
 		return out
 	}
 	const want = body(expected.bodyPr)
-	const got = body(read.bodyPr)
+	const got = roundedLengths(body(read.bodyPr), want)
 
 	for (const key of Object.keys(got)) if (want[key] === undefined) delete got[key]
 
@@ -517,17 +604,28 @@ function shapesDiffer(expected: readonly ShapeNode[], read: readonly ShapeNode[]
 	return undefined
 }
 
+// What a page's background is drawn as: a pattern is written as a picture (its tile), and a plain page over its master's
+// background as white paper.
+function backgroundKind({ background }: SlideNode): string | undefined {
+	const fill = background?.kind === "fill" ? background.fill : undefined
+
+	return fill?.kind === "solid" ? undefined : fill?.kind === "pattern" ? "picture" : fill?.kind
+}
+
 // The first difference between a slide as the session holds it and as its written page reads, or undefined. `index`:
-// where each side's jumps land (the session's refs and the read deck's), for text links.
+// where each side's jumps land (the session's refs and the read deck's), for text links. `within`:
+// scaledTolerance at the save.
 export function slideDiffers(
 	expected: SlideNode,
 	read: SlideNode,
 	name: string,
-	index?: { readonly at: number; readonly count: number; expected(ref: SlideRef): number; read(ref: SlideRef): number }
+	index?: { readonly at: number; readonly count: number; expected(ref: SlideRef): number; read(ref: SlideRef): number },
+	within?: number
 ): string | undefined {
 	if (read.name !== name) return `name ${name} read as ${String(read.name)}`
 	if (expected.hidden !== read.hidden) return "hidden"
 	if (expected.showMasterShapes !== read.showMasterShapes) return "master shapes"
+	if (backgroundKind(expected) !== backgroundKind(read)) return "background"
 
 	sides =
 		index === undefined
@@ -536,11 +634,13 @@ export function slideDiffers(
 					expected: { at: index.at, count: index.count, index: ref => index.expected(ref) },
 					read: { at: index.at, count: index.count, index: ref => index.read(ref) }
 				}
+	scaledWithin = within
 
 	try {
 		return shapesDiffer(expected.shapes, read.shapes, IDENTITY, IDENTITY)
 	} finally {
 		sides = undefined
+		scaledWithin = undefined
 	}
 }
 
