@@ -1221,7 +1221,9 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 								data-fo-slide-canvas
 								tabIndex={0}
 								{...(slideEditor === undefined ? {} : pictureDrop)}
-								className="relative min-h-0 flex-1 bg-muted/40 p-3 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30"
+								// The ring shows for the selection layer too while it has focus and nothing selected to show it (an
+								// outline in forced colours, which drop the ring).
+								className="relative min-h-0 flex-1 bg-muted/40 p-3 ring-ring/30 outline-none focus-visible:ring-[3px] has-[[data-fo-shape-edit][data-fo-empty]:focus-visible]:ring-[3px] forced-colors:has-[[data-fo-shape-edit][data-fo-empty]:focus-visible]:outline-2 forced-colors:has-[[data-fo-shape-edit][data-fo-empty]:focus-visible]:outline-solid"
 								// The rulers take the canvas's top and left edges.
 								style={rulers ? { paddingTop: RULER_PX + 12, paddingLeft: RULER_PX + 12 } : undefined}
 							>

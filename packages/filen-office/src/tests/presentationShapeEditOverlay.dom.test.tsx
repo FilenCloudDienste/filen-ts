@@ -4,11 +4,12 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import { slideRef, type ShapeLocks, type Xfrm } from "../core/presentation/model"
+import { slideRef, type PresetGeometry, type ShapeLocks, type SlideRef, type Xfrm } from "../core/presentation/model"
 import type { SlideLayer, SlideRender } from "../core/presentation/output"
 import type { CommandResult } from "../dom/presentation/protocol"
+import { HANDLES_LIMIT } from "../react/presentation/edit/handles"
 import type { ObjectKeyBindings } from "../react/presentation/edit/keyboard"
-import { HIT_MARGIN_PX, ShapeEditLayer } from "../react/presentation/edit/overlay"
+import { HIT_MARGIN_PX, ShapeEditLayer, type ShapeEditLayerProps } from "../react/presentation/edit/overlay"
 import { createShapeSelection, type ShapeSelection } from "../react/presentation/edit/selection"
 
 // The canvas layer's pointer and keys against renders of plain boxes, at scale 1 (1 screen px = 1 slide px).
@@ -46,13 +47,15 @@ interface Shape {
 	readonly role?: SlideLayer["role"]
 	readonly locks?: ShapeLocks
 	readonly line?: true
+	readonly path?: readonly number[]
+	readonly adjust?: PresetGeometry
 }
 
-function renderOf(shapes: readonly Shape[]): SlideRender {
+function renderOf(shapes: readonly Shape[], slide: SlideRef = ref): SlideRender {
 	const layers = shapes.map(
 		(shape, index) =>
 			({
-				shape: { slide: ref, id: index + 2 },
+				shape: { slide, id: index + 2 },
 				role: shape.role ?? "shape",
 				drawing: { width: shape.xfrm.cx / EMU, height: shape.xfrm.cy / EMU },
 				matrix: [1, 0, 0, 1, shape.xfrm.x / EMU, shape.xfrm.y / EMU],
@@ -60,12 +63,23 @@ function renderOf(shapes: readonly Shape[]): SlideRender {
 					id: index + 2,
 					xfrm: shape.xfrm,
 					...(shape.locks === undefined ? {} : { locks: shape.locks }),
-					...(shape.line === undefined ? {} : { line: shape.line })
+					...(shape.line === undefined ? {} : { line: shape.line }),
+					...(shape.path === undefined ? {} : { path: shape.path }),
+					...(shape.adjust === undefined ? {} : { adjust: shape.adjust })
 				}
 			}) as unknown as SlideLayer
 	)
 
-	return { ref, index: 0, revision: 1, hidden: false, background: {}, layers, notesText: "", animated: false } as unknown as SlideRender
+	return {
+		ref: slide,
+		index: 0,
+		revision: 1,
+		hidden: false,
+		background: {},
+		layers,
+		notesText: "",
+		animated: false
+	} as unknown as SlideRender
 }
 
 let host: HTMLDivElement
@@ -73,20 +87,39 @@ let root: Root
 let selection: ShapeSelection
 let ops: DeckOp[]
 
-function mount(shapes: readonly Shape[]): void {
+function mount(shapes: readonly Shape[], extra: Partial<ShapeEditLayerProps> = {}): void {
 	const content = document.createElement("div")
 	const overlay = document.createElement("div")
-	const render = renderOf(shapes)
 
 	content.className = "fo-slide-content"
-	render.layers.forEach((_layer, index) => {
-		const element = document.createElement("div")
-
-		element.dataset["foLayer"] = String(index)
-		content.append(element)
-	})
 	host.replaceChildren(content, overlay)
 	root = createRoot(overlay)
+	show(renderOf(shapes), extra)
+	// The layer reaches past the slide by HIT_MARGIN_PX on every side, as it lies out in a page.
+	vi.spyOn(layer(), "getBoundingClientRect").mockReturnValue({
+		left: -HIT_MARGIN_PX,
+		top: -HIT_MARGIN_PX,
+		width: 960 + 2 * HIT_MARGIN_PX,
+		height: 540 + 2 * HIT_MARGIN_PX
+	} as DOMRect)
+}
+
+// The slide painted anew, and the layer over it.
+function show(render: SlideRender, extra: Partial<ShapeEditLayerProps> = {}): void {
+	host.querySelector(".fo-slide-content")?.replaceChildren(
+		...render.layers.map((_layer, index) => {
+			const element = document.createElement("div")
+
+			element.dataset["foLayer"] = String(index)
+
+			return element
+		})
+	)
+	update(render, extra)
+}
+
+// The layer over a render whose painted layers stay (the slide updated in place).
+function update(render: SlideRender, extra: Partial<ShapeEditLayerProps> = {}): void {
 	act(() => {
 		root.render(
 			<ShapeEditLayer
@@ -102,16 +135,10 @@ function mount(shapes: readonly Shape[]): void {
 
 					return Promise.resolve({ ok: true, revision: 1, dirty: true } as CommandResult)
 				}}
+				{...extra}
 			/>
 		)
 	})
-	// The layer reaches past the slide by HIT_MARGIN_PX on every side, as it lies out in a page.
-	vi.spyOn(layer(), "getBoundingClientRect").mockReturnValue({
-		left: -HIT_MARGIN_PX,
-		top: -HIT_MARGIN_PX,
-		width: 960 + 2 * HIT_MARGIN_PX,
-		height: 540 + 2 * HIT_MARGIN_PX
-	} as DOMRect)
 }
 
 const layer = (): HTMLElement => host.querySelector<HTMLElement>("[data-fo-shape-edit]") as HTMLElement
@@ -133,7 +160,7 @@ async function settle(): Promise<void> {
 	})
 }
 
-const paths = (): string[] => [...layer().querySelectorAll("path")].map(path => path.getAttribute("d") ?? "")
+const paths = (): string[] => [...layer().querySelectorAll("path:not([data-fo-halo])")].map(path => path.getAttribute("d") ?? "")
 
 beforeEach(() => {
 	host = document.createElement("div")
@@ -306,6 +333,471 @@ describe("the file's locks and lines on the canvas", () => {
 		pointer("pointerup", 500, 200)
 		await settle()
 		expect(ops).toMatchObject([{ kind: "setXfrm", xfrm: { x: 100 * EMU, y: 200 * EMU, cx: 400 * EMU, cy: 100 * EMU, flipV: true } }])
+	})
+})
+
+const painted = (index = 0): string => host.querySelector<HTMLElement>(`[data-fo-layer="${String(index)}"]`)?.style.transform ?? ""
+
+// Where a preview shows a point of what a layer painted (layer px).
+function shownAt(x: number, y: number): readonly [number, number] {
+	const [a = 0, b = 0, c = 0, d = 0, e = 0, f = 0] = painted().slice("matrix(".length, -1).split(",").map(Number)
+
+	return [Math.round((a * x + c * y + e) * 10) / 10, Math.round((b * x + d * y + f) * 10) / 10]
+}
+
+describe("the painted line while one of its ends is dragged", () => {
+	const drag = async (line: Shape, from: readonly [number, number], to: readonly [number, number]): Promise<void> => {
+		mount([line])
+		act(() => {
+			selection.set([2])
+		})
+		pointer("pointerdown", ...from)
+		pointer("pointermove", ...to)
+		await vi.waitFor(() => {
+			expect(painted()).not.toBe("")
+		})
+	}
+
+	it("a flat line turns onto its new segment, its stroke as wide as before", async () => {
+		await drag({ xfrm: box(100, 300, 400, 0), line: true }, [500, 300], [500, 200])
+		expect(shownAt(0, 0)).toEqual([100, 300])
+		expect(shownAt(400, 0)).toEqual([500, 200])
+
+		// A px across the line stays a px.
+		const [x, y] = shownAt(0, 100)
+
+		expect(Math.hypot(x - 100, y - 300)).toBeCloseTo(100, 0)
+		// The drop keeps the picture until the render has it.
+		pointer("pointerup", 500, 200)
+		await settle()
+		expect(shownAt(400, 0)).toEqual([500, 200])
+	})
+
+	it("a vertical line too", async () => {
+		await drag({ xfrm: box(300, 100, 0, 300), line: true }, [300, 400], [340, 400])
+		expect(shownAt(0, 0)).toEqual([300, 100])
+		expect(shownAt(0, 300)).toEqual([340, 400])
+	})
+
+	it("an end dragged past the other flips the picture with its outline", async () => {
+		await drag({ xfrm: box(100, 300, 200, 100), line: true }, [300, 400], [300, 200])
+		expect(paths()[1]).toBe("M100.0 300.0L300.0 200.0")
+		expect(shownAt(0, 0)).toEqual([100, 300])
+		expect(shownAt(200, 100)).toEqual([300, 200])
+	})
+
+	it("a bent connector keeps its box's picture, mirrored where it flips", async () => {
+		const path = [0, 0, 100, 0, 100, 100, 200, 100]
+
+		await drag({ xfrm: box(100, 300, 200, 100), line: true, path }, [300, 400], [300, 200])
+		expect(shownAt(0, 0)).toEqual([100, 300])
+		expect(shownAt(100, 0)).toEqual([200, 300])
+		expect(shownAt(200, 100)).toEqual([300, 200])
+	})
+
+	it("a bent connector painted flat shows its outline alone", async () => {
+		await drag({ xfrm: box(100, 300, 400, 0), line: true, path: [0, 0, 400, 0] }, [500, 300], [500, 200])
+		expect(painted()).toBe("matrix(0,0,0,0,0,0)")
+	})
+
+	it("so does one painted almost flat, once its legs would show as bands", async () => {
+		await drag({ xfrm: box(100, 300, 400, 2), line: true, path: [0, 0, 200, 0, 200, 2, 400, 2] }, [500, 302], [500, 306])
+		expect(shownAt(400, 2)).toEqual([500, 306])
+		pointer("pointermove", 500, 400)
+		await vi.waitFor(() => {
+			expect(painted()).toBe("matrix(0,0,0,0,0,0)")
+		})
+	})
+
+	it("a move only places it elsewhere", async () => {
+		await drag({ xfrm: box(100, 300, 400, 0), line: true }, [300, 300], [300, 340])
+		expect(painted()).toBe("matrix(1,0,0,1,100,340)")
+	})
+})
+
+describe("a click on a resize handle", () => {
+	const GRID = { grid: { cx: 8 * EMU, cy: 8 * EMU, snap: true } } as Partial<ShapeEditLayerProps>
+
+	it.each([
+		["still", 0],
+		["with a pixel or two of jitter", 2]
+	])("%s, resizes nothing on a grid or by another shape's edge", async (_name, jitter) => {
+		for (const [shapes, extra] of [
+			[[{ xfrm: box(101, 103, 203, 101) }], GRID],
+			[[{ xfrm: box(100, 100, 200, 100) }, { xfrm: box(304, 300, 100, 100) }], {}]
+		] as const) {
+			mount(shapes, extra)
+			act(() => {
+				selection.set([2])
+			})
+
+			const { x, y, cx, cy } = shapes[0].xfrm
+			const [right, bottom] = [(x + cx) / EMU, (y + cy) / EMU]
+			const [, outline] = paths()
+
+			pointer("pointerdown", right, bottom)
+			pointer("pointermove", right + jitter, bottom)
+			pointer("pointerup", right + jitter, bottom)
+			await settle()
+			expect(ops).toEqual([])
+			expect(paths()[1]).toBe(outline)
+			act(() => {
+				root.unmount()
+			})
+		}
+
+		mount([])
+	})
+
+	it("a drag still snaps, back near the press too, and with no move reported before the release", async () => {
+		mount([{ xfrm: box(101, 103, 203, 101) }], GRID)
+		act(() => {
+			selection.set([2])
+		})
+		pointer("pointerdown", 304, 204)
+		pointer("pointermove", 330, 204)
+		pointer("pointerup", 305, 204)
+		pointer("pointerdown", 304, 208)
+		pointer("pointerup", 322, 208)
+		await settle()
+		expect(ops).toMatchObject([
+			{ kind: "setXfrm", xfrm: { cx: 203 * EMU } },
+			{ kind: "setXfrm", xfrm: { cx: 219 * EMU } }
+		])
+	})
+})
+
+describe("a drop the next render does not show yet, across slides", () => {
+	const next = slideRef(300)
+	const shapes = [{ xfrm: box(100, 100, 200, 100) }]
+	const others = [{ xfrm: box(600, 400, 50, 50) }]
+	const drop = (): void => {
+		click(150, 150)
+		pointer("pointerdown", 150, 150)
+		pointer("pointermove", 250, 200)
+		pointer("pointerup", 350, 250)
+	}
+	const nudge = async (): Promise<void> => {
+		act(() => {
+			layer().dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ArrowRight", code: "ArrowRight" }))
+		})
+		await settle()
+	}
+
+	it("is not applied to another slide's shape of the same id", async () => {
+		mount(shapes)
+		drop()
+		await settle()
+		show(renderOf(others, next))
+		await settle()
+		expect(painted()).toBe("")
+		click(620, 420)
+		expect(paths()[1]).toBe("M600.0 400.0L650.0 400.0L650.0 450.0L600.0 450.0Z")
+		await nudge()
+		expect(ops[1]).toEqual({ family: "shape", kind: "setXfrm", target: { slide: next, id: 2 }, xfrm: box(601, 400, 50, 50) })
+	})
+
+	it("is still there when the slide comes back before its render, and goes once a later render lacks it", async () => {
+		const first = renderOf(shapes)
+
+		mount(shapes)
+		show(first)
+		drop()
+		await settle()
+		show(renderOf(others, next))
+		await settle()
+		show(first)
+		await settle()
+		expect(painted()).toBe("matrix(1,0,0,1,300,200)")
+
+		show(renderOf(others, next))
+		await settle()
+		show(renderOf(shapes))
+		await settle()
+		expect(painted()).toBe("")
+	})
+
+	it("a render of the other slide in the middle of a drag there leaves Escape the picture to put back", async () => {
+		mount(shapes)
+		drop()
+		await settle()
+		show(renderOf(others, next))
+		await settle()
+		click(620, 420)
+		pointer("pointerdown", 620, 420)
+		pointer("pointermove", 660, 440)
+		await vi.waitFor(() => {
+			expect(painted()).toBe("matrix(1,0,0,1,640,420)")
+		})
+		update(renderOf(others, next))
+		pointer("pointermove", 670, 440)
+		await vi.waitFor(() => {
+			expect(painted()).toBe("matrix(1,0,0,1,650,420)")
+		})
+		act(() => {
+			layer().dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape", code: "Escape" }))
+		})
+		expect(painted()).toBe("")
+	})
+
+	it("refused after the switch, leaves what was dropped on the other slide", async () => {
+		const answers: ((result: CommandResult) => void)[] = []
+		const command = (op: DeckOp): Promise<CommandResult> => {
+			ops.push(op)
+
+			return new Promise(resolve => answers.push(resolve))
+		}
+
+		mount(shapes, { command })
+		drop()
+		show(renderOf(others, next), { command })
+		await settle()
+		click(620, 420)
+		await nudge()
+		expect(painted()).toBe("matrix(1,0,0,1,601,400)")
+		await act(async () => {
+			answers[0]?.({ ok: false, refusal: "locked" })
+			await Promise.resolve()
+		})
+		expect(painted()).toBe("matrix(1,0,0,1,601,400)")
+		await nudge()
+		expect(ops[2]).toMatchObject({ xfrm: { x: 602 * EMU } })
+	})
+})
+
+describe("what the selection's frames are drawn in", () => {
+	it("the object frame's colours, never the text highlight's, over a light line that follows a drag", async () => {
+		mount([{ xfrm: box(100, 100, 200, 100) }])
+		click(150, 150)
+
+		const strokes = [...layer().querySelectorAll("path, rect")].map(part => part.getAttribute("stroke") ?? "")
+
+		expect(strokes.some(stroke => stroke.includes("--fo-selection"))).toBe(false)
+
+		const [halo, outline] = [...layer().querySelectorAll("path")].slice(1)
+
+		expect(halo?.hasAttribute("data-fo-halo")).toBe(true)
+		expect(outline?.getAttribute("stroke")).toContain("--fo-object-frame")
+		expect(halo?.getAttribute("d")).toBe(outline?.getAttribute("d"))
+		pointer("pointerdown", 150, 150)
+		pointer("pointermove", 250, 190)
+		await vi.waitFor(() => {
+			expect(outline?.getAttribute("d")).toContain("M200.0 140.0")
+		})
+		expect(halo?.getAttribute("d")).toBe(outline?.getAttribute("d"))
+	})
+
+	it("a line's colour stays in sight: no light line under its outline", () => {
+		mount([{ xfrm: box(100, 300, 400, 0), line: true }])
+		click(300, 300)
+		expect(paths()[1]).not.toBe("")
+		expect(layer().querySelector("path[data-fo-halo]")?.getAttribute("d")).toBe("")
+	})
+
+	it("a line with no end handles to mark it has the light line", () => {
+		const frame = (): readonly (string | null | undefined)[] => {
+			const [halo, outline] = [...layer().querySelectorAll("path")].slice(1)
+
+			return [halo?.getAttribute("d"), outline?.getAttribute("d"), outline?.getAttribute("stroke-opacity")]
+		}
+
+		mount([{ xfrm: box(100, 300, 400, 0), line: true, locks: { noResize: true } }])
+		click(300, 300)
+		expect(frame()).toEqual(["M100.0 300.0L500.0 300.0", "M100.0 300.0L500.0 300.0", "1"])
+		act(() => {
+			root.unmount()
+		})
+		// More of them than show handles.
+		mount(Array.from({ length: HANDLES_LIMIT + 1 }, (_line, index) => ({ xfrm: box(100, 10 + 5 * index, 400, 0), line: true })))
+		act(() => {
+			selection.set(Array.from({ length: HANDLES_LIMIT + 1 }, (_line, index) => index + 2))
+		})
+		expect(paths()[3]).toBe("")
+
+		const [halo, outline, opacity] = frame()
+
+		expect(halo).not.toBe("")
+		expect(halo).toBe(outline)
+		expect(opacity).toBe("1")
+	})
+
+	describe("an outline with no picture under it has a light line too", () => {
+		const parts = (): readonly (Element | undefined)[] => [...layer().querySelectorAll("path")].slice(1, 3)
+		const lines = (): readonly (string | null | undefined)[] => parts().map(part => part?.getAttribute("d"))
+		const opacity = (): string | null | undefined => parts()[1]?.getAttribute("stroke-opacity")
+		const FLAT = { xfrm: box(100, 300, 400, 0), line: true, path: [0, 0, 400, 0] } as const
+		const RAISED = "M100.0 300.0L500.0 200.0"
+		const ON_THE_LINE = ["", "M100.0 300.0L500.0 300.0"]
+		const raise = async (): Promise<void> => {
+			mount([FLAT])
+			act(() => {
+				selection.set([2])
+			})
+			expect(lines()).toEqual(ON_THE_LINE)
+			expect(opacity()).toBe("0.35")
+			pointer("pointerdown", 500, 300)
+			pointer("pointermove", 500, 200)
+			await vi.waitFor(() => {
+				expect(lines()).toEqual([RAISED, RAISED])
+			})
+			expect(opacity()).toBe("1")
+		}
+
+		it("the one an adjust handle gives", async () => {
+			mount([{ xfrm: box(100, 100, 200, 100), adjust: { kind: "preset", preset: "roundRect", guides: [] } }])
+			click(150, 150)
+
+			const [, before] = lines()
+
+			pointer("pointerdown", 116.7, 100)
+			pointer("pointermove", 140, 100)
+			await vi.waitFor(() => {
+				expect(lines()[1]).not.toBe(before)
+			})
+			expect(lines()[0]).toBe(lines()[1])
+		})
+
+		it("a connector's whose picture cannot follow, until the render has it", async () => {
+			await raise()
+			pointer("pointerup", 500, 200)
+			await settle()
+			expect(lines()).toEqual([RAISED, RAISED])
+			expect(opacity()).toBe("1")
+			show(renderOf([{ xfrm: { ...box(100, 200, 400, 100), flipV: true }, line: true, path: [0, 0, 400, 100] }]))
+			await settle()
+			expect(lines()).toEqual(["", RAISED])
+			expect(opacity()).toBe("0.35")
+		})
+
+		it("not once it is back on its picture, by Escape or a drop where it was", async () => {
+			await raise()
+			act(() => {
+				layer().dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape", code: "Escape" }))
+			})
+			expect(lines()).toEqual(ON_THE_LINE)
+			expect(opacity()).toBe("0.35")
+			act(() => {
+				root.unmount()
+			})
+			await raise()
+			pointer("pointerup", 500, 300)
+			await settle()
+			expect(ops).toEqual([])
+			expect(lines()).toEqual(ON_THE_LINE)
+			expect(opacity()).toBe("0.35")
+		})
+
+		it("a copy's, dragged off its line", async () => {
+			vi.spyOn(navigator, "userAgent", "get").mockReturnValue(LINUX_AGENT)
+			mount([{ xfrm: box(100, 300, 400, 0), line: true }])
+			act(() => {
+				selection.set([2])
+			})
+			pointer("pointerdown", 300, 300, { ctrlKey: true })
+			pointer("pointermove", 300, 340, { ctrlKey: true })
+			await vi.waitFor(() => {
+				expect(lines()).toEqual(["M100.0 340.0L500.0 340.0", "M100.0 340.0L500.0 340.0"])
+			})
+			pointer("pointerup", 300, 340, { ctrlKey: true })
+			await settle()
+			expect(lines()).toEqual(ON_THE_LINE)
+		})
+	})
+
+	it("the marquee's light dashes go with it", async () => {
+		mount([{ xfrm: box(100, 100, 200, 100) }])
+
+		const [marquee, halo] = [...layer().querySelectorAll("rect")]
+
+		pointer("pointerdown", 50, 50)
+		pointer("pointermove", 400, 300)
+		await vi.waitFor(() => {
+			expect(marquee?.style.display).toBe("")
+		})
+		expect(halo?.style.display).toBe("")
+		expect(["x", "y", "width", "height"].map(name => halo?.getAttribute(name))).toEqual(["50", "50", "350", "250"])
+		pointer("pointerup", 400, 300)
+		expect(halo?.style.display).toBe("none")
+	})
+})
+
+describe("where keyboard focus shows", () => {
+	const empty = (): boolean => layer().hasAttribute("data-fo-empty")
+	const press = (key: string): void => {
+		act(() => {
+			layer().dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key, code: key }))
+		})
+	}
+
+	it("the layer says it draws no selection, but not to a pointer", () => {
+		mount([{ xfrm: box(100, 100, 200, 100) }])
+		expect(empty()).toBe(true)
+		press("Tab")
+		expect(selection.getSnapshot().ids).toEqual([2])
+		expect(empty()).toBe(false)
+		press("Escape")
+		expect(empty()).toBe(true)
+		// A press on the empty slide: neither its marquee nor what is left after it.
+		pointer("pointerdown", 700, 400)
+		expect(empty()).toBe(false)
+		pointer("pointerup", 700, 400)
+		expect(empty()).toBe(false)
+		press("Escape")
+		expect(empty()).toBe(true)
+	})
+})
+
+describe("the keys at a zoom", () => {
+	// A 400×300 px view of the slide, scrolled to its top left.
+	const zoomed = (shapes: readonly Shape[]): HTMLElement => {
+		const view = document.createElement("div")
+
+		view.dataset["foZoomed"] = ""
+		host.replaceWith(view)
+		view.append(host)
+		mount(shapes)
+		Object.defineProperty(view, "clientWidth", { value: 400 })
+		Object.defineProperty(view, "clientHeight", { value: 300 })
+		vi.spyOn(view, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0 } as DOMRect)
+		vi.spyOn(layer(), "getBoundingClientRect").mockImplementation(
+			() => ({ left: -HIT_MARGIN_PX - view.scrollLeft, top: -HIT_MARGIN_PX - view.scrollTop }) as DOMRect
+		)
+
+		return view
+	}
+	const press = async (key: string): Promise<void> => {
+		act(() => {
+			layer().dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key, code: key }))
+		})
+		await settle()
+	}
+
+	it("Tab and a nudge scroll what they select or move into view, a click does not", async () => {
+		const view = zoomed([{ xfrm: box(50, 50, 100, 50) }, { xfrm: box(600, 400, 100, 50) }])
+
+		await press("Tab")
+		expect([view.scrollLeft, view.scrollTop]).toEqual([0, 0])
+		await press("Tab")
+		// Its far edges and their handles at the view's.
+		expect([view.scrollLeft, view.scrollTop]).toEqual([332, 182])
+		await press("ArrowRight")
+		expect([view.scrollLeft, view.scrollTop]).toEqual([333, 182])
+		view.scrollLeft = 0
+		view.scrollTop = 0
+		click(100, 75)
+		click(395, 295)
+		expect([view.scrollLeft, view.scrollTop]).toEqual([0, 0])
+	})
+
+	it("a shape larger than the view stays put under it", async () => {
+		const view = zoomed([{ xfrm: box(100, 100, 800, 400) }])
+
+		await press("Tab")
+		expect([view.scrollLeft, view.scrollTop]).toEqual([68, 68])
+		view.scrollLeft = 200
+		await press("ArrowRight")
+		await press("ArrowLeft")
+		expect([view.scrollLeft, view.scrollTop]).toEqual([200, 68])
 	})
 })
 
@@ -518,11 +1010,17 @@ describe("the canvas layer's crop handles", () => {
 			selection.crop(2, undefined)
 		})
 		expect(host.querySelector("[data-fo-crop-marks]")?.getAttribute("d")).not.toBe("")
+
+		// The light line under the marks, before and while they are dragged.
+		const halo = (): string | null | undefined => host.querySelector("[data-fo-crop-marks]")?.previousElementSibling?.getAttribute("d")
+
+		expect(halo()).toBe(host.querySelector("[data-fo-crop-marks]")?.getAttribute("d"))
 		pointer("pointerdown", 100, 150)
 		pointer("pointermove", 150, 150)
 		await vi.waitFor(() => {
 			expect(host.querySelector<HTMLElement>("[data-fo-layer='0']")?.style.clipPath).toContain("polygon(50.00px 0.00px")
 		})
+		expect(halo()).toBe(host.querySelector("[data-fo-crop-marks]")?.getAttribute("d"))
 		// The image is not stretched to the new box.
 		expect(host.querySelector<HTMLElement>("[data-fo-layer='0']")?.style.transform).toBe("")
 		pointer("pointerup", 150, 150)

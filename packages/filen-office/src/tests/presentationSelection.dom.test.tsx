@@ -233,7 +233,7 @@ describe("the slide canvas layer", () => {
 
 		expect(spent).toBeLessThanOrEqual(budget(16))
 
-		const paths = [...host.querySelectorAll("path")].map(path => path.getAttribute("d") ?? "")
+		const paths = [...host.querySelectorAll("path:not([data-fo-halo])")].map(path => path.getAttribute("d") ?? "")
 
 		// Guides, outlines, rotate knobs, handles: outlines only.
 		expect(paths[1]?.length).toBeGreaterThan(0)

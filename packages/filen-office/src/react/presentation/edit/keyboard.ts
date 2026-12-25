@@ -1,4 +1,4 @@
-import { matchesChord, parseCombo, type Chord, type ChordEvent } from "@filen/shared/keymap"
+import { matchesChord, parseCombo, typedWithAltGraph, type Chord, type ChordEvent } from "@filen/shared/keymap"
 import type { NudgeDirection } from "../../../core/presentation/edit/commands/shape"
 import type { ZOrder } from "../../../core/presentation/edit/ops"
 
@@ -90,6 +90,14 @@ function arrowAction(event: KeyLike, direction: NudgeDirection, apple: boolean):
 	return { kind: "nudge", direction, large: shift }
 }
 
+// Whether a key with a modifier down is text all the same: one character (no dead key, no space) typed with Option on a
+// Mac or AltGr elsewhere.
+function modifiedText(event: KeyLike, apple: boolean): boolean {
+	if (event.isComposing === true || [...event.key].length !== 1 || event.key.trim() === "") return false
+
+	return apple ? event.altKey && !event.ctrlKey && !event.metaKey : typedWithAltGraph(event, apple)
+}
+
 // What a key press on the canvas does; undefined: not the canvas's (it goes on to the editor and the app).
 export function objectKeyAction(event: KeyLike, bindings: ObjectKeyBindings, apple: boolean): ObjectKeyAction | undefined {
 	for (const [command, chord] of combosOf(bindings)) if (matchesChord(event, chord, apple)) return { kind: "command", command }
@@ -98,7 +106,7 @@ export function objectKeyAction(event: KeyLike, bindings: ObjectKeyBindings, app
 	const direction = ARROWS[event.code] ?? ARROWS[event.key]
 
 	if (direction !== undefined) return arrowAction(event, direction, apple)
-	if (modified) return undefined
+	if (modified) return modifiedText(event, apple) ? { kind: "type", text: event.key } : undefined
 
 	switch (event.key) {
 		case "Delete":

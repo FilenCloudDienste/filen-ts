@@ -1,4 +1,4 @@
-import { isMacPlatform } from "@filen/shared/keymap"
+import { isMacPlatform, type ChordEvent } from "@filen/shared/keymap"
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react"
 import { HANDLE_PLACES } from "../../../core/docx/objects/hits"
 import { DrawingList, PathCommand } from "../../../core/drawingml/displayList"
@@ -65,6 +65,8 @@ import {
 	type ShapeDragOptions
 } from "./handles"
 import { Z_ORDER_OF, cycleTarget, objectKeyAction, type ObjectCommand, type ObjectKeyBindings } from "./keyboard"
+import { HIDDEN, bentMatrix, reshaped, segmentMatrix } from "./linePreview"
+import { revealBoxes } from "./reveal"
 import {
 	boundsOf,
 	clickTarget,
@@ -133,15 +135,22 @@ export interface ShapeEditLayerProps {
 		readonly session: Pick<PresentationSessionApi, "textSeed">
 		readonly bindings?: TextKeyBindings
 	}
+	// Whether a key that types a character with Option is a shortcut of the app's: it is not typed then.
+	readonly shortcut?: (event: ChordEvent) => boolean
 }
 
 // How far (screen px) the layer reaches past the slide on every side, so handles drawn outside it (a rotate handle
 // above a shape at the top edge, half of every edge handle) still take a press, with a finger too.
 export const HIT_MARGIN_PX = ROTATE_OFFSET_PX + 2 * HANDLE_GRAB_PX
+// Kept clear around a shape the keys scroll into view (screen px): its handles.
+const REVEAL_MARGIN_PX = ROTATE_OFFSET_PX + HANDLE_GRAB_PX
 // Keys whose press or release during a drag changes it without the pointer moving (Ctrl copies, Shift constrains).
 const MODIFIER_KEYS: ReadonlySet<string> = new Set(["Shift", "Control", "Alt", "Meta"])
 
-const FRAME = "var(--fo-selection, #2563eb)"
+const FRAME = "var(--fo-object-frame, #2563eb)"
+const HANDLE = "var(--fo-handle-stroke, #2563eb)"
+// The light half of every frame, so it shows on a dark slide too: a line under a solid one, the gaps of a dashed one.
+const HALO = "var(--fo-frame-halo, #fff)"
 const GUIDE = "var(--fo-guide, #ec4899)"
 
 interface Pending {
@@ -212,11 +221,13 @@ function outermostOf(render: SlideRender | undefined, shape: SlideShape): SlideS
 	return at
 }
 
+// Whether a press released (or still held) at `at` is a click, not a drag (screen px).
+function isClick(from: Point, at: Point): boolean {
+	return Math.hypot(at.x - from.x, at.y - from.y) < DRAG_START_PX
+}
+
 // The app's one Mac test (Mod is Cmd), shared with its keymap so the canvas and the app agree.
 const isApple = isMacPlatform
-
-// A preview matrix that draws nothing.
-const HIDDEN: readonly number[] = [0, 0, 0, 0, 0, 0]
 
 function cssMatrix(matrix: readonly number[]): string {
 	return `matrix(${matrix.map(value => String(Math.round((Number.isFinite(value) ? value : 0) * 10000) / 10000)).join(",")})`
@@ -273,20 +284,55 @@ function cropMark(xfrm: Xfrm, handle: DrawingHandle, k: number, emuPerScreenPx: 
 		: `M${at(boxPoint(xfrm, fx, fy - ay))}L${at(boxPoint(xfrm, fx, fy + ay))}`
 }
 
-// The SVG path of the boxes' outlines and of their handles (screen px). The picture that crops shows its crop marks
-// (`crop`) in place of its handles, and the whole image's box (`image`, dashed) around what it shows.
+// The matrix that shows a shape's painted layers in a box it is moving to (undefined: where they are); HIDDEN when only
+// its outline can show it.
+function previewDelta(shape: SlideShape, box: PlacedShape): readonly number[] | undefined {
+	// A connector given a new route: its painted route is not the new one.
+	if (box.route !== undefined && box.route !== shape.route) return HIDDEN
+	if (sameBox(shape.xfrm, box.xfrm)) return undefined
+	if (shape.line !== true || !reshaped(shape.xfrm, box.xfrm)) return previewMatrix(shape.xfrm, box.xfrm)
+
+	return shape.path === undefined ? segmentMatrix(shape.xfrm, box.xfrm) : bentMatrix(shape.xfrm, box.xfrm)
+}
+
+// The lines among `boxes` whose picture is not under their outline: hidden by the preview, a group member's (painted on
+// its group's layers) or a copy's (`copies`) away from it.
+function bareLines(render: SlideRender | undefined, boxes: readonly PlacedShape[], copies = false): ReadonlySet<number> {
+	const out = new Set<number>()
+
+	for (const box of boxes) {
+		const shape = box.line === true ? shapeOf(render, box.id) : undefined
+
+		if (shape === undefined) continue
+		if (copies || shape.parent !== undefined ? !sameBox(shape.xfrm, box.xfrm) : previewDelta(shape, box) === HIDDEN) out.add(box.id)
+	}
+
+	return out
+}
+
+// The outlines' opacity over their light line: a line's own, with none, lies on the line and lets its colour through.
+function outlineOpacity(halo: string): number {
+	return halo === "" ? 0.35 : 1
+}
+
+// The SVG path of the boxes' outlines and of their handles (screen px); `halo`: the outlines with a light line under
+// them, all but those of lines that lie on their own picture (not in `bare`), where it would hide the line's colour and
+// the end handles mark the selection. The picture that crops shows its crop marks (`crop`) in place of its handles, and
+// the whole image's box (`image`, dashed) around what it shows.
 function framePaths(
 	shapes: readonly PlacedShape[],
 	scale: number,
 	handles: boolean,
+	bare?: ReadonlySet<number>,
 	cropping?: PictureCropping,
 	adjusting?: number
-): { outline: string; handles: string; rotate: string; crop: string; image: string; adjust: string } {
+): { outline: string; halo: string; handles: string; rotate: string; crop: string; image: string; adjust: string } {
 	const k = scale / EMU_PER_PX
 	const emuPerScreenPx = scale > 0 ? EMU_PER_PX / scale : EMU_PER_PX
 	const offset = ROTATE_OFFSET_PX * emuPerScreenPx
 	const at = (point: Point): string => `${(point.x * k).toFixed(1)} ${(point.y * k).toFixed(1)}`
 	let outline = ""
+	let halo = ""
 	let squares = ""
 	let rotate = ""
 	let crop = ""
@@ -299,7 +345,12 @@ function framePaths(
 		const xfrm = shape.xfrm
 
 		// An adjust drag shows the outline it gives.
-		if (shape.id === adjusting && shape.adjust !== undefined) outline += geometryOutline(shape.adjust, xfrm, k)
+		if (shape.id === adjusting && shape.adjust !== undefined) {
+			const adjusted = geometryOutline(shape.adjust, xfrm, k)
+
+			outline += adjusted
+			halo += adjusted
+		}
 
 		// Adjust handles (PowerPoint's yellow ones), not while a picture crops.
 		if (handles && shape.id !== cropping?.id)
@@ -314,15 +365,22 @@ function framePaths(
 		if (shape.line === true) {
 			const ends = endsOf(shape)
 			const route = shape.route === undefined ? undefined : routeOutline(shape.route, xfrm, k)
+			const line = route ?? `M${at(ends.start)}L${at(ends.end)}`
 
-			outline += route ?? `M${at(ends.start)}L${at(ends.end)}`
+			const marked = handles && hasEndHandles(shape)
 
-			if (handles && hasEndHandles(shape)) squares += dot(ends.start) + dot(ends.end)
+			outline += line
+
+			if (!marked || bare?.has(shape.id) === true) halo += line
+			if (marked) squares += dot(ends.start) + dot(ends.end)
 
 			continue
 		}
 
-		outline += `M${at(boxPoint(xfrm, 0, 0))}L${at(boxPoint(xfrm, 1, 0))}L${at(boxPoint(xfrm, 1, 1))}L${at(boxPoint(xfrm, 0, 1))}Z`
+		const frame = `M${at(boxPoint(xfrm, 0, 0))}L${at(boxPoint(xfrm, 1, 0))}L${at(boxPoint(xfrm, 1, 1))}L${at(boxPoint(xfrm, 0, 1))}Z`
+
+		outline += frame
+		halo += frame
 
 		if (!handles) continue
 
@@ -352,7 +410,7 @@ function framePaths(
 		rotate += `M${at(top)}L${at(knob)}M${(x - 5).toFixed(1)} ${y.toFixed(1)}a5 5 0 1 0 10 0a5 5 0 1 0 -10 0`
 	}
 
-	return { outline, handles: squares, rotate, crop, image, adjust }
+	return { outline, halo, handles: squares, rotate, crop, image, adjust }
 }
 
 const outlineScratch = new DrawingList()
@@ -496,11 +554,13 @@ export function ShapeEditLayer({
 	labels,
 	command,
 	onEnterText,
-	text
+	text,
+	shortcut
 }: ShapeEditLayerProps) {
 	const state = useShapeSelection(selection)
 	const rootRef = useRef<HTMLDivElement | null>(null)
 	const outlineRef = useRef<SVGPathElement | null>(null)
+	const haloRef = useRef<SVGPathElement | null>(null)
 	const handlesRef = useRef<SVGPathElement | null>(null)
 	const adjustRef = useRef<SVGPathElement | null>(null)
 	const rotateRef = useRef<SVGPathElement | null>(null)
@@ -508,9 +568,15 @@ export function ShapeEditLayer({
 	const sitesRef = useRef<SVGPathElement | null>(null)
 	const gluedRef = useRef<SVGPathElement | null>(null)
 	const cropMarksRef = useRef<SVGPathElement | null>(null)
+	const cropHaloRef = useRef<SVGPathElement | null>(null)
 	const imageOutlineRef = useRef<SVGPathElement | null>(null)
+	const imageHaloRef = useRef<SVGPathElement | null>(null)
 	const marqueeRef = useRef<SVGRectElement | null>(null)
+	const marqueeHaloRef = useRef<SVGRectElement | null>(null)
 	const dragRef = useRef<ShapeDrag | undefined>(undefined)
+	// Where a handle was pressed (screen px), until the pointer has gone DRAG_START_PX from there: a click on a handle,
+	// a pixel of jitter with it, snaps nothing.
+	const handlePressRef = useRef<Point | undefined>(undefined)
 	const pendingRef = useRef<Pending | undefined>(undefined)
 	// The pointer a press or drag follows: any other (a second finger, a pen beside a finger) is ignored until it ends.
 	const pointerRef = useRef<number | undefined>(undefined)
@@ -522,14 +588,20 @@ export function ShapeEditLayer({
 	// drag's, until the render showing the crop arrives): its image stays put while its box changes.
 	const clippedRef = useRef(new Map<HTMLElement, string>())
 	const cropPreviewRef = useRef<number | undefined>(undefined)
-	// Boxes an op wrote that the render does not show yet, and the commands still running.
-	const [expected, setExpected] = useState<ReadonlyMap<number, PlacedShape> | undefined>(undefined)
+	// Boxes an op wrote that the render does not show yet, with their slide (ids are a slide's own) and the render they
+	// were dropped on, and the commands still running.
+	const [awaited, setAwaited] = useState<
+		{ readonly slide: SlideRef; readonly from: SlideRender | undefined; readonly boxes: ReadonlyMap<number, PlacedShape> } | undefined
+	>(undefined)
 	const inflightRef = useRef(0)
 	const missesRef = useRef(0)
 	// The formatting keys' runs on selected shapes, one after another.
 	const formattingRef = useRef<Promise<void>>(Promise.resolve())
+	// Pressed with a pointer since the last key: the canvas shows no keyboard focus.
+	const [pointed, setPointed] = useState(false)
 	const shapes = slideShapes(render)
 	const slide: SlideRef | undefined = render?.ref
+	const expected = awaited?.slide === slide ? awaited?.boxes : undefined
 	const selected = selectedShapes(render, state)
 	const placed: PlacedShape[] = selected.map(shape => placedOf(shape, expected))
 	// Members of one group selected: that group (framed dashed), and the shapes at their level (what Tab, Select All
@@ -615,13 +687,7 @@ export function ShapeEditLayer({
 				continue
 			}
 
-			// A connector given a new route shows only as its outline (its painted route is not the new one).
-			const delta =
-				box.route !== undefined && box.route !== shape.route
-					? HIDDEN
-					: sameBox(shape.xfrm, box.xfrm)
-						? undefined
-						: previewMatrix(shape.xfrm, box.xfrm)
+			const delta = previewDelta(shape, box)
 
 			for (const index of shape.layers) {
 				const element = elements.get(index)
@@ -643,29 +709,56 @@ export function ShapeEditLayer({
 		sites?: readonly Point[],
 		glued?: Point,
 		crop: PictureCropping | undefined = cropping,
-		adjusting?: number
+		adjusting?: number,
+		copies?: boolean
 	): void => {
-		const paths = framePaths(boxes, scale, editable && boxes.length <= HANDLES_LIMIT, crop, adjusting)
+		const bare = bareLines(render, boxes, copies)
+		const paths = framePaths(boxes, scale, editable && boxes.length <= HANDLES_LIMIT, bare, crop, adjusting)
 
+		haloRef.current?.setAttribute("d", paths.halo)
 		outlineRef.current?.setAttribute("d", paths.outline)
+		outlineRef.current?.setAttribute("stroke-opacity", String(outlineOpacity(paths.halo)))
 		handlesRef.current?.setAttribute("d", paths.handles)
 		adjustRef.current?.setAttribute("d", paths.adjust)
 		rotateRef.current?.setAttribute("d", paths.rotate)
+		cropHaloRef.current?.setAttribute("d", paths.crop)
 		cropMarksRef.current?.setAttribute("d", paths.crop)
 		imageOutlineRef.current?.setAttribute("d", paths.image)
+		imageHaloRef.current?.setAttribute("d", paths.image)
 		guidesRef.current?.setAttribute("d", guidePath(guides, spacing, scale))
 		sitesRef.current?.setAttribute("d", sitesPath(sites ?? [], scale, SITE_RADIUS_PX))
 		gluedRef.current?.setAttribute("d", sitesPath(glued === undefined ? [] : [glued], scale, GLUED_RADIUS_PX))
 	}
 
+	// The slide of the last render that arrived.
+	const shownSlideRef = useRef<SlideRef | undefined>(undefined)
+
 	// The render arrived: follow the slide, keep what it still has, and drop the boxes it now shows.
 	useLayoutEffect(() => {
 		if (render === undefined) return
 
+		const switched = shownSlideRef.current !== render.ref
+
+		shownSlideRef.current = render.ref
 		selection.show(render.ref)
 		selection.reconcile(render)
 
-		if (expected === undefined) return
+		if (awaited === undefined) return
+
+		if (expected === undefined) {
+			// Another slide's boxes: they wait for theirs. A render it got meanwhile without them settles it once it is
+			// back.
+			missesRef.current = 1
+
+			// The layers they were shown on went with the switch; a later render leaves this slide's drag alone.
+			if (switched) {
+				previewedRef.current.clear()
+				restoreClips()
+				cropPreviewRef.current = undefined
+			}
+
+			return
+		}
 
 		const shown = [...expected].every(([id, { xfrm, adjust }]) => {
 			const now = shapeOf(render, id)
@@ -677,7 +770,9 @@ export function ShapeEditLayer({
 			)
 		})
 
-		missesRef.current = shown ? 0 : missesRef.current + 1
+		// The render they were dropped on, back from another slide, says nothing about them.
+		if (shown) missesRef.current = 0
+		else if (render !== awaited.from) missesRef.current++
 
 		// A render that does not show them yet (an earlier command's) keeps them; two in a row with nothing running
 		// mean they will not come (something else changed the slide).
@@ -685,7 +780,7 @@ export function ShapeEditLayer({
 			previewedRef.current.clear()
 			restoreClips()
 			cropPreviewRef.current = undefined
-			setExpected(undefined)
+			setAwaited(undefined)
 
 			return
 		}
@@ -708,12 +803,13 @@ export function ShapeEditLayer({
 			return undefined
 		}
 
-		if (boxes !== undefined) {
+		if (boxes !== undefined && slide !== undefined) {
 			const next = new Map(expected)
 
 			for (const box of boxes) next.set(box.id, box)
 
-			setExpected(next)
+			missesRef.current = 0
+			setAwaited({ slide, from: render, boxes: next })
 			preview(boxes)
 		}
 
@@ -730,8 +826,10 @@ export function ShapeEditLayer({
 		}
 
 		if (!result.ok && boxes !== undefined) {
-			restorePreview()
-			setExpected(undefined)
+			// Another slide may be shown by now, with boxes of its own.
+			if (selection.getSnapshot().slide === slide) restorePreview()
+
+			setAwaited(now => (now?.slide === slide ? undefined : now))
 		}
 
 		return result
@@ -842,7 +940,8 @@ export function ShapeEditLayer({
 				moved.sites,
 				moved.glued,
 				drag.kind === "crop" && cropping !== undefined ? { id: cropping.id, crop: drag.crop } : cropping,
-				drag.kind === "adjust" ? drag.adjusting : undefined
+				drag.kind === "adjust" ? drag.adjusting : undefined,
+				moved.copy
 			)
 
 			return
@@ -855,11 +954,13 @@ export function ShapeEditLayer({
 			const x = Math.min(pending.screen.x, frame.screen.x)
 			const y = Math.min(pending.screen.y, frame.screen.y)
 
-			rect.setAttribute("x", String(x))
-			rect.setAttribute("y", String(y))
-			rect.setAttribute("width", String(Math.abs(frame.screen.x - pending.screen.x)))
-			rect.setAttribute("height", String(Math.abs(frame.screen.y - pending.screen.y)))
-			rect.style.display = ""
+			for (const part of [rect, marqueeHaloRef.current]) {
+				part?.setAttribute("x", String(x))
+				part?.setAttribute("y", String(y))
+				part?.setAttribute("width", String(Math.abs(frame.screen.x - pending.screen.x)))
+				part?.setAttribute("height", String(Math.abs(frame.screen.y - pending.screen.y)))
+				part?.style.removeProperty("display")
+			}
 		}
 	}
 
@@ -887,6 +988,7 @@ export function ShapeEditLayer({
 		const root = rootRef.current
 
 		pointerRef.current = event.pointerId
+		setPointed(true)
 		root?.focus({ preventScroll: true })
 		root?.setPointerCapture(event.pointerId)
 		event.preventDefault()
@@ -905,7 +1007,7 @@ export function ShapeEditLayer({
 			}
 
 			startDrag(pressed.hit, point)
-			frameRef.current = { point, modifiers: modifiersOf(event), screen }
+			handlePressRef.current = screen
 
 			return
 		}
@@ -1004,7 +1106,7 @@ export function ShapeEditLayer({
 		}
 
 		if (pending !== undefined && dragRef.current === undefined) {
-			if (Math.hypot(screen.x - pending.screen.x, screen.y - pending.screen.y) < DRAG_START_PX) return
+			if (isClick(pending.screen, screen)) return
 
 			if (pending.kind === "move") {
 				if (!editable || selection.getSnapshot().ids.length === 0) {
@@ -1019,6 +1121,9 @@ export function ShapeEditLayer({
 			}
 		}
 
+		if (handlePressRef.current !== undefined && isClick(handlePressRef.current, screen)) return
+
+		handlePressRef.current = undefined
 		frameRef.current = { point, modifiers: modifiersOf(event), screen }
 		schedule()
 	}
@@ -1050,6 +1155,7 @@ export function ShapeEditLayer({
 		pointerRef.current = undefined
 		dragRef.current = undefined
 		pendingRef.current = undefined
+		handlePressRef.current = undefined
 		frameRef.current = undefined
 
 		if (rafRef.current !== 0) cancelAnimationFrame(rafRef.current)
@@ -1060,6 +1166,7 @@ export function ShapeEditLayer({
 		gluedRef.current?.setAttribute("d", "")
 
 		if (marqueeRef.current !== null) marqueeRef.current.style.display = "none"
+		if (marqueeHaloRef.current !== null) marqueeHaloRef.current.style.display = "none"
 		if (pointer !== undefined && root?.hasPointerCapture(pointer) === true) root.releasePointerCapture(pointer)
 	}
 
@@ -1083,14 +1190,14 @@ export function ShapeEditLayer({
 
 		const drag = dragRef.current
 		const pending = pendingRef.current
-		const last = frameRef.current
+		const press = handlePressRef.current
 		// Read before endPointer() clears the drag: the Mac Control copy applies only during a move.
 		const modifiers = modifiersOf(event)
 
 		endPointer()
 
 		if (drag !== undefined) {
-			if (cancelled || last === undefined) {
+			if (cancelled || (press !== undefined && isClick(press, screenPoint(event)))) {
 				restorePreview()
 				drawFrames(placed, [], [])
 
@@ -1121,16 +1228,6 @@ export function ShapeEditLayer({
 				return
 			}
 
-			// An adjust handle's drop: the frames without the outline preview, the handles where the drop left them.
-			if (drag.kind === "adjust") {
-				const op = drag.end()
-
-				drawFrames(op === undefined ? placed : moved.shapes, [], [])
-				void run(op, op === undefined ? undefined : moved.shapes)
-
-				return
-			}
-
 			if (moved.copy === true) {
 				// The originals stay; the copies become the selection once the render shows them.
 				drawFrames(placed, [], [])
@@ -1139,7 +1236,11 @@ export function ShapeEditLayer({
 				return
 			}
 
-			void run(drag.end(), moved.shapes)
+			const op = drag.end()
+
+			// The frames where the drop left them, whatever the last frame of the drag drew (an adjust drag's outline).
+			drawFrames(op === undefined ? placed : moved.shapes, [], [])
+			void run(op, moved.shapes)
 
 			return
 		}
@@ -1169,8 +1270,10 @@ export function ShapeEditLayer({
 				b: Math.max(pending.start.y, end.y)
 			}
 			const inside = shapesInside(shapes, area)
+			// Only shapes of one level are selected together, as on a press.
+			const adds = pending.additive && shapeOf(render, pending.before[0] ?? -1)?.parent === undefined
 
-			if (inside.length > 0 || !pending.additive) selection.set(pending.additive ? [...pending.before, ...inside] : inside)
+			if (inside.length > 0 || !pending.additive) selection.set(adds ? [...pending.before, ...inside] : inside)
 		}
 	}
 
@@ -1249,6 +1352,32 @@ export function ShapeEditLayer({
 		return true
 	}
 
+	// Whether a character typed with Option is a text key or a shortcut of the app's, which comes first; a formatting key
+	// formats the selection.
+	const optionShortcut = (event: KeyboardEvent<HTMLDivElement>): boolean => {
+		if (!event.altKey || text === undefined) return false
+		if (formatSelection(event)) {
+			event.preventDefault()
+
+			return true
+		}
+
+		const apple = isApple()
+
+		return textKeyCommand(event, text.bindings ?? defaultTextBindings(apple), apple) !== undefined || shortcut?.(event) === true
+	}
+
+	// The keys keep what they select or change in view, at a zoom (a pointer is there already).
+	const reveal = (boxes: readonly PlacedShape[]): void => {
+		revealBoxes(
+			rootRef.current,
+			boxes.map(box => box.xfrm),
+			scale,
+			HIT_MARGIN_PX,
+			REVEAL_MARGIN_PX
+		)
+	}
+
 	// A modifier pressed or released during a drag: the frame waiting to be drawn takes it.
 	const dragModifierKey = (event: KeyboardEvent<HTMLDivElement>): boolean => {
 		const frame = frameRef.current
@@ -1263,6 +1392,7 @@ export function ShapeEditLayer({
 
 	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
 		if (slide === undefined || dragModifierKey(event)) return
+		if (pointerRef.current === undefined) setPointed(false)
 
 		const action = objectKeyAction(event, bindings, isApple())
 
@@ -1288,6 +1418,7 @@ export function ShapeEditLayer({
 				} else if (group !== undefined) {
 					// Out of the group: the group is selected again (PowerPoint), one level per press.
 					selection.set([group.id])
+					reveal([placedOf(group, expected)])
 				} else if (state.ids.length > 0) {
 					selection.clear()
 				} else {
@@ -1307,7 +1438,12 @@ export function ShapeEditLayer({
 
 				if (next === undefined) return
 
+				const shape = shapeOf(render, next)
+
 				selection.set([next])
+
+				if (shape !== undefined) reveal([placedOf(shape, expected)])
+
 				event.preventDefault()
 
 				return
@@ -1330,6 +1466,8 @@ export function ShapeEditLayer({
 				return
 			}
 			case "type": {
+				if (optionShortcut(event)) return
+
 				// The character opens the body (the caret at the end of its text, nothing replaced) and is typed there.
 				const only = selected.length === 1 ? selected[0] : undefined
 
@@ -1364,7 +1502,10 @@ export function ShapeEditLayer({
 				const boxes = nudgedShapes(placed, action.direction, action.large)
 				const op = xfrmsOp(slide, placed, boxes)
 
-				if (op !== undefined) void run(op, boxes)
+				if (op === undefined) return
+
+				reveal(boxes)
+				void run(op, boxes)
 
 				return
 			}
@@ -1380,7 +1521,10 @@ export function ShapeEditLayer({
 						: turnedShapes(placed, action.clockwise ? ROTATE_SNAP : -ROTATE_SNAP)
 				const op = xfrmsOp(slide, placed, boxes)
 
-				if (op !== undefined) void run(op, boxes)
+				if (op === undefined) return
+
+				reveal(boxes)
+				void run(op, boxes)
 
 				return
 			}
@@ -1420,7 +1564,7 @@ export function ShapeEditLayer({
 		onEnterText({ slide, id: shape.id }, { x: point.x / EMU_PER_PX, y: point.y / EMU_PER_PX })
 	}
 
-	const paths = framePaths(placed, scale, editable && placed.length <= HANDLES_LIMIT, cropping)
+	const paths = framePaths(placed, scale, editable && placed.length <= HANDLES_LIMIT, bareLines(render, placed), cropping)
 	// The group whose members are selected, framed dashed (its box as an op left it until the render shows it).
 	const groupOutline =
 		group === undefined ? "" : framePaths([{ id: group.id, xfrm: expected?.get(group.id)?.xfrm ?? group.xfrm }], scale, false).outline
@@ -1432,6 +1576,8 @@ export function ShapeEditLayer({
 			ref={rootRef}
 			className="fo-shape-edit"
 			data-fo-shape-edit=""
+			// Nothing drawn here says where keyboard focus is: the host's canvas shows it.
+			data-fo-empty={placed.length === 0 && !pointed ? "" : undefined}
 			role="application"
 			aria-label={labels.canvas}
 			aria-describedby={labels.keys === undefined ? undefined : keysId}
@@ -1451,6 +1597,10 @@ export function ShapeEditLayer({
 			onKeyDown={onKeyDown}
 			onKeyUp={event => {
 				dragModifierKey(event)
+			}}
+			onBlur={event => {
+				// Not while the window alone lost focus.
+				if (event.currentTarget.ownerDocument.activeElement !== event.currentTarget) setPointed(false)
 			}}
 			onContextMenu={onContextMenu}
 			onDoubleClick={onDoubleClick}
@@ -1475,23 +1625,32 @@ export function ShapeEditLayer({
 					d=""
 				/>
 				<path
+					ref={haloRef}
+					data-fo-halo=""
+					fill="none"
+					stroke={HALO}
+					strokeWidth={3}
+					d={paths.halo}
+				/>
+				<path
 					ref={outlineRef}
 					fill="none"
 					stroke={FRAME}
 					strokeWidth={1}
+					strokeOpacity={outlineOpacity(paths.halo)}
 					d={paths.outline}
 				/>
 				<path
 					ref={rotateRef}
 					fill="var(--fo-handle, #fff)"
-					stroke={FRAME}
+					stroke={HANDLE}
 					strokeWidth={1}
 					d={paths.rotate}
 				/>
 				<path
 					ref={handlesRef}
 					fill="var(--fo-handle, #fff)"
-					stroke={FRAME}
+					stroke={HANDLE}
 					strokeWidth={1}
 					d={paths.handles}
 				/>
@@ -1513,6 +1672,25 @@ export function ShapeEditLayer({
 					d={paths.image}
 				/>
 				<path
+					ref={imageHaloRef}
+					data-fo-halo=""
+					fill="none"
+					stroke={HALO}
+					strokeWidth={1}
+					strokeDasharray="3 4"
+					strokeDashoffset={3}
+					d={paths.image}
+				/>
+				<path
+					ref={cropHaloRef}
+					data-fo-halo=""
+					fill="none"
+					stroke={HALO}
+					strokeWidth={5}
+					strokeLinecap="square"
+					d={paths.crop}
+				/>
+				<path
 					ref={cropMarksRef}
 					data-fo-crop-marks=""
 					fill="none"
@@ -1530,16 +1708,25 @@ export function ShapeEditLayer({
 					d={groupOutline}
 				/>
 				<path
+					data-fo-halo=""
+					fill="none"
+					stroke={HALO}
+					strokeWidth={1}
+					strokeDasharray="3 4"
+					strokeDashoffset={3}
+					d={groupOutline}
+				/>
+				<path
 					ref={sitesRef}
 					fill="var(--fo-handle, #fff)"
-					stroke={FRAME}
+					stroke={HANDLE}
 					strokeWidth={1}
 					d=""
 				/>
 				<path
 					ref={gluedRef}
-					fill={FRAME}
-					stroke={FRAME}
+					fill={HANDLE}
+					stroke={HANDLE}
 					strokeWidth={1}
 					d=""
 				/>
@@ -1549,6 +1736,16 @@ export function ShapeEditLayer({
 					stroke={FRAME}
 					strokeWidth={1}
 					strokeDasharray="4 2"
+					style={{ display: "none" }}
+				/>
+				<rect
+					ref={marqueeHaloRef}
+					data-fo-halo=""
+					fill="none"
+					stroke={HALO}
+					strokeWidth={1}
+					strokeDasharray="2 4"
+					strokeDashoffset={2}
 					style={{ display: "none" }}
 				/>
 			</svg>

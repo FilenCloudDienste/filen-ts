@@ -52,7 +52,7 @@ const MOD = APPLE ? { metaKey: true } : { ctrlKey: true }
 // The group: 500×100 px at (100, 100), its child space half as wide (scaled 2× along x).
 const GROUP = box(100, 100, 500, 100, { chX: 0, chY: 0, chCx: 250 * EMU, chCy: 100 * EMU })
 
-function member(id: number, own: Xfrm, extra: Pick<GroupMember, "body" | "locks"> = {}): GroupMember {
+function member(id: number, own: Xfrm, extra: Pick<GroupMember, "body" | "locks" | "line"> = {}): GroupMember {
 	return { id, role: "shape", own, xfrm: shownThrough([GROUP], own), ...extra }
 }
 
@@ -223,6 +223,37 @@ describe("what a click selects in a group", () => {
 	})
 })
 
+describe("a marquee added to a selection", () => {
+	const shifted = (from: readonly [number, number], to: readonly [number, number]): void => {
+		pointer("pointerdown", ...from, { shiftKey: true })
+		pointer("pointermove", ...to, { shiftKey: true })
+		pointer("pointerup", ...to, { shiftKey: true })
+	}
+
+	it("replaces the members of a group, as a press on another level does, and adds to top-level shapes", () => {
+		mount()
+		click(450, 150)
+		click(450, 150)
+		expect(selection.getSnapshot().ids).toEqual([4])
+		shifted([50, 20], [700, 400])
+		expect(selection.getSnapshot().ids).toEqual([5, 2])
+
+		act(() => {
+			selection.set([5])
+		})
+		shifted([50, 80], [700, 220])
+		expect(selection.getSnapshot().ids).toEqual([5, 2])
+	})
+
+	it("around nothing keeps the member selected", () => {
+		mount()
+		click(450, 150)
+		click(450, 150)
+		shifted([700, 400], [800, 500])
+		expect(selection.getSnapshot().ids).toEqual([4])
+	})
+})
+
 describe("the keys inside a group", () => {
 	it("Escape goes back to the group, then clears", () => {
 		mount()
@@ -256,6 +287,28 @@ describe("the keys inside a group", () => {
 		expect(ops).toEqual([
 			{ family: "shape", kind: "setXfrm", target: { slide: ref, id: 4 }, xfrm: box(150, 0, 100, 100, { x: Math.round(150.5 * EMU) }) }
 		])
+	})
+
+	it("a line member off its painted line shows its outline over a light one, as only its frame moves", async () => {
+		const render = renderOf()
+		const line = member(3, box(0, 50, 100, 0), { line: true })
+		const lines = (): (string | null)[] => [...layer().querySelectorAll("path")].slice(1, 3).map(path => path.getAttribute("d"))
+
+		mount({
+			...render,
+			layers: render.layers.map(layer =>
+				layer.shape.id === 2 && layer.box !== undefined ? { ...layer, box: { ...layer.box, members: [line] } } : layer
+			)
+		})
+		act(() => {
+			selection.set([3])
+		})
+		expect(lines()).toEqual(["", "M100.0 150.0L300.0 150.0"])
+		key({ key: "ArrowDown", code: "ArrowDown" })
+		await settle()
+		expect(ops).toHaveLength(1)
+		expect(lines()[1]).not.toBe("M100.0 150.0L300.0 150.0")
+		expect(lines()[0]).toBe(lines()[1])
 	})
 
 	it("Ctrl+D copies a member into its group, the offset taken into the group's space", async () => {

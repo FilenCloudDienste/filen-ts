@@ -84,6 +84,7 @@ import { SelectionPaneButton } from "@/features/presentation/components/selectio
 import { usePresentationObjectBindings } from "@/features/presentation/lib/keymap/objects"
 import { usePresentationTextBindings } from "@/features/presentation/lib/keymap/text"
 import type { PreviewKey } from "@/lib/i18n"
+import { isShortcutKey } from "@/lib/keymap/shortcutKey"
 
 // The Arrange tab: stacking order, group and ungroup, align and distribute, rotate and flip, and the selected
 // object's alt text and click action. Every command acts on the shapes selected on the slide in view (the canvas's
@@ -164,6 +165,7 @@ export function PresentationShapeLayer({
 			bindings={bindings}
 			labels={shapeEditLabels(t)}
 			command={op => editor.command(op)}
+			shortcut={isShortcutKey}
 			{...(onEnterText === undefined ? {} : { onEnterText })}
 			{...(editor.text === undefined ? {} : { text: { editing: editor.text, session: editor.session, bindings: textBindings } })}
 		/>
