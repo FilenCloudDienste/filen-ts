@@ -52,7 +52,8 @@ export function seriesColor(theme: DrawingTheme, style: number, index: number, c
 
 	// Monochrome styles run from dark to light across the series.
 	const base = column === 0 ? (theme.scheme("tx1") ?? "000000") : accent(theme, column - 2)
-	const t = count <= 1 ? 0.5 : position / (count - 1)
+	// An index past the count (a c:idx after deleted series, the joined slice of a pie-of-pie) takes the lightest shade.
+	const t = count <= 1 ? 0.5 : Math.min(1, position / (count - 1))
 
 	if (column === 0) {
 		const gray = Math.round(0x40 + (0xd0 - 0x40) * t)

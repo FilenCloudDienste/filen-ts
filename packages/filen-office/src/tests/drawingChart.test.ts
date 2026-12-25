@@ -5,6 +5,7 @@ import { drawingTheme } from "../core/drawingml/color"
 import { drawingDataOf } from "../core/drawingml/data"
 import { DrawingList, IDENTITY, ItemFloat, ItemInt, ItemKind, rgba, type DrawingText } from "../core/drawingml/displayList"
 import type { PaintContext } from "../core/drawingml/fill"
+import { seriesColor } from "../core/drawingml/chart/palette"
 import { formatValue } from "../core/sheet/numfmt/index"
 import { parseXml } from "../core/xml/index"
 import { RecordingCanvas } from "./presentationCanvasRecorder"
@@ -103,6 +104,11 @@ describe("chart number formats", () => {
 		expect(formatNumber(45000, "mmm-yy", false)).toBe("Mar-23")
 		expect(formatNumber(45000, "d/m/yyyy", false)).toBe("15/3/2023")
 		expect(formatNumber(Number.NaN, "General", false)).toBe("")
+		// E-notation has an uppercase E whether the mantissa ends in zeros or not.
+		expect(formatNumber(123456789012, "General", false)).toBe("1.23457E+11")
+		expect(formatNumber(1.23456789e-10, "General", false)).toBe("1.23457E-10")
+		expect(formatNumber(1.5e12, "General", false)).toBe("1.5E+12")
+		expect(formatNumber(1e12, "General", false)).toBe("1E+12")
 	})
 
 	it("scales by a thousand per comma after the last digit placeholder", () => {
@@ -335,6 +341,47 @@ describe("bar charts", () => {
 		expect(filledWith(styled('<c:extLst><c:ext uri="x"><c:style val="48"/></c:ext></c:extLst>'), rgba("4472C4"))).toHaveLength(1)
 	})
 
+	it("keeps monochrome default colours in range for a c:idx past the series count", () => {
+		const theme = context().theme
+
+		// The ramp's lightest shade, neither white nor a hue of an overflowing grey.
+		expect(seriesColor(theme, 1, 2, 2)).toBe(rgba("D0D0D0"))
+		expect(seriesColor(theme, 1, 1, 2)).toBe(rgba("D0D0D0"))
+		expect(seriesColor(theme, 3, 2, 2)).toBe(seriesColor(theme, 3, 1, 2))
+		expect(seriesColor(theme, 3, 2, 2)).not.toBe(rgba("FFFFFF"))
+		// The accent styles follow the index alone.
+		expect(seriesColor(theme, 2, 2, 2)).toBe(rgba("A5A5A5"))
+	})
+
+	it("keeps the monochrome shades of series apart when their c:idx has gaps", () => {
+		const fills = (...indices: number[]): number[] => {
+			const plotArea = `<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>${indices.map(index => series(index, `S${index}`, [1, 2, 3], CATS)).join("")}<c:axId val="1"/><c:axId val="2"/></c:barChart>${AXES}`
+			const part = new TextDecoder()
+				.decode(chartPart(plotArea))
+				.replace('<c:roundedCorners val="0"/>', '<c:roundedCorners val="0"/><c:style val="3"/>')
+			const { list } = convertChart(context(), parseXml(new TextEncoder().encode(part)), 480 * EMU, 320 * EMU)
+
+			// Three bars of five commands each: the series' items.
+			return items(list, ItemKind.PATH)
+				.filter(item => list.itemInt(item, ItemInt.COMMAND_COUNT) === 15)
+				.map(item => {
+					const paint = list.paints[list.itemInt(item, ItemInt.FILL)]
+
+					return paint?.kind === "solid" ? paint.color : -1
+				})
+		}
+		const theme = context().theme
+		const shade = (index: number, count: number): number => seriesColor(theme, 3, index, count)
+
+		expect(fills(0, 1, 2)).toEqual([shade(0, 3), shade(1, 3), shade(2, 3)])
+		// The first of three series deleted: the others keep their shades.
+		expect(fills(1, 2)).toEqual([shade(1, 3), shade(2, 3)])
+		// A lone series has the middle shade whatever its index.
+		expect(fills(2)).toEqual([shade(0, 1)])
+		// A huge index does not darken the others without bound.
+		expect(fills(0, 100, 4000000000)).toEqual([shade(0, 256), shade(100, 256), shade(255, 256)])
+	})
+
 	it("places bars from the value axis crossing to the value", () => {
 		const { list } = convert(plot("clustered"))
 		const item = filledWith(list, rgba("4472C4"))[0] ?? 0
@@ -457,6 +504,29 @@ describe("line, area and scatter charts", () => {
 
 		expect(supported).toBe(true)
 		expect(texts(list)).toEqual(expect.arrayContaining(["0", "4", "25"]))
+	})
+
+	it("draws scatter lines whatever the scatter style unless the series has a line without fill", () => {
+		const lines = (style: string, properties: string): number => {
+			const plotArea = `<c:scatterChart>${style}<c:ser><c:idx val="0"/><c:order val="0"/>${properties}<c:marker><c:symbol val="none"/></c:marker><c:xVal>${numbers([1, 2, 4])}</c:xVal><c:yVal>${numbers([10, 20, 15])}</c:yVal></c:ser><c:axId val="5"/><c:axId val="6"/></c:scatterChart><c:valAx><c:axId val="5"/><c:scaling/><c:axPos val="b"/><c:crossAx val="6"/></c:valAx><c:valAx><c:axId val="6"/><c:scaling/><c:axPos val="l"/><c:crossAx val="5"/></c:valAx>`
+			const { list } = convert(plotArea)
+
+			return items(list, ItemKind.PATH).filter(item => {
+				const stroke = list.strokes[list.itemInt(item, ItemInt.STROKE)]
+				const paint = stroke === undefined ? undefined : list.paints[stroke.paint]
+
+				return paint?.kind === "solid" && paint.color === rgba("4472C4")
+			}).length
+		}
+		const dashOnly = '<c:spPr><a:ln><a:prstDash val="solid"/></a:ln></c:spPr>'
+
+		for (const name of ["", "none", "line", "lineMarker", "marker", "smooth", "smoothMarker"]) {
+			const style = name === "" ? "" : `<c:scatterStyle val="${name}"/>`
+
+			expect(lines(style, "")).toBe(1)
+			expect(lines(style, dashOnly)).toBe(1)
+			expect(lines(style, "<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>")).toBe(0)
+		}
 	})
 })
 

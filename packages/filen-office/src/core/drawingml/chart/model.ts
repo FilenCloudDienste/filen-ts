@@ -48,8 +48,9 @@ export interface Plot {
 	readonly overlap: number
 	readonly firstSliceAngle: number
 	readonly holeSize: number
-	// lineChart c:marker, scatterStyle and radarStyle folded into: markers shown by default, lines drawn,
-	// areas filled, curves smoothed.
+	// lineChart c:marker, scatterStyle and radarStyle folded into: markers shown by default, areas filled, curves
+	// smoothed. `lines` is whether a series without a line of its own has one: all but stock charts, whatever the
+	// scatterStyle (a scatter series without lines says a:ln with a:noFill).
 	readonly markers: boolean
 	readonly lines: boolean
 	readonly filled: boolean
@@ -235,7 +236,6 @@ function readPlot(
 		lines = false
 	}
 	if (kind === "scatter") {
-		lines = scatterStyle !== "marker" && scatterStyle !== "none"
 		markers = scatterStyle !== "line" && scatterStyle !== "smooth" && scatterStyle !== "none"
 		smooth = scatterStyle === "smooth" || scatterStyle === "smoothMarker"
 	}

@@ -69,8 +69,8 @@ function readMarker(builder: ChartBuilder, plot: Plot, marker: number, color: Rg
 	}
 }
 
-// Styles of every series of a plot, by series node. `total` is the series count of the whole chart: default
-// colours follow c:idx, which runs across the plots of a combination chart.
+// Styles of every series of a plot, by series node. `total` is the series count of the whole chart, more where
+// c:idx has gaps: default colours follow c:idx, which runs across the plots of a combination chart.
 export function seriesStyles(builder: ChartBuilder, plot: Plot, total: number): Map<number, SeriesStyle> {
 	const out = new Map<number, SeriesStyle>()
 	const reader = builder.reader

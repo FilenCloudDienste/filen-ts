@@ -22,7 +22,7 @@ function general(value: number): string {
 	if (magnitude >= 1e11 || magnitude < 1e-9) {
 		return value
 			.toExponential(5)
-			.replace(/\.?0+e/, "E")
+			.replace(/\.?0*e/, "E")
 			.replace(/E([+-])(\d)$/, "E$10$2")
 	}
 
