@@ -106,6 +106,8 @@ export interface MathAttributes {
 export interface MathElement {
 	readonly tag: MathTag
 	readonly attributes?: MathAttributes
+	// mtable: its cells are the parts of lines split at their alignment points, not a matrix's columns.
+	readonly aligned?: true
 	readonly children: readonly MathNode[]
 }
 
@@ -215,11 +217,12 @@ function assertElement(node: unknown, depth: number): void {
 	if (depth > MAX_MATH_DEPTH) fail("Math tree too deep")
 	if (typeof node !== "object" || node === null) fail("Expected an element")
 
-	const element = node as { tag?: unknown; attributes?: unknown; children?: unknown }
+	const element = node as { tag?: unknown; attributes?: unknown; aligned?: unknown; children?: unknown }
 	const tag = element.tag
 
 	if (typeof tag !== "string" || !TAG_SET.has(tag)) fail(`Tag not allowed: ${String(tag)}`)
 	if (element.attributes !== undefined) assertAttributes(element.attributes)
+	if (element.aligned !== undefined && (element.aligned !== true || tag !== "mtable")) fail("Only a table is aligned")
 	if (!Array.isArray(element.children)) fail("Children must be an array")
 
 	const children = element.children as unknown[]

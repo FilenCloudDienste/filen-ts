@@ -205,3 +205,35 @@ export async function paintAlphas(
 
 	return painted
 }
+
+// What a page paints, in order: a text ("text Head"), a filled or stroked path with its colour ("fill #cfdce3",
+// "stroke #000000", "dash #000000" for a dashed or dotted one) and a picture ("image").
+export async function paintOrder(document: pdfjs.PDFDocumentProxy, page: number): Promise<string[]> {
+	const { fnArray, argsArray } = await (await document.getPage(page)).getOperatorList()
+	const marks: string[] = []
+	let fill = "#000000"
+	let stroke = "#000000"
+	let dashes: readonly boolean[] = [false]
+
+	for (let k = 0; k < fnArray.length; k++) {
+		const fn = fnArray[k]
+		const args = argsArray[k] as unknown[] | null
+
+		if (fn === pdfjs.OPS.save) dashes = [...dashes, dashes.at(-1) === true]
+		else if (fn === pdfjs.OPS.restore) dashes = dashes.slice(0, -1)
+		else if (fn === pdfjs.OPS.setDash) dashes = [...dashes.slice(0, -1), (args?.[0] as number[]).length > 0]
+		else if (fn === pdfjs.OPS.setFillRGBColor) fill = String(args?.[0])
+		else if (fn === pdfjs.OPS.setStrokeRGBColor) stroke = String(args?.[0])
+		else if (fn === pdfjs.OPS.paintImageXObject) marks.push("image")
+		else if (fn === pdfjs.OPS.constructPath && (args?.[0] === pdfjs.OPS.fill || args?.[0] === pdfjs.OPS.eoFill))
+			marks.push(`fill ${fill}`)
+		else if (fn === pdfjs.OPS.constructPath && args?.[0] === pdfjs.OPS.stroke)
+			marks.push(`${dashes.at(-1) === true ? "dash" : "stroke"} ${stroke}`)
+		else if (fn === pdfjs.OPS.showText)
+			marks.push(
+				`text ${(args?.[0] as ({ unicode?: string } | number)[]).map(glyph => (typeof glyph === "number" ? "" : (glyph.unicode ?? ""))).join("")}`
+			)
+	}
+
+	return marks
+}

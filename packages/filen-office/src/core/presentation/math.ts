@@ -35,6 +35,12 @@ export function equationText(omml: string, tree?: XElement): string {
 	return read === undefined ? "" : ommlText(read)
 }
 
+// An equation's `text` without the white space, parentheses and row marks that set it out: the same for an equation read
+// back from a form that holds its layout otherwise (MathML has an equation array only as a matrix).
+export function equationCharacters(text: string): string {
+	return text.replace(/[\s();]+/gu, "")
+}
+
 function ommlText(tree: XElement): string {
 	let out = ""
 	const stack: XChild[] = [tree]

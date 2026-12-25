@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { openPdf, pageText, paragraph, pdfOf, snapshotOf, structRoles, structuredDocx } from "./docxPdfFixtures"
+import { openPdf, pageText, paintOrder, paragraph, pdfOf, snapshotOf, structRoles, structuredDocx } from "./docxPdfFixtures"
 import { ObjectKind, RevisionView } from "@filen/office/core/docx"
 import { bytesSource } from "@filen/office/core/opc"
 import { DocxEngine, type DocxPageData } from "@filen/office/dom/docx"
@@ -301,6 +301,20 @@ describe("DOCX to PDF", () => {
 		expect(await structRoles(pdf, 1)).toContain("TH")
 		expect(await structRoles(pdf, 2)).not.toContain("TH")
 		expect(await pageText(pdf, 2)).toContain("Heading cell")
+	})
+
+	it("draws tab leaders on lines with no other decoration, and nothing for a plain tab", async () => {
+		const line = (leader: string, title: string): string =>
+			`<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="${leader}" w:pos="9000"/></w:tabs></w:pPr><w:r><w:t>${title}</w:t></w:r><w:r><w:tab/><w:t>7</w:t></w:r></w:p>`
+		const marks = async (body: string): Promise<string[]> =>
+			(await paintOrder(await openPdf((await pdfOf(await snapshotOf(buildDocx({ body })))).bytes), 1)).filter(
+				mark => !mark.startsWith("text")
+			)
+
+		expect(await marks(line("dot", "Dots"))).toEqual(["dash #000000"])
+		expect(await marks(line("hyphen", "Hyphens"))).toEqual(["dash #000000"])
+		expect(await marks(line("underscore", "Rule"))).toEqual(["fill #000000"])
+		expect(await marks(line("none", "Plain"))).toEqual([])
 	})
 
 	it("tags every table row with as many columns, skipped grid columns and spans included", async () => {

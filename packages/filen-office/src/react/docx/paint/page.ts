@@ -11,6 +11,7 @@ import {
 	type DecorationValue
 } from "../../../core/docx/layout/index"
 import { borderLines } from "../../../core/docx/layout/borderLines"
+import { frontBoxes } from "../../../core/docx/layout/boxes"
 import { runEffectCss, type Emphasis, type RunEffect } from "../../../core/docx/layout/effects"
 import {
 	TURN_FLOATS,
@@ -1307,8 +1308,9 @@ function graphicsChanged(old: DocxPageData, page: DocxPageData): boolean {
 
 // How the page's objects and text box lines stack (CSS z-index in the page content's own stacking context): the
 // behind layer's objects below the text, the front layer's above it, each in page order (the layout's stacking
-// order), and a text box's lines right above their box. Inline objects and the rest of the page stay in document
-// order at level 0; the behind layer's graphics go below its objects, as before.
+// order), and a text box's lines right above their box, with the inline objects on them when the box is in front of
+// the text. Other inline objects and the rest of the page stay in document order at level 0; the behind layer's
+// graphics go below its objects, as before.
 interface Stacking {
 	readonly objects: readonly string[]
 	// Per source, "" when not text box text drawn with a box on this page.
@@ -1328,20 +1330,31 @@ function stacking(page: DocxPageData): Stacking {
 	}
 
 	const boxes = new Map<number, string>()
+	const owners = page.sourceOwners
+	const held = owners === undefined ? undefined : frontBoxes(page.objectCount, page.objectInts, owners)
+	// The levels a front object takes: its own and one per box around the deepest line above it. That line may share
+	// its level with the next front object, which comes after it in the document.
+	const step = Math.max(2, (held?.deepest ?? 0) + 1)
+	const levels: number[] = []
 	let seenBehind = 0
 
 	for (let o = 0; o < page.objectCount; o++) {
 		const layer = page.objectInts[o * OBJECT_INTS + 1] ?? Layer.TEXT
-		const id = page.objectInts[o * OBJECT_INTS] ?? -1
-		const z = layer === Layer.BEHIND ? -2 * (behind - seenBehind++) : layer === Layer.FRONT ? 2 * front++ + 2 : 0
 
-		objects.push(layer === Layer.TEXT ? "" : String(z))
+		levels.push(layer === Layer.BEHIND ? -2 * (behind - seenBehind++) : layer === Layer.FRONT ? step * front++ + 2 : 0)
+	}
+
+	for (let o = 0; o < page.objectCount; o++) {
+		const id = page.objectInts[o * OBJECT_INTS] ?? -1
+		const depth = held?.depths[o] ?? 0
+		const z = depth > 0 ? (levels[held?.roots[o] ?? -1] ?? 0) + depth : (levels[o] ?? 0)
+
+		objects.push(z === 0 ? "" : String(z))
 
 		if (!boxes.has(id)) boxes.set(id, String(z + 1))
 	}
 
 	const sources: string[] = []
-	const owners = page.sourceOwners
 
 	if (owners !== undefined) {
 		for (let source = 0; source < page.sourceCount; source++) sources.push(boxes.get(owners[source] ?? -1) ?? "")

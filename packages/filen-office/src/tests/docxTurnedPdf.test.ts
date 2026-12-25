@@ -81,3 +81,66 @@ describe("sideways sections in the PDF export", () => {
 		expect(by ?? 0).toBeGreaterThanOrEqual(792 - 216 - 0.5)
 	})
 })
+
+describe("links in sideways text in the PDF export", () => {
+	const PAGE =
+		'<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>'
+	const linked = '<w:p><w:hyperlink r:id="rIdLink"><w:r><w:t>Linked</w:t></w:r></w:hyperlink></w:p>'
+	const cell = `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2880"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:textDirection w:val="btLr"/></w:tcPr>${linked}</w:tc></w:tr></w:tbl><w:sectPr>${PAGE}</w:sectPr>`
+	const section = `${linked}<w:sectPr>${PAGE}<w:textDirection w:val="tbRl"/></w:sectPr>`
+
+	it.each([
+		{ name: "a bottom to top cell", body: cell, tagged: true },
+		{ name: "a bottom to top cell, untagged", body: cell, tagged: false },
+		{ name: "a sideways section", body: section, tagged: true }
+	])("puts the click area over the text of $name", async ({ body, tagged }) => {
+		const bytes = buildDocx({
+			body,
+			relationships: [{ id: "rIdLink", type: "hyperlink", target: "https://example.com/report", external: true }]
+		})
+		const page = await (await openPdf((await pdfOf(await snapshotOf(bytes), { tagged })).bytes)).getPage(1)
+		const content = await page.getTextContent()
+		const item = content.items.find(entry => "str" in entry && entry.str === "Linked")
+		const [x0, y0, x1, y1] = ((await page.getAnnotations()).find(annotation => annotation.subtype === "Link")?.rect ?? []) as number[]
+
+		if (item === undefined || !("str" in item)) throw new Error("no text")
+
+		const [, b, , , x, y] = item.transform as number[]
+		// The run goes up (bottom to top) or down the page from its origin.
+		const middle = (y ?? 0) + (Math.sign(b ?? 0) * item.width) / 2
+
+		expect(x ?? 0).toBeGreaterThan(x0 ?? Number.POSITIVE_INFINITY)
+		expect(x ?? 0).toBeLessThan(x1 ?? 0)
+		expect((y0 ?? 0) + (y1 ?? 0)).toBeCloseTo(2 * middle, 0)
+		expect((y1 ?? 0) - (y0 ?? 0)).toBeCloseTo(item.width, 0)
+	})
+
+	it("sends a bookmark in sideways text to where its line starts on the page", async () => {
+		const bytes = buildDocx({
+			body:
+				'<w:p><w:r><w:t>First</w:t></w:r></w:p><w:p><w:bookmarkStart w:id="0" w:name="there"/><w:r><w:t>There</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>' +
+				`<w:sectPr>${PAGE}<w:textDirection w:val="tbRl"/></w:sectPr>`
+		})
+		const document = await snapshotOf(bytes)
+
+		// The second line stands beside the first: both start at the top margin.
+		expect(document.destinations.get("there")?.y).toBeCloseTo(96, 0)
+	})
+
+	it("tags an equation in a sideways cell with its box on the page", async () => {
+		const equation = "<w:p><m:oMath><m:r><m:t>a+b+c+d</m:t></m:r></m:oMath></w:p>"
+		const document = await snapshotOf(buildDocx({ body: cell.replace(linked, equation) }))
+		const id = document.pages[0]?.objectInts[0] ?? -1
+		const row = { tag: "mrow" as const, children: [..."a+b+c+d"].map(token => ({ tag: "mi" as const, children: [token] })) }
+		const { bytes } = await pdfOf(
+			{ ...document, objects: new Map([[id, { kind: "math", id, tree: { tag: "math", children: [row] }, fontSize: 14 }]]) },
+			{ deflate: null }
+		)
+		const box = /\/BBox ?\[([^\]]+)\]/.exec(Buffer.from(bytes).toString("latin1"))?.[1] ?? ""
+		const [x0, y0, x1, y1] = box.trim().split(/\s+/).map(Number)
+
+		// Runs up the page from the cell's bottom: taller than it is wide.
+		expect((y1 ?? 0) - (y0 ?? 0)).toBeGreaterThan((x1 ?? 0) - (x0 ?? 0))
+		expect(x0 ?? 0).toBeGreaterThanOrEqual(72 - 0.5)
+	})
+})

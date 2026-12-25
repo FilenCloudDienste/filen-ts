@@ -3,13 +3,14 @@ import { OPS } from "pdfjs-dist/legacy/build/pdf.mjs"
 import { Layer, OBJECT_FLOATS, OBJECT_INTS, Region, SOURCE_INTS, SourceInt, type DocumentLayout } from "../core/docx/layout/index"
 import type { DocxEngineServices } from "../dom/docx/index"
 import { exportDocxPdf } from "../dom/docx/pdf"
-import { openPdf, pdfAssets } from "./docxPdfFixtures"
+import { openPdf, paintOrder, pdfAssets } from "./docxPdfFixtures"
 import { buildDocx, type SyntheticDocx } from "./docxSynthetic"
 import { layOut } from "./layoutFixtures"
 import { pagedEditor, settleAll } from "./pagedFixtures"
 import { RESIDENT_MARGIN } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { engineServices } from "./engineFixtures"
+import { encodePng } from "./pdfWriteFixtures"
 
 // Floating objects stack by wp:anchor/@relativeHeight (ECMA-376 §20.4.2.3), not by where they are anchored: those
 // behind the text (behindDoc) among themselves, those in front of it among themselves whatever their wrapping.
@@ -26,6 +27,8 @@ interface Shape {
 	readonly behind?: boolean
 	readonly fill?: string
 	readonly text?: string
+	// Runs after the text, in its paragraph.
+	readonly runs?: string
 }
 
 let nextId = 10
@@ -41,7 +44,7 @@ function shape(spec: Shape): string {
 		`<wps:wsp><wps:cNvSpPr${spec.text === undefined ? "" : ' txBox="1"'}/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3657600" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="${spec.fill ?? "FFFFFF"}"/></a:solidFill></wps:spPr>` +
 		(spec.text === undefined
 			? ""
-			: `<wps:txbx><w:txbxContent><w:p><w:r><w:t>${spec.text}</w:t></w:r></w:p></w:txbxContent></wps:txbx>`) +
+			: `<wps:txbx><w:txbxContent><w:p><w:r><w:t>${spec.text}</w:t></w:r>${spec.runs ?? ""}</w:p></w:txbxContent></wps:txbx>`) +
 		'<wps:bodyPr lIns="91440" tIns="45720" rIns="91440" bIns="45720"/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>'
 	)
 }
@@ -257,5 +260,63 @@ describe("floating object stacking in the PDF export", () => {
 		expect(rectangle).toBeGreaterThanOrEqual(0)
 		expect(box).toBeGreaterThan(rectangle)
 		expect(text).toBeGreaterThan(box)
+	}, 60000)
+
+	const PICTURE = "http://schemas.openxmlformats.org/drawingml/2006/picture"
+	const SHAPE = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+	const equation = "<m:oMath><m:r><m:t>q</m:t></m:r></m:oMath>"
+	const inline = (graphic: string): string => {
+		const id = nextId++
+
+		return `<w:r><w:drawing><wp:inline><wp:extent cx="952500" cy="285750"/><wp:docPr id="${id}" name="i${id}"/><a:graphic>${graphic}</a:graphic></wp:inline></w:drawing></w:r>`
+	}
+	const picture = inline(
+		`<a:graphicData uri="${PICTURE}"><pic:pic><pic:nvPicPr><pic:cNvPr id="1" name="p"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+			'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="285750"/></a:xfrm><a:prstGeom prst="rect"/></pic:spPr></pic:pic></a:graphicData>'
+	)
+	const innerBox = inline(
+		`<a:graphicData uri="${SHAPE}"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="285750"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="00AA00"/></a:solidFill></wps:spPr>` +
+			`<wps:txbx><w:txbxContent><w:p><w:r><w:t>Inner</w:t></w:r>${equation}</w:p></w:txbxContent></wps:txbx><wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/></wps:wsp></a:graphicData>`
+	)
+	const media: Pick<SyntheticDocx, "relationships" | "parts"> = {
+		relationships: [{ id: "rIdImg", type: "image", target: "media/i.png" }],
+		parts: [
+			{
+				name: "word/media/i.png",
+				contentType: "image/png",
+				data: encodePng({ width: 2, height: 2, colorType: 2, pixel: () => [255, 0, 0] })
+			}
+		]
+	}
+	const order = async (box: Shape): Promise<string[]> => {
+		const exported = await exportDocxPdf(buildDocx({ body: anchoredIn(box), ...media }), services(), pdfAssets, {
+			options: { title: "Floats", deterministic: true },
+			signal: { aborted: false },
+			onProgress: () => undefined
+		})
+
+		return paintOrder(await openPdf(new Uint8Array(await exported.blob.arrayBuffer())), 1)
+	}
+
+	it("draws a text box's inline pictures, equations and boxes over the box, each inner box under its own text", async () => {
+		const marks = await order({ z: 2, y: at(0), fill: "CFDCE3", text: "Caption", runs: picture + equation + innerBox })
+
+		expect(marks.slice(marks.indexOf("fill #cfdce3"))).toEqual([
+			"fill #cfdce3",
+			"text Caption",
+			"image",
+			"text q",
+			"fill #00aa00",
+			"text Inner",
+			"text q"
+		])
+		expect(marks.filter(mark => mark === "image")).toHaveLength(1)
+	}, 60000)
+
+	it("keeps a behindDoc text box's inline picture over the box", async () => {
+		const marks = await order({ z: 2, y: at(0), behind: true, fill: "CFDCE3", text: "Caption", runs: picture })
+
+		expect(marks.filter(mark => mark === "image")).toHaveLength(1)
+		expect(marks.indexOf("image")).toBeGreaterThan(marks.indexOf("fill #cfdce3"))
 	}, 60000)
 })

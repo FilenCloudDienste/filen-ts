@@ -35,7 +35,8 @@ import { Emphasis, OUTLINE_WIDTH, PAPER, RunEffect, effectFillsPaper, effectShad
 import type { DecorationValue } from "../layout/styles"
 import { borderLines } from "../layout/borderLines"
 import { CHANGE_BAR_WIDTH, changeBarX } from "./review"
-import { TurnInt, turnMatrixAt, turnsOf, type TurnMatrix } from "../layout/turns"
+import { frontBoxes } from "../layout/boxes"
+import { TurnInt, turnMatrixAt, turnRect, turnsOf, type TurnMatrix, type TurnedRect } from "../layout/turns"
 import { paintDrawingPdf, pictureSource } from "../../drawingml/pdf"
 import type { DrawingImage, Paint } from "../../drawingml/index"
 import {
@@ -714,6 +715,8 @@ export class DocxPagePainter {
 	// those sources.
 	private readonly boxed = new Map<number, number[]>()
 	private readonly boxText = new Set<number>()
+	// Inline objects on the lines of text boxes in front of the text, by source: drawn with that text, over the box.
+	private readonly boxObjects = new Map<number, number[]>()
 	// Structure elements open on this page, outermost first.
 	private readonly open: OpenElement[] = []
 	private readonly tagged: boolean
@@ -743,6 +746,18 @@ export class DocxPagePainter {
 				else list.push(source)
 
 				this.boxText.add(source)
+			}
+
+			const { depths } = frontBoxes(data.objectCount, data.objectInts, owners)
+
+			for (let object = 0; object < data.objectCount; object++) {
+				if ((depths[object] ?? 0) === 0) continue
+
+				const source = data.objectInts[object * OBJECT_INTS + ObjectInt.SOURCE] ?? -1
+				const list = this.boxObjects.get(source)
+
+				if (list === undefined) this.boxObjects.set(source, [object])
+				else list.push(object)
 			}
 		}
 
@@ -799,8 +814,10 @@ export class DocxPagePainter {
 
 		page.endArtifact()
 
-		// Objects of the text layer not anchored to a paragraph drawn here, then the front layer.
-		await this.paintObjects(object => this.objectLayer(object) === Layer.TEXT && !this.anchored(object))
+		// Objects of the text layer not anchored to a paragraph drawn here (nor in a front box), then the front layer.
+		await this.paintObjects(
+			object => this.objectLayer(object) === Layer.TEXT && !this.anchored(object) && !this.boxObjects.has(this.objectSource(object))
+		)
 		page.beginArtifact({ type: "Layout" })
 
 		for (let g = 0; g < data.graphicCount; g++) {
@@ -813,6 +830,8 @@ export class DocxPagePainter {
 		for (const id of [...this.boxed.keys()]) await this.paintBoxText(id)
 
 		this.closeAll()
+
+		for (const key of this.drawnHere.keys()) this.context.seen.add(key)
 	}
 
 	// Saves the graphics state and clips to `clip` and turns by `turn` (each -1 for none): false, and nothing done,
@@ -828,6 +847,15 @@ export class DocxPagePainter {
 		if (matrix !== undefined) this.page.concat(matrix)
 
 		return true
+	}
+
+	// A box of the frame drawn through `turn` (-1 for none) as the box it covers on the page: annotations and structure
+	// attributes take page coordinates.
+	private turnedBox(turn: number, x: number, y: number, width: number, height: number): TurnedRect {
+		const box = { x, y, width, height }
+		const matrix = turn < 0 ? undefined : this.turns?.matrices[turn]
+
+		return matrix === undefined ? box : turnRect(matrix, x, y, width, height, box)
 	}
 
 	private lineTurn(line: number): number {
@@ -850,9 +878,13 @@ export class DocxPagePainter {
 		return this.data.objectInts[object * OBJECT_INTS + ObjectInt.LAYER] ?? Layer.TEXT
 	}
 
+	private objectSource(object: number): number {
+		return this.data.objectInts[object * OBJECT_INTS + ObjectInt.SOURCE] ?? -1
+	}
+
 	// Whether a text-layer object is drawn with its paragraph (in its structure element).
 	private anchored(object: number): boolean {
-		const source = this.data.objectInts[object * OBJECT_INTS + ObjectInt.SOURCE] ?? -1
+		const source = this.objectSource(object)
 
 		return source >= 0 && source < this.data.sourceCount && this.roleOf(source).kind !== "artifact"
 	}
@@ -868,7 +900,7 @@ export class DocxPagePainter {
 			line + 1 < data.lineCount ? (data.lineInts[(line + 1) * LINE_INTS + LineInt.FIRST_DECORATION] ?? 0) : data.decorationCount
 		const clip = this.clips.lines[line] ?? -1
 
-		if (last <= first) return
+		if (last <= first && (fills || !this.hasLeader(line))) return
 
 		const entered = this.enterFrame(clip, this.lineTurn(line))
 
@@ -879,6 +911,24 @@ export class DocxPagePainter {
 		if (!fills) this.leaders(line)
 
 		if (entered) page.restoreState()
+	}
+
+	private hasLeader(line: number): boolean {
+		const { fragmentInts, lineInts } = this.data
+		const first = lineInts[line * LINE_INTS + LineInt.FIRST_FRAGMENT] ?? 0
+		const count = lineInts[line * LINE_INTS + LineInt.FRAGMENT_COUNT] ?? 0
+
+		for (let k = first; k < first + count; k++) {
+			const fi = k * FRAGMENT_INTS
+
+			if (
+				((fragmentInts[fi + FragmentInt.INFO] ?? 0) & FRAGMENT_KIND_MASK) === FragmentKind.TAB &&
+				(fragmentInts[fi + FragmentInt.AUX] ?? 0) !== TabLeader.NONE
+			)
+				return true
+		}
+
+		return false
 	}
 
 	private leaders(line: number): void {
@@ -937,7 +987,10 @@ export class DocxPagePainter {
 		for (let object = 0; object < data.objectCount; object++) {
 			if (this.objectLayer(object) !== Layer.TEXT || !this.anchored(object)) continue
 
-			const source = data.objectInts[object * OBJECT_INTS + ObjectInt.SOURCE] ?? -1
+			const source = this.objectSource(object)
+
+			if (this.boxObjects.has(source)) continue
+
 			const list = objectsBySource.get(source)
 
 			if (list === undefined) objectsBySource.set(source, [object])
@@ -964,31 +1017,39 @@ export class DocxPagePainter {
 		}
 
 		this.closeAll()
-
-		for (const key of this.drawnHere) context.seen.add(key)
 	}
 
 	// One paragraph's lines (with their fills and over-lines when `decorations`: text box text, drawn apart from the
-	// page's text), then the objects drawn with it.
-	private async paintSource(source: number, lines: readonly number[], objects: readonly number[], decorations: boolean): Promise<void> {
+	// page's text), then the objects drawn with it. `artifact`: text in a shape drawn as an artifact.
+	private async paintSource(
+		source: number,
+		lines: readonly number[],
+		objects: readonly number[],
+		decorations: boolean,
+		artifact = false
+	): Promise<void> {
 		const { data, context } = this
 		const role = this.roleOf(source)
 		const key = data.keys[source] ?? ""
+		// Drawn before on this page (its objects apart from its text): as it was then.
 		const repeated =
-			(role.cells.some(cell => cell.header) && key !== "" && context.seen.has(key) && !this.drawnHere.has(key)) ||
-			this.inCoveredCell(role)
+			key === ""
+				? artifact
+				: (this.drawnHere.get(key) ?? (artifact || (role.cells.some(cell => cell.header) && context.seen.has(key))))
 
-		if (key !== "") this.drawnHere.add(key)
+		if (key !== "") this.drawnHere.set(key, repeated)
 
 		if (decorations) this.boxDecorations(lines, true)
 
-		if (role.kind === "artifact" || repeated) {
+		if (role.kind === "artifact" || repeated || artifact || this.inCoveredCell(role)) {
 			this.closeAll()
 			this.page.beginArtifact(role.artifact === undefined ? { type: "Pagination" } : { type: "Pagination", subtype: role.artifact })
 
 			for (const line of lines) await this.paintLine(line, undefined)
 
 			this.page.endArtifact()
+
+			for (const object of objects) await this.paintObject(object, undefined, true)
 		} else {
 			const node = this.enter(role, source)
 
@@ -1012,7 +1073,7 @@ export class DocxPagePainter {
 	}
 
 	// The text of object `id`'s text box, over the box: its paragraphs in reading order.
-	private async paintBoxText(id: number): Promise<void> {
+	private async paintBoxText(id: number, artifact = false): Promise<void> {
 		const sources = this.boxed.get(id)
 
 		if (sources === undefined) return
@@ -1029,10 +1090,11 @@ export class DocxPagePainter {
 			linesBySource.get(data.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? -1)?.push(line)
 
 		for (const source of cellOrder(sources, source => this.roleOf(source)))
-			await this.paintSource(source, linesBySource.get(source) ?? [], [], true)
+			await this.paintSource(source, linesBySource.get(source) ?? [], this.boxObjects.get(source) ?? [], true, artifact)
 	}
 
-	private readonly drawnHere = new Set<string>()
+	// The keys of the paragraphs drawn on this page: whether as an artifact.
+	private readonly drawnHere = new Map<string, boolean>()
 	// The structure element whose marked-content sequence is open: a paragraph's text is one sequence where
 	// nothing else (a link, a clip, an object) comes between.
 	private contentNode: number | undefined = undefined
@@ -1221,7 +1283,7 @@ export class DocxPagePainter {
 
 			const entered = this.enterFrame(clip, turn)
 
-			await this.paintFragment(k, text, source, baseline, top, height, node)
+			await this.paintFragment(k, text, source, baseline, top, height, turn, node)
 
 			if (entered) {
 				this.endOpenContent()
@@ -1279,6 +1341,7 @@ export class DocxPagePainter {
 		baseline: number,
 		lineTop: number,
 		lineHeight: number,
+		turn: number,
 		node: number | undefined
 	): Promise<void> {
 		const { data, page, context } = this
@@ -1435,7 +1498,7 @@ export class DocxPagePainter {
 				await this.showText(runs, options, look, [x, lineTop, segmentWidth * scaleX, lineHeight])
 				page.endContent()
 				context.writer.close(linkNode)
-				this.addLink(target, x, lineTop, segmentWidth * scaleX, lineHeight, fragmentText, placed, at, next, linkNode)
+				this.addLink(target, x, lineTop, segmentWidth * scaleX, lineHeight, turn, fragmentText, placed, at, next, linkNode)
 			} else {
 				this.useContent(node, lang)
 				await this.showText(runs, options, look, [x, lineTop, segmentWidth * scaleX, lineHeight])
@@ -1444,7 +1507,7 @@ export class DocxPagePainter {
 			// Untagged, or an artifact's text (a header's, a repeated header row's): the glyphs stay where they are
 			// drawn, and a tagged document's annotation gets a Link element of its own (ISO 14289-1 §7.18.1).
 			if (allowed && (node === undefined || !this.tagged))
-				this.addLink(target, x, lineTop, segmentWidth * scaleX, lineHeight, fragmentText, placed, at, next, undefined)
+				this.addLink(target, x, lineTop, segmentWidth * scaleX, lineHeight, turn, fragmentText, placed, at, next, undefined)
 
 			at = next
 		}
@@ -1534,6 +1597,7 @@ export class DocxPagePainter {
 		top: number,
 		width: number,
 		height: number,
+		turn: number,
 		fragmentText: string,
 		placed: readonly Placed[],
 		from: number,
@@ -1553,7 +1617,9 @@ export class DocxPagePainter {
 		const contents = Number.isFinite(low) ? fragmentText.slice(low, high).trim() : ""
 		const linkTarget = target.kind === "external" ? { uri: target.href } : { dest: target.anchor }
 
-		this.page.link([x, top, Math.max(width, 0.01), Math.max(height, 0.01)], linkTarget, {
+		const box = this.turnedBox(turn, x, top, Math.max(width, 0.01), Math.max(height, 0.01))
+
+		this.page.link([box.x, box.y, box.width, box.height], linkTarget, {
 			contents: contents.length > 0 ? contents : target.kind === "external" ? target.href : target.anchor,
 			...(node === undefined ? {} : { node })
 		})
@@ -1586,8 +1652,9 @@ export class DocxPagePainter {
 		}
 	}
 
-	// One object; `parent` is the structure element of its paragraph when it is drawn with it.
-	private async paintObject(object: number, parent: number | undefined): Promise<void> {
+	// One object; `parent` is the structure element of its paragraph when it is drawn with it. `artifact`: no element of
+	// its own, nor its text box's text (a repeated header row's).
+	private async paintObject(object: number, parent: number | undefined, artifact = false): Promise<void> {
 		const { data, page, context } = this
 		const f = object * OBJECT_FLOATS
 		const id = data.objectInts[object * OBJECT_INTS + ObjectInt.ID] ?? -1
@@ -1599,27 +1666,31 @@ export class DocxPagePainter {
 		const clip = object < this.clips.objects.length ? (this.clips.objects[object] ?? -1) : -1
 
 		if (entry === undefined || !drawable(entry, width, height)) {
-			await this.paintBoxText(id)
+			await this.paintBoxText(id, artifact)
 
 			return
 		}
 
 		this.endOpenContent()
 
+		const tagged = this.tagged && !artifact
+		const turn = this.turns?.objects[object] ?? -1
 		const alt = entry.kind === "drawing" ? entry.alt : entry.kind === "math" ? mathText(entry.tree) : undefined
-		const figure = this.tagged && alt !== undefined && alt.trim().length > 0 && entry.kind !== "placeholder"
+		const figure = tagged && alt !== undefined && alt.trim().length > 0 && entry.kind !== "placeholder"
 		let node: number | undefined
 
 		if (figure) {
 			// A figure with no paragraph of its own stands beside the page's paragraphs.
 			if (parent === undefined) this.closeAll()
 
+			const box = this.turnedBox(turn, x, y, width, height)
+
 			node = context.writer.open(entry.kind === "math" ? "Formula" : "Figure", {
 				alt: alt.trim(),
-				bbox: [x, y, x + width, y + height]
+				bbox: [box.x, box.y, box.x + box.width, box.y + box.height]
 			})
 			page.beginContent(node)
-		} else if (this.tagged && entry.kind === "checkbox") {
+		} else if (tagged && entry.kind === "checkbox") {
 			// A checkbox's state has no text of its own (its paragraph's text skips the object): read as a ballot box.
 			if (parent === undefined) this.closeAll()
 
@@ -1629,7 +1700,7 @@ export class DocxPagePainter {
 			page.beginArtifact({ type: "Layout" })
 		}
 
-		const entered = this.enterFrame(clip, object < (this.turns?.objects.length ?? 0) ? (this.turns?.objects[object] ?? -1) : -1)
+		const entered = this.enterFrame(clip, turn)
 
 		switch (entry.kind) {
 			case "drawing": {
@@ -1689,7 +1760,7 @@ export class DocxPagePainter {
 			context.writer.close(node)
 		}
 
-		await this.paintBoxText(id)
+		await this.paintBoxText(id, artifact)
 	}
 
 	// A drawing's picture drawn at `size` (PdfImageSource.size), written once per export at the pixels its largest

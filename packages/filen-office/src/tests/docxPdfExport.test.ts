@@ -6,9 +6,9 @@ import { RevisionView } from "../core/docx/index"
 import { bytesSource } from "../core/opc/index"
 import { OPS as pdfjsOps } from "pdfjs-dist/legacy/build/pdf.mjs"
 import { buildDocx } from "./docxSynthetic"
-import { openPdf, pageText, pdfAssets, snapshotOf, structuredDocx } from "./docxPdfFixtures"
+import { openPdf, pageText, paintOrder, pdfAssets, snapshotOf, structRoles, structuredDocx } from "./docxPdfFixtures"
 import { engineServices } from "./engineFixtures"
-import { inflatedStreams } from "./pdfWriteFixtures"
+import { encodePng, inflatedStreams } from "./pdfWriteFixtures"
 
 function services(): DocxEngineServices {
 	return engineServices({
@@ -241,6 +241,92 @@ describe("PDF export of a document", () => {
 		// The fraction bar is a filled rectangle beside the page's other paths.
 		expect(operators.filter(op => op === pdfjsOps.constructPath).length).toBeGreaterThan(0)
 	})
+
+	it("draws a repeated header row's pictures, equations, check boxes and shapes on every page, as artifacts after the first", async () => {
+		const PICTURE = "http://schemas.openxmlformats.org/drawingml/2006/picture"
+		const SHAPE = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+		const inline = (id: number, graphic: string): string =>
+			`<w:r><w:drawing><wp:inline><wp:extent cx="952500" cy="285750"/><wp:docPr id="${id}" name="d${id}" descr="Logo"/><a:graphic>${graphic}</a:graphic></wp:inline></w:drawing></w:r>`
+		const picture = inline(
+			1,
+			`<a:graphicData uri="${PICTURE}"><pic:pic><pic:nvPicPr><pic:cNvPr id="1" name="p"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+				'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="285750"/></a:xfrm><a:prstGeom prst="rect"/></pic:spPr></pic:pic></a:graphicData>'
+		)
+		const box = inline(
+			2,
+			`<a:graphicData uri="${SHAPE}"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="285750"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="CFDCE3"/></a:solidFill></wps:spPr>` +
+				`<wps:txbx><w:txbxContent><w:p><w:r><w:t>Boxed</w:t></w:r>${picture}</w:p></w:txbxContent></wps:txbx><wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/></wps:wsp></a:graphicData>`
+		)
+		// A text box over the text, its picture and words drawn after the page's text.
+		const floating =
+			'<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="2" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="1905000" cy="381000"/><wp:wrapNone/><wp:docPr id="3" name="d3"/>' +
+			`<a:graphic><a:graphicData uri="${SHAPE}"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1905000" cy="381000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="E3DCCF"/></a:solidFill></wps:spPr>` +
+			`<wps:txbx><w:txbxContent><w:p><w:r><w:t>Over</w:t></w:r>${picture}</w:p></w:txbxContent></wps:txbx><wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>`
+		const behind = floating.replace('behindDoc="0"', 'behindDoc="1"').replace(">Over<", ">Under<").replace("E3DCCF", "CFE3DC")
+		const equation = "<m:oMath><m:r><m:t>q</m:t></m:r></m:oMath>"
+		const check =
+			'<w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="c"/><w:enabled/><w:checkBox><w:sizeAuto/><w:default w:val="1"/></w:checkBox></w:ffData></w:fldChar></w:r><w:r><w:instrText xml:space="preserve"> FORMCHECKBOX </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>'
+		const row = (content: string, trPr = ""): string => `<w:tr>${trPr}<w:tc><w:p>${content}</w:p></w:tc></w:tr>`
+		const docx = buildDocx({
+			body:
+				'<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="8000"/></w:tblGrid>' +
+				row(
+					`${picture}<w:r><w:t>Head</w:t></w:r>${equation}${check}${box}${floating}${behind}`,
+					"<w:trPr><w:tblHeader/></w:trPr>"
+				) +
+				Array.from({ length: 80 }, (_, k) => row(`<w:r><w:t>Row ${k}</w:t></w:r>`)).join("") +
+				"</w:tbl><w:p/>",
+			relationships: [{ id: "rIdImg", type: "image", target: "media/i.png" }],
+			parts: [
+				{
+					name: "word/media/i.png",
+					contentType: "image/png",
+					data: encodePng({ width: 2, height: 2, colorType: 2, pixel: () => [255, 0, 0] })
+				}
+			]
+		})
+		const exported = await exportDocxPdf(docx, services(), pdfAssets, {
+			options: { title: "Report", deterministic: true },
+			signal: { aborted: false }
+		})
+		const pdf = await openPdf(await bytesOf(exported.blob))
+		// What a page paints before its rows, and after them.
+		const around = async (page: number): Promise<{ readonly head: string[]; readonly over: string[] }> => {
+			const marks = await paintOrder(pdf, page)
+			const row = (mark: string): boolean => mark.startsWith("text Row")
+
+			return { head: marks.slice(0, marks.findIndex(row)), over: marks.slice(marks.findLastIndex(row) + 1) }
+		}
+		const first = await around(1)
+
+		expect(pdf.numPages).toBeGreaterThan(1)
+		expect(first).toEqual({
+			// The pictures of a box in the line, or behind the text, follow the row's.
+			head: [
+				"fill #cfe3dc",
+				"text Under",
+				"text Head",
+				"image",
+				"text q",
+				"stroke #000000",
+				"stroke #000000",
+				"fill #cfdce3",
+				"text Boxed",
+				"image",
+				"image"
+			],
+			over: ["fill #e3dccf", "text Over", "image"]
+		})
+		expect(await around(2)).toEqual(first)
+		expect(await structRoles(pdf, 1)).toEqual(expect.arrayContaining(["TH", "Figure", "Formula", "Span"]))
+
+		const roles = await structRoles(pdf, 2)
+
+		for (const role of ["TH", "Figure", "Formula", "Span"]) expect(roles).not.toContain(role)
+
+		// The rows' paragraphs only: the boxes' text is an artifact too.
+		expect(roles.filter(role => role === "P").length).toBe(roles.filter(role => role === "TD").length)
+	}, 60000)
 
 	it("draws an equation's set and logic operators with real glyphs", async () => {
 		const M = "http://schemas.openxmlformats.org/officeDocument/2006/math"

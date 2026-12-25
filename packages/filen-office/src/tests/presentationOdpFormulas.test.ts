@@ -7,7 +7,7 @@ import { openOdp } from "../core/odp/read/document"
 import { openPptx } from "../core/pptx/package"
 import { insertEquationOp } from "../core/presentation/edit/commands/insert"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import { bodyEquation, equationText, latexEquation, withEquation, type MathRun } from "../core/presentation/math"
+import { bodyEquation, equationCharacters, equationText, latexEquation, withEquation, type MathRun } from "../core/presentation/math"
 import type { Deck, ShapeNode, SlideRef, TextBody } from "../core/presentation/model"
 import { zipParts } from "../core/templates/zip"
 import { encodeUtf8, parseXml } from "../core/xml/index"
@@ -168,6 +168,22 @@ describe("MathML formulas as equations", () => {
 			expect(formulaMathml({ ...run, omml: read })).toBe(written)
 		}
 	})
+
+	it("reads lines split at alignment points back as the same characters, set out as a matrix's cells", () => {
+		for (const latex of [
+			"\\begin{cases}x&x>0\\\\-x&x<0\\end{cases}",
+			"\\begin{cases}1&\\text{if }x>0\\\\0&\\text{otherwise}\\end{cases}",
+			"\\begin{pmatrix}1&2\\\\3&4\\end{pmatrix}"
+		]) {
+			const run = equation(latex)
+			const read = mathml(formulaMathml(run) as string) as string
+
+			expect(equationCharacters(equationText(read))).toBe(equationCharacters(run.text))
+		}
+
+		expect(equationCharacters("x^(n+1)")).toBe("x^n+1")
+		expect(equationCharacters("x=1; y=2")).not.toBe(equationCharacters("x=1; y=3"))
+	})
 })
 
 describe("odp formula objects", () => {
@@ -310,6 +326,19 @@ describe("odp formula objects", () => {
 		if (reopened.kind !== "opened") throw new Error(reopened.reason)
 
 		expect(equationOf(formulaShape((await slideOf(reopened, 0)).shapes)).text).toBe("√(2)")
+	})
+
+	it("saves inserted equations of lines split at alignment points", async () => {
+		for (const latex of [
+			"|x|=\\begin{cases}x&x\\ge 0\\\\-x&x<0\\end{cases}",
+			"\\begin{cases}1&\\text{if }x>0\\\\0&\\text{otherwise}\\end{cases}"
+		]) {
+			const d = await driveSession(deckBytes(""), "odp")
+			const op = insertEquationOp(d.session.deck, d.session.deck.slides[0] as SlideRef, 0, equation(latex))
+
+			expect(await d.command(op)).toMatchObject({ ok: true })
+			expect((await d.save()).result.kind).toBe("written")
+		}
 	})
 
 	it("converts a PowerPoint equation text box into a formula object", async () => {

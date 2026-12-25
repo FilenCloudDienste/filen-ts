@@ -31,11 +31,11 @@ import {
 	type DocxPdfStyle
 } from "../../core/docx/pdf/types"
 import { Emphasis, RunEffect } from "../../core/docx/layout/effects"
-import { pageObjects } from "../../core/docx/layout/turns"
+import { TurnInt, pageObjects, turnMatrixAt, turnRect, turnsOf } from "../../core/docx/layout/turns"
 import { TrackedLook, type RunStyleInfo } from "../../core/docx/layout/styles"
 import { TextEffectTables } from "../../core/docx/layout/textEffects"
 import { symbolTable, type FontManager, type FontRequest, type FontSlot } from "../../core/fonts/index"
-import { LINE_FLOATS, LINE_INTS, LineInt } from "../../core/text/index"
+import { LINE_FLOATS, LINE_INTS, LineFloat, LineInt } from "../../core/text/index"
 import { sliceClock, type SliceClock, type Slicing } from "../../core/slicing"
 import { pdfLanguage } from "../../core/docx/pdf/lang"
 import { coreProperties } from "../../core/opc/coreTitle"
@@ -559,6 +559,24 @@ function copied<T extends Float32Array | Int32Array>(array: T, copy: boolean): T
 	return (copy ? array.slice() : array) as T
 }
 
+// The top of line `line` on the page, drawn through turn `turn` (-1 for none).
+function lineTop(page: PageDisplayList, line: number, turn: number): number {
+	const { lineFloats } = page.text
+	const f = line * LINE_FLOATS
+	const top = lineFloats[f + LineFloat.TOP] ?? 0
+
+	if (turn < 0) return top
+
+	return turnRect(
+		turnMatrixAt(page.turnFloats, page.turnInts, turn),
+		lineFloats[f + LineFloat.X] ?? 0,
+		top,
+		lineFloats[f + LineFloat.WIDTH] ?? 0,
+		lineFloats[f + LineFloat.HEIGHT] ?? 0,
+		{ x: 0, y: 0, width: 0, height: 0 }
+	).y
+}
+
 // The page's objects (pageObjects(), as the renderer's pages have them) with the turn each is drawn through.
 function objectsOf(
 	layout: DocumentLayout,
@@ -845,15 +863,17 @@ async function readPages(
 		}
 
 		const text = page.text
+		const lineTurns = turnsOf(page.turnCount, page.turnInts, text.lineCount, TurnInt.LINE_FROM)
 
 		for (let line = 0; line < text.lineCount; line++) {
 			const source = text.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? -1
 			const key = keys[source] ?? ""
-			const y = text.lineFloats[line * LINE_FLOATS] ?? 0
 
 			if (key === "") continue
 
-			if (!starts.has(key)) starts.set(key, { page: page.index, y })
+			const turn = lineTurns?.[line] ?? -1
+
+			if (!starts.has(key)) starts.set(key, { page: page.index, y: lineTop(page, line, turn) })
 
 			const role = roles[source]
 
@@ -862,7 +882,7 @@ async function readPages(
 
 				const title = (page.sourceTexts[source] ?? "").replace(/\s+/g, " ").trim()
 
-				if (title.length > 0) outline.push({ title, level: role.level, page: page.index, y })
+				if (title.length > 0) outline.push({ title, level: role.level, page: page.index, y: lineTop(page, line, turn) })
 			}
 		}
 

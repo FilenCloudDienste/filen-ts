@@ -815,10 +815,12 @@ class Converter {
 			lines.push(items)
 		}
 
-		return element(
-			"mtable",
-			lines.map(items => element("mtr", aligned ? alignedCells(items) : [element("mtd", elementsOf(items))]))
-		)
+		return aligned
+			? alignedTable(lines)
+			: element(
+					"mtable",
+					lines.map(items => element("mtr", [element("mtd", elementsOf(items))]))
+				)
 	}
 
 	func(node: number): MathElement {
@@ -919,17 +921,19 @@ class Converter {
 			}
 		}
 
-		const aligned = items.includes(ALIGN)
-
 		return [
-			element(
-				"mtable",
-				lines.map(line =>
-					element("mtr", aligned ? alignedCells(line) : [element("mtd", elementsOf(line), { columnalign: "left" })])
-				)
-			)
+			items.includes(ALIGN)
+				? alignedTable(lines)
+				: element(
+						"mtable",
+						lines.map(line => element("mtr", [element("mtd", elementsOf(line), { columnalign: "left" })]))
+					)
 		]
 	}
+}
+
+function alignedTable(lines: readonly (readonly Item[])[]): MathElement {
+	return { tag: "mtable", aligned: true, children: lines.map(line => element("mtr", alignedCells(line))) }
 }
 
 // Cells of a row split at its alignment points; columns alternate right- and left-aligned, so each
