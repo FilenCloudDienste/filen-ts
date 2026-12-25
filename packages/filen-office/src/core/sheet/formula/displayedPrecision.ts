@@ -1,11 +1,9 @@
 import { HyperFormula, SimpleRangeValue } from "hyperformula"
-import { holdArray, installHeldArrays } from "./heldArrays"
 
 // Excel's "Set precision as displayed" (calcPr fullPrecision="0", LibreOffice's "Precision as shown"): a formula's
 // number is kept as its cell's format shows it, so what reads it calculates with that; an array's each as the cell it
 // goes into shows it (a dynamic array's spilled values: formulaEngine.ts). The engine's evaluation of a
 // formula's value is wrapped once, its evaluator found from a throwaway engine (HyperFormula is pinned exactly).
-// An array it gives is kept from then on (heldArrays.ts).
 
 // The number a formula cell keeps (engine sheet id, row, col): `value` as the cell's format shows it.
 export type DisplayedNumber = (sheet: number, row: number, col: number, value: number) => number
@@ -83,6 +81,19 @@ export function withDisplayedPrecision<T>(displayed: DisplayedNumber | null, wor
 	}
 }
 
+// What the formula at `address` gives (a value or an array) as the rounding in force has it; as it is for none.
+export function displayedValue<T>(address: Address, value: T): T | SimpleRangeValue {
+	const displayed = active
+
+	if (displayed === null) return value
+
+	const { sheet, row, col } = address
+
+	return value instanceof SimpleRangeValue
+		? displayedArray(displayed, sheet, row, col, value)
+		: displayedScalar(displayed, sheet, row, col, value)
+}
+
 let installed = false
 
 export function installDisplayedPrecision(licenseKey: string): void {
@@ -93,24 +104,13 @@ export function installDisplayedPrecision(licenseKey: string): void {
 	const probe = HyperFormula.buildEmpty({ licenseKey })
 
 	try {
-		installHeldArrays(probe)
-
 		const prototype = Object.getPrototypeOf(probe.evaluator) as { evaluateAstToCellValue?: Evaluate }
 		const evaluate = prototype.evaluateAstToCellValue
 
 		if (typeof evaluate !== "function") throw new Error("spreadsheet: no engine evaluator")
 
 		prototype.evaluateAstToCellValue = function (ast, state) {
-			const value = evaluate.call(this, ast, state)
-			const displayed = active
-
-			if (displayed === null) return holdArray(value)
-
-			const { sheet, row, col } = state.formulaAddress
-
-			return value instanceof SimpleRangeValue
-				? holdArray(displayedArray(displayed, sheet, row, col, value))
-				: displayedScalar(displayed, sheet, row, col, value)
+			return displayedValue(state.formulaAddress, evaluate.call(this, ast, state))
 		}
 	} finally {
 		probe.destroy()

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { CellFlag } from "../core/sheet/protocol"
-import { parts } from "./xlsxWriteFixtures"
+import { STYLES, parts } from "./xlsxWriteFixtures"
 import { cells, changeOf, firstTile, openFixture, savedBytes, tileEntry, tileTexts } from "./sheetSessionFixtures"
 
 // Data tables (support.microsoft.com "Calculate multiple results by using a data table"; ECMA-376 Part 1
@@ -142,6 +142,36 @@ describe("sheet session: a data table", () => {
 
 		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 3, "7"]]) }))
 		expect(await texts(["2,1", "3,1", "4,1"])).toEqual(["0", "0", "7"])
+		session.close()
+	})
+
+	it("calculates with the numbers the cells between show under precision as displayed", async () => {
+		// A1 input 1, C1 = A1/3 shown 0.33, B3 = C1*3000+D1; the table B4:B5 for 1 and 2.
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="C1" s="2"><f>A1/3</f><v>0.33</v></c><c r="D1"><v>0</v></c></row>' +
+						'<row r="3"><c r="B3"><f>C1*3000+D1</f><v>990</v></c></row>' +
+						'<row r="4"><c r="A4"><v>1</v></c><c r="B4"><f t="dataTable" ref="B4:B5" dt2D="0" dtr="0" r1="A1"/><v>990</v></c></row>' +
+						'<row r="5"><c r="A5"><v>2</v></c><c r="B5"><v>2010</v></c></row></sheetData>'
+				}
+			],
+			styles: STYLES.replace(
+				/<cellXfs count="2">(.*?)<\/cellXfs>/u,
+				'<cellXfs count="3">$1<xf numFmtId="2" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>'
+			),
+			workbookTail: '<calcPr calcId="191029" fullPrecision="0"/>'
+		})
+		const sheet = info.sheets[0]?.id ?? 0
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 3, "1"]]) }))
+
+		const shown = tileTexts(await firstTile(session, sheet))
+
+		expect(["0,2", "2,1", "3,1", "4,1"].map(key => shown.get(key))).toEqual(["0.33", "991", "991", "2011"])
+		expect(cellXml((await savedSheet(session)).sheet, "B5")).toContain("<v>2011</v>")
 		session.close()
 	})
 

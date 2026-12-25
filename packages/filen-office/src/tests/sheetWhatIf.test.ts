@@ -58,6 +58,40 @@ async function savedSheet(session: SheetSessionApi): Promise<string> {
 	return strFromU8(unzipSync(saved.bytes)["xl/worksheets/sheet1.xml"] ?? new Uint8Array(0))
 }
 
+// `a` / `b`, no result for a division by zero.
+function over(a: number, b: number): number | null {
+	return b === 0 ? null : a / b
+}
+
+// The monthly payment of a 200,000 loan at 5% over `years`.
+function loanPayment(years: number): number | null {
+	const rate = 0.05 / 12
+
+	return over(200_000 * rate, 1 - (1 + rate) ** (-12 * years))
+}
+
+// seekGoal's answer and the inputs it tried.
+function seek(
+	f: (x: number) => number | null,
+	start: number,
+	target: number,
+	steps?: number
+): { answer: ReturnType<typeof seekGoal>; calls: number } {
+	let calls = 0
+	const answer = seekGoal(
+		x => {
+			calls++
+
+			return f(x)
+		},
+		start,
+		target,
+		steps
+	)
+
+	return { answer, calls }
+}
+
 describe("seekGoal", () => {
 	it("solves a line in a step or two and a curve to the tolerance", () => {
 		let calls = 0
@@ -92,6 +126,14 @@ describe("seekGoal", () => {
 		expect(squared?.found).toBe(false)
 		expect(Math.abs(squared?.input ?? 1)).toBeLessThan(1e-3)
 		expect(seekGoal(() => null, 0, 1)).toBeNull()
+	})
+
+	it("leaves the steps towards zero once the results settle there, for a root across it", () => {
+		// exp(-x) from 9 to its value at -3, on a sheet so large that few steps are tried.
+		const found = seekGoal(x => 100 * Math.exp(-x), 9, 100 * Math.exp(3), 60)
+
+		expect(found?.found).toBe(true)
+		expect(found?.input).toBeCloseTo(-3, 3)
 	})
 
 	it("closes in on a step it cannot reach without claiming it", () => {
@@ -139,6 +181,144 @@ describe("seekGoal", () => {
 		expect(narrow?.found).toBe(true)
 		expect(narrow?.input).toBeCloseTo(8, 6)
 	})
+
+	it("finds a root far nearer zero than the start, as of a formula dividing by the input", () => {
+		const cases: [f: (x: number) => number | null, start: number, target: number, root: number][] = [
+			[x => over(1000, x), 10, 500, 2],
+			[x => over(1000, x), 100, 50, 20],
+			[x => over(1000, x), -100, -50, -20],
+			[x => over(x - 80, x), 100, -3, 20],
+			[x => (x > 0 ? Math.log(x) : null), 100, 0.1, Math.exp(0.1)],
+			[x => (x === 0 ? null : 2 ** (1 / x) - 1), 10, 0.5, 1 / Math.log2(1.5)],
+			[loanPayment, 30, 3000, 6.521998],
+			[loanPayment, 30, loanPayment(3.65) ?? 0, 3.65]
+		]
+
+		for (const [f, start, target, root] of cases) {
+			const { answer, calls } = seek(f, start, target)
+
+			expect(answer?.found).toBe(true)
+			expect(answer?.input).toBeCloseTo(root, 4)
+			expect(calls).toBeLessThan(60)
+		}
+	})
+
+	it("finds a root nearer zero than a start the formula is flat at", () => {
+		const cases: [f: (x: number) => number | null, start: number, target: number][] = [
+			[x => (x === 0 ? null : Math.max(100, 1000 / x)), 100, 500],
+			[x => (x === 0 ? null : Math.max(0, 1000 / x - 1)), 5000, 9],
+			[x => (x === 0 ? null : Math.ceil(1000 / x)), 5000, 10],
+			[x => (x === 0 ? null : Math.round(1000 / x)), 5000, 10]
+		]
+
+		for (const [f, start, target] of cases) {
+			const { answer, calls } = seek(f, start, target)
+
+			expect(answer?.found).toBe(true)
+			expect(answer?.result).toBeCloseTo(target, 6)
+			expect(calls).toBeLessThan(60)
+		}
+	})
+
+	it("finds a root further out from a start than a step nearer zero across the target", () => {
+		const cases: [f: (x: number) => number, start: number, target: number, root: number][] = [
+			[x => (x < 20 ? 250 : x <= 60 ? 100 : 100 + (x - 60) * 5), 50, 200, 80],
+			[x => (x < 30 ? 9.9 : Math.max(0, (x - 110) * 0.2)), 100, 5, 135]
+		]
+
+		for (const [f, start, target, root] of cases) {
+			const { answer, calls } = seek(f, start, target)
+
+			expect(answer?.found).toBe(true)
+			expect(answer?.input).toBeCloseTo(root, 6)
+			expect(calls).toBeLessThan(120)
+		}
+	})
+
+	it("finds a root further out from a start the formula is flat at in the few steps of a large sheet", () => {
+		for (const start of [1, 10, -10]) {
+			const { answer } = seek(x => Math.max(0, x - 40), start, 20_000, 40)
+
+			expect(answer?.found).toBe(true)
+			expect(answer?.input).toBeCloseTo(20_040, 4)
+		}
+	})
+
+	it("finds a root on either side of a start with no result, not closing in on the start", () => {
+		const cases: [f: (x: number) => number | null, target: number, root: number][] = [
+			[x => over(1000, x), 50, 20],
+			[x => over(1000, x), -50, -20],
+			// Nearer the start than the first input tried.
+			[x => over(1000, x), 200_000, 0.005],
+			[x => over(1000, x), -200_000, -0.005],
+			[x => over(x - 60, x), 0.4, 100],
+			[loanPayment, loanPayment(10.8) ?? 0, 10.8],
+			// A single input without a result: the root lies across it from every input of one side.
+			[x => (x === 0 ? null : Math.cbrt(x + 0.003)), 0, -0.003]
+		]
+
+		for (const [f, target, root] of cases) {
+			const { answer, calls } = seek(f, 0, target)
+
+			expect(answer?.found).toBe(true)
+			expect(answer?.input).toBeCloseTo(root, 4)
+			expect(calls).toBeLessThan(120)
+		}
+	})
+
+	it("finds a root on either side of a start with no result in the few steps of a large sheet", () => {
+		for (const target of [50, -50]) {
+			const { answer, calls } = seek(x => over(1000, x), 0, target, 60)
+
+			expect(answer?.found).toBe(true)
+			expect(answer?.input).toBeCloseTo(1000 / target, 6)
+			expect(calls).toBeLessThanOrEqual(60)
+		}
+	})
+
+	it("spends the few steps of a large sheet on the side of a start with no result that gives any", () => {
+		for (const start of [0, 0.05]) {
+			const { answer } = seek(x => (x < 50 ? null : Math.sqrt(x - 50)), start, Math.sqrt(850), 40)
+
+			expect(answer?.found).toBe(true)
+			expect(answer?.input).toBeCloseTo(900, 4)
+		}
+	})
+
+	it("counts a target as reached where neighbouring inputs give results on either side of it, only rounding apart", () => {
+		const value = (rate: number, flows = [-25_000_000, 8_000_000, 9_000_000, 7_000_000, 6_000_000]): number =>
+			flows.reduce((sum, flow, k) => sum + flow / (1 + rate) ** (k + 1), 0)
+
+		for (const start of [0.05, 0.0817, 0.0818, 0.1]) {
+			const { answer } = seek(value, start, 0)
+
+			expect(answer?.found).toBe(true)
+			expect(answer?.input).toBeCloseTo(0.0817146198520659, 12)
+		}
+
+		// From a root of about a percent already rounded: the results the search begins with are near the target.
+		const { answer } = seek(rate => value(rate, [-25_000_000, 6_000_000, 7_000_000, 6_500_000, 6_200_000]), 0.0111, 0)
+
+		expect(answer?.found).toBe(true)
+		expect(answer?.input).toBeCloseTo(0.0111282959711067, 12)
+	})
+
+	it("does not count a result rounded to cents as a target between two of them", () => {
+		const cents = (x: number): number => Math.round(x * 100) / 100
+
+		for (const [scale, target] of [
+			[1e6, 0.005],
+			[1e8, 0.005],
+			[1e8, 12_345.675],
+			[1e14, 0.005]
+		] as const)
+			for (const start of [0.5, 1]) {
+				const { answer } = seek(x => cents(x * scale), start, target)
+
+				expect(answer?.found).toBe(false)
+				expect(Math.abs((answer?.result ?? 0) - target)).toBeCloseTo(0.005, 6)
+			}
+	})
 })
 
 const LOAN =
@@ -168,6 +348,24 @@ describe("Goal Seek", () => {
 		expect(Number(await texts(session, sheet, ["B2"]).then(values => values[0]))).toBeCloseTo(2000, 6)
 		ok(await session.undo())
 		expect(await texts(session, sheet, ["A1"])).toEqual(["100000"])
+		session.close()
+	})
+
+	it("finds a divisor its changing cell holds nothing for yet", async () => {
+		const { session, sheet } = await open(
+			'<sheetData><row r="1"><c r="A1"><v>1000</v></c></row><row r="3"><c r="A3"><f>A1/A2</f></c></row></sheetData>'
+		)
+		const answer = await session.query("whatIf.goalSeek", {
+			sheet,
+			formula: { row: 2, col: 0 },
+			target: 50,
+			input: { row: 1, col: 0 }
+		})
+
+		if ("refused" in answer) throw new Error(answer.refused.detail)
+
+		expect(answer.found).toBe(true)
+		expect(answer.input).toBeCloseTo(20, 6)
 		session.close()
 	})
 

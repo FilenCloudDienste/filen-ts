@@ -9,6 +9,7 @@ import {
 } from "hyperformula"
 import { GOAL_SEEK_FUNCTION, MULTIPLE_OPERATIONS_FUNCTION, SPILL_FUNCTION, TABLE_FUNCTION } from "../../functions/engineNames"
 import { cellKey, cellKeyCol, cellKeyRow, MAX_COLUMNS, MAX_ROWS } from "../../model/model"
+import { displayedValue } from "../displayedPrecision"
 import { valueSet } from "../exactSearch"
 import { GOAL_SEEK_STEPS, seekGoal } from "../goalSeek"
 import { isProvided, materialize } from "../providedCells"
@@ -808,7 +809,8 @@ export class TableFunctions extends SheetFunctionPlugin {
 		if (previous !== value) valueSet(this.dependencyGraph, input.address, value, previous)
 	}
 
-	// Calculates the cone's cells in order: a formula as the engine's evaluator does, a block's kept results dropped.
+	// Calculates the cone's cells in order: a formula as the engine's evaluator does (under precision as displayed, rounded
+	// as its cell shows it), a block's kept results dropped.
 	private calculate(order: readonly Vertex[]): void {
 		const graph = this.dependencyGraph
 		const service = graph.lazilyTransformingAstService
@@ -830,7 +832,7 @@ export class TableFunctions extends SheetFunctionPlugin {
 				arraysFlag: config.useArrayArithmetic,
 				formulaVertex: vertex
 			})
-			const next = vertex.setCellValue(value === EmptyValue && config.evaluateNullToZero ? 0 : value)
+			const next = vertex.setCellValue(displayedValue(address, value === EmptyValue && config.evaluateNullToZero ? 0 : value))
 
 			if (next !== previous) valueSet(graph, address, next, previous)
 		}
