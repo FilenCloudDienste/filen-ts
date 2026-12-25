@@ -1,5 +1,5 @@
 import type { CustomShow, Deck, Refused, SlideRef } from "../../presentation/model"
-import { XmlEditor, escapeAttribute, type XmlDocument } from "../../xml/index"
+import { XmlEditor, decodeUtf8, escapeAttribute, type XmlDocument } from "../../xml/index"
 import { newSettingsAttributes, type SettingsAttribute } from "./emit/presentation"
 
 // The references between pages an ODP save keeps whole (ODF 1.3 Part 3 §9.7 presentation:show, §19.416
@@ -84,6 +84,7 @@ const IDREF_ATTRIBUTES: ReadonlySet<string> = new Set([
 	"draw:end-shape",
 	"draw:caption-id",
 	"presentation:master-element",
+	"text:continue-list",
 	"draw:chain-next-name"
 ])
 // SMIL begin/end lists, whose syncbase and event values name an ID ("id2.click", "pid1.begin+0.5s").
@@ -126,7 +127,7 @@ export function renameIds(
 ): XmlEditor | undefined {
 	const renamed = new Map<string, string>()
 
-	for (const old of idsIn(document, root, canonical, elementName).defined) {
+	for (const old of idsIn(document, root, canonical, elementName)) {
 		let k = 2
 		let name = `${old}_${String(k)}`
 
@@ -151,30 +152,85 @@ function visitIdElements(document: XmlDocument, root: number, elementName: (node
 	visit(root, 0)
 }
 
-// The ids a page's elements have, and what may name one in their references.
+// The ids a page's elements have.
 export function idsIn(
 	document: XmlDocument,
 	root: number,
 	canonical: (node: number, name: string) => string,
 	elementName: (node: number) => string
-): { readonly defined: ReadonlySet<string>; readonly referenced: ReadonlySet<string> } {
+): ReadonlySet<string> {
 	const defined = new Set<string>()
-	const referenced = new Set<string>()
 
 	visitIdElements(document, root, elementName, node => {
 		for (const attribute of document.attributes(node)) {
-			const name = canonical(node, attribute.name)
-
-			if (ID_ATTRIBUTES.has(name)) defined.add(attribute.value)
-			else if (IDREF_ATTRIBUTES.has(name) && name !== "anim:sub-item") referenced.add(attribute.value)
-			else if (TIMING_ATTRIBUTES.has(name))
-				for (const token of attribute.value.split(";"))
-					for (let dot = token.lastIndexOf("."); dot > 0; dot = token.lastIndexOf(".", dot - 1))
-						referenced.add(token.slice(0, dot).trimStart())
+			if (ID_ATTRIBUTES.has(canonical(node, attribute.name))) defined.add(attribute.value)
 		}
 	})
 
-	return { defined, referenced }
+	return defined
+}
+
+// An object's path as its frames' links name it.
+export function objectPath(href: string): string {
+	return href.replace(/^\.\//u, "").replace(/\/$/u, "")
+}
+
+// The ids in the markup of pages, by a byte scan of `…:id="` attributes (an over-count is harmless).
+export function contentIds(bytes: Uint8Array): Set<string> {
+	const out = new Set<string>()
+	const text = decodeUtf8(bytes, 0, bytes.length)
+
+	for (const match of text.matchAll(/:id="([^"]*)"/gu)) out.add(match[1] ?? "")
+
+	return out
+}
+
+// The ids and linked objects in a page's markup, by a scan (an over-count is harmless).
+export interface MarkupNames {
+	readonly ids: ReadonlySet<string>
+	readonly objects: ReadonlySet<string>
+}
+
+export function markupNames(bytes: Uint8Array): MarkupNames {
+	return {
+		ids: contentIds(bytes),
+		objects: new Set([...decodeUtf8(bytes).matchAll(/:href="([^"]*)"/gu)].map(match => objectPath(match[1] ?? "")))
+	}
+}
+
+// A name made from another in use: the other, a number after it.
+const COPY = /^(.+)_\d+$/u
+
+// The names the ids of a page written from held markup take where another page has them (`shared`): the one the page's own
+// copy of the element has in the file (`own`; "id" there is "id_2" on a copied page), else a new one (`fresh`).
+export function heldIdRenames(
+	defined: ReadonlySet<string>,
+	own: MarkupNames | undefined,
+	shared: (id: string) => boolean,
+	fresh: (id: string) => string
+): Map<string, string> {
+	const out = new Map<string, string>()
+	const taken = new Set(defined)
+	const copies = new Map<string, string[]>()
+
+	for (const id of own?.ids ?? []) {
+		const base = COPY.exec(id)?.[1]
+		const known = base === undefined ? undefined : copies.get(base)
+
+		if (known !== undefined) known.push(id)
+		else if (base !== undefined) copies.set(base, [id])
+	}
+
+	for (const id of defined) {
+		if (!shared(id)) continue
+
+		const name = copies.get(id)?.find(each => !taken.has(each)) ?? fresh(id)
+
+		taken.add(name)
+		out.set(id, name)
+	}
+
+	return out
 }
 
 // The ids under `root` that `renamed` names again, their references with them.

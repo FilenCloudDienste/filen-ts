@@ -5,7 +5,6 @@ import {
 	refused,
 	type Action,
 	type Bullet,
-	type Deck,
 	type Paragraph,
 	type ParaProps,
 	type Refused,
@@ -67,7 +66,6 @@ export const emitOdpText: OdpEmitFamily = {
 			})
 
 		const scope: TextWriteScope = {
-			deck,
 			styles: context.styles,
 			fragment: context.document === undefined ? undefined : context.styles.env.fragmentOf(context.document),
 			outline: request.shape?.ph?.type === "body" && slide.kind !== "notes",
@@ -86,8 +84,6 @@ export const emitOdpText: OdpEmitFamily = {
 }
 
 export interface TextWriteScope {
-	// The deck written (its text scale after a scaled slide size change).
-	readonly deck: Deck
 	readonly styles: OdpStyles
 	// The source fragment the shape's paragraphs came from, when the shape has a source.
 	readonly fragment: Fragment | undefined
@@ -381,7 +377,7 @@ function sourceNode(scope: TextWriteScope, paragraph: Paragraph): number {
 	const src = paragraph.src
 	const fragment = scope.fragment
 
-	if (fragment?.holds(src) !== true || src === undefined) return -1
+	if (src?.format !== "odp" || fragment === undefined || !fragment.holds(src)) return -1
 	if (src.node <= 0 || src.node >= fragment.document.count) return -1
 
 	return src.node
@@ -919,21 +915,22 @@ function headerMarkup(
 // The IDs a source paragraph carries (§19.914 xml:id, text:id): animations and links name the paragraph by them, so
 // the paragraph written in its place keeps them (the first written from it, when an edit split it).
 function idsOf(scope: TextWriteScope, paragraph: Paragraph): string {
-	const own = sourceIds(scope, paragraph)
 	const given = scope.given?.get(paragraph)
+	const own = sourceIds(scope, paragraph)
 
-	if (given === undefined || own.includes(" xml:id=") || scope.ids.has(given)) return own
+	if (given === undefined || own.includes(` xml:id="${escapeAttribute(given)}"`) || scope.ids.has(given)) return own
 
 	scope.ids.add(given)
 
-	return `${own} xml:id="${escapeAttribute(given)}"`
+	// (An id another element has was its source's.)
+	return ` xml:id="${escapeAttribute(given)}"${own.includes(" text:id=") ? ` text:id="${escapeAttribute(given)}"` : ""}`
 }
 
 function sourceIds(scope: TextWriteScope, paragraph: Paragraph): string {
 	const src = paragraph.src
 	const fragment = scope.fragment
 
-	if (fragment?.holds(src) !== true || src === undefined) return ""
+	if (src?.format !== "odp" || fragment === undefined || !fragment.holds(src)) return ""
 	if (src.node <= 0 || src.node >= fragment.document.count) return ""
 
 	const attributes = fragment.attributes(src.node)
@@ -998,7 +995,7 @@ function sourceEndSpan(scope: TextWriteScope, paragraph: Paragraph): string | un
 	// Its sizes at the content's text scale (a scaled slide size change), as the paragraph's own runs are.
 	const changes = styleChanges()
 
-	odpScaledTextChanges(changes, scope.deck, scope.styles.style("text", name))
+	odpScaledTextChanges(changes, scope.styles.env.textScale(fragment), scope.styles.style("text", name))
 
 	return changes.attributes.size === 0 ? name : scope.styles.derived("text", name, changes)
 }

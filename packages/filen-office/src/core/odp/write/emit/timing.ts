@@ -1,8 +1,20 @@
 import { odpTimingMarkup, readOdpTiming } from "../../../anim/odf"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../../../presentation/budget"
-import { Namespaces } from "../../../xml/index"
+import { Namespaces, encodeUtf8, parseXml } from "../../../xml/index"
+import { concatBytes } from "../../../xml/bytes"
 import { Fragment } from "../../read/context"
 import type { OdpEmitFamily } from "../emit"
+
+// Held markup carries the declarations it reads with.
+function heldFragment(raw: Uint8Array): Fragment | undefined {
+	try {
+		const document = parseXml(concatBytes([encodeUtf8("<held>"), raw, encodeUtf8("</held>")]))
+
+		return new Fragment(document, new Namespaces(document, { lenient: true }), "held", -1, "content", -1)
+	} catch {
+		return undefined
+	}
+}
 
 // The timing family's ODF markup: the page's timing root (anim:par presentation:node-type="timing-root") out of the
 // slide's TimingTree, through core/anim/odf.ts. The page fragment's own timing is read again as the pristine tree, so
@@ -22,7 +34,7 @@ export const emitOdpTiming: OdpEmitFamily = {
 		const pristine =
 			fragment === undefined || page < 0
 				? undefined
-				: readOdpTiming(fragment, page, slide.shapes, DEFAULT_PRESENTATION_BUDGETS.timing)
+				: readOdpTiming(fragment, page, slide.shapes, DEFAULT_PRESENTATION_BUDGETS.timing, context.paragraphIds)
 
 		return {
 			kind: "markup",
@@ -30,6 +42,7 @@ export const emitOdpTiming: OdpEmitFamily = {
 				{
 					fragment,
 					shapes: slide.shapes,
+					heldFragment,
 					...(context.targetIds === undefined ? {} : { ids: context.targetIds }),
 					...(context.paragraphIds === undefined ? {} : { paragraphIds: context.paragraphIds })
 				},

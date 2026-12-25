@@ -16,8 +16,9 @@ import type {
 	TimingTree
 } from "../../../anim/model"
 import { colorXml } from "../../../presentation/render/markup"
-import { refused, type ColorModel, type Refused, type ShapeNode } from "../../../presentation/model"
+import { refused, type ColorModel, type Refused, type ShapeNode, type SlideNode, type SlideRef } from "../../../presentation/model"
 import { encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../../xml/index"
+import { concatBytes } from "../../../xml/bytes"
 import { G, partReader, type PartReader } from "../../read/xml"
 import type { EmitPiece, EmitResult, PptxEmitFamily } from "../types"
 import {
@@ -93,6 +94,7 @@ class TimingWriter {
 	// Without a pristine read (the fresh writer over its source part), a node that names a source element is that element.
 	private readonly trusted: boolean
 
+	private readonly shapes: readonly ShapeNode[]
 	// Shapes whose frame is a chart (for graphic builds).
 	private readonly charts: ReadonlySet<number>
 	// How the part being written spells an empty element (read once, for lists written with no source of their own).
@@ -100,6 +102,7 @@ class TimingWriter {
 
 	constructor(context: EmitContext, pristine: TimingTree | undefined, shapes: readonly ShapeNode[]) {
 		this.context = context
+		this.shapes = shapes
 
 		const charts = new Set<number>()
 		const visit = (list: readonly ShapeNode[]): void => {
@@ -225,8 +228,7 @@ class TimingWriter {
 		const out = new Pieces()
 		const held = source < 0 ? heldMarkup(node.ctn) : undefined
 
-		// A node whose source a save took out, put back by an undo: written as its source was.
-		if (held !== undefined) return [context.document === undefined ? held : inScope(held, rootScope(context.document))]
+		if (held !== undefined) return [this.held(node, held)]
 
 		if (source >= 0 && (this.trusted || (before !== undefined && sameModel(node, before)))) return out.hole(source).out
 
@@ -272,6 +274,43 @@ class TimingWriter {
 		mergeChildren(context, base, slots, out)
 
 		return out.text(`</p:${local}>`).out
+	}
+
+	// A node whose source a save took out, put back by an undo: as its source was while that reads as the node, else (one
+	// with edits no save had written when the undo's step came) from the model over it, as an edited node is.
+	private held(node: TimeNode, raw: Uint8Array): Uint8Array {
+		const { context } = this
+		const scope = context.document === undefined ? undefined : rootScope(context.document)
+		const own = scope === undefined ? raw : inScope(raw, scope)
+		const read =
+			context.copier === undefined
+				? readHeld(context, concatBytes([encodeUtf8("<p:timing><p:tnLst>"), raw, encodeUtf8("</p:tnLst></p:timing>")]))
+				: undefined
+
+		if (read === undefined || sameModel(content(node), content(read.timing.root))) return own
+
+		const { document, timing } = read
+		const slide: SlideNode = {
+			ref: -1 as SlideRef,
+			kind: "slide",
+			part: HELD.part,
+			showMasterShapes: true,
+			hidden: false,
+			shapes: [],
+			timing,
+			comments: [],
+			revision: 0
+		}
+		const pristine = { ...HELD, slide, shapes: new Map(), paragraphs: new Map() }
+		const writer = new TimingWriter({ ...context, document, mode: "splice", pristine }, timing, this.shapes)
+		const pieces = writer.node(onHeld(node, timing.root))
+		const bytes = concatBytes(
+			pieces.map(piece =>
+				typeof piece === "string" ? encodeUtf8(piece) : piece instanceof Uint8Array ? piece : document.raw(piece.hole)
+			)
+		)
+
+		return scope === undefined ? bytes : inScope(bytes, scope)
 	}
 
 	private ctn(ctn: CommonTimeNode, source: number, before: CommonTimeNode | undefined): readonly EmitPiece[] {
@@ -724,28 +763,27 @@ function isTimingIn(r: PartReader, node: number): boolean {
 const MC_URI = URIS["mc"] ?? ""
 const P14_URI = URIS["p14"] ?? ""
 
-// What the model of a timing holds, without where it was read from (source refs, held bytes).
-function content(tree: TimingTree): unknown {
-	const strip = (value: unknown): unknown => {
-		if (Array.isArray(value)) return value.map(strip)
-		if (value === null || typeof value !== "object" || value instanceof Uint8Array) return value
+// What a timing (or a node of one) holds, without where it was read from (source refs, held bytes).
+function content(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(content)
+	if (value === null || typeof value !== "object" || value instanceof Uint8Array) return value
 
-		const out: Record<string, unknown> = {}
+	const out: Record<string, unknown> = {}
 
-		for (const [key, entry] of Object.entries(value)) {
-			if (key === "src" || key === "raw" || key === "alternate" || key === "alternateRaw") continue
+	for (const [key, entry] of Object.entries(value)) {
+		if (key === "src" || key === "raw" || key === "alternate" || key === "alternateRaw") continue
 
-			out[key] = strip(entry)
-		}
-
-		return out
+		out[key] = content(entry)
 	}
 
-	return strip({ root: tree.root, builds: tree.builds })
+	return out
 }
 
-// Whether `raw` (an mc:AlternateContent an inverse held) reads as `tree`: read again in the scope of the part's root.
-function readsAs(context: EmitContext, raw: Uint8Array, tree: TimingTree): boolean {
+const HELD = { part: "held", epoch: -1 }
+
+// `raw` (a p:timing, or an mc:AlternateContent holding one, that an inverse held) read again in the scope of the part's
+// root; undefined when it does not read.
+function readHeld(context: EmitContext, raw: Uint8Array): { readonly document: XmlDocument; readonly timing: TimingTree } | undefined {
 	const scope = context.document === undefined ? new Map<string, string>() : rootScope(context.document)
 
 	for (const prefix of ["p", "a", "r", "mc"]) if (!scope.has(prefix)) scope.set(prefix, URIS[prefix] ?? "")
@@ -755,25 +793,55 @@ function readsAs(context: EmitContext, raw: Uint8Array, tree: TimingTree): boole
 	for (const [prefix, uri] of scope) declarations += ` ${prefix === "" ? "xmlns" : `xmlns:${prefix}`}="${escapeAttribute(uri)}"`
 
 	try {
-		const head = encodeUtf8(`<p:sld${declarations}>`)
-		const tail = encodeUtf8("</p:sld>")
-		const bytes = new Uint8Array(head.length + raw.length + tail.length)
-
-		bytes.set(head, 0)
-		bytes.set(raw, head.length)
-		bytes.set(tail, head.length + raw.length)
-
-		const document = parseXml(bytes)
-		const reader = partReader(document)
-		const read = readTiming(
-			{ reader, part: "held", epoch: -1, budgets: DEFAULT_PRESENTATION_BUDGETS.timing },
+		const document = parseXml(concatBytes([encodeUtf8(`<p:sld${declarations}>`), raw, encodeUtf8("</p:sld>")]))
+		const timing = readTiming(
+			{ reader: partReader(document), ...HELD, budgets: DEFAULT_PRESENTATION_BUDGETS.timing },
 			document.documentElement()
 		)
 
-		return read !== undefined && sameModel(content(read), content(tree))
+		return timing === undefined ? undefined : { document, timing }
 	} catch {
-		return false
+		return undefined
 	}
+}
+
+// `node` with the elements of held markup as its sources: each node's is the one of its kind with its id there.
+function onHeld(node: TimeNode, read: TimeNode): TimeNode {
+	const byId = new Map<number, TimeNode>()
+	const collect = (at: TimeNode): void => {
+		if (!byId.has(at.ctn.id)) byId.set(at.ctn.id, at)
+
+		for (const child of [...at.ctn.children, ...(at.ctn.subTnLst ?? [])]) collect(child)
+	}
+	const visit = (at: TimeNode): TimeNode => {
+		const { raw: _raw, src: _src, subTnLst, ...ctn } = at.ctn
+		const from = byId.get(ctn.id)
+		const src = from?.kind === at.kind ? from.ctn.src : undefined
+
+		return {
+			...at,
+			ctn: {
+				...ctn,
+				children: ctn.children.map(visit),
+				...(subTnLst === undefined ? {} : { subTnLst: subTnLst.map(visit) }),
+				...(src === undefined ? {} : { src })
+			}
+		} as TimeNode
+	}
+
+	collect(read)
+
+	return visit(node)
+}
+
+// Whether `raw` (an mc:AlternateContent an inverse held) reads as `tree`.
+function readsAs(context: EmitContext, raw: Uint8Array, tree: TimingTree): boolean {
+	const read = readHeld(context, raw)?.timing
+
+	return (
+		read !== undefined &&
+		sameModel(content({ root: read.root, builds: read.builds }), content({ root: tree.root, builds: tree.builds }))
+	)
 }
 
 // A slide's timing in its place (`container`, the source's timingContainer, or -1). A timing that names a media

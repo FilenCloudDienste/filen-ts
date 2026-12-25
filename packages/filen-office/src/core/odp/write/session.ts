@@ -184,7 +184,7 @@ export function odpSourceReading(
 			throw error
 		}
 
-		return keep ? source.hold(document) : source.transient(document)
+		return keep ? source.hold(document, "content", source.markupScale(markup)) : source.transient(document)
 	}
 	const shapesOf = (fragment: Fragment, container: number, fields: ShapeScope["text"]["fields"]): ShapeNode[] => {
 		let next = 1
@@ -203,7 +203,7 @@ export function odpSourceReading(
 		for (let child = fragment.document.firstChildElement(container); child >= 0; child = fragment.document.nextSiblingElement(child))
 			nodes.push(child)
 
-		const shapes = parts.tally.apart(() => readShapeElements(source.heldContext(), scope, nodes))
+		const shapes = parts.tally.apart(() => readShapeElements(source.heldReading(), scope, nodes))
 
 		parts.showUndrawn(shapes)
 

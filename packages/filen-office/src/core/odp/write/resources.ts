@@ -3,7 +3,7 @@ import { MIN_LINE_END_BASE } from "../../drawingml/reader"
 import { encodePng } from "../../metafile/dib"
 import type { ColorModel, FillProps, LineEnd, LineProps } from "../../presentation/model"
 import { escapeAttribute } from "../../xml/index"
-import { alphaOf, cm, hexColor, percent, setProperty, type StyleChanges } from "./styles"
+import { alphaOf, cm, hexColor, percent, setProperty, styleChanges, type StyleChanges } from "./styles"
 import { isRefused } from "../../presentation/refusal"
 
 // The drawing resources a new package's office:styles holds (ODF 1.3 Part 3 §16.40 draw:gradient, §16.42
@@ -455,4 +455,20 @@ export function resourceLineChanges(changes: StyleChanges, line: LineProps, sink
 		setProperty(changes, family, `draw:marker-${side}-width`, cm(width * END_SIZES[end.w]))
 		setProperty(changes, family, `draw:marker-${side}-center`, marker.center ? "true" : "false")
 	}
+}
+
+// Whether a fill's drawing resource holds it whole: a resource of the file may draw what this writes only nearly.
+export function resourceHolds(fill: FillProps): boolean {
+	let whole = true
+
+	resourceFillChanges(styleChanges(), fill, {
+		named: () => "",
+		picture: () => "",
+		part: part => part,
+		approximated: () => {
+			whole = false
+		}
+	})
+
+	return whole
 }

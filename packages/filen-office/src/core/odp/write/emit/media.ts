@@ -6,7 +6,7 @@ import { refused, type Deck, type Refused, type ShapeNode, type SlideNode } from
 import { escapeAttribute } from "../../../xml/index"
 import type { EmitResult } from "../../../pptx/write/types"
 import type { OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
-import { boxMarkup, newElementCommon } from "./shape"
+import { frameBox, newElementCommon } from "./shape"
 import { isRefused } from "../../../presentation/refusal"
 
 // The media family's ODF markup: a draw:frame holding a draw:plugin (ODF 1.3 Part 3 §10.4.7, xlink:href to the
@@ -179,7 +179,7 @@ function newMedia(context: OdpEmitContext, slide: SlideNode, shape: ShapeNode, i
 	return {
 		kind: "markup",
 		pieces: [
-			`<draw:frame${common.attributes}${boxMarkup(shape.xfrm)}>` +
+			`<draw:frame${common.attributes}${frameBox(shape, shape.xfrm, context)}>` +
 				`<draw:plugin xlink:href="${escapeAttribute(href)}"${link} draw:mime-type="${PLUGIN_MIME}">` +
 				playbackParams(mediaPlayback(slide.timing, shape.id)) +
 				param("Zoom", "fit") +

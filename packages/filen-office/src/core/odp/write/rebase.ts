@@ -1,29 +1,54 @@
 import { equalBytes, sameBytes } from "../../docx/write/bytes"
 import type { ByteSource } from "../../opc/index"
-import { resolvePath, structuralPath, visitSources, type PathStep } from "../../pptx/sourcePath"
+import { resolvePath, sameMarkup, structuralPath, visitSources, type PathStep } from "../../pptx/sourcePath"
 import { NodeKind, type XmlDocument } from "../../xml/index"
-import { refused, type Deck, type Refused, type ShapeNode, type SlideNode, type SourceRef } from "../../presentation/model"
+import {
+	refused,
+	type Deck,
+	type Refused,
+	type ShapeNode,
+	type SlideNode,
+	type SlideRef,
+	type SourceRef,
+	type TableCell
+} from "../../presentation/model"
 import { isHeldChart } from "../../presentation/edit/apply/chart"
-import { sameDigest } from "../../presentation/edit/changes"
+import { rebaseSizeState, sizeTakenBack } from "../../presentation/edit/apply/design"
+import { fieldless, sameDigest } from "../../presentation/edit/changes"
 import { forEachShape } from "../../presentation/shapes"
+import { resourceHolds } from "./resources"
 import { openOdp, type OdpOpenOptions, type OdpParts } from "../read/document"
 import { readOdpTiming } from "../../anim/odf"
-import type { TimeCondition, TimeNode, TimingTree } from "../../anim/model"
+import type { TimeNode, TimingTree } from "../../anim/model"
 import { moveTimeNodes, timeNodes } from "../../anim/prune"
 import type { Fragment } from "../read/context"
 import type { PageSpan } from "../read/scan"
-import { latestSnapshotRevision, releaseSnapshotOrders, snapshotBaselines, snapshotSlideOrder } from "./save"
-import { imageOf, refKey, savedPage, textSources, writtenShapes, type SavedPage, type SavedShape, type SavedTime } from "./savedPage"
-import { odpWriteSource } from "./source"
-import { fieldless } from "./splice"
+import {
+	latestSnapshotRevision,
+	releaseSnapshotOrders,
+	snapshotBaselines,
+	snapshotMasters,
+	snapshotSizeState,
+	snapshotSlideOrder
+} from "./save"
+import {
+	cellsOf,
+	imageOf,
+	odpWriteSource,
+	outlineOf,
+	timeOutlineOf,
+	type SavedPage,
+	type ShapeOutline,
+	type TextOutline,
+	type TimeOutline
+} from "./source"
 
 // A deck moved onto its saved file: the saved package read again taking over the session's deck (its refs,
 // nodes and history), then every source ref of a parsed page rebound into the page the save wrote for it. The saved
 // file's pages are the deck's slides in order, so slide i's page is page i: a ref into the page its slide was read
-// from (or copied from, for a duplicate; or held by an undo) moves onto what the save made of it there: the page holds
-// the shapes and time nodes the save read (savedPage.ts), in their order. What it does not hold (an undo or a paste put
-// it on the slide while the file uploaded) keeps its source as held markup, as an undo after a save reads it. A page
-// the save copied keeps its nodes, and styles.xml too: their refs move to the new epoch as they are.
+// from (or copied from, for a duplicate; or held by an undo) is found again there by its path (element names and
+// positions among same-named siblings), a copied page's refs keep their nodes. styles.xml is copied: its refs move to
+// the new epoch as they are.
 
 const RESOURCE_FILLS: ReadonlySet<string> = new Set(["gradient", "pattern", "picture"])
 
@@ -39,11 +64,13 @@ export async function rebaseOdpDeck(
 	// pages are the slides its snapshot wrote (`order`): one deleted, added or moved since is the next save's.
 	const saved = revision ?? latestSnapshotRevision(deck)
 	const order = (saved === undefined ? undefined : snapshotSlideOrder(deck, saved)) ?? deck.slides
+	const masters = saved === undefined ? undefined : snapshotMasters(deck, saved)
 	const options: OdpOpenOptions = {
 		epoch: parts.epoch + 1,
 		budgets: parts.budgets,
 		adopt: deck,
 		adoptOrder: order,
+		...(masters === undefined ? {} : { adoptMasters: masters }),
 		refsAbove: parts.refsIssued()
 	}
 	const opened = await openOdp(source, options)
@@ -54,6 +81,25 @@ export async function rebaseOdpDeck(
 
 	const before = odpWriteSource(parts)
 	const after = odpWriteSource(opened.parts)
+
+	const savedContent = opened.parts.content.bytes
+	// Both readings parse a page under the root's start tag: a page copied byte for byte parses the same under the same.
+	const sameRoot = sameBytes(parts.content.rootOpen, opened.parts.content.rootOpen)
+
+	// The equations of the pages the save wrote, first: a page's reading below is synchronous, and nothing is awaited from
+	// here to the end (an edit in between would name what has moved already).
+	if (opened.parts.holdsFormulas) {
+		for (const [index, ref] of order.entries()) {
+			const src = deck.nodes.get(ref)?.src
+			const span = opened.parts.content.pages[index]
+
+			if (src?.format !== "odp" || span === undefined) continue
+
+			const old = src.part === "content.xml" && src.epoch === parts.epoch ? before.spanAt(src.fragment) : undefined
+
+			if (old === undefined || !sameParse(old, span)) await opened.parts.readFormulas(after.fragment(span))
+		}
+	}
 
 	// Styles a save retired stay known to the session: held markup may still name them.
 	for (const [name, markup] of before.retired) after.retired.set(name, markup)
@@ -71,69 +117,125 @@ export async function rebaseOdpDeck(
 
 		if (baseline === undefined) continue
 
-		const { saved: _saved, ...nodes } = baseline
+		const { node, revision, notes, notesRevision } = baseline
 
-		after.baselines.set(ref, nodes)
+		after.baselines.set(ref, { node, revision, notes, notesRevision })
 	}
 
 	// The charts and equations of pages parsed before the save, whose objects the saved file holds unchanged.
 	opened.parts.carryObjects(parts)
-	const reading = opened.parts
-	const epoch = reading.epoch
-	const savedContent = opened.parts.content.bytes
-	// Both readings parse a page under the root's start tag: a page copied byte for byte parses the same under the same.
-	const sameRoot = sameBytes(parts.content.rootOpen, opened.parts.content.rootOpen)
-	// Pages of the file before that shapes or slides the saved one does not hold read from now on, held whole.
-	const held = new Map<number, Fragment>()
-	// Pages of the file before as they read: their shapes by source.
-	const readings = new Map<Fragment, Map<string, ShapeNode>>()
+	const epoch = opened.parts.epoch
+	const key = (src: { readonly part: string; readonly fragment: number }): string => `${src.part}\u0000${String(src.fragment)}`
+	const memo = new Map<string, Map<number, number | undefined>>()
+	// Fragments of the file before as they read: their shapes by element.
+	const readings = new Map<Fragment, Map<number, ShapeNode>>()
 
-	// The equations of the pages the save wrote, read before any node moves: a page's reading below is synchronous.
-	if (opened.parts.holdsFormulas) {
-		for (const [index, ref] of order.entries()) {
-			const src = deck.nodes.get(ref)?.src
-			const span = opened.parts.content.pages[index]
+	const size = saved === undefined ? undefined : snapshotSizeState(deck, saved)
+	const resized = size !== undefined && sizeTakenBack(deck, size)
 
-			if (src?.format !== "odp" || span === undefined) continue
+	// A slide made since the snapshot (a duplicate, an undo putting a deleted one back), or read from other markup since
+	// (an undo of a size change puts its pages back), is no page of the saved file: the page it was read from is held as it
+	// was, its refs moved into it node for node (the same document), so the next save reads it as an undo's held page. So is
+	// every page once the size change the save wrote was taken back (its markup states the size left), and one whose own
+	// background an undo put back, where no resource written from the model holds that whole (a tile).
+	const written = new Set(
+		order.filter(ref => {
+			const was = snapshotOf(ref)
+			const node = deck.nodes.get(ref)
 
-			const old = src.part === "content.xml" && src.epoch === parts.epoch ? before.spanAt(src.fragment) : undefined
-
-			if (old === undefined || !sameParse(old, span)) await opened.parts.readFormulas(after.fragment(span))
-		}
-	}
-
-	const pageOf = new Map(order.map((ref, index) => [ref, opened.parts.content.pages[index]]))
+			return was === undefined || (!resized && sameRef(was.src, node?.src) && (node === undefined || !ownBackgroundBack(node, was)))
+		})
+	)
 
 	for (const ref of deck.slides) {
 		const node = deck.nodes.get(ref)
 		const src = node?.src
 
-		if (node === undefined || src?.format !== "odp") continue
+		if (written.has(ref) || node === undefined || src?.format !== "odp") continue
 
-		const span = pageOf.get(ref)
+		const from = before.fragmentOf(src)
+
+		if (from === undefined || from.part !== "content.xml") continue
+
+		const to = after.hold(from.document, "content", before.scaleOf(from))
 		const notes = node.notes === undefined ? undefined : deck.nodes.get(node.notes)
-		const nodes = notes === undefined ? [node] : [node, notes]
+
+		rebind(node, from, to)
+
+		if (notes !== undefined) rebind(notes, from, to)
+	}
+
+	for (const [index, ref] of order.entries()) {
+		const node = deck.nodes.get(ref)
+		const src = node?.src
+		const span = opened.parts.content.pages[index]
+
+		if (!written.has(ref) || node === undefined || src?.format !== "odp" || span === undefined) continue
+
+		const notes = node.notes === undefined ? undefined : deck.nodes.get(node.notes)
 		const old = src.part === "content.xml" && src.epoch === parts.epoch ? before.spanAt(src.fragment) : undefined
-		const baseline = baselines?.get(ref)
-		// What the save read; without its snapshot, the page as it is.
-		const saved = baselines === undefined ? savedPage(node, notes) : baseline?.saved
 
-		// A page the save copied as it was parses to the same nodes: its refs move to its new offset, without a parse of
-		// either page.
-		if (span !== undefined && old !== undefined && (saved === undefined || sameParse(old, span)))
-			for (const each of nodes)
-				visitSources(each, ref =>
-					ref.format === "odp" && ref.part === "content.xml" && ref.fragment === old.start && ref.epoch === parts.epoch
-						? { ...ref, fragment: span.start, epoch }
-						: ref
+		// A page the save copied byte for byte parses to the same nodes: its refs move to the new offset as they are,
+		// without a parse of either page.
+		if (old !== undefined && sameParse(old, span)) {
+			const moved = (each: SourceRef): SourceRef =>
+				each.format === "odp" && each.part === "content.xml" && each.fragment === old.start && each.epoch === parts.epoch
+					? { ...each, fragment: span.start, epoch }
+					: each
+
+			visitSources(node, moved)
+
+			if (notes !== undefined) visitSources(notes, moved)
+
+			continue
+		}
+
+		const from = before.fragmentOf(src)
+
+		if (from === undefined) continue
+
+		const to = after.fragment(span)
+
+		// A page the save wrote: its shapes are those its snapshot had, in order (gate 2 read it back shape for shape), so
+		// each shape's refs move onto the element at its place then, wherever the shape was read from (the page, or markup an
+		// undo held) and wherever it is now, its inner refs by their paths under it. A path from the page's root would name
+		// another shape once one was put back before it.
+		if (wasWritten(from, src.fragment, span)) {
+			const written = after.readHeld(to)
+			const snapshot = snapshotOf(ref)
+
+			adopt(node.shapes, snapshot?.shapes ?? outlineOf(node.shapes), written.slide.shapes, from, to)
+
+			// A background written through a drawing resource (gradient, pattern, picture) as the file now has it, so
+			// the next save finds the page as it reads and leaves it. One set or undone since the snapshot is that save's.
+			if (
+				node.background?.kind === "fill" &&
+				RESOURCE_FILLS.has(node.background.fill.kind) &&
+				(snapshot === undefined || snapshot.background === node.background)
+			) {
+				const read = opened.parts.pageFields(to, to.document.firstChildElement(to.document.documentElement())).background
+
+				if (read !== undefined) node.background = read
+			}
+
+			if (notes !== undefined && written.notes !== undefined)
+				adopt(
+					notes.shapes,
+					snapshot === undefined || snapshot.notes?.ref !== notes.ref ? outlineOf(notes.shapes) : snapshot.notesShapes,
+					written.notes.shapes,
+					from,
+					to
 				)
-		else if (span !== undefined && saved !== undefined && refKey(saved.src) === refKey(src))
-			moveOnto(node, notes, saved, after.fragment(span))
-		// A slide made or put back since the snapshot is no page of the saved file: the next save reads it as an undo's
-		// held page.
-		else for (const each of nodes) visitSources(each, holdRef)
 
-		for (const each of nodes) holdRest(each.shapes)
+			// Its timing likewise.
+			if (node.timing !== undefined)
+				moveTiming(node.timing, snapshot?.timing ?? timeOutlineOf(timeNodes(node.timing.root)), written.slide.shapes, to)
+		}
+
+		// The rest (a copied page's refs, the page's own, its timing) by their paths from the page's root.
+		rebind(node, from, to)
+
+		if (notes !== undefined) rebind(notes, from, to)
 	}
 
 	// Every other ref (styles.xml: masters, notes masters) moves to the new epoch: unchanged when styles.xml is, else (a
@@ -149,12 +251,37 @@ export async function rebaseOdpDeck(
 		return node === undefined ? src : { ...src, node, epoch }
 	})
 
+	rebaseSizeState(deck, size, epoch)
 	if (saved !== undefined) releaseSnapshotOrders(deck, saved)
 
-	// Last, with nothing awaited since the nodes were moved: a page the old reading still reads is the new one's to read.
+	// Last: a page the previous reading is still parsing, or is asked for from now on, is read from the saved file.
 	parts.supersededBy(opened.parts)
 
 	return opened.parts
+
+	// What the save wrote a page from; none when the deck has moved onto another file since that snapshot (its refs are
+	// that file's): the page is then taken for the one it is now.
+	function snapshotOf(ref: SlideRef): SavedPage | undefined {
+		const page = baselines?.get(ref)
+
+		return page?.src.part === "content.xml" && page.src.epoch !== parts.epoch ? undefined : page
+	}
+
+	// (A page put back after its delete names a style that save retired.)
+	function ownBackgroundBack({ src, background }: SlideNode, was: SavedPage): boolean {
+		if (src?.format !== "odp" || background?.kind !== "fill" || background === was.background || resourceHolds(background.fill))
+			return false
+
+		const page = before.fragmentOf(src)
+
+		return (
+			page !== undefined &&
+			sameDigest(
+				parts.pageFields(page, page.document.firstChildElement(page.document.documentElement()), before.heldContext()).background,
+				background
+			)
+		)
+	}
 
 	// Whether a page of the source and one of the saved file parse alone (pageFragment) to the same document: the same
 	// bytes, under the same root start tag, with the same declarations injected at the same place.
@@ -170,189 +297,61 @@ export async function rebaseOdpDeck(
 		return injected && equalBytes(parts.content.bytes, old.start, savedContent, span.start, length)
 	}
 
-	// A slide and its notes moved onto the page the save wrote from them.
-	function moveOnto(node: SlideNode, notes: SlideNode | undefined, saved: SavedPage, page: Fragment): void {
-		const written = after.readHeld(page)
+	// Whether the save wrote the page anew (a page from held markup always), not copied its bytes.
+	function wasWritten(from: Fragment, offset: number, span: { readonly start: number; readonly end: number }): boolean {
+		if (from.part !== "content.xml") return true
 
-		// A background written through a drawing resource (gradient, pattern, picture) as the file now has it, so
-		// the next save finds the page as it reads and leaves it.
-		if (node.background !== undefined && node.background === saved.background && node.background.kind === "fill") {
-			const read = RESOURCE_FILLS.has(node.background.fill.kind)
-				? reading.pageFields(page, page.document.firstChildElement(page.document.documentElement())).background
-				: undefined
+		const old = before.spanAt(offset)
 
-			if (read !== undefined) node.background = read
-		}
+		if (old === undefined || old.end - old.start !== span.end - span.start) return true
 
-		if (written.slide.src !== undefined) node.src = written.slide.src
-		moveShapes(node.shapes, shapePairs(saved.shapes, written.slide.shapes), page)
+		const a = parts.content.bytes
+		const b = savedContent
 
-		if (notes !== undefined) {
-			moveShapes(notes.shapes, shapePairs(saved.notes?.shapes ?? [], written.notes?.shapes ?? []), page)
+		for (let k = 0; k < span.end - span.start; k++) if (a[old.start + k] !== b[span.start + k]) return true
 
-			if (notes.src !== undefined) notes.src = written.notes?.src ?? holdRef(notes.src)
-		}
-
-		if (node.timing !== undefined) moveTiming(node.timing, saved.timing, page, written.slide.shapes)
+		return false
 	}
 
-	// Each shape a save read, by its id and source, with the shape the written page holds for it.
-	function shapePairs(saved: readonly SavedShape[], written: readonly ShapeNode[], out: ShapePairs = new Map()): ShapePairs {
-		const theirs = writtenShapes(written)
-
-		if (theirs.length !== saved.length || saved.some((shape, k) => shape.kind !== theirs[k]?.kind)) return out
-
-		saved.forEach((shape, k) => {
-			const other = theirs[k] as ShapeNode
-
-			// Of the shapes without a source only a group takes the one the save wrote: its members are moved into it.
-			if (shape.src !== undefined || shape.kind === "grpSp") out.set(shapeKey(shape), [shape, other])
-
-			shapePairs(shape.children, other.children ?? [], out)
-		})
-
-		return out
-	}
-
-	// The shapes `pairs` holds moved onto the written ones, wherever on the slide each is now.
-	function moveShapes(shapes: readonly ShapeNode[], pairs: ShapePairs, page: Fragment): void {
-		for (const shape of shapes) {
-			const pair = pairs.get(shapeKey(shape))
-
-			if (pair !== undefined && shape.synthetic !== true) moveShape(shape, pair[0], pair[1], page)
-
-			moveShapes(shape.children ?? [], pairs, page)
-		}
-	}
-
-	function moveShape(shape: ShapeNode, saved: SavedShape, written: ShapeNode, page: Fragment): void {
-		const src = shape.src
-		const from = src === undefined ? undefined : before.fragmentOf(src)
-
-		if (written.src?.format !== "odp" || shape.kind !== saved.kind) return
-
-		if (src?.format !== "odp" || from === undefined) {
-			if (src === undefined) shape.src = written.src
-
-			return
-		}
-
-		// Its paragraphs and cells as the save read them, in the order the file holds them: the same as they are now, or
-		// each found by its source (typed text has none, a paragraph split since names one twice).
-		const texts = textSources(shape)
-		const writtenTexts = textSources(written)
-		const inOrder = writtenTexts.length === saved.texts.length
-		const keys = saved.texts.map(refKey)
-		const same = texts.length === keys.length && texts.every((text, k) => refKey(text.src) === keys[k])
-		const places = texts.map((text, k) => (same ? k : text.src === undefined ? -1 : keys.indexOf(refKey(text.src))))
-
-		// Text or an image the save did not write is put back with the markup it was in, whole.
-		if (
-			imageOf(shape) !== saved.image ||
-			texts.some((text, k) => text.src !== undefined && places[k] === -1) ||
-			putBack(shape, saved, from)
-		)
-			return
-
-		// A chart of the file the save gave an object of its own (a duplicated page's copy): the frame names it.
-		if (
-			shape.frame?.kind === "chart" &&
-			saved.frame?.kind === "chart" &&
-			written.frame?.kind === "chart" &&
-			shape.frame.part === saved.frame.part &&
-			!isHeldChart(shape.frame.part)
-		)
-			shape.frame = written.frame
-
-		const moved = new Map([[src.node, written.src.node]])
-
-		if (inOrder)
-			texts.forEach((text, k) => {
-				const to = writtenTexts[places[k] ?? -1]?.src
-
-				if (to?.format !== "odp") return
-				if (text.src !== undefined && inFragment(text.src, from)) moved.set(text.src.node, to.node)
-
-				text.src = to
-			})
-
-		// The rest by their paths below what holds them.
-		const { children: _children, src: _src, ...own } = shape
-
-		visitSources(own, ref => {
-			if (!inFragment(ref, from)) return ref
-
-			let holder = ref.node
-			let depth = 0
-
-			for (; holder > 0 && !moved.has(holder); depth++) holder = from.document.parent(holder)
-
-			const path = structuralPath(from.document, ref.node)
-			const onto = moved.get(holder)
-			const found =
-				path === undefined || onto === undefined ? undefined : resolveBelow(page.document, onto, path.slice(path.length - depth))
-
-			return found === undefined ? ref : page.src(found)
-		})
-		shape.src = written.src
-	}
-
-	// Whether a shape's text (or table) is another than the save read, and as its source says it: an undo's.
-	function putBack(shape: ShapeNode, saved: SavedShape, from: Fragment): boolean {
-		const as = (other: { readonly [key in "text" | "frame"]?: ShapeNode[key] | undefined }): boolean =>
-			(shape.text === other.text || sameDigest(fieldless(shape.text), fieldless(other.text))) &&
-			(shape.frame?.kind !== "table" || shape.frame === other.frame || sameDigest(shape.frame, other.frame))
-
-		if (as(saved)) return false
-
-		let reading = readings.get(from)
-
-		if (reading === undefined) {
-			const { slide, notes } = before.readHeld(from)
-
-			reading = new Map()
-			readings.set(from, reading)
-			for (const shapes of [slide.shapes, notes?.shapes ?? []])
-				forEachShape(shapes, each => {
-					reading?.set(refKey(each.src), each)
-				})
-		}
-
-		const was = reading.get(refKey(shape.src))
-
-		return was !== undefined && as(was)
-	}
-
-	// The timing's nodes moved onto the ones the written page holds. A node it does not hold is written from the model,
-	// an effect from the bytes it had.
-	function moveTiming(timing: TimingTree, saved: readonly SavedTime[], page: Fragment, shapes: readonly ShapeNode[]): void {
-		const root = page.document.firstChildElement(page.document.documentElement())
-		const read = readOdpTiming(page, root, shapes, parts.budgets.timing)
+	// Each time node moved onto the one the written page holds for it: the one at the place it had in the snapshot, whatever
+	// the session did to the timing since. A node the page does not hold is written from the model, an effect from the bytes
+	// it had. None moves when the page does not hold the snapshot's nodes in order.
+	function moveTiming(timing: TimingTree, snapshot: readonly TimeOutline[], shapes: readonly ShapeNode[], page: Fragment): void {
+		const read = readOdpTiming(page, page.document.firstChildElement(page.document.documentElement()), shapes, parts.budgets.timing)
+		const written = timeNodes(read?.root)
 		const mine = timeNodes(timing.root)
-		const theirs = timeNodes(read?.root)
-		const same = (nodes: readonly TimeNode[]): boolean =>
-			nodes.length === saved.length &&
-			nodes.every(({ kind, ctn }, k) => {
-				const was = saved[k]
+		const asSaved = (nodes: readonly TimeNode[]): boolean =>
+			nodes.length === snapshot.length &&
+			timeOutlineOf(nodes).every((node, k) => {
+				const was = snapshot[k]
 
-				return kind === was?.kind && ctn.children.length === was.children && (ctn.subTnLst?.length ?? 0) === was.afterEffects
+				return node.kind === was?.kind && node.children === was.children && node.afterEffects === was.afterEffects
 			})
-		const paired = same(theirs)
+
+		if (!asSaved(written)) return
 
 		if (read?.src === undefined) delete timing.src
 		else timing.src = read.src
 
-		if (paired && same(mine) && mine.every(({ ctn }, k) => ctn.id === saved[k]?.id && refKey(ctn.src) === refKey(saved[k]?.src))) {
-			bindTiming(mine, theirs)
+		if (asSaved(mine) && mine.every(({ ctn }, k) => ctn.id === snapshot[k]?.id && sameRef(ctn.src, snapshot[k]?.src))) {
+			// (Its numbers stay: the history's steps name effects by them.)
+			for (const [k, { ctn }] of mine.entries()) {
+				const src = written[k]?.ctn.src
+
+				if (src === undefined) delete ctn.src
+				else ctn.src = src
+
+				delete ctn.raw
+			}
 
 			return
 		}
 
-		const places = new Map(saved.map(({ src }, k) => [refKey(src), theirs[k]?.ctn.src]))
+		const places = new Map(snapshot.flatMap(({ src }, k) => (src === undefined ? [] : [[refKey(src), written[k]?.ctn.src] as const])))
 
 		moveTimeNodes(
 			timing,
-			({ ctn: { src } }) => (src === undefined ? undefined : paired ? places.get(refKey(src)) : byPath(src, page)),
+			({ ctn: { src } }) => (src === undefined ? undefined : places.get(refKey(src))),
 			src => {
 				const bytes = before.sourceBytes(src)
 
@@ -361,83 +360,268 @@ export async function rebaseOdpDeck(
 		)
 	}
 
-	function byPath(src: SourceRef, page: Fragment): SourceRef | undefined {
-		const from = before.fragmentOf(src)
-		const node = from === undefined ? undefined : resolvePath(page.document, structuralPath(from.document, src.node))
+	// Each session shape moved onto the shape the written page holds for it: the one at the place it had in the snapshot
+	// the save wrote. One the snapshot did not have so (put back or copied since, or its text or image put back) is not what
+	// the file holds there: it reads from the old page, held as it was. None moves when the page does not hold the
+	// snapshot's shapes in order.
+	function adopt(
+		session: readonly ShapeNode[],
+		snapshot: readonly ShapeOutline[],
+		written: readonly ShapeNode[],
+		from: Fragment,
+		page: Fragment
+	): void {
+		let old: Fragment | undefined
+		const onOldPage = (src: SourceRef): boolean =>
+			src.format === "odp" && src.part === from.part && src.fragment === from.offset && src.epoch === from.epoch
+		// A ref into the page as it was before the save, held for what the saved page does not have.
+		const keep = (src: SourceRef): SourceRef =>
+			onOldPage(src) ? (old ??= after.hold(from.document, "content", before.scaleOf(from))).src(src.node) : src
+		// A table's cells by their place in it likewise, one the save did not write (a column put back since) reading from
+		// where it did. False for no table, or one the saved file does not hold cell for cell.
+		const moveCells = (shape: ShapeNode, was: ShapeOutline, read: ShapeNode): boolean => {
+			const now = cellsOf(read)
 
-		return node === undefined ? undefined : page.src(node)
-	}
+			if (now.length === 0 || now.length !== was.cells.length) return false
 
-	// Shapes still naming a page of the file before: ones the saved page does not hold, or (pasted, or on a slide the
-	// save copied) from another page.
-	function holdRest(shapes: readonly ShapeNode[]): void {
-		for (const shape of shapes) {
-			const { children: _children, src, ...own } = shape
+			// By its text, or (typed in since) the element it was read from, once it is not where it was.
+			let index: Map<unknown, number> | undefined
+			const placeOf = (cell: TableCell, k: number): number => {
+				if (was.cells[k]?.text === cell.text) return k
 
-			if (src?.format === "odp" && src.part === "content.xml" && src.epoch === parts.epoch) {
-				visitSources(own, holdRef)
-				shape.src = holdRef(src)
+				if (index === undefined) {
+					index = new Map()
+
+					for (const [at, each] of was.cells.entries()) {
+						index.set(each.text, at)
+						if (each.src !== undefined) index.set(refKey(each.src), at)
+					}
+				}
+
+				return index.get(cell.text) ?? (cell.src === undefined ? undefined : index.get(refKey(cell.src))) ?? -1
 			}
 
-			holdRest(shape.children ?? [])
+			for (const [k, cell] of cellsOf(shape).entries()) {
+				const place = placeOf(cell, k)
+				const [outline, written] = [was.cells[place], now[place]]
+
+				if (outline !== undefined && written !== undefined) {
+					moveParagraphs(cell.text, outline, written.text)
+
+					if (cell.src !== undefined && written.src !== undefined) (cell as { src?: SourceRef }).src = written.src
+				}
+
+				visitSources(cell, keep)
+			}
+
+			return true
 		}
+		const places = new Map<number, { readonly was: ShapeOutline; readonly shape: ShapeNode; readonly members: boolean }>()
+		const own = (shapes: readonly ShapeNode[] | undefined): ShapeNode[] => (shapes ?? []).filter(shape => shape.synthetic !== true)
+		const place = (shapes: readonly ShapeOutline[], read: readonly ShapeNode[]): boolean => {
+			if (shapes.length !== read.length) return false
+
+			shapes.forEach((was, k) => {
+				const shape = read[k] as ShapeNode
+
+				places.set(was.id, { was, shape, members: place(was.children, own(shape.children)) })
+			})
+
+			return true
+		}
+
+		if (!place(snapshot, own(written))) return
+
+		const visit = (shapes: readonly ShapeNode[]): void => {
+			for (const shape of shapes) {
+				if (shape.synthetic === true) continue
+
+				const src = shape.src
+				const at = places.get(shape.id)
+
+				if (at === undefined || !sameRef(at.was.src, src) || (src !== undefined && putBack(shape, src, at.was))) {
+					const whole = src !== undefined && onOldPage(src)
+					const { children, ...own } = shape
+
+					// (Its cells and paragraphs may be the page's though it reads from markup of its own.)
+					visitSources(whole ? shape : own, keep)
+
+					if (!whole) visit(children ?? [])
+
+					continue
+				}
+
+				const other = at.shape
+				const held = src === undefined ? undefined : before.fragmentOf(src)
+
+				if (src === undefined) {
+					// A group the save wrote new.
+					if (shape.kind === "grpSp" && other.kind === "grpSp" && other.src?.format === "odp") shape.src = other.src
+				} else if (other.src?.format === "odp" && held !== undefined) {
+					// A file's chart the save gave an object of its own (a duplicated page's copy): the frame names it from now on.
+					// (One whose edit was undone since names what it had.)
+					if (
+						shape.frame?.kind === "chart" &&
+						at.was.frame?.kind === "chart" &&
+						other.frame?.kind === "chart" &&
+						shape.frame.part === at.was.frame.part &&
+						!isHeldChart(shape.frame.part)
+					)
+						shape.frame = other.frame
+
+					// Each paragraph names the element it is in the saved file by its place then (gate 2 read the shape back
+					// paragraph for paragraph): an old path would lead to another paragraph once the save wrote the body without
+					// one. One a body typed since has anew names none.
+					moveParagraphs(shape.text, at.was, other.text)
+
+					const cells = moveCells(shape, at.was, other)
+
+					moveShape(shape, held, src.node, page, other.src.node, { members: !at.members, frame: !cells })
+				}
+
+				visit(shape.children ?? [])
+			}
+		}
+
+		visit(session)
 	}
 
-	// A ref into a page of the file before, moved into that page held as it was (the same document).
-	function holdRef(src: SourceRef): SourceRef {
-		if (src.format !== "odp" || src.part !== "content.xml" || src.epoch !== parts.epoch) return src
+	// Whether a shape has an image or text the save did not write but its source holds: an undo's. It is written from that
+	// again, with all the model does not say of it (bookmarks). So is a table with such a cell: the save may have written it
+	// anew.
+	function putBack(shape: ShapeNode, src: SourceRef, was: ShapeOutline): boolean {
+		if (imageOf(shape) !== was.image) return true
+		if (cellPutBack(shape, was)) return true
+		if (shape.text === was.text) return false
 
-		let page = held.get(src.fragment)
+		for (const { src: from } of shape.text?.paragraphs ?? [])
+			if (from !== undefined && !was.paragraphs.some(each => sameRef(each, from))) return true
 
-		if (page === undefined) {
-			const from = before.fragmentOf(src)
+		const text = fieldless(shape.text)
 
-			if (from === undefined) return src
+		if (src.format !== "odp" || sameDigest(text, fieldless(was.text))) return false
 
-			page = after.hold(from.document)
-			held.set(src.fragment, page)
+		const from = before.fragmentOf(src)
+
+		if (from === undefined) return false
+
+		let reading = readings.get(from)
+
+		if (reading === undefined) {
+			const { slide, notes } = before.readHeld(from)
+			const byNode = new Map<number, ShapeNode>()
+
+			for (const shapes of [slide.shapes, notes?.shapes ?? []])
+				forEachShape(shapes, each => {
+					if (each.src?.format === "odp") byNode.set(each.src.node, each)
+				})
+
+			reading = byNode
+			readings.set(from, byNode)
 		}
 
-		return page.src(src.node)
+		const held = reading.get(src.node)
+
+		return held !== undefined && sameDigest(text, fieldless(held.text))
 	}
-}
 
-// The session's time nodes given the written ones' sources (the same nodes in the same order); a node written from held
-// markup reads from the file from now on. The reader numbers time nodes in document order: the session's take the
-// numbers the file now reads with (and the node conditions naming them follow), so an unchanged node compares equal to
-// the file's.
-function bindTiming(mine: readonly TimeNode[], theirs: readonly TimeNode[]): void {
-	const ids = new Map(mine.map((node, k) => [node.ctn.id, theirs[k]?.ctn.id]))
-	const renamed = (list: TimeCondition[] | undefined): TimeCondition[] | undefined =>
-		list?.map(condition => (condition.tn === undefined ? condition : { ...condition, tn: ids.get(condition.tn) ?? condition.tn }))
+	// Whether one of a table's cells has a paragraph of its source that no cell had when the save wrote it.
+	function cellPutBack(shape: ShapeNode, was: ShapeOutline): boolean {
+		const cells = cellsOf(shape)
 
-	mine.forEach(({ ctn }, k) => {
-		const written = (theirs[k] as TimeNode).ctn
+		if (cells.every(({ text }, k) => text === was.cells[k]?.text)) return false
 
-		if (written.src === undefined) delete ctn.src
-		else ctn.src = written.src
+		const texts = new Set(was.cells.map(({ text }) => text))
+		const paragraphs = new Set(was.cells.flatMap(cell => cell.paragraphs.flatMap(src => (src === undefined ? [] : [refKey(src)]))))
 
-		delete ctn.raw
-		ctn.id = written.id
-		ctn.stCondLst = renamed(ctn.stCondLst) ?? []
-		ctn.endCondLst = renamed(ctn.endCondLst) ?? []
+		return cells.some(
+			({ text }) => !texts.has(text) && text?.paragraphs.some(({ src }) => src !== undefined && !paragraphs.has(refKey(src))) === true
+		)
+	}
 
-		const previous = renamed(ctn.prevCondLst)
-		const next = renamed(ctn.nextCondLst)
+	// Each paragraph of a body the save wrote (`was`, as `read` has it) that has a place in it given its element there.
+	function moveParagraphs(text: ShapeNode["text"], was: TextOutline, read: ShapeNode["text"]): void {
+		if (read === undefined || read.paragraphs.length !== was.paragraphs.length) return
 
-		if (previous !== undefined) ctn.prevCondLst = previous
-		if (next !== undefined) ctn.nextCondLst = next
-	})
-}
+		text?.paragraphs.forEach((paragraph, k) => {
+			const place = text === was.text ? k : was.paragraphs.findIndex(each => each !== undefined && sameRef(each, paragraph.src))
+			const element = read.paragraphs[place]?.src
 
-type ShapePairs = Map<string, readonly [saved: SavedShape, written: ShapeNode]>
+			if (element !== undefined) (paragraph as { src?: SourceRef }).src = element
+		})
+	}
 
-function shapeKey(shape: { readonly id: number; readonly src?: SourceRef | undefined }): string {
-	return `${String(shape.id)}\u0000${refKey(shape.src)}`
-}
+	function refKey(src: SourceRef): string {
+		return `${src.part}|${src.format === "odp" ? String(src.fragment) : ""}|${String(src.node)}|${String(src.epoch)}`
+	}
 
-function inFragment(src: SourceRef, fragment: Fragment): src is SourceRef & { readonly format: "odp" } {
-	return src.format === "odp" && src.part === fragment.part && src.fragment === fragment.offset && src.epoch === fragment.epoch
+	function sameRef(a: SourceRef | undefined, b: SourceRef | undefined): boolean {
+		return a === undefined || b === undefined ? a === b : sameMarkup(a, b) && a.node === b.node
+	}
+
+	// The refs of a shape (with `members`, of everything under it too; with `frame`, of its frame) into `held` moved under
+	// element `onto` of `page`, by their path below the shape's own element.
+	function moveShape(
+		shape: ShapeNode,
+		held: Fragment,
+		element: number,
+		page: Fragment,
+		onto: number,
+		also: { readonly members: boolean; readonly frame: boolean }
+	): void {
+		const base = structuralPath(held.document, element)?.length ?? 0
+		const move = (src: SourceRef): SourceRef => {
+			// A ref already in the saved page (a paragraph of a body the save wrote anew) stays.
+			if (src.format !== "odp" || src.part !== held.part || src.fragment !== held.offset || src.epoch !== held.epoch) return src
+			if (src.node === element) return { format: "odp", part: page.part, fragment: page.offset, node: onto, epoch: page.epoch }
+
+			const path = structuralPath(held.document, src.node)
+			const found = path === undefined ? undefined : resolveBelow(page.document, onto, path.slice(base))
+
+			return found === undefined ? src : { format: "odp", part: page.part, fragment: page.offset, node: found, epoch: page.epoch }
+		}
+		const { src, children, frame, ...own } = shape
+
+		if (src !== undefined) shape.src = move(src)
+
+		visitSources([own, also.members ? children : undefined, also.frame ? frame : undefined], move)
+	}
+
+	// The refs under one node (its shapes, paragraphs, cells) into `from` moved into `to`.
+	function rebind(node: SlideNode, from: Fragment, to: Fragment): void {
+		visitSources(node, src => remap(src, from, to))
+	}
+
+	function remap(src: SourceRef, from: Fragment, to: Fragment): SourceRef {
+		if (src.format !== "odp" || src.part !== from.part || src.fragment !== from.offset || src.epoch !== from.epoch) return src
+
+		// A duplicate's page and its original's are two targets of one source fragment.
+		const pair = `${key(src)}\u0000${String(to.offset)}`
+		let nodes = memo.get(pair)
+
+		if (nodes === undefined) {
+			nodes = new Map()
+			memo.set(pair, nodes)
+		}
+
+		if (!nodes.has(src.node)) {
+			const path = structuralPath(from.document, src.node)
+			// A shape the save took out of its draw:a (its click action rewritten) or put into one is the same shape.
+			const found =
+				resolvePath(to.document, path) ??
+				resolvePath(
+					to.document,
+					path?.filter(step => !/(^|:)a$/u.test(step.name))
+				)
+
+			nodes.set(src.node, found)
+		}
+
+		const node = nodes.get(src.node)
+
+		// Not found again: the ref stays on its old epoch (refused as stale where it is read).
+		return node === undefined ? src : { format: "odp", part: to.part, fragment: to.offset, node, epoch: to.epoch }
+	}
 }
 
 // The element below `start` that `steps` lead to (each an element name and its position among same-named siblings).

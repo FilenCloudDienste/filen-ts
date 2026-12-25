@@ -60,6 +60,8 @@ export interface ShapeClip {
 	// An ODP copy: the inserted images (by registry id) its typed shapes name, with their bytes (the registry, or a
 	// later save, may let go of them before the paste).
 	readonly images?: readonly CarriedImage[]
+	// An ODP copy: the deck's text scale when it was made (none: 1), as scaled slide size changes left it.
+	readonly textScale?: number
 }
 
 export interface SlideClip {
@@ -77,6 +79,8 @@ export interface SlideClip {
 	}[]
 	// Each slide's paragraphs as text, for other apps.
 	readonly text: readonly (readonly string[])[]
+	// An ODP cut: the deck's text scale when it was made (none: 1).
+	readonly textScale?: number
 	// A cut's slides as a paste into another deck takes them (pptx), made when they were cut.
 	readonly foreign?: readonly ImportedSlide[]
 }
@@ -200,6 +204,7 @@ export function pasteShapesOp(clip: ShapeClip, target: ShapePasteTarget): OpOf<"
 		shapes: clip.shapes,
 		...(relationships.length === 0 ? {} : { relationships }),
 		...(clip.images === undefined || clip.images.length === 0 ? {} : { images: clip.images }),
+		...(clip.format === "odp" ? { textScale: clip.textScale ?? 1 } : {}),
 		dx,
 		dy
 	}
@@ -236,7 +241,8 @@ export function pasteSlidesOps(clip: SlideClip, order: readonly SlideRef[], afte
 					at: at + k,
 					parts: entry.parts,
 					...(entry.nodes === undefined ? {} : { nodes: entry.nodes }),
-					...(entry.images === undefined || entry.images.length === 0 ? {} : { images: entry.images })
+					...(entry.images === undefined || entry.images.length === 0 ? {} : { images: entry.images }),
+					...(clip.format === "odp" ? { textScale: clip.textScale ?? 1 } : {})
 				}
 			]
 		})

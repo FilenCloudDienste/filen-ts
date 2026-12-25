@@ -4,7 +4,7 @@ import type { DeckOpFamily } from "../../presentation/edit/ops"
 import type { Deck, Geometry, ShapeNode } from "../../presentation/model"
 import type { EmitRequest, EmitResult } from "../../pptx/write/types"
 import { emitOdpSlide } from "./emit/slide"
-import { emitOdpShape } from "./emit/shape"
+import { emitOdpShape, type Affine, type Aspects } from "./emit/shape"
 import { emitOdpText } from "./emit/text"
 import { emitOdpTable } from "./emit/table"
 import { emitOdpPicture } from "./emit/picture"
@@ -47,6 +47,9 @@ export interface OdpStylesApi {
 	replaceEntry?(path: string, content: PartBytes): boolean
 }
 
+// The id attributes a save gives source elements, by the document they are in and their node.
+export type GivenIds = ReadonlyMap<XmlDocument, ReadonlyMap<number, readonly (readonly [string, string])[]>>
+
 export interface OdpEmitContext {
 	readonly deck: Deck
 	// The page fragment the element is spliced into (undefined for a new page) and its editor.
@@ -55,17 +58,20 @@ export interface OdpEmitContext {
 	readonly styles: OdpStylesApi
 	// The page's animated shapes that had no xml:id/draw:id, with the document-unique id the save gives them.
 	readonly targetIds?: ReadonlyMap<number, string>
-	// Of those, the shapes the page as written names by it: the id is written though nothing else of the shape changed.
-	readonly namedShapes?: ReadonlySet<number>
 	// The text:p elements a by-paragraph effect targets that had no xml:id, with the document-unique id the save gives
 	// them (by odpParagraphKey).
 	readonly paragraphIds?: ReadonlyMap<string, string>
-	// What else of the shape handed to its own family differs from its source (a picture's border and shadow).
-	readonly look?: { readonly ln?: boolean; readonly effects?: boolean }
+	// Those ids and the paragraphs' for source elements copied as they are, by document and node (the page's, and markup an
+	// undo held).
+	readonly givenIds?: GivenIds
 	// Counts what the page is written as only an approximation of (a converted deck's report).
 	readonly approximated?: (what: string) => void
 	// A shape's outline where its props do not hold it (a converted deck's, from its source).
 	readonly outline?: (shape: ShapeNode) => Geometry | undefined
+	// What of the request's shape differs from its source, for a family the shape family hands the whole element to.
+	readonly aspects?: Aspects
+	// Where the groups the request's shape is in put its box on the page (none: the box is the page's).
+	readonly mapping?: Affine
 }
 
 export interface OdpEmitFamily {

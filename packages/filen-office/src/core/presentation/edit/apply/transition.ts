@@ -25,17 +25,23 @@ const MAX_DURATION_MS = 59_990
 export const MAX_AFTER_MS = 86_399_000
 
 const RAWS = new WeakMap<Transition, Uint8Array>()
+// Transitions with fields changed in the session: the bytes of the file's element no longer say them (a `src` still
+// names it when the file's fallback is read through it), and the inverse takes the rest, the file's own, unchecked.
+const CHANGED = new WeakSet<Transition>()
 
 // The source bytes a transition was restored from (an undo back to the file's own element), if any.
 export function transitionRaw(transition: Transition): Uint8Array | undefined {
 	return RAWS.get(transition)
 }
 
-// A copy of a transition is written from the bytes the transition is.
+// A copy of a transition is written from the bytes the transition is, and is a changed one where that is.
 export function copyTransitionRaw(from: Transition | undefined, to: Transition | undefined): void {
-	const raw = from === undefined ? undefined : RAWS.get(from)
+	if (from === undefined || to === undefined) return
 
-	if (raw !== undefined && to !== undefined) RAWS.set(to, raw)
+	const raw = RAWS.get(from)
+
+	if (raw !== undefined) RAWS.set(to, raw)
+	if (CHANGED.has(from)) CHANGED.add(to)
 }
 
 function finite(value: number | undefined, max: number): boolean {
@@ -88,10 +94,6 @@ function authored(transition: Transition): Transition {
 type SetTransition = Extract<TransitionOp, { kind: "set" }>
 type SetAdvance = Extract<TransitionOp, { kind: "setAdvance" }>
 type PatchTransition = Extract<TransitionOp, { kind: "patch" }>
-
-// Transitions with fields changed in the session: the bytes of the file's element no longer say them (a `src` still
-// names it when the file's fallback is read through it), and the inverse takes the rest, the file's own, unchecked.
-const CHANGED = new WeakSet<Transition>()
 
 // A slide's transition changed, held as an ODP page's will be once saved (emit/transition.ts).
 function putChanged(deck: Deck, node: SlideNode, next: Transition): void {

@@ -2,7 +2,7 @@ import type { Relationships } from "../../opc/index"
 import { emitFamilyOf, emitPptx } from "../../pptx/write/emit"
 import type { EmitRequest, EmitResult, PartsApi, PptxEmitContext } from "../../pptx/write/types"
 import { encodeUtf8, NodeKind, XmlError, type XmlDocument } from "../../xml/index"
-import { PresentationError, type Deck, type LockReason, type ShapeNode, type SlideNode } from "../model"
+import { PresentationError, type Deck, type LockReason, type ShapeNode, type SlideNode, type SlideRef } from "../model"
 import { isRawPart, type DeckOpFamily } from "./ops"
 import { canonicalXml, inheritedDeclarations, parseInScope } from "./canonical"
 
@@ -25,6 +25,9 @@ export interface ProofInput {
 	// Shapes the session changed since their source was read (edits made while a save wrote the slide, an undo or
 	// redo): their model is not their source's, so they are not proved against it (the next save writes them from it).
 	readonly edited?: ReadonlySet<number>
+	// A slide's part: what a jump names that no source element of the shape's text says (text the session set, on a slide
+	// first proved once a save wrote it).
+	readonly slidePart?: (ref: SlideRef) => string | undefined
 }
 
 export interface ShapeProof {
@@ -189,10 +192,17 @@ export const emitterProof: ShapeProof = {
 			document: input.document,
 			parts: new ProofParts(input.slide.part, input.relationships)
 		}
+		const emit = input.emit ?? emitPptx
 		let result: EmitResult
 
 		try {
-			result = (input.emit ?? emitPptx)(emitFamilyOf(request), request, context)
+			result = emit(emitFamilyOf(request), request, context)
+
+			if (result.kind === "refused" && input.slidePart !== undefined) {
+				const linking = { ...context, slidePart: input.slidePart }
+
+				result = emit(emitFamilyOf(request), request, linking)
+			}
 		} catch (error) {
 			if (error instanceof PresentationError) {
 				failure(error.message)
@@ -255,6 +265,8 @@ export function proveSlide(input: ProofInput, proof: ShapeProof = emitterProof):
 	failures = seen
 
 	try {
+		const holdsEdited = ({ children }: ShapeNode): boolean =>
+			input.edited !== undefined && children?.some(child => input.edited?.has(child.id) === true || holdsEdited(child)) === true
 		const visit = (list: readonly ShapeNode[], insideProved: boolean): void => {
 			for (const shape of list) {
 				shapes++
@@ -266,8 +278,9 @@ export function proveSlide(input: ProofInput, proof: ShapeProof = emitterProof):
 					continue
 				}
 
-				// Such a group's members are each proved on their own.
-				const mixed = !insideProved && holdsHeldMember(shape)
+				// A group is proved with its members: one with an edited member, or one that reads from held markup, is not, its others
+				// each on their own.
+				const mixed = !insideProved && (holdsEdited(shape) || holdsHeldMember(shape))
 				const reason = insideProved || mixed || input.edited?.has(shape.id) === true ? undefined : proof.check(input, shape)
 
 				if (reason !== undefined) {

@@ -1,7 +1,7 @@
 import { appendAll } from "../../../arrays"
 import type { AnimTarget, Behavior, Build, TimeCondition, TimeNode, TimingTree } from "../../../anim/model"
 import { isMediaBehavior } from "../../../anim/attributes"
-import { timeNodes, withoutTargets } from "../../../anim/prune"
+import { withoutTargets } from "../../../anim/prune"
 import {
 	IdAllocator,
 	readSequences,
@@ -28,8 +28,9 @@ import {
 } from "../../model"
 import type { ApplyContext, ApplyFamily, ApplyResult, Inverse, Touch } from "../apply"
 import { cloneModel, digestOf } from "../changes"
+import { sameMarkup } from "../../../pptx/sourcePath"
 import { shapeById } from "../../shapes"
-import { heldBytes, type EffectTiming, type OpOf, type TimingOp } from "../ops"
+import { heldBytes, isRawPart, type EffectTiming, type OpOf, type TimingOp } from "../ops"
 
 // Applies the timing ops to the model. setTiming sets a slide's timing whole. The effect ops author one effect of a
 // slide's sequences (core/anim/presets/effects/sequence.ts): add one where it plays, remove it, move it within its
@@ -120,49 +121,13 @@ function merge(held: TimeNode, live: TimeNode, reads: (src: SourceRef | undefine
 	} as TimeNode
 }
 
-// A put-back tree's nodes numbered apart from the slide's own: a save numbers an ODP page's time nodes anew
-// (core/odp/write/rebase.ts bindTiming), what an inverse holds keeps the numbers it had. `known`: the numbers of the
-// nodes the slide still has, by the ones `nodes` name them by; any other takes a free one where its own is `taken`.
-function numberApart(nodes: readonly TimeNode[], known: ReadonlyMap<number, number>, taken: ReadonlySet<number>): void {
-	const ids = new Map(known)
-	const free = new IdAllocator(new Set([...taken, ...nodes.map(node => node.ctn.id)]))
-
-	for (const { ctn } of nodes) if (!ids.has(ctn.id) && taken.has(ctn.id)) ids.set(ctn.id, free.take())
-
-	const renamed = (list: readonly TimeCondition[]): TimeCondition[] =>
-		list.map(condition => (condition.tn === undefined ? condition : { ...condition, tn: ids.get(condition.tn) ?? condition.tn }))
-
-	for (const { ctn } of nodes) {
-		ctn.id = ids.get(ctn.id) ?? ctn.id
-		ctn.stCondLst = renamed(ctn.stCondLst)
-		ctn.endCondLst = renamed(ctn.endCondLst)
-
-		if (ctn.prevCondLst !== undefined) ctn.prevCondLst = renamed(ctn.prevCondLst)
-		if (ctn.nextCondLst !== undefined) ctn.nextCondLst = renamed(ctn.nextCondLst)
-	}
-}
-
-// The number in `live` of each node of `held` that is not put back.
-function numbersIn(held: TimeNode, live: TimeNode, out = new Map<number, number>()): Map<number, number> {
-	out.set(held.ctn.id, live.ctn.id)
-
-	held.ctn.children
-		.filter(child => child.ctn.raw === undefined)
-		.forEach((child, k) => {
-			const now = live.ctn.children[k]
-
-			if (now !== undefined) numbersIn(child, now, out)
-		})
-
-	return out
-}
-
-// Whether a source ref still reads, asked once per document and epoch (refs of one epoch read alike).
-function liveness(context: ApplyContext): (src: SourceRef | undefined) => boolean {
+// Whether a source ref still reads in the markup the slide does (`own`: one an undo held and a save has let go of since reads
+// too, but nothing is written from it), asked once per document and epoch (refs of one epoch read alike).
+function liveness(context: ApplyContext, own: SourceRef | undefined): (src: SourceRef | undefined) => boolean {
 	const memo = new Map<string, boolean>()
 
 	return src => {
-		if (src === undefined) return false
+		if (src === undefined || (isRawPart(src.part) && src.part !== own?.part)) return false
 
 		const key = `${src.format}\u0000${src.part}\u0000${src.format === "odp" ? String(src.fragment) : ""}\u0000${String(src.epoch)}`
 		let reads = memo.get(key)
@@ -177,19 +142,8 @@ function liveness(context: ApplyContext): (src: SourceRef | undefined) => boolea
 }
 
 // A tree held whole put back (putBack), its build list and the mc:AlternateContent it sat in with it.
-function putWhole(held: TimingTree, live: TimingTree | undefined, context: ApplyContext): TimingTree {
+function putWhole(held: TimingTree, reads: (src: SourceRef | undefined) => boolean): TimingTree {
 	const { root, ...copy } = cloneModel(held)
-	const now = nodesOf(live)
-	const nodes = timeNodes(held.root)
-	const copies = timeNodes(root)
-
-	numberApart(
-		copies.filter((_, k) => !now.has(nodes[k] as TimeNode)),
-		new Map(),
-		new Set(nodes.flatMap(node => (now.has(node) ? [node.ctn.id] : [])))
-	)
-
-	const reads = liveness(context)
 	const builds = copy.builds.map(build => {
 		const { raw, src, ...rest } = build
 
@@ -207,15 +161,13 @@ function putWhole(held: TimingTree, live: TimingTree | undefined, context: Apply
 	}
 }
 
-function restored(held: TimingTree, live: TimingTree | undefined, context: ApplyContext): TimingTree | Refused {
-	if (held.root.ctn.raw !== undefined) return putWhole(held, live, context)
+function restored(held: TimingTree, { timing: live, src }: SlideNode, context: ApplyContext): TimingTree | Refused {
+	const reads = liveness(context, src)
+
+	if (held.root.ctn.raw !== undefined) return putWhole(held, reads)
 	if (live === undefined) return refused("stale", "the slide's timing changed since")
 
-	const back = cloneModel(held.root)
-
-	numberApart(timeNodes(back), numbersIn(back, live.root), usedIds(live.root))
-
-	const root = merge(back, live.root, liveness(context))
+	const root = merge(cloneModel(held.root), live.root, reads)
 
 	if ("reason" in root) return root
 
@@ -230,7 +182,7 @@ function setTiming(deck: Deck, op: OpOf<"timing"> & { kind: "setTiming" }, conte
 	let next: TimingTree | undefined
 
 	if (op.timing !== undefined && isRestore(op.timing.root)) {
-		const tree = restored(op.timing, node.timing, context)
+		const tree = restored(op.timing, node, context)
 
 		if ("reason" in tree) return tree
 
@@ -273,6 +225,22 @@ function nodesOf(tree: TimingTree | undefined): Set<TimeNode> {
 	}
 
 	return out
+}
+
+// The source markup an inverse held of a tree: that of its nodes and builds, and the wrapper it sat in.
+export function heldTimingMarkup(tree: TimingTree): Uint8Array[] {
+	return [...[...nodesOf(tree)].map(node => node.ctn.raw), ...tree.builds.map(build => build.raw), tree.alternateRaw].flatMap(raw =>
+		raw === undefined || raw.length === 0 ? [] : [raw]
+	)
+}
+
+// The relationship ids of the sounds a tree's effects play (p:sndTgt@r:embed), kept in the model.
+export function timingSoundIds(tree: TimingTree): string[] {
+	return [...nodesOf(tree)].flatMap(node => {
+		const target = node.kind === "behavior" && "target" in node.behavior ? node.behavior.target : undefined
+
+		return target?.kind === "sound" && target.embed !== undefined ? [target.embed] : []
+	})
 }
 
 type Role = "root" | "seq" | "click" | "group"
@@ -831,7 +799,8 @@ export function paragraphMap(before: readonly Paragraph[], after: readonly Parag
 		const b = after[j]
 
 		if (a === undefined || b === undefined) return false
-		if (sourceKey(a.src) !== sourceKey(b.src)) return false
+		// (Refs into other markup, as a redo's after a save, tell nothing of which paragraph it was.)
+		if (sourceKey(a.src) !== sourceKey(b.src) && (a.src === undefined || b.src === undefined || sameMarkup(a.src, b.src))) return false
 
 		let left = digestBefore.get(i)
 		let right = digestAfter.get(j)

@@ -10,9 +10,10 @@ import {
 	type TableModel
 } from "../../../presentation/model"
 import { decodeUtf8, escapeAttribute } from "../../../xml/index"
+import { cellProps } from "../../read/shapes"
 import type { OdpEmitContext, OdpEmitFamily } from "../emit"
-import { OdpStyles, alphaOf, cm, declared, hexColor, setProperty, styleChanges, type StyleChanges } from "../styles"
-import { IDENTITY, OdpShapeWriter, boxMarkup, familyFragment, markupOf, newElementCommon } from "./shape"
+import { FILL_PROPERTIES, OdpStyles, alphaOf, cm, declared, hexColor, setProperty, styleChanges, type StyleChanges } from "../styles"
+import { IDENTITY, OdpShapeWriter, familyFragment, frameBox, markupOf, newElementCommon } from "./shape"
 import { emitOdpText } from "./text"
 import { isRefused } from "../../../presentation/refusal"
 
@@ -40,6 +41,18 @@ const SIDES = [
 	["b", "bottom"]
 ] as const
 
+const DIAGONALS = [
+	["tl2br", "style:diagonal-tl-br"],
+	["bl2tr", "style:diagonal-bl-tr"]
+] as const
+
+const MARGINS = [
+	["marL", "left"],
+	["marR", "right"],
+	["marT", "top"],
+	["marB", "bottom"]
+] as const
+
 const ANCHORS: Readonly<Record<string, string>> = { t: "top", ctr: "middle", b: "bottom" }
 const ROTATIONS: ReadonlyMap<string, string> = new Map([
 	["horz", "0"],
@@ -65,10 +78,39 @@ function border(line: LineProps | "none"): string | Refused {
 	return `${cm(line.w ?? 9525)} solid ${color}`
 }
 
-// A cell's properties as table-cell style changes.
-function cellChanges(props: TableCellProps | undefined): StyleChanges | Refused {
+// The properties elements a table-cell style states a cell's properties in (read/shapes.ts cellProps).
+const GRAPHIC_KINDS = ["graphic", "loext:graphic"] as const
+const CELL_KINDS = ["table-cell", "paragraph", ...GRAPHIC_KINDS] as const
+
+// The attributes of each property the source cell's style states (`before`) and the cell has differently now taken out:
+// those the model does not state any more, and those in an element read before the one cellChanges writes.
+function clearedCellChanges(changes: StyleChanges, before: TableCellProps, now: TableCellProps): void {
+	const clear = (was: unknown, is: unknown, ...names: readonly string[]): void => {
+		if (was === undefined || JSON.stringify(was) === JSON.stringify(is)) return
+
+		for (const kind of CELL_KINDS) for (const name of names) setProperty(changes, kind, name, null)
+	}
+
+	clear(before.fill, now.fill, "fo:background-color", ...FILL_PROPERTIES)
+
+	for (const [side, name] of SIDES) clear(before.borders?.[side], now.borders?.[side], `fo:border-${name}`)
+	for (const [side, name] of DIAGONALS) clear(before.borders?.[side], now.borders?.[side], name)
+	for (const [key, name] of MARGINS) clear(before[key], now[key], `fo:padding-${name}`)
+
+	clear(before.anchor, now.anchor, "style:vertical-align", "draw:textarea-vertical-align")
+	clear(before.vert, now.vert, "style:rotation-angle")
+}
+
+// A cell's properties as table-cell style changes. `before`: what the style they change states; `over`: the kinds of the
+// graphic properties a style it inherits from states a fill in, which are read before the cell's own.
+function cellChanges(
+	props: TableCellProps | undefined,
+	before: TableCellProps | undefined,
+	over: readonly string[]
+): StyleChanges | Refused {
 	const changes = styleChanges()
 
+	if (before !== undefined) clearedCellChanges(changes, before, props ?? {})
 	if (props === undefined) return changes
 
 	const fill = props.fill
@@ -76,6 +118,8 @@ function cellChanges(props: TableCellProps | undefined): StyleChanges | Refused 
 	if (fill !== undefined) {
 		if (fill === "none") {
 			setProperty(changes, "table-cell", "fo:background-color", "transparent")
+
+			for (const kind of over) setProperty(changes, kind, "draw:fill", "none")
 		} else if (fill.kind === "solid") {
 			const color = hexColor(fill.color)
 
@@ -83,6 +127,12 @@ function cellChanges(props: TableCellProps | undefined): StyleChanges | Refused 
 			if (alphaOf(fill.color) !== 100_000) return refused("unsupported", "a transparent cell fill")
 
 			setProperty(changes, "table-cell", "fo:background-color", color)
+
+			for (const kind of over) {
+				setProperty(changes, kind, "draw:fill", "solid")
+				setProperty(changes, kind, "draw:fill-color", color)
+				setProperty(changes, kind, "draw:opacity", "100%")
+			}
 		} else {
 			return refused("unsupported", `a ${fill.kind} cell fill`)
 		}
@@ -100,12 +150,7 @@ function cellChanges(props: TableCellProps | undefined): StyleChanges | Refused 
 		setProperty(changes, "table-cell", `fo:border-${name}`, value)
 	}
 
-	for (const [key, name] of [
-		["marL", "left"],
-		["marR", "right"],
-		["marT", "top"],
-		["marB", "bottom"]
-	] as const) {
+	for (const [key, name] of MARGINS) {
 		const value = props[key]
 
 		if (value !== undefined) setProperty(changes, "table-cell", `fo:padding-${name}`, cm(value))
@@ -118,10 +163,7 @@ function cellChanges(props: TableCellProps | undefined): StyleChanges | Refused 
 
 	if (rotation !== undefined) setProperty(changes, "table-cell", "style:rotation-angle", rotation)
 	if (props.borders?.tl2br !== undefined || props.borders?.bl2tr !== undefined) {
-		for (const [side, name] of [
-			["tl2br", "style:diagonal-tl-br"],
-			["bl2tr", "style:diagonal-bl-tr"]
-		] as const) {
+		for (const [side, name] of DIAGONALS) {
 			const line = props.borders[side]
 
 			if (line === undefined) continue
@@ -140,6 +182,10 @@ function cellChanges(props: TableCellProps | undefined): StyleChanges | Refused 
 interface Source {
 	// The source cell's own style name by its node (a style the source names stays the parent of the written one).
 	styleOf(cell: TableCell): string | undefined
+	// What that style states of the cell.
+	propsOf(style: string): TableCellProps | undefined
+	// The kinds of the graphic properties the styles it inherits from state a fill in.
+	inheritedFill(style: string): readonly string[]
 	attributes(): ReadonlyMap<string, string>
 }
 
@@ -153,11 +199,13 @@ function cellXml(
 ): string | Refused {
 	if (cell.hMerge === true || cell.vMerge === true) return "<table:covered-table-cell/>"
 
-	const changes = cellChanges(cell.props)
+	const base = source?.styleOf(cell)
+	const before = base === undefined ? undefined : source?.propsOf(base)
+	const refilled = base !== undefined && JSON.stringify(before?.fill) !== JSON.stringify(cell.props?.fill)
+	const changes = cellChanges(cell.props, before, refilled ? (source?.inheritedFill(base) ?? []) : [])
 
 	if (isRefused(changes)) return changes
 
-	const base = source?.styleOf(cell)
 	const style = changes.attributes.size === 0 && base === undefined ? undefined : styles.derived("table-cell", base, changes)
 	const { frame: _frame, ph: _ph, ...plain } = shape
 	const text = markupOf(
@@ -266,7 +314,9 @@ export const emitOdpTable: OdpEmitFamily = {
 
 			return {
 				kind: "markup",
-				pieces: [`<draw:frame${common.attributes}${boxMarkup(shape.xfrm)}>${markup}${common.listeners}${common.alt}</draw:frame>`]
+				pieces: [
+					`<draw:frame${common.attributes}${frameBox(shape, shape.xfrm, context)}>${markup}${common.listeners}${common.alt}</draw:frame>`
+				]
 			}
 		}
 
@@ -280,10 +330,20 @@ export const emitOdpTable: OdpEmitFamily = {
 			styleOf: cell => {
 				const src = cell.src
 
-				if (src?.format !== "odp" || src.part !== fragment.part || src.fragment !== fragment.offset || src.epoch !== fragment.epoch)
-					return undefined
+				if (src?.format !== "odp" || !fragment.holds(src)) return undefined
 
 				return fragment.attributes(src.node).get("table:style-name")
+			},
+			propsOf: style => cellProps(styles.env.context, fragment, style),
+			inheritedFill: name => {
+				const style = styles.style("table-cell", name)
+				const parent = style?.automatic === true ? style.parent : name
+
+				return parent === undefined
+					? []
+					: GRAPHIC_KINDS.filter(kind =>
+							styles.env.context.ownProperties("table-cell", parent, fragment.scope, kind).attributes.has("draw:fill")
+						)
 			},
 			attributes: () => (tableNode < 0 ? new Map() : fragment.attributes(tableNode))
 		}
@@ -291,7 +351,8 @@ export const emitOdpTable: OdpEmitFamily = {
 
 		if (isRefused(markup)) return markup
 
-		const pieces = writer.element(shape, IDENTITY, { xfrm: true, alt: true, name: true, hidden: true, actions: true }, true)
+		const aspects = { xfrm: true, alt: true, name: true, hidden: true, actions: context.aspects?.actions === true }
+		const pieces = writer.element(shape, context.mapping ?? IDENTITY, aspects, true)
 
 		if (isRefused(pieces)) return pieces
 

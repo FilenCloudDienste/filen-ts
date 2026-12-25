@@ -19,7 +19,10 @@ const MADE = new WeakMap<
 	NotesOp,
 	{ readonly notes: SlideRef; readonly part: string; readonly master?: { readonly ref: SlideRef; readonly part: string } }
 >()
-const REMOVES = new WeakSet<NotesOp>()
+// The notes master the session made last.
+const MASTERS = new WeakMap<Deck, { readonly ref: SlideRef; readonly part: string }>()
+// Whether the notes it takes out came with the deck's notes master, which goes with them.
+const REMOVES = new WeakMap<NotesOp, boolean>()
 // The body placeholder a setNotes added to a notes page that had none (its shape id, given again on a redo), and the
 // inverses that take such a body out again.
 const ADDED_BODY = new WeakMap<NotesOp, { readonly notes: SlideRef; readonly id: number }>()
@@ -70,7 +73,7 @@ function dropUnusedMaster(deck: Deck, masterRef: SlideRef | undefined): void {
 	delete deck.notesMaster
 }
 
-function remove(deck: Deck, op: NotesOp, slide: SlideNode): ApplyResult<NotesOp> {
+function remove(deck: Deck, op: NotesOp, slide: SlideNode, withMaster: boolean): ApplyResult<NotesOp> {
 	const notes = slide.notes === undefined ? undefined : deck.nodes.get(slide.notes)
 
 	if (notes === undefined) return { kind: "applied", inverse: { ops: [], bytes: 0 }, op }
@@ -80,7 +83,9 @@ function remove(deck: Deck, op: NotesOp, slide: SlideNode): ApplyResult<NotesOp>
 	deck.nodes.delete(notes.ref)
 	delete slide.notes
 	slide.revision++
-	dropUnusedMaster(deck, notes.parent)
+
+	// One notes made before these brought stays: a slide deleted since may come back on it.
+	if (withMaster) dropUnusedMaster(deck, notes.parent)
 
 	// Undone, the removal is the op that made them, as it was applied (its refs and names held in MADE).
 	const back: NotesOp = { family: "notes", kind: "setNotes", slide: op.slide, body: cloneModel(notesBody(notes)?.text ?? EMPTY) }
@@ -104,8 +109,12 @@ function create(deck: Deck, op: NotesOp, slide: SlideNode, context: ApplyContext
 	let masterPart: string | undefined
 
 	if (masterRef === undefined && !odp) {
-		masterRef = made?.master?.ref ?? context.newSlideRef()
-		masterPart = made?.master?.part ?? `/${freeName(deck, "ppt/notesMasters/notesMaster")}`
+		// One the session made before and dropped is that again: the file has it until a save without it.
+		const master = made?.master ?? MASTERS.get(deck)
+
+		masterRef = master?.ref ?? context.newSlideRef()
+		masterPart = master?.part ?? `/${freeName(deck, "ppt/notesMasters/notesMaster")}`
+		MASTERS.set(deck, { ref: masterRef, part: masterPart })
 
 		const theme = deck.masters.map(ref => deck.nodes.get(ref)?.theme).find(each => each !== undefined)
 
@@ -139,7 +148,7 @@ function create(deck: Deck, op: NotesOp, slide: SlideNode, context: ApplyContext
 
 	const inverse: NotesOp = { family: "notes", kind: "setNotes", slide: op.slide, body: EMPTY }
 
-	REMOVES.add(inverse)
+	REMOVES.set(inverse, masterPart !== undefined)
 
 	return { kind: "applied", inverse: { ops: [inverse], bytes: 128 }, op }
 }
@@ -200,7 +209,10 @@ export const applyNotes: ApplyFamily<NotesOp> = {
 
 		if (slide === undefined) return refused("notFound", `slide ${String(op.slide)} is not parsed`)
 		if (slide.kind !== "slide") return refused("unsupported", "notes of a node that is not a slide")
-		if (REMOVES.has(op)) return remove(deck, op, slide)
+
+		const removes = REMOVES.get(op)
+
+		if (removes !== undefined) return remove(deck, op, slide, removes)
 
 		const drops = DROPS_BODY.get(op)
 

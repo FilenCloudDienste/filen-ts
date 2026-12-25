@@ -28,7 +28,7 @@ import { INSERTED_IMAGE_ID, PART_IMAGE_ID } from "../../../smartart/emit"
 import { insertedImage, insertedImageWritten } from "../../../presentation/edit/apply/picture"
 import { encodeUtf8, escapeAttribute, NodeKind, parseXml, type XmlDocument } from "../../../xml/index"
 import { G } from "../../read/xml"
-import { RELATIONSHIP_TYPES, type RelatingWithId } from "../parts"
+import { RELATIONSHIP_TYPES, releasedMediaBytes, type RelatingWithId } from "../parts"
 import type { EmitPiece, EmitResult, PartsApi, PptxEmitFamily, PptxPartKind } from "../types"
 import { bareCNvPr, IMAGE_RELATIONSHIP, newCNvPr, Pieces, readerOf, shapeElement, sourceNode, xfrmXml, type EmitContext } from "./shape"
 
@@ -137,6 +137,19 @@ function packageDataDrawing(deck: EmitContext["deck"], part: string): { readonly
 	return data === undefined ? { relId: undefined, known: false } : { relId: diagramDrawingRelId(data.document), known: true }
 }
 
+// As packageDataDrawing, for a data part the package lacks whose bytes a paste carried or a save let go of.
+function heldDataDrawing(deck: EmitContext["deck"], part: string): ReturnType<typeof packageDataDrawing> | undefined {
+	const held = packageDiagramData(deck, part) === undefined ? releasedMediaBytes(deck, part) : undefined
+
+	if (held === undefined) return undefined
+
+	try {
+		return { relId: diagramDrawingRelId(parseXml(held.bytes)), known: true }
+	} catch {
+		return undefined
+	}
+}
+
 export function noteSharedDiagramParts(deck: object, parts: ReadonlySet<string>): void {
 	sharedParts.set(deck, parts)
 }
@@ -204,11 +217,16 @@ interface Own {
 
 const NOT_OWN: Own = { part: undefined, rId: undefined }
 
+// The part relationship `id` names; undefined for one let go of whose part is another slide's now.
+function ownTarget(context: EmitContext, id: string): string | undefined {
+	return (context.parts as Partial<RelatingWithId>).heldToAnother?.(id) === true ? undefined : context.parts.target(id)
+}
+
 // The slide's own part for a role: the one the source markup's relationship names now (on a duplicated slide, this
 // save's copy), when no other diagram names it.
 function ownPart(context: EmitContext, shape: ShapeNode, source: SourceGraphic | undefined, role: DefinitionRole): Own {
 	const rId = source?.ids[role]
-	const part = rId === undefined ? undefined : context.parts.target(rId)
+	const part = rId === undefined ? undefined : ownTarget(context, rId)
 
 	return part !== undefined && !sharedElsewhere(context, shape, part) ? { part, rId } : NOT_OWN
 }
@@ -225,12 +243,18 @@ function isNamed(context: EmitContext, part: string | undefined, named: string |
 	return sameName(part, named) || (part !== undefined && sameName((context.parts as Partial<RelatingWithId>).copiedFrom?.(part), named))
 }
 
+// Whether a definition the package has no part for by the name the frame knows is the one relationship `id` names: a
+// restored slide's was written under a new name, the shape in the history then.
+function renamed(context: EmitContext, role: DefinitionRole, id: string, named: string): boolean {
+	return role !== "data" && context.parts.target(id) !== undefined && context.parts.has?.(named) === false
+}
+
 // The diagram drawing relationship `id` of the slide names; undefined when the id is free or names a part of another kind
 // (a copied slide's id another relationship of its source holds).
 function drawingTarget(context: EmitContext, id: string): string | undefined {
 	const type = (context.parts as Partial<RelatingWithId>).relationshipType?.(id)
 
-	return type === undefined || type === RELATIONSHIP_TYPES.diagramDrawing ? context.parts.target(id) : undefined
+	return type === undefined || type === RELATIONSHIP_TYPES.diagramDrawing ? ownTarget(context, id) : undefined
 }
 
 // Writes `bytes` for `role`: into the slide's own part (keeping its relationship) when it has one, else as a new part
@@ -241,54 +265,106 @@ function writePart(context: EmitContext, role: DiagramPart, bytes: Uint8Array, o
 	return context.parts.addPart(KINDS[role], bytes, DIAGRAM_CONTENT_TYPES[role]).rId
 }
 
+// The targets of the pictures a held part names (r:embed, r:link), by relationship id; undefined when one's is not known.
+function pictureTargets(document: XmlDocument, targets: ReadonlyMap<string, string> | undefined): ReadonlyMap<string, string> | undefined {
+	const named = new Map<string, string>()
+	let known = true
+
+	pendDataRelationships(document, id => {
+		const target = targets?.get(id)
+
+		if (target === undefined) known = false
+		else named.set(id, target)
+
+		return target
+	})
+
+	return known ? named : undefined
+}
+
+// The targets of the pictures held data names: those read for it, else its owner's.
+function dataTargets(context: EmitContext, part: string): ReadonlyMap<string, string> | undefined {
+	const owner = diagramRelationshipOwner(context.deck, part)
+	const owned =
+		owner === undefined
+			? undefined
+			: (packageDiagramData(context.deck, owner)?.targets ??
+				knownTargets.get(context.deck)?.get(owner.toLowerCase()) ??
+				diagramOwnerTargets(context.deck, owner))
+
+	return diagramRelationshipTargets(context.deck, part) ?? owned
+}
+
+// `bytes` written as a part of their own for `role` (under relationship `id` of the slide when given), relating `pictures`.
+// Undefined, adding nothing, when the writer cannot relate them.
+function addHeld(
+	context: EmitContext,
+	role: "data" | "drawing",
+	bytes: Uint8Array,
+	pictures: ReadonlyMap<string, string>,
+	id?: string
+): { part: string; rId: string } | undefined {
+	const parts = context.parts
+
+	if (pictures.size > 0 && parts.relateFrom === undefined) return undefined
+
+	const added = parts.addPart(KINDS[role], bytes, DIAGRAM_CONTENT_TYPES[role], id === undefined ? undefined : { id })
+
+	for (const [rId, target] of pictures) parts.relateFrom?.(added.part, target, IMAGE_RELATIONSHIP, { id: rId })
+
+	return added
+}
+
 // A held drawing written as a part of its own under relationship `relId` of the slide, relating the pictures it names
-// (r:embed, r:link) through the targets read for it (apply/smartart.ts diagramRelationshipTargets). Undefined, adding
-// nothing, when it names a picture whose target is not known.
+// through the targets read for it (apply/smartart.ts diagramRelationshipTargets). Undefined, adding nothing, when it names
+// a picture whose target is not known.
 function addDrawing(
 	context: EmitContext,
 	drawing: string,
 	document: XmlDocument,
 	relId: string
 ): { part: string; rId: string } | undefined {
-	const parts = context.parts
-	const targets = diagramRelationshipTargets(context.deck, drawing)
-	const named: string[] = []
+	const pictures = pictureTargets(document, diagramRelationshipTargets(context.deck, drawing))
 
-	if (
-		pendDataRelationships(document, id => {
-			named.push(id)
-
-			return targets?.get(id)
-		}) !== undefined &&
-		(targets === undefined || named.some(id => targets.get(id) === undefined))
-	)
-		return undefined
-	if (named.length > 0 && parts.relateFrom === undefined) return undefined
-
-	const added = parts.addPart(KINDS.drawing, document.bytes, DIAGRAM_CONTENT_TYPES.drawing, { id: relId })
-
-	for (const id of named) parts.relateFrom?.(added.part, targets?.get(id) as string, IMAGE_RELATIONSHIP, { id })
-
-	return added
+	return pictures === undefined ? undefined : addHeld(context, "drawing", document.bytes, pictures, relId)
 }
 
 // Held data as it was (apply/smartart.ts diagramDataAsItWas: an undo's after a save rewrote the parts, a duplicated
 // slide's copy) goes into the slide's own data part as it is, and the drawing it names into the part its relationship
 // names (or under that id, where the slide has none now). Data with pictures goes only into a part whose relationships
-// name them (its own, or this save's copy of it). Returns the data's relationship id; undefined when the parts cannot
-// take them as they are.
-function writeAsItWas(context: EmitContext, shape: ShapeNode, frame: DiagramFrame, document: XmlDocument, own: Own): string | undefined {
+// name them (its own, or this save's copy of it). A slide with no part for it (a copy whose diagram no save wrote) gets
+// both as new parts. Undefined when the parts cannot take them as they are.
+function writeAsItWas(
+	context: EmitContext,
+	shape: ShapeNode,
+	frame: DiagramFrame,
+	document: XmlDocument,
+	own: Own
+): DataWritten | undefined {
 	const parts = context.parts as PartsApi & Partial<RelatingWithId>
 	const relId = diagramDrawingRelId(document)
 	const drawing = frame.drawing
 
-	if (!diagramDataAsItWas(context.deck, frame.data) || own.part === undefined || own.rId === undefined) return undefined
+	if (!diagramDataAsItWas(context.deck, frame.data)) return undefined
+	if (own.part === undefined || own.rId === undefined) {
+		const held = drawing === undefined || !isRawPart(drawing) ? undefined : context.rawDocument?.(drawing)
+		const pictures = pictureTargets(document, dataTargets(context, frame.data))
+
+		if (relId === undefined || drawing === undefined || held === undefined || pictures === undefined) return undefined
+
+		const drawn = addDrawing(context, drawing, held, relId)
+
+		if (drawn === undefined) return undefined
+
+		const data = addHeld(context, "data", drawn.rId === relId ? document.bytes : withDrawingReference(document, drawn.rId), pictures)
+
+		return data === undefined ? undefined : { data: data.rId, drawing: drawn.rId }
+	}
 	if (dataHasRelationships(document) && !isNamed(context, own.part, diagramRelationshipOwner(context.deck, frame.data))) return undefined
 	if (relId === undefined) {
-		// Data that came back without its drawing carries the mark an edit leaves, never written.
 		const bytes = detachedDrawingRelId(document) === undefined ? document.bytes : withDrawingReference(document, undefined)
 
-		return replaceOwn(context, own.part, bytes) ? own.rId : undefined
+		return replaceOwn(context, own.part, bytes) ? { data: own.rId, drawing: undefined } : undefined
 	}
 	if (drawing === undefined) return undefined
 
@@ -297,7 +373,7 @@ function writeAsItWas(context: EmitContext, shape: ShapeNode, frame: DiagramFram
 	// The id names a part of another kind here (a copied slide's): the data cannot name its drawing by it.
 	if (type !== undefined && type !== RELATIONSHIP_TYPES.diagramDrawing) return undefined
 
-	const target = parts.target(relId)
+	const target = ownTarget(context, relId)
 
 	if (isRawPart(drawing)) {
 		const held = context.rawDocument?.(drawing)
@@ -311,7 +387,7 @@ function writeAsItWas(context: EmitContext, shape: ShapeNode, frame: DiagramFram
 		if (parts.relateWithId?.(drawing, RELATIONSHIP_TYPES.diagramDrawing, relId) !== true) return undefined
 	} else if (!isNamed(context, target, drawing)) return undefined
 
-	return replaceOwn(context, own.part, document.bytes) ? own.rId : undefined
+	return replaceOwn(context, own.part, document.bytes) ? { data: own.rId, drawing: relId } : undefined
 }
 
 function graphicXml(prefix: string, ids: Readonly<Record<DefinitionRole, string>>): string {
@@ -336,16 +412,6 @@ interface DataWritten {
 	readonly drawing: string | undefined
 }
 
-// Whether the slide has no relationship by the id a frame's package data names its drawing by: the data was named again
-// (an undo's markup), the drawing's relationship gone with the save that dropped it.
-function drawingUnrelated(context: EmitContext, frame: DiagramFrame): boolean {
-	if (frame.drawing === undefined || isRawPart(frame.data)) return false
-
-	const { relId } = packageDataDrawing(context.deck, frame.data)
-
-	return relId !== undefined && context.parts.target(relId) === undefined
-}
-
 // The relationships of the diagram's four parts, writing those the session holds (and the drawing with the data).
 function writeParts(context: EmitContext, shape: ShapeNode, frame: DiagramFrame, source: SourceGraphic | undefined): Written | Refused {
 	const ids: Partial<Record<DefinitionRole, string>> = {}
@@ -360,17 +426,16 @@ function writeParts(context: EmitContext, shape: ShapeNode, frame: DiagramFrame,
 
 		if (!isRawPart(part)) {
 			const id = source?.ids[role]
-			// The part its markup names already (on a duplicated slide, this save's copy of it).
-			const named = id !== undefined && isNamed(context, context.parts.target(id), part)
 
 			if (role === "data") {
-				const read = packageDataDrawing(context.deck, part)
+				const named = packageDataDrawing(context.deck, part)
 
-				drawing = read.relId
-				known = read.known
+				drawing = named.relId
+				known = named.known
 			}
 
-			if (named && !(role === "data" && drawingUnrelated(context, frame))) {
+			// The part its markup names already (on a duplicated slide, this save's copy of it).
+			if (id !== undefined && (isNamed(context, context.parts.target(id), part) || renamed(context, role, id, part))) {
 				ids[role] = id
 
 				continue
@@ -420,7 +485,7 @@ function writeParts(context: EmitContext, shape: ShapeNode, frame: DiagramFrame,
 				}
 			}
 
-			ids[role] = named ? id : context.parts.relate(part, RELATIONSHIP_TYPES[KINDS[role]])
+			ids[role] = context.parts.relate(part, RELATIONSHIP_TYPES[KINDS[role]])
 
 			continue
 		}
@@ -451,8 +516,8 @@ function writeParts(context: EmitContext, shape: ShapeNode, frame: DiagramFrame,
 		const kept = writeAsItWas(context, shape, frame, document, own("data"))
 
 		if (kept !== undefined) {
-			ids.data = kept
-			drawing = diagramDrawingRelId(document)
+			ids.data = kept.data
+			drawing = kept.drawing
 
 			continue
 		}
@@ -477,13 +542,7 @@ function writeParts(context: EmitContext, shape: ShapeNode, frame: DiagramFrame,
 
 			// Its own part cannot take it: written as new parts that relate the pictures themselves, through the
 			// relationships the edit read.
-			const owned =
-				owner === undefined
-					? undefined
-					: (packageDiagramData(context.deck, owner)?.targets ??
-						knownTargets.get(context.deck)?.get(owner.toLowerCase()) ??
-						diagramOwnerTargets(context.deck, owner))
-			const targets = diagramRelationshipTargets(context.deck, part) ?? owned
+			const targets = dataTargets(context, part)
 			const pended = targets === undefined ? undefined : pendDataRelationships(document, id => targets.get(id))
 
 			if (pended === undefined || isRefused(pended))
@@ -618,8 +677,7 @@ export function newFrame(
 }
 
 // Whether the frame names the parts its source's dgm:relIds name (on a duplicated slide, this save's copies of them):
-// an undo past a save may name the package parts an earlier save wrote instead, and held markup ids the slide does not
-// have, the frame's parts related under others by the save that wrote it.
+// an undo past a save may name the package parts an earlier save wrote instead.
 function namesSourceParts(context: EmitContext, source: SourceGraphic | undefined, frame: DiagramFrame): boolean {
 	if (source === undefined) return true
 
@@ -627,15 +685,11 @@ function namesSourceParts(context: EmitContext, source: SourceGraphic | undefine
 		const id = source.ids[role]
 		const target = id === undefined ? undefined : context.parts.target(id)
 
-		return target === undefined ? !isRelated(context, role, frame[role]) : isNamed(context, target, frame[role])
+		// Held markup may name an id a save let go of since: the part is there under another.
+		if (target === undefined) return id === undefined || frame[role] === "" || context.parts.has?.(frame[role]) !== true
+
+		return isNamed(context, target, frame[role]) || renamed(context, role, id as string, frame[role])
 	})
-}
-
-// Whether a relationship the slide has, none this save's emits made, names a diagram's part for `role`.
-function isRelated(context: EmitContext, role: DefinitionRole, part: string): boolean {
-	const parts = context.parts as PartsApi & Partial<RelatingWithId>
-
-	return parts.relationshipIds?.(RELATIONSHIP_TYPES[KINDS[role]]).some(id => isNamed(context, parts.target(id), part)) === true
 }
 
 function emitDiagram(context: EmitContext, shape: ShapeNode): EmitResult {
@@ -646,10 +700,7 @@ function emitDiagram(context: EmitContext, shape: ShapeNode): EmitResult {
 	// parts a save wrote, an insert redone after it, is written whole below).
 	if (
 		frame?.kind !== "smartart" ||
-		(!heldParts(frame) &&
-			sourceNode(context, shape.src) >= 0 &&
-			namesSourceParts(context, source, frame) &&
-			(source === undefined || !drawingUnrelated(context, frame)))
+		(!heldParts(frame) && sourceNode(context, shape.src) >= 0 && namesSourceParts(context, source, frame))
 	)
 		return shapeElement(context, shape)
 
@@ -807,7 +858,7 @@ function releaseUnnamed(context: EmitContext, shape: ShapeNode, source: SourceGr
 				return
 			}
 
-			const drawing = packageDataDrawing(context.deck, other.data)
+			const drawing = heldDataDrawing(context.deck, other.data) ?? packageDataDrawing(context.deck, other.data)
 
 			if (!drawing.known) known = false
 			else if (drawing.relId !== undefined) named.add(drawing.relId)

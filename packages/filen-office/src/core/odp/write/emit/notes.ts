@@ -16,6 +16,14 @@ export const emitOdpNotes: OdpEmitFamily = {
 	emit: request => (request.shape === undefined ? { kind: "unchanged" } : refused("unsupported", "odp emit notes: a shape"))
 }
 
+// What a page's notes are written with: its timing names its own shapes, and the notes' number apart and take none of its
+// ids.
+export function odpNotesContext(context: OdpEmitContext): OdpEmitContext {
+	const { targetIds: _targetIds, paragraphIds: _paragraphIds, ...notes } = context
+
+	return notes
+}
+
 // The shape's name (the reader takes draw:name as it) and its box.
 function nameAndBox(shape: { readonly name: string; readonly xfrm?: Xfrm }): string {
 	return (

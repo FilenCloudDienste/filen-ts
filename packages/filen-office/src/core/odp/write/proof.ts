@@ -139,6 +139,28 @@ function deckPages(deck: Deck, parts: OdpWriteSource["parts"]): DeckPages {
 	return made
 }
 
+function withoutActions(shape: ShapeNode): ShapeNode {
+	const { actions: _actions, ...rest } = shape
+
+	return shape.children === undefined ? rest : { ...rest, children: shape.children.map(withoutActions) }
+}
+
+// A shape with the text areas its markup states: the proof does not write them, and the model's may be an edit already (of
+// the page this is a copy of, or made while a save uploaded). `stated`: the page's shapes by element. One read from
+// markup of its own, whose styles may have left the file, has those it was read back with (`read`).
+function withStatedAreas(shape: ShapeNode, stated: ReadonlyMap<number, ShapeNode>, page: Fragment, read: ShapeNode | undefined): ShapeNode {
+	const src = shape.src
+	const text = src?.format === "odp" && src.part === page.part && src.fragment === page.offset ? stated.get(src.node)?.text : read?.text
+
+	return {
+		...shape,
+		...(shape.text === undefined || text === undefined ? {} : { text: { ...shape.text, bodyPr: text.bodyPr } }),
+		...(shape.children === undefined
+			? {}
+			: { children: shape.children.map((child, k) => withStatedAreas(child, stated, page, read?.children?.[k])) })
+	}
+}
+
 // Proves every source shape of a slide once, locking the ones that fail (as proveSlide does for pptx).
 export function proveOdpSlide(input: OdpProofInput): ProofTally {
 	const { deck, slide, source } = input
@@ -163,6 +185,7 @@ export function proveOdpSlide(input: OdpProofInput): ProofTally {
 			stylesFragment: parts.stylesFragment,
 			fragmentOf: document => fragments.get(document),
 			sourceFragment: ref => source.fragmentOf(ref),
+			textScale: each => source.textScale(each),
 			pageName: ref => names.get(ref),
 			inFile: path => parts.opc.entry(path) !== undefined,
 			dispatch: emitOdp,
@@ -174,6 +197,7 @@ export function proveOdpSlide(input: OdpProofInput): ProofTally {
 	const context = { deck, document: fragment.document, editor: undefined, styles }
 	const writer = new OdpShapeWriter(context, fragment, slide, () => undefined)
 	const attempts: { readonly shape: ShapeNode; readonly bytes: Uint8Array }[] = []
+	let stated: ReadonlyMap<number, ShapeNode> | undefined
 
 	for (const shape of slide.shapes) {
 		// A shape the session made (an inserted picture, on a page copied since) has no source to prove against.
@@ -219,25 +243,44 @@ export function proveOdpSlide(input: OdpProofInput): ProofTally {
 
 		attempts.forEach((attempt, index) => {
 			const back = isRefused(read) ? undefined : read[index]
-			// Only what the proof rewrote is compared: the style (fill, line, shadow) is not written by it, and what the
-			// page's reading adds after the shapes (a picture's crop from its pixel size) is not read here.
-			const { props: _wantProps, ...want } = attempt.shape
-			const { props: _gotProps, ...got } = back ?? attempt.shape
+			// Only what the proof rewrote is compared: the style (fill, line, shadow) is not written by it, nor a shape's own
+			// links (those of a page copied, or that linked to a deleted one, are an edit already), and what the page's
+			// reading adds after the shapes (a picture's crop from its pixel size) is not read here.
+			const { props: _gotProps, ...got } = withoutActions(back ?? attempt.shape)
+			const differing = (shape: ShapeNode): string | undefined => {
+				const { props: _wantProps, ...want } = withoutActions(shape)
+
+				return slideDiffers(
+					{ ...slide, shapes: [want] },
+					{ ...slide, name: slide.name ?? "", shapes: [got] },
+					slide.name ?? "",
+					jumps
+				)
+			}
 			const differs =
 				back === undefined
 					? "unreadable"
-					: slideDiffers(
-							{ ...slide, shapes: [want] },
-							{ ...slide, name: slide.name ?? "", shapes: [got] },
-							slide.name ?? "",
-							jumps
-						)
+					: differing(attempt.shape) === undefined
+						? undefined
+						: differing(withStatedAreas(attempt.shape, (stated ??= statedShapes()), fragment, back))
 
 			if (differs !== undefined) lock(attempt.shape, differs.replace(/^shape \d+ \([^)]*\) /u, ""))
 		})
 	}
 
 	return { shapes, locked, movable, failures }
+
+	// The page's shapes as its markup states them, by their elements.
+	function statedShapes(): ReadonlyMap<number, ShapeNode> {
+		const out = new Map<number, ShapeNode>()
+
+		if (fragment !== undefined)
+			forEachShape(source.readHeld(fragment).slide.shapes, shape => {
+				if (shape.src !== undefined) out.set(shape.src.node, shape)
+			})
+
+		return out
+	}
 
 	function lock(shape: ShapeNode, detail: string): void {
 		shape.lock = "proofFailed"

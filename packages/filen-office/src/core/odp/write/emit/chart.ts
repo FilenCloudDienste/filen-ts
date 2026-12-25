@@ -16,7 +16,7 @@ import { refused, type FrameRef, type Refused, type ShapeNode } from "../../../p
 import { decodeUtf8, escapeAttribute } from "../../../xml/index"
 import type { OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
 import { OdpStyles, declared } from "../styles"
-import { IDENTITY, OdpShapeWriter, boxMarkup, emitOdpShape, familyFragment, newElementCommon } from "./shape"
+import { IDENTITY, OdpShapeWriter, emitOdpShape, familyFragment, frameBox, newElementCommon } from "./shape"
 import { isRefused } from "../../../presentation/refusal"
 
 // A chart's draw:frame holding draw:object (ODF 1.3 Part 3 §10.4.6), the object a chart document of its own
@@ -176,18 +176,21 @@ function emitFrame(context: OdpEmitContext, shape: ShapeNode, request: Parameter
 	const fragment = familyFragment(styles, context, shape)
 	const writer = new OdpShapeWriter(context, fragment, request.slide, () => undefined)
 	const node = writer.sourceNode(shape)
+	const held = isHeldChart(frame.part)
+	// A package's chart, on markup naming the object it was a copy of (a copied page an undo put back on what it held) or on
+	// none.
+	const own = held ? undefined : /^\/(.+)\/chart\.xml$/u.exec(frame.part)?.[1]
 
 	// The shape family patches a frame's source and hands a frame without one back here.
-	if (!isHeldChart(frame.part))
-		return node === undefined ? refused("stale", `the chart ${frame.part} without its frame`) : emitOdpShape.emit(request, context)
+	if (!held && node !== undefined && (own === undefined || context.aspects?.frame !== true)) return emitOdpShape.emit(request, context)
 
-	const version = heldChart(context.deck, frame.part)
+	const version = held ? heldChart(context.deck, frame.part) : undefined
 
-	if (version === undefined) return refused("stale", `the chart version ${frame.part} is not held`)
+	if (own === undefined && version === undefined) return refused("stale", `the chart ${frame.part} is not held`)
 
-	const path = objectOf(styles, context, version, chartOwner(request.slide.ref, shape.id))
+	const path = version === undefined ? own : objectOf(styles, context, version, chartOwner(request.slide.ref, shape.id))
 
-	if (typeof path !== "string") return path
+	if (typeof path !== "string") return path ?? refused("failed", "a chart without an object")
 
 	if (node === undefined || fragment === undefined) {
 		if (shape.xfrm === undefined) return refused("unsupported", "a new chart without a box")
@@ -199,7 +202,7 @@ function emitFrame(context: OdpEmitContext, shape: ShapeNode, request: Parameter
 		return {
 			kind: "markup",
 			pieces: [
-				`<draw:frame${common.attributes}${boxMarkup(shape.xfrm)}>${objectXml(path)}${common.listeners}${common.alt}</draw:frame>`
+				`<draw:frame${common.attributes}${frameBox(shape, shape.xfrm, context)}>${objectXml(path)}${common.listeners}${common.alt}</draw:frame>`
 			]
 		}
 	}
@@ -212,7 +215,8 @@ function emitFrame(context: OdpEmitContext, shape: ShapeNode, request: Parameter
 
 	if (object < 0) return refused("malformed", "a chart frame without its draw:object")
 
-	const pieces = writer.element(shape, IDENTITY, { xfrm: true, alt: true, name: true, hidden: true, actions: true }, true)
+	const aspects = { xfrm: true, alt: true, name: true, hidden: true, actions: context.aspects?.actions === true }
+	const pieces = writer.element(shape, context.mapping ?? IDENTITY, aspects, true)
 
 	if (isRefused(pieces)) return pieces
 

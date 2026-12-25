@@ -32,8 +32,9 @@ import { baseFontSize, mathmlFormula, type FormulaMath } from "../../math/mathml
 import { EMU_PER_PT, fillOf, packagePart } from "./fills"
 import { odfEmbeddedFonts } from "./fonts"
 import { pageFragment, pageHead, scanPages, ScanError, type ContentPages, type PageSpan } from "./scan"
-import { CLASS_TYPES, readShapeElements, readShapes, type ShapeScope } from "./shapes"
+import { CLASS_TYPES, cropToClip, readShapeElements, readShapes, type ShapeScope } from "./shapes"
 import { levelStyle, listStyleOf, readDateField, type DateTimeDeclaration } from "./text"
+import { noteSourcePictureSize } from "../../presentation/edit/apply/picture"
 import { readOdpTiming } from "../../anim/odf"
 import { readTransition } from "./transitions"
 import { isPageTransitionPar, pageTransitionSound } from "../../anim/presets/transitions/odf"
@@ -61,8 +62,8 @@ export interface OdpOpenOptions {
 	// The base source's generation (SourceRef.epoch): 0 at open, +1 per save rebase.
 	readonly epoch?: number
 	// A rebase onto the deck's saved file: the reading takes over this deck (its nodes, refs and history stay the
-	// session's) instead of the one it builds. The saved file's pages are the deck's slides in order and its master
-	// pages the deck's masters in order (the writer keeps both); layouts match by master and layout name.
+	// session's) instead of the one it builds. The saved file's pages are the deck's slides in order; layouts match by
+	// master and layout name.
 	readonly adopt?: Deck
 	// With adopt: refs at or below this number are never handed out (the previous reading's, which the session's
 	// history may still name); OdpParts.refsIssued() of that reading.
@@ -70,6 +71,9 @@ export interface OdpOpenOptions {
 	// With adopt: the deck's slides the saved file's pages are, in order (the order its save wrote; slides added,
 	// removed or moved since are the next save's). The deck's slides when absent.
 	readonly adoptOrder?: readonly SlideRef[]
+	// With adopt: the deck's masters by the names (style:name) of the saved file's master pages, as its save had them (a
+	// master added or dropped since is the next save's). The deck's masters in order when absent.
+	readonly adoptMasters?: ReadonlyMap<string, SlideRef>
 }
 
 export type OdpOpen = { readonly kind: "opened"; readonly deck: Deck; readonly parts: OdpParts } | Refused
@@ -202,31 +206,6 @@ const NO_RELATIONSHIPS = new Relationships([])
 // What the renderer reads beside some nodes' shapes (ShapeScope's queues), and the nodes those shapes are of.
 interface PendingMedia extends Pick<ShapeScope, "images" | "charts" | "clips"> {
 	readonly nodes: SlideNode[]
-}
-
-// A clipped picture's crop as fractions of its size: the picture's pixels at its own resolution (PNG pHYs, JFIF, BMP),
-// else 96 per inch, as LibreOffice sizes a picture that states none. A picture whose size is not known reads uncropped.
-export function cropShape(entry: ShapeScope["clips"][number], size: PictureSize | undefined): void {
-	const fill = entry.shape.props?.fill
-
-	if (size === undefined || size.width <= 0 || size.height <= 0 || fill === undefined || fill === "none" || fill.kind !== "picture")
-		return
-
-	const [top, right, bottom, left] = entry.clip
-	const fraction = (value: number, whole: number): number => Math.round(Math.min(1, Math.max(-1, value / whole)) * 100_000)
-
-	entry.shape.props = {
-		...entry.shape.props,
-		fill: {
-			...fill,
-			crop: {
-				l: fraction(left, size.width),
-				t: fraction(top, size.height),
-				r: fraction(right, size.width),
-				b: fraction(bottom, size.height)
-			}
-		}
-	}
 }
 
 function pendingMedia(): PendingMedia {
@@ -422,8 +401,6 @@ export class OdpParts {
 		// No edit changes such an object, and no other is ever given its name.
 		for (const key of from.undrawn) this.undrawn.add(key)
 		for (const [key, formula] of from.formulas) this.formulas.set(key, formula)
-		// The sizes of its pictures: held markup is read with them (a shape put back, its picture gone from this file).
-		for (const [key, size] of from.sizes) if (size !== undefined && !this.sizes.has(key)) this.sizes.set(key, size)
 
 		// The translations by their object's content (CRC and size): a copy the save made of an object (a duplicated
 		// page's chart, emit/chart.ts copyObject) reads as its source did.
@@ -674,18 +651,19 @@ export class OdpParts {
 			}
 		}
 
-		return this.fieldsOf(this.pageStyle(fragment.attributes(page).get("draw:style-name"), "content", context), filter, sound)
+		return this.fieldsOf(this.pageStyle(fragment.attributes(page).get("draw:style-name"), "content", context), filter, sound, context)
 	}
 
 	private fieldsOf(
 		style: OdfProperties,
 		filter: ReadonlyMap<string, string> | undefined,
-		sound: Transition["sound"]
+		sound: Transition["sound"],
+		context: OdpContext = this.context
 	): { readonly background: SlideNode["background"]; readonly transition: SlideNode["transition"] } {
 		const attributes = style.attributes
 		const transition = readTransition(attributes, filter, sound)
 		// The page's own fill, else (when the page hides its master's background) white paper, else the master's.
-		const own = fillOf(style, this.sheet.drawResources, this.context.pictureSizes)
+		const own = fillOf(style, context.sheet.drawResources, this.context.pictureSizes)
 		const fill =
 			own !== undefined && own !== "none"
 				? own
@@ -744,7 +722,7 @@ export class OdpParts {
 
 		const { background, transition } = this.fieldsOf(style, filter, sound)
 		const timing = page < 0 ? undefined : readOdpTiming(fragment, page, shapes, this.budgets.timing)
-		const layout = this.layoutOf.get(`${head.master}\u0000${head.layout}`)
+		const layout = this.pageLayout(ref)
 		const node: SlideNode = {
 			ref,
 			kind: "slide",
@@ -784,29 +762,49 @@ export class OdpParts {
 		return this.refs.issued
 	}
 
-	// This reading takes over `target` (OdpOpenOptions.adopt): the refs it built are mapped onto the deck's (pages and
-	// masters by position, notes masters by master, layouts by master and name; a layout the deck lacks is added to it
-	// under a ref the deck does not use), and every table keyed by ref is keyed by the deck's.
-	adopt(target: Deck, refsAbove = 0, order: readonly SlideRef[] = target.slides): void {
+	// This reading takes over `target` (OdpOpenOptions.adopt): the refs it built are mapped onto the deck's (pages by
+	// position, masters by the name of their master page, notes masters by master, layouts by master and name; a layout
+	// the deck lacks is added to it under a ref the deck does not use, unless its master has left the deck since), and
+	// every table keyed by ref is keyed by the deck's.
+	adopt(target: Deck, refsAbove = 0, order: readonly SlideRef[] = target.slides, masters?: ReadonlyMap<string, SlideRef>): void {
 		const built = this.deck
 
 		// Never at or below the previous reading's refs.
 		while (this.refs.issued < refsAbove) this.refs.next()
 
-		if (built.slides.length !== order.length || built.masters.length !== target.masters.length)
-			throw new PresentationError("stale", "the saved file's pages are not the deck's")
-
-		this.taken = new Set<SlideRef>([...target.nodes.keys(), ...target.slides, ...order, ...target.masters, ...target.layouts])
-
 		const map = new Map<SlideRef, SlideRef>()
 
 		built.slides.forEach((ref, index) => map.set(ref, order[index] as SlideRef))
-		built.masters.forEach((ref, index) => map.set(ref, target.masters[index] as SlideRef))
+
+		for (const [index, { ref, name }] of [...this.masters.values()].entries()) {
+			const own = masters === undefined ? target.masters[index] : masters.get(name)
+
+			if (own !== undefined) map.set(ref, own)
+		}
+
+		if (
+			built.slides.length !== order.length ||
+			built.masters.some(ref => !map.has(ref)) ||
+			(masters === undefined && built.masters.length !== target.masters.length)
+		)
+			throw new PresentationError("stale", "the saved file's pages are not the deck's")
+
+		this.taken = new Set<SlideRef>([
+			...target.nodes.keys(),
+			...target.slides,
+			...order,
+			...target.masters,
+			...(masters?.values() ?? []),
+			...target.layouts
+		])
 
 		for (const master of built.masters) {
 			const notes = [...this.masters.values()].find(info => info.ref === master)?.notesMaster
 			const targetMaster = target.nodes.get(map.get(master) as SlideRef)
-			const targetNotes = [...target.nodes.values()].find(node => node.kind === "notesMaster" && node.name === targetMaster?.name)
+			const targetNotes =
+				targetMaster === undefined
+					? undefined
+					: [...target.nodes.values()].find(node => node.kind === "notesMaster" && node.name === targetMaster.name)
 
 			if (notes !== undefined && targetNotes !== undefined) map.set(notes, targetNotes.ref)
 		}
@@ -831,6 +829,10 @@ export class OdpParts {
 			const fresh = this.nextRef()
 
 			map.set(ref, fresh)
+
+			// A layout of a master the deck dropped since is no layout of the deck.
+			if (node.parent !== undefined && !target.masters.includes(map.get(node.parent) ?? node.parent)) continue
+
 			target.layouts.push(fresh)
 			target.nodes.set(fresh, {
 				...node,
@@ -1064,11 +1066,19 @@ export class OdpParts {
 		}
 	}
 
-	// A clipped picture's crop, once its size is read.
+	// A clipped picture's crop as fractions of its size: the picture's pixels at its own resolution (PNG pHYs, JFIF,
+	// BMP), else 96 per inch, as LibreOffice sizes a picture that states none. The size is noted for the deck: the crop
+	// is written in lengths of it wherever the picture goes (a copy, another page, back after an undo).
 	private async cropPicture(entry: ShapeScope["clips"][number]): Promise<void> {
 		const fill = entry.shape.props?.fill
 
-		if (fill !== undefined && fill !== "none" && fill.kind === "picture") cropShape(entry, await this.pictureSizeOf(entry.part))
+		if (fill === undefined || fill === "none" || fill.kind !== "picture") return
+
+		const size = await this.pictureSizeOf(entry.part)
+
+		if (size !== undefined && size.width > 0 && size.height > 0) noteSourcePictureSize(this.deck, entry.part, size)
+
+		cropToClip(entry, size)
 	}
 
 	private async sniffImage(part: string): Promise<void> {
@@ -1086,11 +1096,6 @@ export class OdpParts {
 		if (type !== undefined) this.types.set(key, type)
 	}
 
-	// A picture's own size as a page naming it was read with (this file's, or one a save made this file from).
-	knownPictureSize(part: string): PictureSize | undefined {
-		return this.sizes.get(partKey(part))
-	}
-
 	// A picture's own size from its entry's header, read once per part (the header only: the entry is streamed until
 	// the header is in). Only PNG, JPEG, GIF and BMP state one.
 	private async pictureSizeOf(part: string): Promise<PictureSize | undefined> {
@@ -1105,6 +1110,20 @@ export class OdpParts {
 		this.sizes.set(key, size)
 
 		return size
+	}
+
+	// The layout a page's start tag names (by its master page and presentation page layout), as the deck's.
+	pageLayout(ref: SlideRef): SlideRef | undefined {
+		const head = this.heads.get(ref)
+
+		return head === undefined ? undefined : this.layoutOf.get(`${head.master}\u0000${head.layout}`)
+	}
+
+	// The master page a page's start tag names when styles.xml has none of the name (an empty name is none).
+	missingMaster(ref: SlideRef): string | undefined {
+		const name = this.heads.get(ref)?.attributes.get("draw:master-page-name") ?? ""
+
+		return name === "" || this.sheet.masterPages.has(name) ? undefined : name
 	}
 
 	// A page's draw:name, or undefined.
@@ -1843,7 +1862,7 @@ export async function openOdp(source: ByteSource, options: OdpOpenOptions = {}):
 
 		// A rebase names the pages by the deck's refs: build()'s names are the reading's own.
 		if (options.adopt !== undefined) {
-			parts.adopt(options.adopt, options.refsAbove, options.adoptOrder)
+			parts.adopt(options.adopt, options.refsAbove, options.adoptOrder, options.adoptMasters)
 			pages.clear()
 		}
 

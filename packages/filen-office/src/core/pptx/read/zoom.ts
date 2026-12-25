@@ -56,10 +56,13 @@ export function zoomObjects(r: PartReader, alternate: number): SlideZoom[] {
 	return []
 }
 
-// The shapes of a Fallback whose click is a slide jump, in document order (a summary zoom's are a group's pictures).
+// The shapes of a Fallback whose click is a slide jump, in document order (a summary zoom's are a group's pictures);
+// one whose slide was deleted since jumps to the next slide and keeps its place among them.
 function jumps(shapes: readonly ShapeNode[], out: ShapeNode[]): ShapeNode[] {
 	for (const shape of shapes) {
-		if (shape.actions?.click?.kind === "slide") out.push(shape)
+		const click = shape.actions?.click
+
+		if (click?.kind === "slide" || (click?.kind === "internal" && click.jump === "next")) out.push(shape)
 		else if (shape.children !== undefined) jumps(shape.children, out)
 	}
 

@@ -1,25 +1,15 @@
 import { strToU8, unzipSync, zipSync } from "fflate"
-import {
-	bytesSource,
-	memorySink,
-	OpcPackage,
-	partKey,
-	PRESENTATION_ZIP_LIMITS,
-	THUMBNAIL_RELATIONSHIP,
-	ZipArchive
-} from "@filen/office/core/opc"
+import { bytesSource, memorySink, OpcPackage, THUMBNAIL_RELATIONSHIP, ZipArchive } from "@filen/office/core/opc"
 import { sameBytes } from "../core/docx/write/bytes"
 import { openPptx, type PptxParts } from "../core/pptx/package"
+import { noteSnapshotFrames } from "../core/presentation/edit/apply/smartart"
 import type { DeckChanges, Dirt, PartChanges, Touch } from "../core/presentation/edit/apply"
 import { slideRef, type Deck, type ShapeNode, type SlideNode, type SlideRef } from "../core/presentation/model"
 import { savePptx } from "../core/pptx/write/save"
 import type { PptxSpliceSource } from "../core/pptx/write/splice"
 import type { PptxSaveOptions, PptxSaveOutcome } from "../core/pptx/write/types"
-import type { XmlDocument } from "../core/xml/index"
 import { sessionEdits } from "../dom/presentation/engine/edit"
-import { pptxParts } from "../dom/presentation/engine/open/pptx"
-import { pptxSaveSource } from "../dom/presentation/engine/save"
-import { rebindSources } from "../dom/presentation/save"
+import { pptxSaveSource, rebasePptx } from "../dom/presentation/engine/save"
 import type { EditHarness } from "./presentationEditFixtures"
 
 // Opening a deck for a writer test, describing what an edit dirtied (the writer's contract input; the apply families
@@ -467,42 +457,12 @@ export async function changedParts(before: Uint8Array, after: Uint8Array): Promi
 	return [...b].filter(([name, data]) => text(a.get(name)) !== text(data)).map(([name]) => name)
 }
 
-// A session moved onto its saved file as engine/save.ts rebasePptx moves it: the package re-opened over the saved
-// bytes, the rewritten documents rebound, the part index moved onto it.
+// A session moved onto its saved file, nothing edited since the save.
 export async function rebaseSession(h: EditHarness, before: Uint8Array, saved: Uint8Array): Promise<void> {
-	const parts = pptxParts(h.session.deck)
-
-	if (parts === undefined) throw new Error("no parts")
-
-	const source = bytesSource(saved)
-	const opc = await OpcPackage.open(source, { limits: PRESENTATION_ZIP_LIMITS })
-	const contentTypes = await opc.contentTypes()
-	const epoch = parts.epoch + 1
-	const rewritten = new Map<string, { readonly from: XmlDocument; readonly to: XmlDocument }>()
-	const documents = new Map<string, XmlDocument | undefined>()
-
-	for (const name of await changedParts(before, saved)) {
-		const from = parts.document(`/${name}`)
-
-		if (from === undefined || !opc.has(name)) {
-			documents.set(`/${name}`, undefined)
-
-			continue
-		}
-
-		const to = await opc.xml(name)
-
-		rewritten.set(partKey(`/${name}`), { from, to })
-		documents.set(`/${name}`, to)
-	}
-
-	for (const entry of h.session.package.archive?.entries ?? []) if (!opc.has(entry.name)) documents.set(`/${entry.name}`, undefined)
-
-	const plan = await parts.prepareRebase(opc)
-
-	rebindSources(h.session.deck, epoch, rewritten)
-	parts.rebase(opc, contentTypes, epoch, documents, plan)
-	h.session.package = { ...h.session.package, bytes: source.size, source, archive: opc.zip, opc }
+	noteSnapshotFrames(h.session.deck)
+	h.session.package = await rebasePptx(h.session, bytesSource(saved), {
+		written: new Set(await changedParts(before, saved))
+	})
 }
 
 // Every internal relationship of a package names a part it has, every relationship id a part's markup names is one of
@@ -531,10 +491,10 @@ export async function danglingReferences(bytes: Uint8Array): Promise<string[]> {
 		const relationships = await opc.relationships(entry.name)
 		const ids = new Set(relationships.all.map(relationship => relationship.id))
 
-		for (const found of markup.matchAll(/\sr:(?:id|embed|link|pict|dm|lo|qs|cs)="([^"]+)"/gu))
+		for (const found of markup.matchAll(/\sr:(?:id|embed|link|pict|dm|lo|qs|cs)=["']([^"']+)["']/gu))
 			if (!ids.has(found[1] ?? "")) problems.push(`${entry.name} names ${found[1] ?? ""}`)
 
-		for (const found of markup.matchAll(/\sr:dm="([^"]+)"/gu)) {
+		for (const found of markup.matchAll(/\sr:dm=["']([^"']+)["']/gu)) {
 			const data = relationships.byId(found[1] ?? "")?.partName
 
 			if (data === undefined || !opc.has(data)) continue

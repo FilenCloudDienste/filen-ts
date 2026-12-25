@@ -917,6 +917,7 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 		stylesFragment: undefined,
 		fragmentOf: () => undefined,
 		sourceFragment: () => undefined,
+		textScale: () => 1,
 		pageName: ref => names.get(ref),
 		inFile: () => false,
 		dispatch: emitOdp,

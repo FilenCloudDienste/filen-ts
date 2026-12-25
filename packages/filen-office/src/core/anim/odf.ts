@@ -588,18 +588,22 @@ function isTransitionPar(fragment: Fragment, node: number): boolean {
 	return isPageTransitionPar(fragment, node)
 }
 
-// The paragraphs a target may name: each text:p of a shape by its xml:id, else its text:id.
+// The paragraphs a target may name: each text:p of a shape by its xml:id, else its text:id; one the save gives a name
+// (`names`, by odpParagraphKey) by that alone, its ref may be of the element of another by then.
 function paragraphIds(
 	fragment: Fragment,
-	shapes: readonly ShapeNode[]
+	shapes: readonly ShapeNode[],
+	names: ReadonlyMap<string, string> | undefined
 ): Map<string, { readonly shape: number; readonly paragraph: number }> {
 	const out = new Map<string, { readonly shape: number; readonly paragraph: number }>()
 	const visit = (list: readonly ShapeNode[]): void => {
 		for (const shape of list) {
 			for (const [index, paragraph] of (shape.text?.paragraphs ?? []).entries()) {
 				const src = paragraph.src
+				const given = names?.get(odpParagraphKey(shape.id, index))
 
-				if (src?.format !== "odp" || src.part !== fragment.part || src.fragment !== fragment.offset) continue
+				if (given !== undefined) out.set(given, { shape: shape.id, paragraph: index })
+				if (given !== undefined || !fragment.holds(src)) continue
 
 				const attributes = fragment.attributes(src.node)
 
@@ -624,7 +628,7 @@ function shapeIds(fragment: Fragment, shapes: readonly ShapeNode[]): Map<string,
 	const out = new Map<string, number>()
 	const visit = (list: readonly ShapeNode[]): void => {
 		for (const shape of list) {
-			if (shape.src?.format === "odp" && shape.src.part === fragment.part && shape.src.fragment === fragment.offset) {
+			if (fragment.holds(shape.src)) {
 				const attributes = fragment.attributes(shape.src.node)
 
 				for (const name of ["xml:id", "draw:id"]) {
@@ -657,11 +661,24 @@ class OdfTimingReader {
 	private readonly order = new Map<number, number>()
 	private count = 0
 
-	constructor(fragment: Fragment, budgets: TimingBudgets, shapes: readonly ShapeNode[]) {
+	constructor(fragment: Fragment, budgets: TimingBudgets, shapes: readonly ShapeNode[], names?: ReadonlyMap<string, string>) {
 		this.fragment = fragment
 		this.budgets = budgets
 		this.shapes = shapeIds(fragment, shapes)
-		this.paragraphs = paragraphIds(fragment, shapes)
+		this.paragraphs = paragraphIds(fragment, shapes, names)
+	}
+
+	// The ids given to other numbers.
+	renumber(ids: ReadonlyMap<number, number>): void {
+		for (const [name, id] of this.nodeIds) this.nodeIds.set(name, ids.get(id) ?? -id)
+	}
+
+	// A target of the elements read, by a name a save gives it.
+	name(id: string, target: AnimTarget): void {
+		if (target.kind === "slide" || target.kind === "sound") return
+		if (target.kind === "text" && target.unit === "para" && target.start === target.end)
+			this.paragraphs.set(id, { shape: target.shape, paragraph: target.start })
+		else this.shapes.set(id, target.shape)
 	}
 
 	// First pass: ids for every anim element, so begin lists may name later nodes.
@@ -1066,19 +1083,21 @@ class OdfTimingReader {
 }
 
 // The page's timing as the model holds it, undefined without one. `shapes` are the page's shapes as read (their source
-// elements carry the ids smil:targetElement names). Throws tooLarge/tooDeep past the budgets.
+// elements carry the ids smil:targetElement names), `names` those a save gives their paragraphs. Throws tooLarge/tooDeep
+// past the budgets.
 export function readOdpTiming(
 	fragment: Fragment,
 	page: number,
 	shapes: readonly ShapeNode[],
-	budgets: TimingBudgets
+	budgets: TimingBudgets,
+	names?: ReadonlyMap<string, string>
 ): TimingTree | undefined {
 	const root = odpTimingRoot(fragment, page)
 	const media = pluginPlayback(fragment, shapes)
 
 	if (root < 0) return media.length === 0 ? undefined : { root: mediaRoot(media), builds: [] }
 
-	const reader = new OdfTimingReader(fragment, budgets, shapes)
+	const reader = new OdfTimingReader(fragment, budgets, shapes, names)
 
 	reader.number(root, 0)
 
@@ -1107,8 +1126,7 @@ function pluginPlayback(fragment: Fragment, shapes: readonly ShapeNode[]): Media
 
 			const src = shape.src
 
-			if (shape.frame?.kind !== "media" || src?.format !== "odp" || src.part !== fragment.part || src.fragment !== fragment.offset)
-				continue
+			if (shape.frame?.kind !== "media" || !fragment.holds(src)) continue
 
 			let loop = false
 			let mute = false
@@ -1304,11 +1322,128 @@ export interface OdpTimingContext {
 	// What the ids this page's timing makes start with: xml:id is unique in the whole document (ODF 1.3 Part 1
 	// §19.914), model shape and time node ids only on their slide, so a writer of several new pages names each apart.
 	readonly idPrefix?: string
+	// Markup an undo held for one element, read on its own; undefined when it does not read.
+	readonly heldFragment?: (raw: Uint8Array) => Fragment | undefined
+}
+
+const refKey = (src: SourceRef): string =>
+	`${src.part}|${src.format === "odp" ? String(src.fragment) : ""}|${String(src.epoch)}|${String(src.node)}`
+
+function eachNode(root: TimeNode, visit: (node: TimeNode) => void): void {
+	const stack = [root]
+
+	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+		visit(node)
+		appendAll(stack, node.ctn.children)
+		appendAll(stack, node.ctn.subTnLst ?? [])
+	}
+}
+
+// The id each node of a page's timing as read has in the slide's timing: the reader numbers nodes in document order, the
+// session keeps the numbers its steps name. A node the slide's timing has no more takes a negative one.
+function sessionIds(read: TimingTree, tree: TimingTree): Map<number, number> {
+	const known = new Map<string, number>()
+	const out = new Map<number, number>()
+	// By its element; what a frame holds of a medium's playback has none.
+	const keyOf = (node: TimeNode, root: TimeNode): string | undefined => {
+		if (node.ctn.src !== undefined) return refKey(node.ctn.src)
+		if (node.kind === "behavior" && isMediaBehavior(node.behavior) && node.behavior.target.kind === "shape")
+			return `media ${String(node.behavior.target.shape)}`
+
+		return node === root ? "root" : undefined
+	}
+
+	eachNode(tree.root, node => {
+		const key = keyOf(node, tree.root)
+
+		if (key !== undefined) known.set(key, node.ctn.id)
+	})
+
+	let found = false
+
+	eachNode(read.root, node => {
+		const key = keyOf(node, read.root)
+		const id = key === undefined ? undefined : known.get(key)
+
+		found ||= node.ctn.src !== undefined && id !== undefined
+		out.set(node.ctn.id, id ?? -node.ctn.id)
+	})
+
+	// Read from another markup of the page (one an undo put back): node for node, while the two are built alike.
+	if (!found) {
+		const pairs: [TimeNode, TimeNode][] = []
+
+		if (alike(read.root, tree.root, pairs)) for (const [mine, theirs] of pairs) out.set(mine.ctn.id, theirs.ctn.id)
+	}
+
+	return out
+}
+
+function alike(a: TimeNode, b: TimeNode, pairs: [TimeNode, TimeNode][]): boolean {
+	const [left, right] = [a, b].map(({ ctn }) => [...ctn.children, ...(ctn.subTnLst ?? [])]) as [TimeNode[], TimeNode[]]
+
+	pairs.push([a, b])
+
+	return a.kind === b.kind && left.length === right.length && left.every((child, k) => alike(child, right[k] as TimeNode, pairs))
+}
+
+// A page's timing as read, numbered as the slide's timing `tree` is, to compare the two.
+export function odpTimingNumberedAs(read: TimingTree, tree: TimingTree | undefined): TimingTree {
+	const ids = tree === undefined ? undefined : sessionIds(read, tree)
+
+	if (ids === undefined || [...ids].every(([was, id]) => was === id)) return read
+
+	const list = (conditions: TimeCondition[]): TimeCondition[] =>
+		conditions.map(condition => (condition.tn === undefined ? condition : { ...condition, tn: ids.get(condition.tn) ?? condition.tn }))
+	const visit = (node: TimeNode): TimeNode => {
+		const { ctn } = node
+
+		return {
+			...node,
+			ctn: {
+				...ctn,
+				id: ids.get(ctn.id) ?? ctn.id,
+				stCondLst: list(ctn.stCondLst),
+				endCondLst: list(ctn.endCondLst),
+				...(ctn.prevCondLst === undefined ? {} : { prevCondLst: list(ctn.prevCondLst) }),
+				...(ctn.nextCondLst === undefined ? {} : { nextCondLst: list(ctn.nextCondLst) }),
+				children: ctn.children.map(visit),
+				...(ctn.subTnLst === undefined ? {} : { subTnLst: ctn.subTnLst.map(visit) })
+			}
+		} as TimeNode
+	}
+
+	return { ...read, root: visit(read.root) }
+}
+
+// A node without where it was read from, its nodes numbered in order (a page read again numbers them anew).
+function numbered(root: TimeNode): unknown {
+	const order = new Map<number, number>()
+	const number = (node: TimeNode): void => {
+		order.set(node.ctn.id, order.size + 1)
+
+		for (const child of [...node.ctn.children, ...(node.ctn.subTnLst ?? [])]) number(child)
+	}
+	const visit = (value: unknown, key = ""): unknown => {
+		if (typeof value === "number") return key === "id" || key === "tn" ? (order.get(value) ?? -value) : value
+		if (Array.isArray(value)) return value.map(item => visit(item))
+		if (value === null || typeof value !== "object") return value
+
+		return Object.fromEntries(
+			Object.entries(value)
+				.filter(([name]) => name !== "src" && name !== "raw")
+				.map(([name, item]) => [name, visit(item, name)])
+		)
+	}
+
+	number(root)
+
+	return visit(root)
 }
 
 // The id the writer names a target shape by: its source xml:id (else draw:id), or `prefix` + "id" + its model id.
 export function odpTargetId(shape: ShapeNode, fragment?: Fragment, prefix = ""): string {
-	if (shape.src?.format === "odp" && shape.src.part === fragment?.part && shape.src.fragment === fragment.offset) {
+	if (fragment?.holds(shape.src)) {
 		const attributes = fragment.attributes(shape.src.node)
 		const id = attributes.get("xml:id") ?? attributes.get("draw:id")
 
@@ -1329,7 +1464,7 @@ export function odpParagraphKey(shape: number, paragraph: number): string {
 export function odpParagraphId(shape: ShapeNode, index: number, fragment?: Fragment, prefix = ""): string {
 	const src = odpOwnParagraphSource(shape, index)
 
-	if (src?.format === "odp" && src.part === fragment?.part && src.fragment === fragment.offset) {
+	if (fragment?.holds(src)) {
 		const attributes = fragment.attributes(src.node)
 		const id = attributes.get("xml:id") ?? attributes.get("text:id")
 
@@ -1362,6 +1497,12 @@ export function odpOwnParagraphSource(shape: ShapeNode, index: number): SourceRe
 	}
 
 	return src
+}
+
+// The element a paragraph is written from: with a text the shape's markup reads as (`was`) and is copied from, the one at
+// its place there (its own ref may be of an earlier file); in one `written` anew, its own.
+export function odpParagraphSource(shape: ShapeNode, index: number, was: ShapeNode | undefined, written: boolean): SourceRef | undefined {
+	return written || was === undefined ? odpOwnParagraphSource(shape, index) : was.text?.paragraphs[index]?.src
 }
 
 // The paragraphs a slide's timing targets one by one (their written text:p elements need the ids odpParagraphId gives).
@@ -1447,6 +1588,7 @@ class OdfTimingWriter {
 	private readonly shapeNodes = new Map<number, ShapeNode>()
 	private readonly paragraphIds: ReadonlyMap<string, string> | undefined
 	private readonly prefix: string
+	private readonly heldFragment: OdpTimingContext["heldFragment"]
 	// ctn ids named by a node condition, and the xml:id each is written with.
 	private readonly referenced = new Map<number, string>()
 
@@ -1458,17 +1600,21 @@ class OdfTimingWriter {
 	private readonly placed = new Map<TimeNode, TimeNode[]>()
 	private readonly waiting = new Set<TimeNode>()
 
-	constructor(context: OdpTimingContext, tree: TimingTree, pristine: TimingTree | undefined) {
+	constructor(context: OdpTimingContext, tree: TimingTree, read: TimingTree | undefined) {
 		this.fragment = context.fragment
 		this.prefix = context.idPrefix ?? ""
+		this.heldFragment = context.heldFragment
 		this.paragraphIds = context.paragraphIds
 
 		const root = this.fragment === undefined ? -1 : this.sourceOf(tree.root)
 
 		if (this.fragment !== undefined && root >= 0) {
-			this.reader = new OdfTimingReader(this.fragment, NUMBERING_BUDGETS, context.shapes)
+			this.reader = new OdfTimingReader(this.fragment, NUMBERING_BUDGETS, context.shapes, context.paragraphIds)
 			this.reader.number(root, 0)
+			if (read !== undefined) this.reader.renumber(sessionIds(read, tree))
 		}
+
+		const pristine = read === undefined ? undefined : odpTimingNumberedAs(read, tree)
 
 		const index = new Map<number, TimeNode>()
 		const visitPristine = (node: TimeNode): void => {
@@ -1596,7 +1742,7 @@ class OdfTimingWriter {
 		const src = node.ctn.src
 		const fragment = this.fragment
 
-		return src !== undefined && fragment?.holds(src) === true ? src.node : -1
+		return fragment?.holds(src) ? src.node : -1
 	}
 
 	// The element an iterated container's first behaviour animates.
@@ -1629,6 +1775,43 @@ class OdfTimingWriter {
 		}
 
 		return this.targetIds.get(target.shape) ?? `${this.prefix}id${String(target.shape)}`
+	}
+
+	// Whether markup an undo held for a node still says what the node does: not one with edits no save had written when the
+	// undo's step came, nor one whose targets go by other names now.
+	private readsAs(raw: Uint8Array, node: TimeNode): boolean {
+		if (this.heldFragment === undefined) return true
+
+		const fragment = this.heldFragment(raw)
+
+		if (fragment === undefined) return true
+
+		const element = fragment.document.firstChildElement(fragment.document.documentElement())
+		const reader = new OdfTimingReader(fragment, NUMBERING_BUDGETS, [])
+		const stack = [node]
+
+		for (let at = stack.pop(); at !== undefined; at = stack.pop()) {
+			const targets = [...at.ctn.stCondLst, ...at.ctn.endCondLst].map(condition => condition.tgtEl)
+
+			if (at.kind === "behavior") targets.push(isMediaBehavior(at.behavior) ? at.behavior.target : at.behavior.common.target)
+
+			for (const target of targets) {
+				const id = target === undefined ? undefined : this.targetName(target)
+
+				if (target !== undefined && id !== undefined) reader.name(id, target)
+			}
+
+			appendAll(stack, at.ctn.children)
+			appendAll(stack, at.ctn.subTnLst ?? [])
+		}
+
+		reader.number(element, 0)
+
+		const read = reader.node(element)
+
+		if (read !== undefined) reader.afterEffectsOf(read)
+
+		return read !== undefined && sameModel(numbered(read), numbered(node))
 	}
 
 	private conditionList(conditions: readonly TimeCondition[]): string | undefined {
@@ -1964,8 +2147,8 @@ class OdfTimingWriter {
 		const before = source >= 0 ? this.pristine.get(source) : undefined
 		const held = source < 0 ? heldMarkup(node.ctn) : undefined
 
-		// A node whose source a save took out, put back by an undo: written as its source was.
-		if (held !== undefined) {
+		// A node whose source a save took out, put back by an undo: written as its source was while that says the same.
+		if (held !== undefined && this.readsAs(held, node)) {
 			out.push(
 				this.fragment === undefined
 					? held

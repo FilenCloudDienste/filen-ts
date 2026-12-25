@@ -6,6 +6,7 @@ import { importSlidesOp } from "../core/presentation/edit/clip"
 import type { ImportedSlide } from "../core/presentation/edit/ops"
 import { portableSlide } from "../core/presentation/edit/portable"
 import type { ShapeNode, SlideNode, SlideRef } from "../core/presentation/model"
+import { decodeUtf8 } from "../core/xml/index"
 import { clip, clipSlides } from "../dom/presentation/engine/clip"
 import { driveSession } from "./odpWriteDrive"
 import { odpBytes, plainText } from "./odpFixtures"
@@ -123,6 +124,31 @@ async function pasted(to: Drive, slides: readonly ImportedSlide[], after: number
 }
 
 describe("ODP pages pasted into another ODP deck", () => {
+	it("names the paragraphs their effects play one by one", async () => {
+		const target = 'smil:targetElement="words" anim:sub-item="text"'
+		const from = await driveSession(
+			odpBytes({
+				body:
+					'<draw:page draw:name="Words" draw:master-page-name="M">' +
+					'<draw:frame draw:name="Words" svg:x="3cm" svg:y="6cm" svg:width="9cm" svg:height="4cm"><draw:text-box><text:p>One</text:p><text:p xml:id="words">Two</text:p></draw:text-box></draw:frame>' +
+					'<anim:par presentation:node-type="timing-root"><anim:seq presentation:node-type="main-sequence"><anim:par smil:begin="next"><anim:par smil:begin="0s">' +
+					'<anim:par smil:begin="0s" smil:fill="hold" presentation:node-type="on-click" presentation:preset-class="entrance" presentation:preset-id="ooo-entrance-appear">' +
+					`<anim:set smil:begin="0s" smil:dur="0.001s" smil:fill="hold" ${target} smil:attributeName="visibility" smil:to="visible"/>` +
+					"</anim:par></anim:par></anim:par></anim:seq></anim:par></draw:page>"
+			}),
+			"odp"
+		)
+		const to = await driveSession(odpDeck(), "odp")
+
+		await pasted(to, await copied(from, from.session.deck.slides), 0)
+
+		const content = decodeUtf8((await entriesOf(await saved(to))).get("content.xml") ?? new Uint8Array())
+		const id = /<text:p[^>]* xml:id="([^"]*)"[^>]*>(?:<text:span[^>]*>)?Two/u.exec(content)?.[1]
+
+		expect(id).toBeDefined()
+		expect(content).toContain(`smil:targetElement="${id ?? ""}"`)
+	})
+
 	it("brings their text, formatting, notes and pictures, through undo, redo and saves", async () => {
 		const from = await driveSession(withPicture(), "odp")
 		const to = await driveSession(odpDeck(), "odp")

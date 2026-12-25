@@ -158,7 +158,7 @@ export const JUMP_REPLACEMENT: Action = { kind: "internal", jump: "next" }
 function jumpsIn(
 	shapes: readonly ShapeNode[],
 	slide: SlideRef,
-	targets: ReadonlySet<SlideRef>,
+	targets: Pick<ReadonlySet<SlideRef>, "has">,
 	out: JumpRewrite[],
 	writable = false
 ): void {
@@ -233,6 +233,17 @@ export function jumpsTo(deck: Deck, targets: ReadonlySet<SlideRef>): JumpRewrite
 	return out
 }
 
+// The jumps of `slides` to slides the deck does not list.
+export function lostJumps(deck: Deck, slides: readonly SlideRef[]): JumpRewrite[] {
+	const out: JumpRewrite[] = []
+	let listed: ReadonlySet<SlideRef> | undefined
+
+	for (const ref of slides)
+		jumpsIn(deck.nodes.get(ref)?.shapes ?? [], ref, { has: slide => !(listed ??= new Set(deck.slides)).has(slide) }, out)
+
+	return out
+}
+
 export interface DeletePlan {
 	readonly slides: readonly SlideRef[]
 	// Slides whose content must be parsed before the delete applies (they jump to a deleted slide).
@@ -252,6 +263,52 @@ function withoutSlides<T extends { slides: SlideRef[] }>(list: readonly T[], gon
 	return list.map(item => ({ ...item, slides: item.slides.filter(ref => !gone.has(ref)) }))
 }
 
+// The part a listed slide's or layout's relationships are read from: its own, or for a copy no save wrote yet the part its
+// first save copies (its source markup's).
+function relatedPart(deck: Deck, ref: SlideRef, facts: ReferenceFacts, partOf: PartOf): string | undefined {
+	const part = partOf(ref)
+
+	if (part !== undefined && facts.references(part) !== undefined) return part
+
+	const source = deck.nodes.get(ref)?.src?.part
+
+	return source !== undefined && facts.references(source) !== undefined ? source : part
+}
+
+// The parts the package refers to once the slides or the layout `going` have left it, with what only they own. The slides
+// and layouts the deck no longer lists go too: their delete is not saved yet, but the next save writes it.
+function referencedAfter(deck: Deck, going: ReadonlySet<SlideRef>, facts: ReferenceFacts, partOf: PartOf): Set<string> {
+	const staying = new Set<string | undefined>()
+
+	for (const ref of [...deck.slides, ...deck.layouts]) if (!going.has(ref)) staying.add(relatedPart(deck, ref, facts, partOf))
+
+	const roots = new Set<string>()
+
+	for (const part of facts.parts())
+		for (const { kind, part: target } of facts.references(part) ?? [])
+			if ((kind === "slide" || kind === "slideLayout") && !staying.has(target)) roots.add(target)
+
+	const gone = new Set(roots)
+
+	for (const part of roots) for (const child of partClosure(part, facts).owned) gone.add(child)
+
+	const out = new Set<string>()
+	const refer = (from: string): void => {
+		for (const { part } of facts.references(from) ?? []) {
+			if (out.has(part)) continue
+
+			out.add(part)
+
+			// An owned part one that stays refers to stays with it.
+			if (gone.has(part) && !roots.has(part)) refer(part)
+		}
+	}
+
+	for (const part of facts.parts()) if (!gone.has(part)) refer(part)
+
+	return out
+}
+
 // Linear in the deck and the deleted slides' reference graphs: one pass over the deck finds the slides left that jump
 // to any deleted one.
 export function planDelete(deck: Deck, refs: readonly SlideRef[], facts: ReferenceFacts, partOf: PartOf): DeletePlan {
@@ -259,22 +316,20 @@ export function planDelete(deck: Deck, refs: readonly SlideRef[], facts: Referen
 	const gone = new Set(refs.filter(ref => listed.has(ref)))
 	// Each deleted slide's part.
 	const goneParts = new Set<string>()
-	const removed = new Set<string>()
 	const parse = new Set<SlideRef>()
-	const candidates: string[] = []
+	const candidates = new Set<string>()
 
 	for (const ref of gone) {
 		const part = partOf(ref)
 
 		if (part === undefined) continue
 
-		const { owned, shared } = partClosure(part, facts)
-
 		goneParts.add(part)
-		removed.add(part)
 
-		for (const child of owned) removed.add(child)
-		for (const other of shared) candidates.push(other)
+		// A copy no save wrote yet names what the part it is a copy of does.
+		const { owned, shared } = partClosure(relatedPart(deck, ref, facts, partOf) ?? part, facts)
+
+		for (const child of [...owned, ...shared]) candidates.add(child)
 	}
 
 	if (goneParts.size > 0) {
@@ -290,18 +345,10 @@ export function planDelete(deck: Deck, refs: readonly SlideRef[], facts: Referen
 	}
 
 	// An owned or shared part another remaining part still refers to stays.
-	const stillReferenced = new Set<string>()
+	const referenced = referencedAfter(deck, gone, facts, partOf)
+	const remove = [...goneParts]
 
-	for (const part of facts.parts()) {
-		if (removed.has(part)) continue
-
-		for (const reference of facts.references(part) ?? []) stillReferenced.add(reference.part)
-	}
-
-	const remove: string[] = []
-
-	for (const part of removed) if (!stillReferenced.has(part) || goneParts.has(part)) remove.push(part)
-	for (const part of new Set(candidates)) if (!stillReferenced.has(part) && !removed.has(part)) remove.push(part)
+	for (const part of candidates) if (!referenced.has(part) && !goneParts.has(part)) remove.push(part)
 
 	const jumps = jumpsTo(deck, gone)
 
@@ -316,25 +363,18 @@ export function planDelete(deck: Deck, refs: readonly SlideRef[], facts: Referen
 	}
 }
 
-// The parts a save removing `part` (a layout) takes along: its owned closure and the shared parts it or an owned part
+// The parts a save removing a layout takes along: its owned closure and the shared parts it or an owned part
 // relates (a picture a diagram's data relates), less any part something outside the gone set still refers to.
 // One pass over the facts.
-export function partRemoval(part: string, facts: ReferenceFacts): Set<string> {
-	const { owned, shared } = partClosure(part, facts)
-	const gone = new Set([part, ...owned])
-	const stillReferenced = new Set<string>()
+export function partRemoval(deck: Deck, layout: SlideRef, facts: ReferenceFacts, partOf: PartOf): Set<string> {
+	const part = partOf(layout)
 
-	for (const other of facts.parts()) {
-		if (gone.has(other)) continue
+	if (part === undefined) return new Set()
 
-		for (const reference of facts.references(other) ?? []) stillReferenced.add(reference.part)
-	}
+	const { owned, shared } = partClosure(relatedPart(deck, layout, facts, partOf) ?? part, facts)
+	const referenced = referencedAfter(deck, new Set([layout]), facts, partOf)
 
-	const out = new Set<string>()
-
-	for (const child of [...owned, ...shared]) if (child !== part && !stillReferenced.has(child)) out.add(child)
-
-	return out
+	return new Set([...owned, ...shared].filter(child => child !== part && !referenced.has(child)))
 }
 
 export interface DuplicatePlan {

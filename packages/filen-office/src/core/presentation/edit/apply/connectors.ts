@@ -203,12 +203,11 @@ export function withGluedEnds<O extends DeckOp>(
 
 			if (prior === undefined || group.locks?.noMove === true || !movable(group, context)) continue
 
+			priors.push({ id: group.id, xfrm: { ...prior } })
+
 			const next = fittedGroupXfrm(group)
 
-			if (next === undefined) continue
-
-			priors.push({ id: group.id, xfrm: { ...prior } })
-			group.xfrm = next
+			if (next !== undefined) group.xfrm = next
 		}
 	}
 
