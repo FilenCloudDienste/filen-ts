@@ -1,11 +1,21 @@
 import type { Node } from "prosemirror-model"
-import { Region, type PageDisplayList } from "../../../core/docx/layout/index"
-import { MarkBoxes, type CaretBox, type PagedEditor, type PageRect } from "../../../core/docx/paged/index"
+import {
+	Region,
+	SOURCE_INTS,
+	SOURCE_MARK_FLOATS,
+	SourceFlag,
+	SourceInt,
+	SourceMark,
+	type PageDisplayList
+} from "../../../core/docx/layout/index"
+import { darkFill, runOnDark } from "../../../core/docx/layout/styles"
+import { MarkBoxes, docxTextBackdrop, type CaretBox, type PagedEditor, type PageRect } from "../../../core/docx/paged/index"
+import { LINE_INTS, LineInt } from "../../../core/text/index"
 import type { DocxPageData, DocxSessionApi } from "../../../dom/docx/protocol"
 import type { DocxMediaCache } from "../media"
 import { paintObjects } from "../paint/objects"
 import { paintMarks, sameLabels, type DocxMarkLabels } from "../paint/marks"
-import { paintPage, patchPage, type PaintedObject, type PaintedPage } from "../paint/page"
+import { cssOf, paintPage, patchPage, styleAt, type PaintedObject, type PaintedPage } from "../paint/page"
 import type { DocxTables } from "../store"
 
 // Releases every fill of a page's placed objects (each release is idempotent; a batch's is shared by its objects).
@@ -417,11 +427,14 @@ export class EditSurface {
 
 		if (element.parentNode !== mounted.caret) mounted.caret.appendChild(element)
 
+		const color = this.caretColor(box)
 		// In sideways text the caret lies across the page.
-		const style =
+		const place =
 			box.turn === undefined
 				? `left:${round(box.x)}px;top:${round(box.top)}px;height:${round(box.height)}px;`
 				: `left:${round(box.x)}px;top:${round(box.top)}px;width:${round(box.width ?? 0)}px;height:var(--fo-caret-width, 1.5px);margin-left:0;margin-top:calc(var(--fo-caret-width, 1.5px) / -2);`
+		// A variable, not a background: forced colours still win.
+		const style = color === undefined ? place : `${place}--fo-caret:${color};`
 
 		if (style !== this.caretStyle) {
 			element.style.cssText = style
@@ -439,6 +452,36 @@ export class EditSurface {
 		}
 
 		setFlag(element, "foComposing", composing)
+	}
+
+	// The colour of the text at the caret where it stands on a dark fill, which the default would vanish on; undefined
+	// elsewhere (pale text on a light page keeps the default). A line without text there has its paragraph mark's.
+	private caretColor(box: CaretBox): string | undefined {
+		const page = this.editor.page(box.page)
+		const tables = this.sources?.tables
+
+		if (page === undefined || tables === undefined) return undefined
+
+		const source = page.text.lineInts[box.line * LINE_INTS + LineInt.SOURCE] ?? -1
+		const under = styleAt(page.text, box.line, box.along ?? box.x)
+		const style = under >= 0 ? under : (page.sourceMarks[source * SOURCE_MARK_FLOATS + SourceMark.STYLE] ?? -1)
+		const run = this.editor.layout.styleInfo[style]?.run
+
+		return run !== undefined && runOnDark(run, this.darkBehind(page, source, box)) ? cssOf(tables.styles[style]).color : undefined
+	}
+
+	// Whether the fill behind the caret's paragraph is dark: as laid out, or for a text box's, whose shape's fill layout
+	// does not know, as drawn.
+	private darkBehind(page: PageDisplayList, source: number, box: CaretBox): boolean {
+		const at = source * SOURCE_INTS
+
+		if (((page.sourceInts[at + SourceInt.FLAGS] ?? 0) & SourceFlag.DARK) !== 0) return true
+		if (page.sourceInts[at + SourceInt.REGION] !== Region.TEXTBOX) return false
+
+		const story = page.sourceInts[at + SourceInt.STORY] ?? -1
+		const fill = docxTextBackdrop(this.editor, box.page, box.x + (box.width ?? 0) / 2, box.top + box.height / 2, story)
+
+		return fill !== undefined && darkFill(fill)
 	}
 
 	// The marks within the positions the page shows, all boxes found in one pass over its lines, drawn as a

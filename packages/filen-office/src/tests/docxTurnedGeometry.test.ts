@@ -1,9 +1,10 @@
 import type { Node } from "prosemirror-model"
+import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { PagedGeometry } from "@filen/office/core/docx/paged"
 import { HitTester } from "@filen/office/core/text"
 import { buildDocx } from "./docxSynthetic"
-import { editedLayout, type EditedLayout } from "./pagedFixtures"
+import { editedLayout, pagedEditor, type EditedLayout } from "./pagedFixtures"
 
 // Caret, selection and pointer geometry in sideways table cells (w:textDirection): boxes are where the turned text
 // is drawn on the page, points there find their positions, and moving between lines goes across the text.
@@ -140,5 +141,37 @@ describe("sideways cells: geometry", () => {
 
 		// Read bottom to top, the text's end is at the cell's top: where the caret comes in from above.
 		expect(hit?.pos).toBe(find(doc, "label") + "label".length)
+	})
+
+	// The box's turn and the page's add up to upright: its lines still have a frame of their own.
+	it("keeps the column between the lines of an upright text box on a sideways page", async () => {
+		const { editor, context } = await pagedEditor(
+			buildDocx({
+				body:
+					'<w:p><w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="2" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/>' +
+					'<wp:positionH relativeFrom="page"><wp:posOffset>914400</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>1828800</wp:posOffset></wp:positionV>' +
+					'<wp:extent cx="2743200" cy="914400"/><wp:wrapNone/><wp:docPr id="2" name="t"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">' +
+					'<wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2743200" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr>' +
+					`<wps:txbx><w:txbxContent>${p("alpha bravo")}${p("alpha bravo")}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>` +
+					SECTION.replace("</w:sectPr>", '<w:textDirection w:val="tbRl"/></w:sectPr>')
+			})
+		)
+
+		expect(
+			editor.enterStory(
+				context.model.stories.findIndex(story => story.kind === "textbox"),
+				0
+			)
+		).toBe(true)
+
+		const doc = editor.state.doc
+		const start = find(doc, "bravo") + 2
+
+		editor.dispatch(editor.state.tr.setSelection(TextSelection.create(doc, start)))
+		expect(editor.caret()?.turn).toBeUndefined()
+		expect(editor.moveVertical(1, false)).toBe(true)
+		expect(editor.state.selection.head).toBe(start + doc.child(0).nodeSize)
+		expect(editor.goalX()).toBe(editor.caret()?.x)
+		editor.dispose()
 	})
 })

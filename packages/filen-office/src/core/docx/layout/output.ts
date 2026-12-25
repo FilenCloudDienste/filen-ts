@@ -19,6 +19,7 @@ import {
 	turnRect,
 	turnsOf,
 	type BoxAngle,
+	type TurnAngle,
 	type TurnedRect,
 	type TurnMatrix,
 	type WARP
@@ -115,7 +116,9 @@ export const SourceFlag = {
 	SECTION_MASK: 7 << 6,
 	// The paragraph's East Asian characters lie sideways with its lines in text running top to bottom (a vert text
 	// box): uprightSince leaves them.
-	SIDEWAYS: 512
+	SIDEWAYS: 512,
+	// The fill behind the paragraph (its shading's, its cell's, the page's) is dark. Recorded only by layouts for editing.
+	DARK: 1024
 } as const
 
 export const SECTION_SHIFT = 6
@@ -157,6 +160,17 @@ const NO_FOOTNOTES: readonly number[] = []
 
 export const SourceInt = { REGION: 0, STORY: 1, ITEM: 2, FLAGS: 3 } as const
 
+// Where a float is placed: how far (px) from where its references begin, in the frame they are measured in, which is
+// the page's (`turn` 0) or a section's sideways one (Area.turn, Area.mirrored). `onPage`: placed against the page on an
+// axis, where the frame is sideways: only offsets from the page give its place.
+export interface FloatPlace {
+	readonly x: number
+	readonly y: number
+	readonly turn: 0 | TurnAngle
+	readonly mirrored: boolean
+	readonly onPage: boolean
+}
+
 // What append() copies from: a growing output or a finished page.
 export interface OutputView {
 	readonly text: TextLayout
@@ -166,6 +180,9 @@ export interface OutputView {
 	readonly objectCount: number
 	readonly objectFloats: Float32Array
 	readonly objectInts: Int32Array
+	// By object id, where the floats their offsets alone do not say are placed: aligned ones, and those following
+	// the text of a section's sideways frame. Recorded only by layouts for editing (Engine.recordMarks).
+	readonly floatPlaces?: ReadonlyMap<number, FloatPlace> | undefined
 	readonly sourceCount: number
 	readonly sourceInts: Int32Array
 	readonly sourceTexts: readonly string[]
@@ -217,6 +234,7 @@ export function withObjectsAt(view: OutputView, at: Int32Array): OutputView {
 		objectCount: at.length,
 		objectFloats,
 		objectInts,
+		floatPlaces: view.floatPlaces,
 		sourceCount: view.sourceCount,
 		sourceInts: view.sourceInts,
 		sourceTexts: view.sourceTexts,
@@ -406,6 +424,7 @@ export class PageOutput {
 	objectCount = 0
 	objectFloats = new Float32Array(OBJECT_FLOATS * 8)
 	objectInts = new Int32Array(OBJECT_INTS * 8)
+	floatPlaces: Map<number, FloatPlace> | undefined
 	sourceCount = 0
 	sourceInts = new Int32Array(SOURCE_INTS * 64)
 	sourceTexts: string[] = []
@@ -446,6 +465,7 @@ export class PageOutput {
 		this.text.reset()
 		this.graphicCount = 0
 		this.objectCount = 0
+		this.floatPlaces = undefined
 		this.sourceCount = 0
 		this.sourceTexts.length = 0
 		this.marked = false
@@ -1380,7 +1400,12 @@ export class PageOutput {
 			if (kept < clipTop - 1e-3 || kept >= clipBottom - 1e-3) continue
 
 			const objectSource = source.objectInts[i + 2] ?? -1
+			const place = source.floatPlaces?.get(source.objectInts[i] ?? -1)
 
+			if (place !== undefined) {
+				this.floatPlaces ??= new Map()
+				this.floatPlaces.set(source.objectInts[i] ?? -1, place)
+			}
 			if (objectMap !== null) objectMap[o - objectStart] = this.objectCount
 
 			this.addObject(
@@ -1519,6 +1544,7 @@ export class PageDisplayList implements OutputView {
 	readonly objectCount: number
 	readonly objectFloats: Float32Array
 	readonly objectInts: Int32Array
+	readonly floatPlaces: ReadonlyMap<number, FloatPlace> | undefined
 	readonly sourceCount: number
 	readonly sourceInts: Int32Array
 	readonly sourceTexts: readonly string[]
@@ -1585,6 +1611,8 @@ export class PageDisplayList implements OutputView {
 		this.bodyFirst = info.bodyFirst
 		this.bodyLast = info.bodyLast
 		this.footnotes = info.footnotes ?? NO_FOOTNOTES
+		// A growing output starts another map for its next page (reset).
+		this.floatPlaces = output.floatPlaces
 		if (shared) {
 			this.text = output.text
 			this.graphicCount = output.graphicCount

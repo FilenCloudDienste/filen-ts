@@ -168,6 +168,8 @@ export class BuiltParagraph {
 	last = -1
 	format: ParagraphFormat | undefined = undefined
 	markStyle = 0
+	// The fill behind the paragraph is dark (its last item's, for joined ones).
+	dark = false
 	text = ""
 	// The list marker's width and lvlJc ("left", "center", "right"), 0 / "" without a marker.
 	markerWidth = 0
@@ -203,6 +205,7 @@ export class BuiltParagraph {
 		this.last = -1
 		this.format = undefined
 		this.markStyle = 0
+		this.dark = false
 		this.text = ""
 		this.markerWidth = 0
 		this.markerAlignment = ""
@@ -585,7 +588,8 @@ export class ContentBuilder {
 
 		if (lastFormat === undefined) return
 
-		styles.darkBackground = darkBehind(lastFormat)
+		out.dark = darkBehind(lastFormat)
+		styles.darkBackground = out.dark
 		this.out = out
 		this.page = page
 		this.story = story

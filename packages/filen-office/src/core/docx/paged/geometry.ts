@@ -1,6 +1,7 @@
 import { appendAll } from "../../arrays"
 import type { Node } from "prosemirror-model"
 import {
+	BREAK_CHAR,
 	BREAK_FLAGS,
 	FRAGMENT_FLOATS,
 	FRAGMENT_INTS,
@@ -67,9 +68,11 @@ export interface CaretBox {
 	// The line's base direction is right to left.
 	readonly rtl: boolean
 	// The line runs sideways (layout/turns.ts): the caret then lies across the page, from (x, top) `width` long
-	// (height 0), and `along` is its x in the line's own frame (what moving between lines keeps).
+	// (height 0).
 	readonly turn?: TurnAngle
 	readonly width?: number
+	// The line has a frame of its own (it runs sideways, or turns or a warp left it upright): the caret's x in it, what
+	// moving between lines keeps.
 	readonly along?: number
 }
 
@@ -409,7 +412,8 @@ export class PagedGeometry {
 
 		// Turns nested in a sideways page can add up to upright (or upside down) text, and a warped box's fit shears or
 		// scales it: a caret standing up, through the middle of its mapped segment (a sheared one leans).
-		if (angle === 0 || angle === 180) return { ...box, x: (x0 + x1) / 2, top: Math.min(y0, y1), height: Math.abs(y1 - y0) }
+		if (angle === 0 || angle === 180)
+			return { ...box, x: (x0 + x1) / 2, top: Math.min(y0, y1), height: Math.abs(y1 - y0), along: box.x }
 
 		return {
 			...box,
@@ -1884,6 +1888,32 @@ export class PagedGeometry {
 		}
 
 		return best < 0 ? undefined : this.at(page, line, source, located, best)
+	}
+
+	// Where a line with right-to-left text goes on from its visual edge (visualMove found nothing further): its end in
+	// its base direction, the way the text runs on there, and whether another line of the paragraph follows; undefined
+	// on a line without such text.
+	visualExit(
+		pos: number,
+		affinity: Affinity,
+		dir: 1 | -1
+	): { readonly pos: number; readonly dir: 1 | -1; readonly wraps: boolean } | undefined {
+		const caret = this.locateIn(pos, affinity)
+		const page = caret === undefined ? undefined : this.pageAt(caret.page)
+
+		if (caret === undefined || page === undefined || !hasRightToLeft(page.text, caret.line)) return undefined
+
+		const onward = caret.rtl ? (dir > 0 ? -1 : 1) : dir
+		const edge = this.lineBoundary(pos, affinity, onward)
+
+		if (edge === undefined) return undefined
+
+		const { text, sourceTexts } = page
+		// A line's end is before the break ending it, its start behind the one ending the line before.
+		const beyond = onward > 0 ? lastOffset(text, caret.line) : (text.lineInts[caret.line * LINE_INTS + LineInt.TEXT_START] ?? 0) - 1
+		const broken = sourceTexts[this.storyLine(page, caret.line)]?.[beyond] === BREAK_CHAR
+
+		return { pos: edge.pos, dir: onward, wraps: broken || this.wrapsAt(edge.pos) }
 	}
 
 	// ---- selection ----------------------------------------------------------------------------------------

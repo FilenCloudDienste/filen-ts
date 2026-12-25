@@ -1,4 +1,16 @@
-import { GRAPHIC_FLOATS, GRAPHIC_INTS, OBJECT_FLOATS, PageGraphic, type PageDisplayList } from "../../../core/docx/layout/index"
+import {
+	GRAPHIC_FLOATS,
+	GRAPHIC_INTS,
+	OBJECT_FLOATS,
+	PageGraphic,
+	TurnInt,
+	turnMatrixAt,
+	turnRect,
+	turnsOf,
+	type PageDisplayList,
+	type TurnMatrix,
+	type TurnedRect
+} from "../../../core/docx/layout/index"
 import {
 	FRAGMENT_FLOATS,
 	FRAGMENT_INTS,
@@ -60,12 +72,36 @@ export function paintThumbnail(canvas: ThumbnailCanvas, page: PageDisplayList, w
 	context.fillStyle = color
 	context.globalAlpha = BOX_ALPHA
 
+	const text = page.text
+	// Sideways text (layout/turns.ts): what each graphic, object and line is drawn through; undefined for a page without.
+	const graphicTurns = turnsOf(page.turnCount, page.turnInts, page.graphicCount, TurnInt.GRAPHIC_FROM)
+	const objectTurns = turnsOf(page.turnCount, page.turnInts, page.objectCount, TurnInt.OBJECT_FROM)
+	const lineTurns = turnsOf(page.turnCount, page.turnInts, text.lineCount, TurnInt.LINE_FROM)
+	const matrices: TurnMatrix[] = []
+	const turned: TurnedRect = { x: 0, y: 0, width: 0, height: 0 }
+
+	for (let turn = 0; turn < page.turnCount; turn++) matrices.push(turnMatrixAt(page.turnFloats, page.turnInts, turn))
+
+	const fill = (turn: number, x: number, y: number, width: number, height: number): void => {
+		const matrix = matrices[turn]
+
+		if (matrix === undefined) {
+			context.fillRect(x, y, width, height)
+
+			return
+		}
+
+		turnRect(matrix, x, y, width, height, turned)
+		context.fillRect(turned.x, turned.y, turned.width, turned.height)
+	}
+
 	for (let graphic = 0; graphic < page.graphicCount; graphic++) {
 		if (page.graphicInts[graphic * GRAPHIC_INTS] !== PageGraphic.SHADING) continue
 
 		const f = graphic * GRAPHIC_FLOATS
 
-		context.fillRect(
+		fill(
+			graphicTurns?.[graphic] ?? -1,
 			page.graphicFloats[f] ?? 0,
 			page.graphicFloats[f + 1] ?? 0,
 			page.graphicFloats[f + 2] ?? 0,
@@ -76,15 +112,14 @@ export function paintThumbnail(canvas: ThumbnailCanvas, page: PageDisplayList, w
 	for (let object = 0; object < page.objectCount; object++) {
 		const f = object * OBJECT_FLOATS
 
-		context.fillRect(
+		fill(
+			objectTurns?.[object] ?? -1,
 			page.objectFloats[f] ?? 0,
 			page.objectFloats[f + 1] ?? 0,
 			page.objectFloats[f + 2] ?? 0,
 			page.objectFloats[f + 3] ?? 0
 		)
 	}
-
-	const text = page.text
 
 	context.globalAlpha = TEXT_ALPHA
 
@@ -96,6 +131,7 @@ export function paintThumbnail(canvas: ThumbnailCanvas, page: PageDisplayList, w
 		const barHeight = Math.max(1 / scale, lineHeight * BAR_HEIGHT)
 		const first = text.lineInts[li + LineInt.FIRST_FRAGMENT] ?? 0
 		const count = text.lineInts[li + LineInt.FRAGMENT_COUNT] ?? 0
+		const turn = lineTurns?.[line] ?? -1
 
 		for (let fragment = first; fragment < first + count; fragment++) {
 			const ff = fragment * FRAGMENT_FLOATS
@@ -104,12 +140,7 @@ export function paintThumbnail(canvas: ThumbnailCanvas, page: PageDisplayList, w
 			if (((text.fragmentInts[fi + FragmentInt.INFO] ?? 0) & FRAGMENT_KIND_MASK) !== FragmentKind.TEXT) continue
 			if ((text.fragmentInts[fi + FragmentInt.TEXT_END] ?? 0) <= (text.fragmentInts[fi + FragmentInt.TEXT_START] ?? 0)) continue
 
-			context.fillRect(
-				text.fragmentFloats[ff + FragmentFloat.X] ?? 0,
-				top,
-				text.fragmentFloats[ff + FragmentFloat.WIDTH] ?? 0,
-				barHeight
-			)
+			fill(turn, text.fragmentFloats[ff + FragmentFloat.X] ?? 0, top, text.fragmentFloats[ff + FragmentFloat.WIDTH] ?? 0, barHeight)
 		}
 	}
 

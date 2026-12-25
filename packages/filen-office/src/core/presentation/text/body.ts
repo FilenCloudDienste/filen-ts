@@ -722,11 +722,20 @@ function appendRuns(
 		if (run.kind !== "opaque" && props.hlinkClick !== undefined) {
 			const link = session.link(props.hlinkClick)
 
-			if (link >= 0) session.linkInts.push(source, start, builder.length, link)
+			if (link >= 0) appendLink(session.linkInts, source, start, builder.length, link)
 		}
 
 		runEnds.push(builder.length)
 	}
+}
+
+// Adds the link range of a run's text; a run going on with the link before it (a link split by formatting) extends that
+// link's range.
+function appendLink(linkInts: number[], source: number, start: number, end: number, link: number): void {
+	const last = linkInts.length - 4
+
+	if (last >= 0 && linkInts[last] === source && linkInts[last + 2] === start && linkInts[last + 3] === link) linkInts[last + 2] = end
+	else linkInts.push(source, start, end, link)
 }
 
 // An equation as an inline box of its laid-out size, in its run's font and colour; false when it has no tree (its

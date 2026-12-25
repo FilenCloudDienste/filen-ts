@@ -345,6 +345,14 @@ export function shadingDark(shading: ResolvedShading): boolean | undefined {
 
 	return dark
 }
+
+// Whether a run stands on a dark fill: its highlight, its shading, then what lies behind it (`behind`: dark).
+export function runOnDark(run: ResolvedRunProps, behind: boolean): boolean {
+	if (run.highlight !== undefined) return darkFill(run.highlight)
+
+	return (run.shading === undefined ? undefined : shadingDark(run.shading)) ?? behind
+}
+
 const NON_ASCII = /[^ -~\t\n\r]/
 
 // A section's character grid as text is laid out on it (w:docGrid linesAndChars or snapToChars, ECMA-376 §17.6.5).
@@ -663,12 +671,7 @@ export class RunStyles {
 	// Whether the run's automatic colour turns white over what lies behind it: its highlight, its shading, then
 	// the background (darkBackground).
 	private lightText(run: ResolvedRunProps): boolean {
-		if (run.color !== undefined) return false
-		if (run.highlight !== undefined) return darkFill(run.highlight)
-
-		const shading = run.shading === undefined ? undefined : shadingDark(run.shading)
-
-		return shading ?? this.darkBackground
+		return run.color === undefined && runOnDark(run, this.darkBackground)
 	}
 
 	// The hyphenation language of text drawn from `slot` (its w:lang attribute), its patterns requested; 0 when the

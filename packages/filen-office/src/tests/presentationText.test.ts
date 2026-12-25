@@ -819,6 +819,36 @@ describe("presentation text layout", () => {
 		expect(kinds).toContain(DecorationKind.UNDERLINE)
 	})
 
+	it("makes one link range of a link split by formatting, not of links apart or to other targets", () => {
+		const to = (href: string, more: RunProps = {}): RunProps => ({ sz: 1200, hlinkClick: { kind: "url", href }, ...more })
+		const { result } = laidOut(
+			body([
+				{
+					pPr: {},
+					runs: [
+						{ kind: "r", text: "plain ", rPr: to("https://a.example") },
+						{ kind: "r", text: "bold", rPr: to("https://a.example", { b: true }) },
+						{ kind: "r", text: " tail", rPr: to("https://a.example") },
+						{ kind: "r", text: "other", rPr: to("https://b.example") },
+						{ kind: "r", text: " and ", rPr: SMALL },
+						{ kind: "r", text: "again", rPr: to("https://b.example") }
+					]
+				},
+				{ pPr: {}, runs: [{ kind: "r", text: "next", rPr: to("https://b.example") }] }
+			])
+		)
+		const page = result.page.page
+
+		expect(
+			Array.from({ length: page.linkCount }, (_, k) => Array.from(page.linkInts.subarray(k * LINK_INTS, (k + 1) * LINK_INTS)))
+		).toEqual([
+			[0, 0, 15, 0],
+			[0, 15, 20, 1],
+			[0, 25, 30, 1],
+			[1, 0, 4, 1]
+		])
+	})
+
 	it("underlines a hyperlink after underlined text in its own colour, and one colour as one line", () => {
 		const underlined: RunProps = { sz: 1200, u: "sng" }
 		const link: RunProps = { sz: 1200, hlinkClick: { kind: "url", href: "https://filen.io" } }

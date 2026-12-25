@@ -379,6 +379,7 @@ function textCopy(document: Document, span: HTMLElement, hidden: string | undefi
 	for (const element of [copy, ...copy.querySelectorAll<HTMLElement>("*")]) {
 		element.removeAttribute("tabindex")
 		element.removeAttribute("role")
+		element.removeAttribute("aria-label")
 		element.removeAttribute("title")
 		delete element.dataset["foLink"]
 	}

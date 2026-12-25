@@ -2124,6 +2124,7 @@ export class BlockFlow {
 					(props.suppressLineNumbers ? SourceFlag.NO_LINE_NUMBERS : 0) |
 					(built.fieldFlags & 1 ? SourceFlag.PAGE_FIELDS : 0) |
 					(built.fieldFlags & 2 ? SourceFlag.TOTAL_FIELDS : 0) |
+					(engine.recordMarks && built.dark ? SourceFlag.DARK : 0) |
 					(this.groupEnd >= this.count ? this.lastFlags : 0) |
 					(this.index === 0 ? this.firstFlags : 0),
 				built.text,
@@ -2214,6 +2215,8 @@ export class BlockFlow {
 				x = box.x
 				y = box.y
 			}
+
+			this.recordPlace(area, spec, id, x, y, width, height, spec.verticalFrom === "line" ? lineTop : paragraphTop, character)
 
 			// Positions are stored as float32.
 			if (Math.abs(x - (page.objectFloats[f] ?? 0)) < 0.01 && Math.abs(y - (page.objectFloats[f + 1] ?? 0)) < 0.01) continue
@@ -2701,6 +2704,18 @@ export class BlockFlow {
 			// An object that may not overlap others moves down below the anchored drawings it would cover.
 			if (wraps && !spec.allowOverlap) y = clearOfDrawings(area.page, objects, x, y, width, height)
 
+			this.recordPlace(
+				area,
+				spec,
+				id,
+				x,
+				y,
+				width,
+				height,
+				spec.verticalFrom === "line" && !Number.isNaN(lineTop) ? lineTop : paragraphTop,
+				this.anchorAt[k * 2 + 1] ?? Number.NaN
+			)
+
 			this.floatObjects[k] = area.page.objectCount
 			this.floatWraps[k] = wraps || objects.textboxes[id] !== undefined ? 1 : 0
 			area.page.addObject(id, layer, -1, x, y, width, height)
@@ -2727,6 +2742,43 @@ export class BlockFlow {
 		return fits
 	}
 
+	// Records where a float at (x, y) is placed when its offsets alone do not say (OutputView.floatPlaces). `top`,
+	// `character`: what verticalPosition and horizontalPosition placed it by.
+	private recordPlace(
+		area: Area,
+		spec: FloatSpec,
+		id: number,
+		x: number,
+		y: number,
+		width: number,
+		height: number,
+		top: number,
+		character: number
+	): void {
+		if (!this.engine.recordMarks) return
+
+		const { turn, mirrored } = area
+		const across = turn !== 0 && printedHorizontally(area, spec)
+		const down = turn !== 0 && printedVertically(area, spec)
+		const onPage = across || down
+
+		// Placed by offsets the page measures on both axes.
+		if (spec.horizontalAlign === undefined && spec.verticalAlign === undefined && (turn === 0 || (across && down))) return
+		// A cell's page is the cell: no offsets from the page put it there.
+		if (onPage && area.inTable && spec.layoutInCell) return
+
+		const from = atReference(spec)
+
+		area.page.floatPlaces ??= new Map()
+		area.page.floatPlaces.set(id, {
+			x: onPage ? 0 : x - horizontalPosition(from, area, width, character),
+			y: onPage ? 0 : y - verticalPosition(from, area, top, height),
+			turn,
+			mirrored,
+			onPage
+		})
+	}
+
 	// Kept on its anchor's page (LayoutCompat.floatsOnAnchorPage): moved up from the page's bottom edge (LibreOffice),
 	// never above its paragraph.
 	private keptOnPage(area: Area, spec: FloatSpec, y: number, height: number, paragraphTop: number): number {
@@ -2745,13 +2797,10 @@ export class BlockFlow {
 		// Where the frame draws it across its text band (Area.mirrored, Area.shift).
 		const sum = textBand(frame) + area.shift
 		const box = turnRect(m, x, area.mirrored ? sum - y - height : y + area.shift, width, height, this.turnedBox)
-		const inCell = area.inTable && spec.layoutInCell
 
-		if (onPageHorizontally(spec) && !(inCell && (spec.horizontalFrom === "page" || spec.horizontalFrom === "margin")))
-			box.x = horizontalPosition(spec, area, box.width, Number.NaN, physical)
+		if (printedHorizontally(area, spec)) box.x = horizontalPosition(spec, area, box.width, Number.NaN, physical)
 
-		if (!followsAnchor(spec) && !(inCell && (spec.verticalFrom === "page" || spec.verticalFrom === "margin")))
-			box.y = verticalPosition(spec, area, 0, box.height, physical)
+		if (printedVertically(area, spec)) box.y = verticalPosition(spec, area, 0, box.height, physical)
 
 		const x0 = unturnX(m, box.x, box.y)
 		const y0 = unturnY(m, box.x, box.y)
@@ -3024,7 +3073,8 @@ export class BlockFlow {
 			this.region,
 			this.story.story,
 			this.built.first,
-			props?.suppressLineNumbers === true ? SourceFlag.NO_LINE_NUMBERS : 0,
+			(props?.suppressLineNumbers === true ? SourceFlag.NO_LINE_NUMBERS : 0) |
+				(engine.recordMarks && this.built.dark ? SourceFlag.DARK : 0),
 			this.built.text,
 			undefined,
 			this.built.firstPart,
@@ -3430,6 +3480,11 @@ function horizontalPosition(spec: FloatSpec, area: Area, width: number, characte
 	return alignWithin(spec.horizontalAlign, start, size, width, frame.odd) ?? start + spec.horizontalOffset
 }
 
+// `spec` where its references begin: neither aligned nor offset.
+function atReference(spec: FloatSpec): FloatSpec {
+	return { ...spec, horizontalAlign: undefined, horizontalOffset: 0, verticalAlign: undefined, verticalOffset: 0 }
+}
+
 // Placed relative to the line holding its anchor (ST_RelFromV line) or to the anchor character (ST_RelFromH character).
 function byAnchorLine(spec: FloatSpec): boolean {
 	return spec.verticalFrom === "line" || spec.horizontalFrom === "character"
@@ -3476,6 +3531,20 @@ function onPageHorizontally(spec: FloatSpec): boolean {
 		default:
 			return false
 	}
+}
+
+// Whether a float of a section's sideways frame is placed on the page as printed, or its margins, on that axis (a
+// table cell holding its page and margins is measured in the frame).
+function printedHorizontally(area: Area, spec: FloatSpec): boolean {
+	const inCell = area.inTable && spec.layoutInCell
+
+	return onPageHorizontally(spec) && !(inCell && (spec.horizontalFrom === "page" || spec.horizontalFrom === "margin"))
+}
+
+function printedVertically(area: Area, spec: FloatSpec): boolean {
+	const inCell = area.inTable && spec.layoutInCell
+
+	return !followsAnchor(spec) && !(inCell && (spec.verticalFrom === "page" || spec.verticalFrom === "margin"))
 }
 
 // The top plus the bottom of a section's sideways frame's text band: a frame mirrored across it (Area.mirrored)

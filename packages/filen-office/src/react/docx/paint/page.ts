@@ -584,21 +584,30 @@ function paintGraphic(
 	layer.appendChild(box(document, "fo-docx-box", x, y, width, height, turn === undefined ? extra : extra + turnCss(turn, x, y)))
 }
 
-// The style colour of the fragment under x on a line (for decorations drawn in the text's colour).
-function colorAt(page: DocxPageData, styles: readonly DocxTextStyle[], line: number, x: number): string {
-	const first = page.lineInts[line * LINE_INTS] ?? 0
-	const count = page.lineInts[line * LINE_INTS + 1] ?? 0
+// The style of the fragment under x (the line's own frame) on a line, -1 for none.
+export function styleAt(
+	text: { readonly lineInts: Int32Array; readonly fragmentFloats: Float32Array; readonly fragmentInts: Int32Array },
+	line: number,
+	x: number
+): number {
+	const first = text.lineInts[line * LINE_INTS] ?? 0
+	const count = text.lineInts[line * LINE_INTS + 1] ?? 0
 	let style = -1
 
 	for (let k = first; k < first + count; k++) {
-		const fx = page.fragmentFloats[k * FRAGMENT_FLOATS] ?? 0
+		const fx = text.fragmentFloats[k * FRAGMENT_FLOATS] ?? 0
 
 		if (fx > x + 0.5) break
 
-		style = page.fragmentInts[k * FRAGMENT_INTS + 2] ?? -1
+		style = text.fragmentInts[k * FRAGMENT_INTS + 2] ?? -1
 	}
 
-	return cssOf(styles[style]).color
+	return style
+}
+
+// The style colour of the fragment under x on a line (for decorations drawn in the text's colour).
+function colorAt(page: DocxPageData, styles: readonly DocxTextStyle[], line: number, x: number): string {
+	return cssOf(styles[styleAt(page, line, x)]).color
 }
 
 function paintDecoration(
@@ -756,22 +765,63 @@ function appendSmallCaps(document: Document, span: HTMLElement, text: string, sm
 	}
 }
 
-// Link ranges of the page by source, for marking fragments.
-function linksBySource(page: DocxPageData): Map<number, number[]> {
-	const out = new Map<number, number[]>()
+// The page's link ranges by source, for marking fragments, and per range the text offset of its first painted piece on
+// the page (-1 for none). Tabs, formats and lines split a range into pieces; that one is the link to the keyboard and
+// screen readers.
+interface PageLinks {
+	readonly bySource: ReadonlyMap<number, readonly number[]>
+	readonly stops: Int32Array
+}
+
+function pageLinks(page: DocxPageData): PageLinks {
+	const bySource = new Map<number, number[]>()
+	const stops = new Int32Array(page.linkCount).fill(-1)
 
 	for (let k = 0; k < page.linkCount; k++) {
 		const source = page.linkInts[k * LINK_INTS] ?? -1
-		const list = out.get(source)
+		const list = bySource.get(source)
 
-		if (list === undefined) out.set(source, [k])
+		if (list === undefined) bySource.set(source, [k])
 		else list.push(k)
 	}
 
-	return out
+	for (let line = 0; line < page.lineCount && page.linkCount > 0; line++) {
+		const ranges = bySource.get(page.lineInts[line * LINE_INTS + 5] ?? -1)
+
+		if (ranges === undefined) continue
+
+		const first = page.lineInts[line * LINE_INTS] ?? 0
+		const count = page.lineInts[line * LINE_INTS + 1] ?? 0
+
+		for (let k = first; k < first + count; k++) {
+			const fi = k * FRAGMENT_INTS
+
+			if (((page.fragmentInts[fi + 3] ?? 0) & FRAGMENT_KIND_MASK) !== FragmentKind.TEXT) continue
+
+			const start = page.fragmentInts[fi] ?? 0
+			const end = page.fragmentInts[fi + 1] ?? 0
+			let at = start
+
+			// The pieces linkPieces() makes.
+			for (const range of ranges) {
+				const from = Math.max(start, page.linkInts[range * LINK_INTS + 1] ?? 0)
+				const to = Math.min(end, page.linkInts[range * LINK_INTS + 2] ?? 0)
+
+				if (to <= from || from < at) continue
+
+				const stop = stops[range] ?? -1
+
+				at = to
+
+				if (stop < 0 || from < stop) stops[range] = from
+			}
+		}
+	}
+
+	return { bySource, stops }
 }
 
-// The fragment's text split at link boundaries: [start, end, link index or -1] pieces in order.
+// The fragment's text split at link boundaries: [start, end, link range or -1] pieces in order.
 function linkPieces(page: DocxPageData, ranges: readonly number[] | undefined, start: number, end: number): [number, number, number][] {
 	if (ranges === undefined) return [[start, end, -1]]
 
@@ -785,7 +835,7 @@ function linkPieces(page: DocxPageData, ranges: readonly number[] | undefined, s
 		if (to <= from || from < at) continue
 		if (from > at) pieces.push([at, from, -1])
 
-		pieces.push([from, to, page.linkInts[k * LINK_INTS + 3] ?? -1])
+		pieces.push([from, to, k])
 		at = to
 	}
 
@@ -794,16 +844,40 @@ function linkPieces(page: DocxPageData, ranges: readonly number[] | undefined, s
 	return pieces
 }
 
-function markLink(element: HTMLElement, link: number, tables: DocxTables): void {
+// What a link's text reads as: tabs, breaks and inline objects as spaces.
+function linkName(text: string): string {
+	return text.replace(/[\s\ufffc]+/g, " ").trim()
+}
+
+// Marks a painted piece of a link range: clickable, and the range's stop also a link named by the range's whole text
+// (`text` is the source's).
+function markLink(
+	element: HTMLElement,
+	page: DocxPageData,
+	range: number,
+	from: number,
+	to: number,
+	text: string,
+	links: PageLinks,
+	tables: DocxTables
+): void {
+	const at = range * LINK_INTS
+	const link = page.linkInts[at + 3] ?? -1
 	const target = tables.links[link]
 
 	if (target === undefined) return
 
 	element.dataset["foLink"] = String(link)
+
+	if (target.tooltip !== undefined) element.title = target.tooltip
+	if (links.stops[range] !== from) return
+
+	const name = linkName(text.slice(page.linkInts[at + 1] ?? 0, page.linkInts[at + 2] ?? 0))
+
 	element.setAttribute("role", "link")
 	element.tabIndex = 0
 
-	if (target.tooltip !== undefined) element.title = target.tooltip
+	if (name !== linkName(text.slice(from, to))) element.setAttribute("aria-label", name)
 }
 
 // lineLook()'s output, reused line after line: its numbers, and the text it shows as [start, end) ranges of
@@ -842,7 +916,7 @@ function lookRange(start: number, end: number): void {
 // fragments with their text, styles and links, decorations, and the separator copying adds after it. Written
 // to lookValues (the count is returned) and lookRanges, so comparing a laid-out line with a painted one
 // allocates nothing.
-function lineLook(page: DocxPageData, line: number, links: Map<number, number[]>): number {
+function lineLook(page: DocxPageData, line: number, links: PageLinks): number {
 	const lf = line * LINE_FLOATS
 	const li = line * LINE_INTS
 	const top = page.lineFloats[lf] ?? 0
@@ -851,7 +925,7 @@ function lineLook(page: DocxPageData, line: number, links: Map<number, number[]>
 	const flags = page.lineInts[li + 4] ?? 0
 	const source = page.lineInts[li + 5] ?? -1
 	const text = page.sourceTexts[source] ?? ""
-	const sourceLinks = links.get(source)
+	const sourceLinks = links.bySource.get(source)
 	let n = 0
 	let lastEnd = 0
 
@@ -891,8 +965,10 @@ function lineLook(page: DocxPageData, line: number, links: Map<number, number[]>
 		let at = start
 
 		for (const range of sourceLinks ?? NO_LINKS) {
-			const from = Math.max(start, page.linkInts[range * LINK_INTS + 1] ?? 0)
-			const to = Math.min(end, page.linkInts[range * LINK_INTS + 2] ?? 0)
+			const linkStart = page.linkInts[range * LINK_INTS + 1] ?? 0
+			const linkEnd = page.linkInts[range * LINK_INTS + 2] ?? 0
+			const from = Math.max(start, linkStart)
+			const to = Math.min(end, linkEnd)
 			const link = page.linkInts[range * LINK_INTS + 3] ?? -1
 
 			if (to <= from || from < at) continue
@@ -904,6 +980,14 @@ function lineLook(page: DocxPageData, line: number, links: Map<number, number[]>
 			lookValue(n++, link)
 			lookValue(n++, from - start)
 			lookValue(n++, to - start)
+
+			// The range's stop shows its whole text too (its name).
+			const stop = links.stops[range] === from
+
+			lookValue(n++, stop ? linkEnd - linkStart : 0)
+
+			if (stop) lookRange(linkStart, linkEnd)
+
 			pieces++
 		}
 
@@ -1076,7 +1160,7 @@ function paintLine(
 	page: DocxPageData,
 	tables: DocxTables,
 	line: number,
-	links: Map<number, number[]>,
+	links: PageLinks,
 	look: LineLook,
 	paints?: TextPaintTables
 ): PaintedLine {
@@ -1089,7 +1173,7 @@ function paintLine(
 	const flags = page.lineInts[li + 4] ?? 0
 	const source = page.lineInts[li + 5] ?? -1
 	const text = page.sourceTexts[source] ?? ""
-	const sourceLinks = links.get(source)
+	const sourceLinks = links.bySource.get(source)
 	const textGroup = group(document, lineTop)
 	// The line's spans in logical (text) order: right-to-left runs are laid out visually, but copying and
 	// screen readers follow the DOM.
@@ -1142,7 +1226,11 @@ function paintLine(
 			// An upright cluster of sideways text: turned back about the centre of its box (the span's top is the
 			// ascent above the baseline).
 			if ((info & FragmentFlag.UPRIGHT) !== 0) {
-				extra += `transform:rotate(-90deg) ${scaled};transform-origin:${px(width / 2)}px ${px((css.ascent + Math.max(0, px(style?.descent))) / 2)}px;`
+				const centre = px(width / 2)
+				// The box is as wide as the scaled text: scaled from its left edge, as upright text is.
+				const stretched = scaled === "" ? "" : `translateX(-${centre}px) ${scaled} translateX(${centre}px)`
+
+				extra += `transform:rotate(-90deg) ${stretched};transform-origin:${centre}px ${px((css.ascent + Math.max(0, px(style?.descent))) / 2)}px;`
 			} else if (scaled.length > 0) {
 				extra += `transform:${scaled};`
 			}
@@ -1165,7 +1253,8 @@ function paintLine(
 
 			// A link covering the whole fragment marks the span itself; a partial one becomes an inline child,
 			// so the browser places it exactly where its text runs.
-			for (const [from, to, link] of pieces) {
+			for (const [from, to, range] of pieces) {
+				const link = range < 0 ? -1 : (page.linkInts[range * LINK_INTS + 3] ?? -1)
 				const content = text.slice(from, to)
 				const target = link >= 0 && pieces.length > 1 ? document.createElement("span") : span
 
@@ -1173,7 +1262,7 @@ function paintLine(
 				else if (smallCaps) appendSmallCaps(document, target, content, css.smallCapsFont)
 				else target.appendChild(document.createTextNode(content))
 
-				if (link >= 0) markLink(target, link, tables)
+				if (link >= 0) markLink(target, page, range, from, to, text, links, tables)
 				if (target !== span) span.appendChild(target)
 			}
 
@@ -1579,7 +1668,7 @@ export function paintPage(page: DocxPageData, context: PagePaintContext): Painte
 	paintGraphics(document, page, tables, graphics, turns)
 
 	const stack = stacking(page)
-	const links = linksBySource(page)
+	const links = pageLinks(page)
 	const lines: PaintedLine[] = []
 	const texts: PaintedText[] = []
 
@@ -1646,7 +1735,7 @@ export function patchPage(
 ): { painted: PaintedPage; added: readonly PaintedObject[]; removed: readonly PaintedObject[] } {
 	const { document, tables } = context
 	const parts = painted.parts
-	const links = linksBySource(page)
+	const links = pageLinks(page)
 	const stack = stacking(page)
 	const turns = pageTurns(page)
 	const old = painted.lines
