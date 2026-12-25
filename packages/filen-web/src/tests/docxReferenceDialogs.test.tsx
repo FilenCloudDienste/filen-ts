@@ -27,7 +27,7 @@ vi.mock("@filen/office/core/docx/paged", () => ({
 
 		return targets
 	},
-	docxBookmarks: () => [{ name: "Total" }],
+	docxBookmarks: () => [{ name: "Total" }, { name: "bookmark=id.30j0zll" }, { name: "Two words" }],
 	docxCaptionLabels: () => targets.labels
 }))
 // A native select in place of the popup one (jsdom has no layout for it to open in).
@@ -160,6 +160,23 @@ describe("References dialogs", () => {
 		expect(run).toHaveBeenCalledWith({
 			type: "crossref.insert",
 			target: { kind: "bookmark", name: "Total" },
+			show: "text",
+			hyperlink: true,
+			position: false
+		})
+	})
+
+	it("offers the bookmarks a field code can name, whatever producer named them", () => {
+		const run = vi.fn(() => true)
+		const note = { session: { ...session }, body: { session } } as unknown as PagedEditor
+
+		render(createElement(DocxCrossReferenceDialog, { editor: note, enabled: () => true, run, close: () => undefined }))
+		expect(screen.queryByRole("button", { name: "Two words" })).toBeNull()
+		fireEvent.click(screen.getByRole("button", { name: "bookmark=id.30j0zll" }))
+		fireEvent.submit(formOf(screen.getByRole("button", { name: "bookmark=id.30j0zll" })))
+		expect(run).toHaveBeenCalledWith({
+			type: "crossref.insert",
+			target: { kind: "bookmark", name: "bookmark=id.30j0zll" },
 			show: "text",
 			hyperlink: true,
 			position: false

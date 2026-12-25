@@ -1,4 +1,4 @@
-import type { DocxEditorCommandType, DocxEditorSnapshot } from "@filen/office/core/docx/edit"
+import { parseDocxEditorCommand, type DocxEditorCommandType, type DocxEditorSnapshot } from "@filen/office/core/docx/edit"
 import { useRef } from "react"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import type { DocxObjectPress } from "@filen/office/react/docx/editor"
@@ -203,7 +203,21 @@ export function fieldNameKey(type: string): PreviewKey | undefined {
 
 // A catalogue field's example code naming `bookmark` where it names one (REF, PAGEREF).
 export function fieldExample(example: string, bookmark: string | undefined): string {
-	return bookmark === undefined ? example : example.replace("_Ref1", bookmark)
+	return bookmark === undefined ? example : example.replace("_Ref1", () => bookmark)
+}
+
+// The bookmarks a field code can name (a document's own may have names one cannot hold).
+export function usableBookmarks<T extends { readonly name: string }>(bookmarks: readonly T[]): readonly T[] {
+	return bookmarks.filter(
+		({ name }) =>
+			parseDocxEditorCommand({
+				type: "crossref.insert",
+				target: { kind: "bookmark", name },
+				show: "text",
+				hyperlink: true,
+				position: false
+			}) !== undefined
+	)
 }
 
 // The Insert ▸ Table grid: columns × rows.

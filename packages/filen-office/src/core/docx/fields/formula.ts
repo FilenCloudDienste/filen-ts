@@ -102,7 +102,7 @@ function tokenize(text: string, symbols: FormulaSymbols): Token[] {
 		if (/[\p{L}_]/u.test(char)) {
 			let end = at
 
-			while (end < text.length && /[\p{L}\p{N}_:]/u.test(text[end] ?? "")) end++
+			while (end < text.length && /[\p{L}\p{M}\p{N}_:]/u.test(text[end] ?? "")) end++
 
 			out.push({ kind: "name", text: text.slice(at, end) })
 			at = end

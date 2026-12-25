@@ -1,4 +1,15 @@
-import { boolArg, choiceArg, field, hasControl, intArg, optional, stringArg, type DocxCommandInfo, type DocxCommandParser } from "./base"
+import {
+	anchorArg,
+	boolArg,
+	choiceArg,
+	field,
+	hasControl,
+	intArg,
+	optional,
+	stringArg,
+	type DocxCommandInfo,
+	type DocxCommandParser
+} from "./base"
 
 // Fields, bookmarks and tables of contents. Updates are explicit, as in Word (Update Field, F9, Update Table):
 // they wait for layout (page numbers), so they run asynchronously.
@@ -126,9 +137,9 @@ const SOURCE_TEXT_MAX = 255
 const SOURCE_URL_MAX = 2048
 // Characters a recipient list may hold.
 export const MERGE_TEXT_MAX = 16 * 1024 * 1024
-// A merge field name: Word's field names (letters, digits, underscores; spaces become underscores), 40 at most.
-// A field of the recipient list may be named otherwise (its heading), up to MERGE_FIELD_NAME_MAX.
-export const MERGE_FIELD_NAME = /^\p{L}[\p{L}\p{N}_ ]{0,39}$/u
+// A merge field name: Word's field names (letters and their marks, digits, underscores; spaces become underscores),
+// 40 at most. A field of the recipient list may be named otherwise (its heading), up to MERGE_FIELD_NAME_MAX.
+export const MERGE_FIELD_NAME = /^\p{L}[\p{L}\p{M}\p{N}_ ]{0,39}$/u
 export const MERGE_FIELD_NAME_MAX = 255
 
 export type DocxCaptionPosition = "above" | "below"
@@ -235,19 +246,22 @@ export const FIELD_CATALOGUE: readonly { readonly type: string; readonly example
 	{ type: "INDEX", example: ' INDEX \\e ", " ' }
 ]
 
-// Word's bookmark names: a letter, then letters, digits and underscores, 40 at most (hidden ones, starting
-// with "_", are Word's own). Here, not with the bookmarks, so the command parsers stay free of the engine.
-export const BOOKMARK_NAME = /^\p{L}[\p{L}\p{N}_]{0,39}$/u
-// An existing bookmark: Word's hidden ones included.
-export const ANY_BOOKMARK_NAME = /^[\p{L}_][\p{L}\p{N}_]{0,39}$/u
+// A new bookmark's name, as Word takes one: a letter, then letters, their combining marks (the vowel signs and
+// tone marks of Thai or Hindi), digits and underscores, 40 at most (hidden ones, starting with "_", are Word's
+// own). Here, not with the bookmarks, so the command parsers stay free of the engine.
+export const BOOKMARK_NAME = /^\p{L}[\p{L}\p{M}\p{N}_]{0,39}$/u
+// A bookmark name the editor writes: Word's hidden ones included. One the file holds may be anything (anchorArg).
+export const ANY_BOOKMARK_NAME = /^[\p{L}_][\p{L}\p{M}\p{N}_]{0,39}$/u
+// An existing bookmark a cross-reference can name: its field code holds the name as one word, unquoted.
+const REFERENCE_NAME = /^[^\s"\\]+$/
 // A date picture: no quotes or backslashes (it is written inside a quoted switch argument).
 const DATE_PICTURE = /^[\p{L}\p{N} .,:/\-']{1,64}$/u
 // A field code: printable, at most what Word's field dialog takes.
 const INSTRUCTION = /^\P{Cc}{1,255}$/u
 const CATALOGUE_TYPES: ReadonlySet<string> = new Set(FIELD_CATALOGUE.map(entry => entry.type))
-// A caption label: Word's built-in ones and those a user adds (letters, digits and spaces; its SEQ identifier has
-// "_" for each space).
-export const CAPTION_LABEL = /^\p{L}[\p{L}\p{N} ]{0,38}[\p{L}\p{N}]$|^\p{L}$/u
+// A caption label: Word's built-in ones and those a user adds (letters and their marks, digits and spaces; its SEQ
+// identifier has "_" for each space).
+export const CAPTION_LABEL = /^\p{L}[\p{L}\p{M}\p{N} ]{0,38}[\p{L}\p{M}\p{N}]$|^\p{L}$/u
 // Text of a caption or an index entry: printable, without the field code's quote and switch characters in entries.
 const CAPTION_TEXT_MAX = 255
 const INDEX_TEXT = /^[^"\\:]{1,255}$/u
@@ -304,21 +318,21 @@ export const parseFieldCommand: DocxCommandParser<FieldCommand> = (type, value):
 
 			return caretLanguage.value === undefined ? { type, instruction } : { type, instruction, caretLanguage: caretLanguage.value }
 		}
-		case "bookmark.add":
-		case "bookmark.delete": {
+		case "bookmark.add": {
 			const name = stringArg(value, "name", 40, 1)
 
-			return name === undefined || !(type === "bookmark.add" ? BOOKMARK_NAME : ANY_BOOKMARK_NAME).test(name)
-				? undefined
-				: { type, name }
+			return name === undefined || !BOOKMARK_NAME.test(name) ? undefined : { type, name }
+		}
+		case "bookmark.delete": {
+			const name = anchorArg(value, "name")
+
+			return name === undefined ? undefined : { type, name }
 		}
 		case "bookmark.rename": {
-			const name = stringArg(value, "name", 40, 1)
+			const name = anchorArg(value, "name")
 			const to = stringArg(value, "to", 40, 1)
 
-			return name === undefined || to === undefined || !ANY_BOOKMARK_NAME.test(name) || !BOOKMARK_NAME.test(to)
-				? undefined
-				: { type, name, to }
+			return name === undefined || to === undefined || !BOOKMARK_NAME.test(to) ? undefined : { type, name, to }
 		}
 		case "caption.insert": {
 			const label = stringArg(value, "label", 40, 1)
@@ -482,9 +496,9 @@ function crossReferenceTarget(value: unknown): DocxCrossReferenceTarget | undefi
 
 	switch (kind) {
 		case "bookmark": {
-			const name = stringArg(value, "name", 40, 1)
+			const name = anchorArg(value, "name")
 
-			return name === undefined || !ANY_BOOKMARK_NAME.test(name) ? undefined : { kind, name }
+			return name === undefined || !REFERENCE_NAME.test(name) ? undefined : { kind, name }
 		}
 		case "paragraph":
 		case "note": {

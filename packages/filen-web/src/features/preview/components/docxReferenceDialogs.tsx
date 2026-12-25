@@ -18,6 +18,7 @@ import {
 	type PagedEditor
 } from "@filen/office/core/docx/paged"
 import { DocxChoiceField, DocxPickRows } from "@/features/preview/components/docxFields"
+import { usableBookmarks } from "@/features/preview/components/docxInsert.logic"
 import { selectedText } from "@/features/preview/components/docxEditorFind.logic"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
@@ -314,7 +315,11 @@ function bookmarksOnly(editor: PagedEditor): DocxReferenceTargets {
 export function DocxCrossReferenceDialog({ editor, enabled, run, close }: DocxReferenceDialogProps) {
 	const { t } = useTranslation("preview")
 	const [inBody] = useState(() => editor.session === editor.body.session)
-	const [targets] = useState(() => (inBody ? docxReferenceTargets(editor) : bookmarksOnly(editor)))
+	const [targets] = useState(() => {
+		const found = inBody ? docxReferenceTargets(editor) : bookmarksOnly(editor)
+
+		return { ...found, bookmarks: usableBookmarks(found.bookmarks) }
+	})
 	const [kind, setKind] = useState<ReferenceKind>(inBody ? "heading" : "bookmark")
 	const [show, setShow] = useState<ReferenceShow>(showsOf(kind)[0] ?? "text")
 	const [selected, setSelected] = useState(-1)

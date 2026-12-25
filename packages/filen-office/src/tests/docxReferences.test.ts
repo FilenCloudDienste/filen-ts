@@ -225,6 +225,47 @@ describe("insert table of figures", () => {
 		expect(doc.textContent).toContain("Figure 1: Results")
 		await save(opened)
 	})
+
+	it.each([
+		["Thai", "รูปที่", "ผลลัพธ์"],
+		["Hindi", "चित्र", "परिणाम"],
+		["Bengali", "তালিকা", "ফলাফল"]
+	])("labels, lists and bookmarks in %s, whose words hold combining marks", async (_, label, name) => {
+		const opened = await open({ body: p("Start") + p("Chart") + p("More") })
+		const editor = opened.editor
+		const session = editor.session
+		const run = async (value: object): Promise<unknown> => {
+			const command = parseDocxEditorCommand(value)
+			const ran = command === undefined ? "refused" : await editor.execute(command)
+
+			await settleAll(editor)
+
+			return ran
+		}
+
+		select(editor, find(session.state.doc, "Chart") + 1)
+		expect(await run({ type: "caption.insert", label, ...caption })).toBe(true)
+
+		const more = find(session.state.doc, "More")
+
+		select(editor, more, more + 4)
+		expect(await run({ type: "bookmark.add", name })).toBe(true)
+		select(editor, 1)
+		expect(await run({ type: "toc.insertFigures", label, hyperlinks: true })).toBe(true)
+		expect(session.state.doc.textContent).toContain(`${label} 1: Results`)
+
+		const saved = await save(opened)
+		const xml = await read(saved)
+
+		expect(xml).toContain(` SEQ ${label} \\* ARABIC `)
+		expect(xml).toContain(` TOC \\h \\z \\c "${label}" `)
+		expect(xml).toContain(`w:name="${name}"`)
+
+		const reopened = docxReferenceTargets((await open(saved)).editor)
+
+		expect(reopened.labels).toContain(label)
+		expect(reopened.bookmarks.map(bookmark => bookmark.name)).toEqual([name])
+	})
 })
 
 describe("insert cross-reference", () => {
@@ -233,7 +274,9 @@ describe("insert cross-reference", () => {
 
 		expect(parseDocxEditorCommand({ ...base, target: { kind: "note", pos: 3 }, show: "number" })).toBeUndefined()
 		expect(parseDocxEditorCommand({ ...base, target: { kind: "caption", pos: 3, part: "all" }, show: "text" })).toBeUndefined()
-		expect(parseDocxEditorCommand({ ...base, target: { kind: "bookmark", name: "a b" }, show: "text" })).toBeUndefined()
+		// A bookmark's name is a word of the field code.
+		for (const name of ["a b", "a\u00a0b", 'a"b', "a\\b", "a\u0000b", ""])
+			expect(parseDocxEditorCommand({ ...base, target: { kind: "bookmark", name }, show: "text" }), name).toBeUndefined()
 		expect(parseDocxEditorCommand({ ...base, target: { kind: "paragraph", pos: -1 }, show: "text" })).toBeUndefined()
 		expect(parseDocxEditorCommand({ ...base, target: { kind: "paragraph", pos: 4 }, show: "numberFullContext" })).toEqual({
 			...base,
@@ -318,6 +361,30 @@ describe("insert cross-reference", () => {
 			).toBe(true)
 
 		expect(paragraphs(session.state.doc)[2]).toBe("Body{REF=Figure 1}{REF=Results}{REF=above}")
+	})
+
+	it("references a bookmark another producer named", async () => {
+		for (const name of ["bookmark=id.30j0zll", "1", "my-heading", "a".repeat(300)]) {
+			const opened = await open({
+				body: `<w:p><w:bookmarkStart w:id="1" w:name="${name}"/><w:r><w:t>Results</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>${p("See ")}`
+			})
+			const editor = opened.editor
+			const command = parseDocxEditorCommand({
+				type: "crossref.insert",
+				target: { kind: "bookmark", name },
+				show: "text",
+				hyperlink: true,
+				position: false
+			})
+
+			if (command === undefined) throw new Error(`refused: ${name}`)
+
+			select(editor, editor.session.state.doc.content.size - 1)
+			expect(await editor.execute(command)).toBe(true)
+			expect(paragraphText(editor.session.state.doc.child(1))).toBe("See {REF=Results}")
+			expect(parseFieldCode(` REF ${name} \\h `).args).toEqual([name])
+			expect(await read(await save(opened))).toContain(` REF ${name} \\h `)
+		}
 	})
 
 	it("references a bookmark by name, and a footnote by its number", async () => {

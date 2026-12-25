@@ -18,6 +18,12 @@ type Ctx = (typeof Ctx)[keyof typeof Ctx]
 
 const SDT_LEVEL_OF_CTX: readonly SdtLevel[] = [SdtLevel.Block, SdtLevel.Run, SdtLevel.Run, SdtLevel.Row, SdtLevel.Cell]
 
+// Bookmark ids end below 2 ** 31 (Word refuses larger ones): new ones go on from the largest below this, so that a
+// document's own near the end or past it leave them room.
+const BOOKMARK_IDS = 2 ** 30
+
+const bookmarkId = (id: number): number => (id < BOOKMARK_IDS ? id : -1)
+
 export interface SectionSeed {
 	readonly part: number
 	// The paragraph whose pPr carries the sectPr, or the body's final SectionProperties item.
@@ -899,7 +905,7 @@ class PartBuilder {
 				if (!start && bookmarks.end.get(row) < 0) bookmarks.end.set(row, item)
 
 				this.setAux(item, row)
-				this.shared.maxIds.bookmark = Math.max(this.shared.maxIds.bookmark, reader.int(node, Ns.W, "id", -1))
+				this.shared.maxIds.bookmark = Math.max(this.shared.maxIds.bookmark, bookmarkId(reader.int(node, Ns.W, "id", -1)))
 
 				return
 			}
@@ -988,7 +994,11 @@ class PartBuilder {
 								? "revision"
 								: undefined
 
-				if (space !== undefined) max[space] = Math.max(max[space], reader.int(at, Ns.W, "id", -1))
+				if (space === undefined) continue
+
+				const id = reader.int(at, Ns.W, "id", -1)
+
+				max[space] = Math.max(max[space], space === "bookmark" ? bookmarkId(id) : id)
 			}
 		}
 	}

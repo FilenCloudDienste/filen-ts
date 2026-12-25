@@ -3,7 +3,7 @@ import { TextSelection } from "prosemirror-state"
 import { Mapping } from "prosemirror-transform"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { bytesSource, OpcPackage } from "@filen/office/core/opc"
-import { docxSchema, type DocxEditContext } from "@filen/office/core/docx/edit"
+import { docxSchema, parseDocxEditorCommand, type DocxEditContext } from "@filen/office/core/docx/edit"
 import { prepareDocxSave, saveDocx, serializeDocx } from "@filen/office/core/docx/write"
 import { parseXml } from "@filen/office/core/xml"
 import type { CheckInput } from "../core/docx/write/checks/index"
@@ -11,7 +11,7 @@ import { fieldChecks } from "../core/docx/write/checks/fields"
 import { Region, type DocxPackage } from "@filen/office/core/docx"
 import { hitObject, type PagedEditor } from "@filen/office/core/docx/paged"
 import { markInternal } from "../core/docx/edit/invariants/index"
-import { sessionBookmarks } from "../core/docx/fields/bookmarks"
+import { canDeleteBookmark, canRenameBookmark, sessionBookmarks } from "../core/docx/fields/bookmarks"
 import * as fieldFormat from "../core/docx/fields/format"
 import { datePicture, numericPicture, parseFieldCode } from "../core/docx/fields/evaluate"
 import { numberSwitchFormat, numberText } from "../core/docx/layout/fields"
@@ -1371,6 +1371,102 @@ describe("bookmarks", () => {
 		xml = await read(await save(opened))
 		expect(xml).not.toContain("Kept")
 		expect(xml).toContain('w:name="Delta"')
+	})
+
+	it("deletes, renames and links to bookmarks named as other producers name them", async () => {
+		const mark = (id: number, name: string, text: string): string =>
+			`<w:p><w:bookmarkStart w:id="${String(id)}" w:name="${name}"/><w:r><w:t>${text}</w:t></w:r><w:bookmarkEnd w:id="${String(id)}"/></w:p>`
+		const long = "Deaths of key people involved with the Apollo program"
+		const opened = await open({
+			body: mark(1, "bookmark=id.30j0zll", "Alpha") + mark(2, "1", "Beta") + mark(3, long, "Gamma") + p("Delta")
+		})
+		const editor = opened.editor
+		// As a host sends one: through the parser.
+		const run = (value: object): unknown => {
+			const command = parseDocxEditorCommand(value)
+
+			return command === undefined ? "refused" : editor.execute(command)
+		}
+		const names = (): string[] => sessionBookmarks(editor.session).list.map(bookmark => bookmark.name)
+		const at = find(editor.session.state.doc, "Delta")
+
+		select(editor, at, at + 5)
+		expect(run({ type: "link.set", anchor: "bookmark=id.30j0zll" })).toBe(true)
+		expect(await read(await save(opened))).toContain('<w:hyperlink w:anchor="bookmark=id.30j0zll"')
+		expect(run({ type: "bookmark.rename", name: long, to: "Apollo" })).toBe(true)
+		expect(run({ type: "bookmark.delete", name: "1" })).toBe(true)
+		expect(names()).toEqual(["bookmark=id.30j0zll", "Apollo"])
+		expect(run({ type: "bookmark.delete", name: "bookmark=id.30j0zll" })).toBe(true)
+
+		const xml = await read(await save(opened))
+
+		expect([...xml.matchAll(/<w:bookmarkStart [^>]*w:name="([^"]*)"/g)].map(match => match[1])).toEqual(["Apollo"])
+		expect(xml).toContain("<w:t>Alpha</w:t>")
+		expect(xml).toContain("<w:t>Beta</w:t>")
+	})
+
+	it("tells which bookmarks can be deleted or renamed: not those a save could not write", async () => {
+		const opened = await open({
+			body:
+				'<w:p><w:bookmarkStart w:id="1" w:name="Inside"/><w:r><w:t>Alpha</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>' +
+				'<w:p><w:bookmarkStart w:id="2" w:name="Across"/><w:r><w:t>Beta</w:t></w:r></w:p><w:bookmarkEnd w:id="2"/>' +
+				`<w:bookmarkStart w:id="3" w:name="Outside"/>${p("Gamma")}<w:bookmarkEnd w:id="3"/>${p("Delta")}` +
+				'<w:p><w:bookmarkStart w:id="4" w:name="Endless"/><w:r><w:t>Epsilon</w:t></w:r></w:p>' +
+				'<w:p><w:bookmarkStart w:id="-5" w:name="Negative"/><w:r><w:t>Zeta</w:t></w:r><w:bookmarkEnd w:id="-5"/></w:p>' +
+				'<w:p><w:bookmarkStart w:id="4294967295" w:name="Large"/><w:r><w:t>Eta</w:t></w:r><w:bookmarkEnd w:id="4294967295"/></w:p>'
+		})
+		const editor = opened.editor
+		const answers = sessionBookmarks(editor.session).list.map(bookmark => ({
+			name: bookmark.name,
+			rename: canRenameBookmark(bookmark),
+			delete: canDeleteBookmark(bookmark)
+		}))
+
+		expect(answers).toEqual([
+			{ name: "Inside", rename: true, delete: true },
+			{ name: "Across", rename: true, delete: false },
+			{ name: "Outside", rename: false, delete: false },
+			{ name: "Endless", rename: false, delete: true },
+			{ name: "Negative", rename: false, delete: true },
+			{ name: "Large", rename: false, delete: true }
+		])
+
+		for (const { name, rename, delete: deletes } of answers) {
+			expect(editor.execute({ type: "bookmark.rename", name, to: `${name}2` })).toBe(rename)
+			await save(opened)
+			expect(editor.execute({ type: "bookmark.delete", name: rename ? `${name}2` : name })).toBe(deletes)
+			await save(opened)
+		}
+	})
+
+	it("adds and moves bookmarks in a document whose bookmark ids leave none after them", async () => {
+		for (const id of ["2147483647", "4294967295"]) {
+			const opened = await open({
+				body: `<w:p><w:bookmarkStart w:id="7" w:name="Low"/><w:bookmarkEnd w:id="7"/><w:bookmarkStart w:id="${id}" w:name="Large"/><w:r><w:t>Alpha</w:t></w:r><w:bookmarkEnd w:id="${id}"/></w:p>${p("Beta")}`
+			})
+			const editor = opened.editor
+			const beta = find(editor.session.state.doc, "Beta")
+
+			select(editor, beta, beta + 4)
+			expect(editor.execute({ type: "bookmark.add", name: "New" })).toBe(true)
+			expect(await read(await save(opened))).toMatch(/<w:bookmarkStart w:id="8" w:name="New"\/>/)
+			expect(editor.execute({ type: "bookmark.add", name: "Large" })).toBe(true)
+			expect(await read(await save(opened))).toMatch(/<w:bookmarkStart w:id="(?:9|2147483647)" w:name="Large"\/>/)
+		}
+	})
+
+	it("moves a bookmark whose id a new marker cannot have", async () => {
+		const opened = await open({
+			body: `<w:p><w:bookmarkStart w:id="-5" w:name="Negative"/><w:r><w:t>Alpha</w:t></w:r><w:bookmarkEnd w:id="-5"/></w:p>${p("Beta")}`
+		})
+		const editor = opened.editor
+		const beta = find(editor.session.state.doc, "Beta")
+
+		select(editor, beta, beta + 4)
+		expect(editor.execute({ type: "bookmark.add", name: "Negative" })).toBe(true)
+		expect(await read(await save(opened))).toMatch(
+			/<w:bookmarkStart w:id="0" w:name="Negative"\/><w:r><w:t[^>]*>Beta<\/w:t><\/w:r><w:bookmarkEnd w:id="0"\/>/
+		)
 	})
 })
 

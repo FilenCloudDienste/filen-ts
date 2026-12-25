@@ -63,7 +63,15 @@ export {
 export { canAddSources, documentSources, loadedSources, type BibliographySources, type DocxSource } from "../fields/bibliography"
 export { insertableMergeField, mergeRecipients, mergeRecord, type MergeRecipients } from "../fields/merge"
 export { crossReferenceRefusal, type DocxCrossReferenceRefusal } from "./handlers/references"
-export { MAX_BOOKMARK_NAME, sessionBookmarks, validBookmarkName, type BookmarkIndex, type DocxBookmark } from "../fields/bookmarks"
+export {
+	MAX_BOOKMARK_NAME,
+	canDeleteBookmark,
+	canRenameBookmark,
+	sessionBookmarks,
+	validBookmarkName,
+	type BookmarkIndex,
+	type DocxBookmark
+} from "../fields/bookmarks"
 export {
 	DEFAULT_DATE_PICTURE,
 	DEFAULT_TIME_PICTURE,

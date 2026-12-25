@@ -150,6 +150,17 @@ export function hasControl(text: string): boolean {
 	return false
 }
 
+// Characters a link's target, its anchor or the name of a bookmark in the file may have.
+export const MAX_LINK_TARGET = 2048
+
+// The name of a place the document or a link's target already has: whatever its producer called it (w:name and
+// w:anchor are free strings).
+export function anchorArg(value: object, key: string): string | undefined {
+	const out = stringArg(value, key, MAX_LINK_TARGET, 1)
+
+	return out === undefined || hasControl(out) ? undefined : out
+}
+
 // Commands whose strings are written as they are (attribute values, field codes, marks), not cleaned as typed
 // text is.
 const VERBATIM_TEXT: ReadonlySet<string> = new Set([

@@ -288,7 +288,9 @@ const INVALID: readonly object[] = [
 	{ type: "link.set", target: "", anchor: "B" },
 	{ type: "link.set", target: 5, anchor: "B" },
 	{ type: "link.set", target: `https://a/${"a".repeat(2048)}`, anchor: "B" },
-	{ type: "link.set", anchor: "1starts-with-digit" },
+	{ type: "link.set", anchor: "" },
+	{ type: "link.set", anchor: "a\u0000b" },
+	{ type: "link.set", anchor: 5 },
 	{ type: "comment.add" },
 	{ type: "comment.reply", id: "abc", text: "x" },
 	{ type: "comment.resolve", id: 3 },
@@ -315,9 +317,15 @@ const INVALID: readonly object[] = [
 	{ type: "toc.insert", levels: 10, hyperlinks: true },
 	{ type: "insert.date", format: "<script>" },
 	{ type: "bookmark.add", name: "_Toc123" },
+	{ type: "bookmark.add", name: "my-heading" },
+	{ type: "bookmark.add", name: "\u0e31ผล" },
+	{ type: "bookmark.delete", name: "" },
+	{ type: "bookmark.delete", name: "a\u0000b" },
 	{ type: "insert.field", instruction: "MERGEFIELD Name" },
 	{ type: "insert.field", instruction: "PAGE\u0000" },
 	{ type: "bookmark.rename", name: "Results", to: "_Toc1" },
+	{ type: "bookmark.rename", name: "my-heading", to: "my-title" },
+	{ type: "bookmark.rename", name: "", to: "Results" },
 	{ type: "caption.insert", label: "Figure_1", position: "below", format: "ARABIC", excludeLabel: false, text: "" },
 	{ type: "toc.insertFigures", label: "", hyperlinks: true },
 	{ type: "crossref.insert", target: { kind: "note", pos: 1 }, show: "text", hyperlink: true, position: false },
@@ -494,11 +502,20 @@ describe("docx editor command registry", () => {
 		})
 		expect(parseDocxEditorCommand({ type: "table.cell.shading", fill: null })).toEqual({ type: "table.cell.shading", fill: null })
 		expect(parseDocxEditorCommand({ type: "link.set", anchor: "_Toc1" })).toEqual({ type: "link.set", anchor: "_Toc1" })
-		// Bookmark names as bookmark.add takes them: Unicode letters and digits, 40 characters at most.
-		for (const anchor of ["Einführung", "Глава1", "Résumé_2"])
-			expect(parseDocxEditorCommand({ type: "link.set", anchor }), anchor).toEqual({ type: "link.set", anchor })
-		expect(parseDocxEditorCommand({ type: "link.set", anchor: `É${"a".repeat(39)}` })).toBeDefined()
-		expect(parseDocxEditorCommand({ type: "link.set", anchor: `É${"a".repeat(40)}` })).toBeUndefined()
+		// A bookmark the document has goes by any name another producer gave it.
+		for (const name of ["Einführung", "Глава1", "Résumé_2", "ผลลัพธ์", "1", "bookmark=id.30j0zll", "Fig. 1-a", `É${"a".repeat(40)}`])
+			for (const command of [
+				{ type: "link.set", anchor: name },
+				{ type: "bookmark.delete", name },
+				{ type: "bookmark.rename", name, to: "Results" }
+			])
+				expect(parseDocxEditorCommand(command), name).toEqual(command)
+		expect(parseDocxEditorCommand({ type: "link.set", anchor: "a".repeat(2048) })).toBeDefined()
+		expect(parseDocxEditorCommand({ type: "link.set", anchor: "a".repeat(2049) })).toBeUndefined()
+		// A new one is named as Word names them: a letter, then letters with their marks, digits and "_", 40 at most.
+		for (const name of ["Einführung", "Глава1", "Résumé_2", "ผลลัพธ์", "परिणाम", "ফলাফল", "Re\u0301sume\u0301", "a".repeat(40)])
+			expect(parseDocxEditorCommand({ type: "bookmark.add", name }), name).toEqual({ type: "bookmark.add", name })
+		expect(parseDocxEditorCommand({ type: "bookmark.add", name: "a".repeat(41) })).toBeUndefined()
 		expect(parseDocxEditorCommand({ type: "color.text", color: { kind: "rgb", value: "ff00aa" } })).toEqual({
 			type: "color.text",
 			color: { kind: "rgb", value: "FF00AA" }

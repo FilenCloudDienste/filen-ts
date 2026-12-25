@@ -2,6 +2,8 @@ import { useId, useRef, useState, useSyncExternalStore, type RefObject, type Sub
 import { useTranslation } from "react-i18next"
 import {
 	FIELD_CATALOGUE,
+	canDeleteBookmark,
+	canRenameBookmark,
 	datePictures,
 	linkTargetRefusal,
 	parseDocxEditorCommand,
@@ -36,7 +38,8 @@ import {
 	SYMBOLS,
 	fieldExample,
 	fieldNameKey,
-	linkTarget
+	linkTarget,
+	usableBookmarks
 } from "@/features/preview/components/docxInsert.logic"
 import { DocxChoiceField, DocxPickRows, DocxRowsColumnsDialog } from "@/features/preview/components/docxFields"
 import {
@@ -418,7 +421,7 @@ function LinkDialog({ editor, snapshot, enabled, run, close }: DialogProps) {
 					.entries.filter(entry => entry.text.trim() !== "")
 					.map(entry => ({ value: `${HEADING_PLACE}${String(entry.pos)}`, label: entry.text }))
 			: []
-		// Names a link can go to (what link.set takes: Unicode letters, digits and "_", 40 at most).
+		// Names a link can go to (what link.set takes: any but an overlong one or one with control characters).
 		const bookmarks = docxBookmarks(editor)
 			.filter(bookmark => parseDocxEditorCommand({ type: "link.set", anchor: bookmark.name }) !== undefined)
 			.map(bookmark => ({ value: `${BOOKMARK_PLACE}${bookmark.name}`, label: bookmark.name }))
@@ -842,7 +845,7 @@ function TocDialog({ enabled, run, close }: DialogProps) {
 
 function FieldDialog({ editor, enabled, run, close }: DialogProps) {
 	const { t } = useTranslation("preview")
-	const [bookmark] = useState(() => docxBookmarks(editor)[0]?.name)
+	const [bookmark] = useState(() => usableBookmarks(docxBookmarks(editor))[0]?.name)
 	const first = FIELD_CATALOGUE[0]
 	const [type, setType] = useState(first?.type ?? "PAGE")
 	const [code, setCode] = useState(fieldExample(first?.example ?? " PAGE ", bookmark))
@@ -938,6 +941,9 @@ function BookmarkDialog({
 		}
 	}
 	const selectedBookmark = list.find(bookmark => bookmark.name === selected)
+	// The list is the body's; the commands change the bookmarks of the story being edited.
+	const inBody = editor.activeStory === editor.body.session.story.story.index
+	const changeable = inBody ? selectedBookmark : undefined
 	const canAdd = validName && !taken && enabled("bookmark.add")
 
 	return (
@@ -1002,7 +1008,7 @@ function BookmarkDialog({
 								return
 							}
 
-							if (editor.activeStory !== editor.body.session.story.story.index) {
+							if (!inBody) {
 								editor.exitStory()
 							}
 
@@ -1017,7 +1023,7 @@ function BookmarkDialog({
 					<Button
 						type="button"
 						variant="outline"
-						disabled={selectedBookmark === undefined || !enabled("bookmark.delete")}
+						disabled={changeable === undefined || !canDeleteBookmark(changeable) || !enabled("bookmark.delete")}
 						onClick={() => {
 							change({ type: "bookmark.delete", name: selected })
 						}}
@@ -1027,7 +1033,9 @@ function BookmarkDialog({
 					<Button
 						type="button"
 						variant="outline"
-						disabled={selectedBookmark === undefined || !validName || taken || !enabled("bookmark.rename")}
+						disabled={
+							changeable === undefined || !canRenameBookmark(changeable) || !validName || taken || !enabled("bookmark.rename")
+						}
 						onClick={() => {
 							change({ type: "bookmark.rename", name: selected, to: trimmed })
 						}}

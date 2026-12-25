@@ -68,6 +68,11 @@ export function validBookmarkName(name: string): boolean {
 	return ANY_BOOKMARK_NAME.test(name)
 }
 
+// Whether a new marker can be written with this w:id (sources also hold negative and larger ones).
+export function validBookmarkId(id: string | null): id is string {
+	return id !== null && /^\d{1,10}$/.test(id) && Number(id) < 2 ** 31
+}
+
 // A source bookmark start's w:name.
 function sourceName(part: StoryPart, item: number): string | undefined {
 	return item >= 0 && item < part.count && part.kinds[item] === Item.BookmarkStart
@@ -307,8 +312,15 @@ function removeMarkers(tr: Transaction, bookmark: DocxBookmark): void {
 	for (const pos of positions) tr.delete(pos, pos + 1)
 }
 
-function movable(bookmark: DocxBookmark): boolean {
+// Whether a bookmark can be deleted or moved: neither marker is in bytes kept as they are.
+export function canDeleteBookmark(bookmark: DocxBookmark): boolean {
 	return bookmark.start === "inline" && (bookmark.end === undefined || bookmark.end === "inline")
+}
+
+// Whether a bookmark can get another name: its start becomes a new marker, which a save writes only with an id
+// it accepts and an end.
+export function canRenameBookmark(bookmark: DocxBookmark): boolean {
+	return bookmark.start === "inline" && bookmark.end !== undefined && validBookmarkId(bookmark.id)
 }
 
 // Word's Insert > Bookmark > Add: the selection is bookmarked as `name`; a bookmark of that name in this story
@@ -321,11 +333,11 @@ export function addBookmark(session: DocxEditorSession, sessions: readonly DocxE
 
 	const existing = sessionBookmarks(session).byName.get(name.toLowerCase())
 
-	if (existing !== undefined && !movable(existing)) return false
+	if (existing !== undefined && !canDeleteBookmark(existing)) return false
 	if (existing === undefined && bookmarkNameTaken(session.context, sessions, name)) return false
 
 	const tr = session.state.tr
-	const id = existing?.id ?? String(session.context.ids.next("bookmark"))
+	const id = existing !== undefined && validBookmarkId(existing.id) ? existing.id : String(session.context.ids.next("bookmark"))
 
 	if (existing !== undefined) removeMarkers(tr, existing)
 
@@ -338,7 +350,7 @@ export function addBookmark(session: DocxEditorSession, sessions: readonly DocxE
 export function deleteBookmark(session: DocxEditorSession, name: string): boolean {
 	const bookmark = sessionBookmarks(session).byName.get(name.toLowerCase())
 
-	if (session.readOnly || bookmark === undefined || !movable(bookmark)) return false
+	if (session.readOnly || bookmark === undefined || !canDeleteBookmark(bookmark)) return false
 
 	const tr = session.state.tr
 
@@ -351,7 +363,7 @@ export function deleteBookmark(session: DocxEditorSession, name: string): boolea
 export function renameBookmark(session: DocxEditorSession, sessions: readonly DocxEditorSession[], name: string, to: string): boolean {
 	const bookmark = sessionBookmarks(session).byName.get(name.toLowerCase())
 
-	if (session.readOnly || bookmark === undefined || bookmark.start !== "inline" || !validBookmarkName(to)) return false
+	if (session.readOnly || bookmark === undefined || !canRenameBookmark(bookmark) || !validBookmarkName(to)) return false
 	if (to === bookmark.name) return true
 	if (to.toLowerCase() !== name.toLowerCase() && bookmarkNameTaken(session.context, sessions, to)) return false
 

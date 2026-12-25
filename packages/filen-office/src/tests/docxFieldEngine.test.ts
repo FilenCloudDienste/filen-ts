@@ -153,12 +153,15 @@ describe("formula expressions", () => {
 		const scope: FormulaScope = {
 			direction: direction => (direction === "ABOVE" ? [1, 2, 3] : []),
 			cells: range => (range.top === 0 && range.bottom === 1 && range.left === 0 && range.right === 1 ? [10, 20] : []),
-			bookmark: name => (name === "Rate" ? 0.5 : undefined)
+			bookmark: name => (["Rate", "ผลลัพธ์", "परिणाम"].includes(name) ? 0.5 : undefined)
 		}
 
 		expect(value("SUM(ABOVE)", scope)).toBe(6)
 		expect(value("SUM(A1:B2)*Rate", scope)).toBe(15)
 		expect(value("SUM(R1C1:R2C2)", scope)).toBe(30)
+		// Names holding combining marks.
+		expect(value("ผลลัพธ์*2", scope)).toBe(1)
+		expect(value("SUM(ABOVE)*परिणाम", scope)).toBe(3)
 	})
 
 	it("takes MAX and MIN over more numbers than a call can spread", () => {

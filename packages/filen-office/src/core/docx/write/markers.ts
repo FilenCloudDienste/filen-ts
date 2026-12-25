@@ -1,6 +1,6 @@
 import type { Node } from "prosemirror-model"
 import { NO_SOURCE, type MarkerAttrs, type MarkerKind, type MarkerNodeAttrs } from "../edit/schema"
-import { validBookmarkName } from "../fields/bookmarks"
+import { validBookmarkId, validBookmarkName } from "../fields/bookmarks"
 import { Item } from "../model/index"
 import type { Out } from "./markup"
 import { src } from "./source"
@@ -52,8 +52,7 @@ function bookmark(kind: "bookmarkStart" | "bookmarkEnd"): MarkerWriter {
 		write(w, out, marker, node) {
 			const id = marker.id
 
-			if (id === null || !/^\d{1,10}$/.test(id) || Number(id) >= 2 ** 31)
-				throw new DocxWriteError("missingSource", `A new ${kind} without an id`)
+			if (!validBookmarkId(id)) throw new DocxWriteError("missingSource", `A new ${kind} without an id`)
 
 			if (kind === "bookmarkEnd") {
 				out.text(w.names.empty(kind, [["id", id]]))

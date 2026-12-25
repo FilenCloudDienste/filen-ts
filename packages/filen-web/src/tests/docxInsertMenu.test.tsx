@@ -11,6 +11,7 @@ import {
 	NO_VALUES,
 	datePictures,
 	parseDocxEditorCommand,
+	type DocxBookmark,
 	type DocxEditorSnapshot,
 	type DocxFieldContext
 } from "@filen/office/core/docx/edit"
@@ -28,7 +29,7 @@ import "@/lib/i18n"
 
 const paged = vi.hoisted(() => ({
 	outline: [] as { level: number; text: string; pos: number }[],
-	bookmarks: [] as { name: string; from: number }[],
+	bookmarks: [] as Pick<DocxBookmark, "name" | "id" | "from" | "start" | "end">[],
 	hidden: new Map<string, { hidden: boolean; start: string; startPos: number }>(),
 	listeners: new Set<() => void>()
 }))
@@ -102,6 +103,11 @@ function renderMenu(Menu: ComponentType<DocxCommandProps>, commands = slotComman
 	return { execute, requestInput }
 }
 
+// A bookmark as listed: its markers in the text, unless they sit in bytes kept as they are.
+function bookmarkAt(name: string, from: number, start: DocxBookmark["start"] = "inline", end: DocxBookmark["end"] = "inline") {
+	return { name, id: "1", from, start, end }
+}
+
 function fakeEditor(): PagedEditor {
 	return {
 		activeStory: 0,
@@ -145,8 +151,8 @@ function renderDialog(type: DocxInputRequest["type"], state = snapshot()) {
 }
 
 // Picks an option of a select the way a pointer does.
-async function choose(label: string, option: string): Promise<void> {
-	const trigger = screen.getByLabelText(label)
+async function choose(label: string | HTMLElement, option: string): Promise<void> {
+	const trigger = typeof label === "string" ? screen.getByLabelText(label) : label
 
 	fireEvent.pointerDown(trigger, { pointerType: "mouse", button: 0 })
 	fireEvent.mouseDown(trigger, { button: 0 })
@@ -535,7 +541,7 @@ describe("DocxInsertDialogs", () => {
 
 	it("names the place a link goes to when it is no heading and no bookmark listed, and keeps it", () => {
 		paged.outline = [{ level: 1, text: "Results", pos: 9 }]
-		paged.bookmarks = [{ name: "Intro", from: 2 }]
+		paged.bookmarks = [bookmarkAt("Intro", 2)]
 
 		const base = snapshot()
 		const edit = (anchor: string) =>
@@ -574,7 +580,7 @@ describe("DocxInsertDialogs", () => {
 	})
 
 	it("adds a bookmark with a valid name and explains an invalid one", () => {
-		paged.bookmarks = [{ name: "Intro", from: 2 }]
+		paged.bookmarks = [bookmarkAt("Intro", 2)]
 
 		const { execute } = renderDialog("bookmark.add")
 
@@ -595,8 +601,81 @@ describe("DocxInsertDialogs", () => {
 		expect(execute).toHaveBeenLastCalledWith({ type: "bookmark.delete", name: "Intro" }, { keepFocus: true })
 	})
 
+	it("seeds a reference's field code with a bookmark the code can name", async () => {
+		const code = (): string => screen.getByLabelText<HTMLInputElement>("Field code").value
+
+		paged.bookmarks = [bookmarkAt("Two words", 2), bookmarkAt("a$&b", 5)]
+		renderDialog("insert.field")
+		await choose(screen.getByRole("combobox"), "Bookmark text (REF)")
+		expect(code()).toBe(" REF a$&b \\h ")
+		cleanup()
+
+		paged.bookmarks = [bookmarkAt("Two words", 2)]
+		renderDialog("insert.field")
+		await choose(screen.getByRole("combobox"), "Bookmark text (REF)")
+		expect(code()).toBe(" REF _Ref1 \\h ")
+	})
+
+	it("deletes, renames and edits a link to a bookmark another producer named", () => {
+		const name = "bookmark=id.30j0zll"
+
+		paged.bookmarks = [bookmarkAt(name, 2)]
+
+		const { execute } = renderDialog("bookmark.add")
+
+		fireEvent.click(screen.getByRole("button", { name }))
+		fireEvent.change(screen.getByLabelText("Bookmark name"), { target: { value: "Summary" } })
+		fireEvent.click(screen.getByRole("button", { name: "Rename" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "bookmark.rename", name, to: "Summary" }, { keepFocus: true })
+		fireEvent.click(screen.getByRole("button", { name }))
+		fireEvent.click(screen.getByRole("button", { name: "Delete" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "bookmark.delete", name }, { keepFocus: true })
+		cleanup()
+
+		const base = snapshot()
+		const link = renderDialog("link.set", {
+			...base,
+			context: { ...base.context, link: { target: null, anchor: name, text: "Jump" } }
+		})
+
+		fireEvent.change(screen.getByLabelText("Text to display"), { target: { value: "Go" } })
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(link.execute).toHaveBeenCalledWith({ type: "link.set", anchor: name, text: "Go" })
+	})
+
+	it("offers to delete and rename only the bookmarks a command can change", () => {
+		const disabled = (button: string): boolean => screen.getByRole<HTMLButtonElement>("button", { name: button }).disabled
+		const offered = (name: string): string[] => {
+			fireEvent.click(screen.getByRole("button", { name }))
+
+			return ["Go to", "Delete", "Rename"].filter(button => !disabled(button))
+		}
+
+		paged.bookmarks = [bookmarkAt("Inside", 2), bookmarkAt("Object", 5, "kept", "kept"), bookmarkAt("Across", 7, "inline", "kept")]
+		renderDialog("bookmark.add")
+		fireEvent.change(screen.getByLabelText("Bookmark name"), { target: { value: "Summary" } })
+		expect(offered("Inside")).toEqual(["Go to", "Delete", "Rename"])
+		expect(offered("Object")).toEqual(["Go to"])
+		expect(offered("Across")).toEqual(["Go to", "Rename"])
+		cleanup()
+
+		// The list is the body's: a command in a header changes the header's bookmarks.
+		render(
+			<DocxInsertDialogs
+				request={{ type: "bookmark.add", nonce: 4 }}
+				editor={Object.assign(fakeEditor(), { activeStory: 1 })}
+				snapshot={snapshot()}
+				readOnly={false}
+				execute={vi.fn()}
+				onDone={vi.fn()}
+			/>
+		)
+		fireEvent.change(screen.getByLabelText("Bookmark name"), { target: { value: "Summary" } })
+		expect(offered("Inside")).toEqual(["Go to"])
+	})
+
 	it("keeps the focus in the bookmark dialog after each change, in the name field", () => {
-		paged.bookmarks = [{ name: "Intro", from: 2 }]
+		paged.bookmarks = [bookmarkAt("Intro", 2)]
 
 		renderDialog("bookmark.add")
 
@@ -624,7 +703,7 @@ describe("DocxInsertDialogs", () => {
 	})
 
 	it("lists a bookmark once its command ran, however late (the author's name is asked first)", () => {
-		paged.bookmarks = [{ name: "Intro", from: 2 }]
+		paged.bookmarks = [bookmarkAt("Intro", 2)]
 
 		const { execute } = renderDialog("bookmark.add")
 		const field = screen.getByLabelText<HTMLInputElement>("Bookmark name")
@@ -642,14 +721,14 @@ describe("DocxInsertDialogs", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Add" }))
 		expect(execute).toHaveBeenCalledOnce()
 		expect(screen.queryByRole("button", { name: "One" })).toBeNull()
-		changed([...paged.bookmarks, { name: "One", from: 5 }])
+		changed([...paged.bookmarks, bookmarkAt("One", 5)])
 		expect(screen.getByRole("button", { name: "One" })).toBeTruthy()
 		fireEvent.change(field, { target: { value: "one" } })
 		expect(screen.getByText("A bookmark with this name already exists.")).toBeTruthy()
 
 		fireEvent.click(screen.getByRole("button", { name: "Intro" }))
 		fireEvent.click(screen.getByRole("button", { name: "Delete" }))
-		changed([{ name: "One", from: 5 }])
+		changed([bookmarkAt("One", 5)])
 		expect(screen.queryByRole("button", { name: "Intro" })).toBeNull()
 
 		cleanup()
@@ -657,7 +736,7 @@ describe("DocxInsertDialogs", () => {
 	})
 
 	it("shows the bookmark gone to and gives the document the focus before the dialog closes", () => {
-		paged.bookmarks = [{ name: "Intro", from: 2 }]
+		paged.bookmarks = [bookmarkAt("Intro", 2)]
 
 		const steps: string[] = []
 		const step = (name: string) => () => {

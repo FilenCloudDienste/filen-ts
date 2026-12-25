@@ -1,5 +1,4 @@
-import { field, hasControl, intArg, stringArg, type DocxCommandInfo, type DocxCommandParser } from "./base"
-import { ANY_BOOKMARK_NAME } from "./fields"
+import { MAX_LINK_TARGET, anchorArg, field, hasControl, intArg, stringArg, type DocxCommandInfo, type DocxCommandParser } from "./base"
 
 // Links, breaks and characters.
 
@@ -69,8 +68,8 @@ export const INSERT_COMMANDS: readonly DocxCommandInfo<InsertCommand["type"]>[] 
 	}
 ]
 
-// URLs a link may hold (as typed; what opening one allows is the app's link policy).
-export const MAX_LINK_TARGET = 2048
+// The length of a URL a link may hold (as typed; what opening one allows is the app's link policy).
+export { MAX_LINK_TARGET }
 export const MAX_LINK_TEXT = 1024
 // A grapheme or a few (a flag, a family emoji): what a symbol picker inserts at once.
 const MAX_SYMBOL = 16
@@ -241,12 +240,16 @@ export const parseInsertCommand: DocxCommandParser<InsertCommand> = (type, value
 		if (written === undefined || !("uri" in written)) return undefined
 		if (anchor === undefined) return { type, target: written.uri, ...extra }
 
-		const location = stringArg(value, "anchor", MAX_LINK_TARGET, 1)
+		const location = anchorArg(value, "anchor")
 
-		return location === undefined || hasControl(location) ? undefined : { type, target: written.uri, anchor: location, ...extra }
+		return location === undefined ? undefined : { type, target: written.uri, anchor: location, ...extra }
 	}
 
-	if (typeof anchor === "string" && ANY_BOOKMARK_NAME.test(anchor)) return { type, anchor, ...extra }
+	if (anchor !== undefined) {
+		const name = anchorArg(value, "anchor")
+
+		return name === undefined ? undefined : { type, anchor: name, ...extra }
+	}
 
 	const pos = intArg(value, "heading", 0, Number.MAX_SAFE_INTEGER)
 
