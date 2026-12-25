@@ -8,7 +8,7 @@ import { odpSnapshot, writeOdpSnapshot } from "../core/odp/write/save"
 import { odpWriteSource } from "../core/odp/write/source"
 import { copiedPageDiffers } from "../core/odp/write/splice"
 import type { PptxSaveOutcome } from "../core/pptx/write/types"
-import { refused, type Deck, type SlideNode, type SlideRef } from "../core/presentation/model"
+import { refused, type Deck, type ShapeNode, type SlideNode, type SlideRef } from "../core/presentation/model"
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { SAVE_DEPENDENCIES } from "../dom/presentation/engine/save"
 import { saveHistoryOf, saveSession, type SaveDependencies } from "../dom/presentation/save"
@@ -611,4 +611,52 @@ describe("the ODP package around a save", () => {
 
 		expect(copiedPageDiffers(opened.deck, middle, pristine!, middle.name ?? "")).toBe("hidden")
 	})
+})
+
+describe("a placeholder flipped on a slide an ODP session added", () => {
+	const LAYOUT =
+		'<style:presentation-page-layout style:name="AL1T0"><presentation:placeholder presentation:object="title" svg:x="2cm" svg:y="1cm" svg:width="24cm" svg:height="3cm"/></style:presentation-page-layout>'
+
+	for (const [axis, rot] of [
+		["horizontal", 0],
+		["vertical", 10_800_000]
+	] as const)
+		for (const saveFirst of [false, true])
+			it(`saves (${axis}${saveFirst ? ", flipped after the slide's first save" : ""}) as the frame it is`, async () => {
+				const h = await driveSession(odpBytes({ ...ODP_DECK, styles: `${ODP_DECK.styles ?? ""}${LAYOUT}` }))
+				const deck = h.session.deck
+				const layout = (await slide(h, 0)).parent as SlideRef
+
+				expect(await h.command({ family: "slide", kind: "add", layout, at: 1 })).toMatchObject({ ok: true })
+
+				const title = (): ShapeNode => {
+					const found = deck.nodes.get(deck.slides[1] as SlideRef)?.shapes.find(shape => shape.ph?.type === "title")
+
+					if (found === undefined) throw new Error("no title")
+
+					return found
+				}
+
+				if (saveFirst) expect((await h.save()).result.kind).toBe("written")
+
+				const shape = title()
+				const box = shape.xfrm ?? { x: 720_000, y: 360_000, cx: 8_640_000, cy: 1_080_000, rot: 0, flipH: false, flipV: false }
+
+				expect(
+					await h.command({
+						family: "shape",
+						kind: "setXfrm",
+						target: { slide: deck.slides[1] as SlideRef, id: shape.id },
+						xfrm: { ...box, flipH: axis === "horizontal", flipV: axis === "vertical" }
+					})
+				).toMatchObject({ ok: true })
+
+				const saved = await h.save()
+
+				expect(saved.result).toMatchObject({ kind: "written" })
+
+				const back = slideAt(await openOdpDeck(saved.bytes as Uint8Array), 1).shapes.find(each => each.ph?.type === "title")
+
+				expect(back?.xfrm).toMatchObject({ x: box.x, y: box.y, cx: box.cx, cy: box.cy, rot, flipH: false, flipV: false })
+			})
 })

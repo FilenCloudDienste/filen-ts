@@ -1,6 +1,7 @@
-import { matchShapes } from "./match"
+import { matchElements, matchShapes } from "./match"
 import { copiedCommentCharacters, copiedCommentsFit, countCopiedComments, setSlideComments, slideComments } from "../../comments"
 import { layoutPlaceholder } from "../../inherit"
+import { odpLayoutBox, shownBox } from "../../odpLayoutBox"
 import {
 	refused,
 	type Action,
@@ -11,16 +12,19 @@ import {
 	type Refused,
 	type Section,
 	type ShapeNode,
+	type ShapePropsEdit,
 	type SlideNode,
 	type SlideRef,
+	type SourceRef,
 	type TextBody
 } from "../../model"
 import type { ApplyContext, ApplyFamily, ApplyResult, Dirt, Touch } from "../apply"
 import { cloneModel, findShape, sameDigest } from "../changes"
 import { holdDiagramCopies } from "./smartart"
-import { designReadingOf, importDesigns, importDesignTouches, masterOfSlide } from "./design"
+import { copyBackgroundRaw, designReadingOf, importDesigns, importDesignTouches, masterOfSlide } from "./design"
 import { heldFooters, restoreFooters, showMasterFooters, type HeldFooters } from "./masterFooters"
-import { heldChart, isHeldChart } from "./chart"
+import { copyTransitionRaw } from "./transition"
+import { heldChart, isHeldChart, restoreCharts } from "./chart"
 import { namesLostImage, registerInsertedImage, reinstateInsertedImage, reviveWrittenImage, writtenImagesBack } from "./picture"
 import { withDeckIds } from "../portable"
 import {
@@ -32,12 +36,14 @@ import {
 	type PartOf,
 	type ReferenceFacts
 } from "../integrity"
-import type { DeckOp, ImportedSlide, NotesOp, OpOf, PortableSlide, RawPart, SlideOp } from "../ops"
+import { isRawPart, type DeckOp, type ImportedSlide, type NotesOp, type OpOf, type PortableSlide, type RawPart, type SlideOp } from "../ops"
 import { applyNotes } from "./notes"
 import { moveLock, replacingDelete, restoringProps, type SourceReading } from "./shape"
 import { withGluedEnds } from "./connectors"
 import { isRefused } from "../../refusal"
 import { parseXml, type XmlDocument } from "../../../xml/index"
+import { partKey } from "../../../opc/index"
+import { sameDocument, visitSources } from "../../../pptx/sourcePath"
 import { sameBytes } from "../../../docx/write/bytes"
 import { LAYOUT_FOOTERS, PLACEHOLDER_NAMES } from "../placeholders"
 import { FOOTER_PLACEHOLDERS, TITLE_LAYOUT, setHeaderFooter } from "./headerFooter"
@@ -67,6 +73,9 @@ export interface SlideSourceReading extends SourceReading {
 	// Whether a part name an op gave before can be given again (a redo) to `ref`: no node has it, and the package
 	// either has no such part or binds it to `ref` itself (a slide an undo after a save took out, made again).
 	partFree?(name: string, ref: SlideRef): boolean
+	// Gives the charts a slide's copy took from its source, pasted or duplicated there and in no save yet (pptx), parts of
+	// their own.
+	ownCharts?(source: SlideNode, copy: SlideNode): void
 	// The package's epoch (pptx): a held node whose parts the package still has byte for byte reads from them now.
 	readonly epoch?: number
 	// A slide restored onto the package's parts (bound to `epoch`), with the parts its delete held: a save in flight
@@ -88,6 +97,15 @@ function reading(context: ApplyContext): SlideSourceReading | undefined {
 
 function clone<T>(value: T): T {
 	return cloneModel(value)
+}
+
+function cloneSlide(node: SlideNode): SlideNode {
+	const copy = clone(node)
+
+	copyBackgroundRaw(node.background, copy.background)
+	copyTransitionRaw(node.transition, copy.transition)
+
+	return copy
 }
 
 // Up to this many slides an op looks each up in the deck by a scan; past it, one map over the deck (a many-slide op
@@ -343,10 +361,11 @@ function duplicate(deck: Deck, op: OpOf<"slide"> & { kind: "duplicate" }, contex
 	const ref = freshRef(deck, op.ref, context)
 	const at = Math.max(0, Math.min(op.at ?? index + 1, deck.slides.length))
 	// The copy (and its shapes) keep the source's refs: it reads from the source slide's markup until it is written.
-	const copy = clone(source)
+	const copy = cloneSlide(source)
 
 	copy.ref = ref
-	const madeParts = MADE_PARTS.get(op)
+	// A copy the package still has (a save wrote it before the undo) is made of its source again, a part of its own again.
+	const madeParts = deck.format === "pptx" && context.partOf(ref) !== undefined ? undefined : MADE_PARTS.get(op)
 
 	copy.part = partFor(context, madeParts?.slide, "slide", ref)
 	copy.revision = 0
@@ -355,6 +374,9 @@ function duplicate(deck: Deck, op: OpOf<"slide"> & { kind: "duplicate" }, contex
 	const diagrams = holdDiagramCopies(deck, copy.shapes, context)
 
 	if (diagrams !== undefined) return diagrams
+
+	// So do its charts no save wrote yet; those of the package a save copies.
+	context.ownCharts?.(source, copy)
 
 	noteCopyNotes(deck, ref, source.notes === undefined)
 
@@ -480,7 +502,7 @@ function remove(deck: Deck, op: OpOf<"slide"> & { kind: "delete" }, context: Sli
 
 		for (const part of parts) bytes += part.bytes.length + (part.rels?.length ?? 0)
 
-		entries.push({ ref, at: at(ref), parts, nodes: [clone(node), ...(notes === undefined ? [] : [clone(notes)])] })
+		entries.push({ ref, at: at(ref), parts, nodes: [cloneSlide(node), ...(notes === undefined ? [] : [clone(notes)])] })
 	}
 
 	entries[0] = {
@@ -520,25 +542,55 @@ function sameRawParts(live: readonly RawPart[] | Refused, held: readonly RawPart
 	})
 }
 
-// A held node with the source refs of its re-read (shapes matched by matchShapes): every typed field from the held copy.
-export function overlayNode(typed: SlideNode, read: SlideNode | undefined): SlideNode {
+// A held node with the source refs of its re-read: every typed field from the held copy. `same`: `read` is the markup the
+// node names, so every element is where it was (a shape grouped or ungrouped since, a paragraph and an effect too).
+// Otherwise shapes are matched by matchShapes (matchElements by the `markup` of each, given); one the markup does not hold
+// where it is takes what `unmatched` gives.
+export function overlayNode(
+	typed: SlideNode,
+	read: SlideNode | undefined,
+	{
+		same = false,
+		unmatched,
+		markup
+	}: {
+		readonly same?: boolean
+		readonly unmatched?: (shape: ShapeNode) => SourceRef | undefined
+		readonly markup?: (shape: ShapeNode) => string | undefined
+	} = {}
+): SlideNode {
 	if (read === undefined) return typed
 
 	const out: SlideNode = { ...typed }
+	const from = typed.src
+	const to = read.src
 
-	if (read.src === undefined) delete out.src
-	else out.src = read.src
+	if (to === undefined) delete out.src
+	else out.src = to
+
+	const exact = same && from !== undefined && to !== undefined
+
+	if (exact) visitSources(out, src => (sameDocument(src, from) ? { ...to, node: src.node } : src))
 
 	const rebind = (shapes: readonly ShapeNode[], read: readonly ShapeNode[]): void => {
-		const matches = matchShapes(shapes, read)
+		// A shape without a source is written from the model (one inserted since, an equation a save rewrites): never
+		// another's element. One the page shows from its master (ODP) has no element here.
+		const own = shapes.filter(shape => shape.synthetic !== true)
+		const others = read.filter(shape => shape.synthetic !== true)
+		const matches = markup === undefined ? matchShapes(own, others) : matchElements(own, others, markup)
 
-		shapes.forEach((shape, k) => {
+		own.forEach((shape, k) => {
 			const match = matches[k]
 
-			if (match?.src === undefined) delete shape.src
-			else shape.src = match.src
+			if (shape.src !== undefined && (!exact || !isRawPart(shape.src.part))) {
+				const src = otherChart(shape, match) ? (unmatched?.(shape) ?? match?.src) : (match?.src ?? unmatched?.(shape))
 
-			if (match?.text !== undefined && shape.text !== undefined && sameDigest(shape.text, match.text)) shape.text = match.text
+				if (src === undefined) delete shape.src
+				else shape.src = src
+
+				if (match?.text !== undefined && shape.text !== undefined && sameDigest(shape.text, match.text)) shape.text = match.text
+			}
+
 			if (shape.children !== undefined) rebind(shape.children, match?.children ?? [])
 		})
 	}
@@ -546,6 +598,22 @@ export function overlayNode(typed: SlideNode, read: SlideNode | undefined): Slid
 	rebind(out.shapes, read.shapes)
 
 	return out
+}
+
+// Whether a shape's chart is another of the package than the one its re-read names (a save gave a copied page its own).
+function otherChart(shape: ShapeNode, read: ShapeNode | undefined): boolean {
+	const chart = shape.frame
+
+	return chart?.kind === "chart" && !isHeldChart(chart.part) && read?.frame?.kind === "chart" && read.frame.part !== chart.part
+}
+
+// Whether `parts`, taken with `node`, are the markup its sources name.
+export function holdsSource(node: SlideNode, parts: readonly RawPart[]): boolean {
+	const src = node.src
+
+	if (src === undefined) return false
+
+	return src.format === "odp" || isRawPart(src.part) || parts.some(part => partKey(part.name) === partKey(src.part))
 }
 
 // Every pptx source ref in `value` (a node's, its shapes', their text's) bound to `epoch`: the same part bytes, read
@@ -599,7 +667,7 @@ function restore(deck: Deck, op: OpOf<"slide"> & { kind: "restore" }, context: S
 
 		seen.add(entry.ref)
 
-		const typed = entry.nodes?.map(node => clone(node))
+		const typed = entry.nodes?.map(cloneSlide)
 		const main = typed?.[0]
 
 		if (
@@ -621,7 +689,10 @@ function restore(deck: Deck, op: OpOf<"slide"> & { kind: "restore" }, context: S
 
 			read.push({
 				entry,
-				nodes: typed === undefined ? parts : typed.map((node, index) => overlayNode(node, parts[index])),
+				nodes:
+					typed === undefined
+						? parts
+						: typed.map((node, index) => overlayNode(node, parts[index], { same: holdsSource(node, entry.parts) })),
 				live: false
 			})
 		}
@@ -654,7 +725,10 @@ function restore(deck: Deck, op: OpOf<"slide"> & { kind: "restore" }, context: S
 
 		slide.ref = entry.ref
 
-		for (const node of nodes) deck.nodes.set(node.ref, node)
+		for (const node of nodes) {
+			restoreCharts(deck, node.shapes)
+			deck.nodes.set(node.ref, node)
+		}
 
 		restored.push(entry.ref)
 
@@ -1184,7 +1258,8 @@ function ownSourceFormatting(shape: ShapeNode, raw: Uint8Array): boolean | Refus
 
 // Reset Slide (PowerPoint's): each placeholder back to its layout's position, size and formatting. A pptx placeholder's
 // own source formatting is dropped too (formatReset), undone by putting the shape back from its bytes; an ODP one's
-// formatting is its props (read from its styles).
+// formatting is its props (read from its styles). ODF has no inherited boxes: an ODP placeholder is given its layout's
+// (odpLayoutBox), or keeps its own when none fits.
 function reset(deck: Deck, op: OpOf<"slide"> & { kind: "reset" }, context: ApplyContext): ApplyResult<typeof op> {
 	const node = deck.nodes.get(op.slide)
 
@@ -1226,14 +1301,34 @@ function reset(deck: Deck, op: OpOf<"slide"> & { kind: "reset" }, context: Apply
 
 		const whole = replaced.has(shape)
 
-		if (shape.xfrm !== undefined) {
+		if (deck.format === "odp") {
+			const box = odpLayoutBox(deck, node, shape)
+
+			// One without a box of its own (a slide added this session) may be drawn at another than Reset Slide gives.
+			if (box !== undefined && !sameDigest(shownBox(deck, node, shape), box)) {
+				const prior = shape.xfrm === undefined ? undefined : { ...shape.xfrm }
+
+				back.push({ family: "shape", kind: "setXfrm", target: { slide: op.slide, id: shape.id }, xfrm: prior })
+				shape.xfrm = box
+			}
+		} else if (shape.xfrm !== undefined) {
 			if (!whole) back.push({ family: "shape", kind: "setXfrm", target: { slide: op.slide, id: shape.id }, xfrm: { ...shape.xfrm } })
 			delete shape.xfrm
 		}
 
 		if (shape.props !== undefined) {
-			if (!whole) back.push(restoringProps({ slide: op.slide, id: shape.id }, clone(shape.props)))
-			delete shape.props
+			// An ODP placeholder's outline and a picture's image are its own: no layout gives them back.
+			const { geometry, fill } = shape.props
+			const kept: ShapePropsEdit =
+				deck.format === "odp"
+					? { ...(geometry === undefined ? {} : { geometry }), ...(shape.kind === "pic" && fill !== undefined ? { fill } : {}) }
+					: {}
+
+			if (!sameDigest(shape.props, kept)) {
+				if (!whole) back.push(restoringProps({ slide: op.slide, id: shape.id }, clone(shape.props)))
+				if (Object.keys(kept).length === 0) delete shape.props
+				else shape.props = kept
+			}
 		}
 
 		if (whole) {
@@ -1523,7 +1618,7 @@ function restoreLayout(deck: Deck, op: OpOf<"slide"> & { kind: "restoreLayout" }
 
 			if (isRefused(read)) return read
 
-			node = overlayNode(typed, read)
+			node = overlayNode(typed, read, { same: holdsSource(typed, op.parts) })
 			node.part = read.part
 		}
 	} else if (context.epoch !== undefined && staleSource(typed, context.epoch)) {

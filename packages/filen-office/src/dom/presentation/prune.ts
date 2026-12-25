@@ -17,12 +17,16 @@ import {
 	type StillNamed
 } from "../../core/presentation/edit/apply/picture"
 import { holdsChartVersions, isHeldChart, pruneChartVersions } from "../../core/presentation/edit/apply/chart"
+import { backgroundRaw, heldPageMarkup } from "../../core/presentation/edit/apply/design"
+import { transitionRaw } from "../../core/presentation/edit/apply/transition"
 import { isRawPart, type DeckOp, type InsertedImage, type RawPart } from "../../core/presentation/edit/ops"
 import type { PartChange } from "../../core/opc/index"
 import { hasHeldOdpMedia, keepHeldOdpMedia } from "../../core/odp/write/save"
+import { odpWriteSource } from "../../core/odp/write/source"
 import { isRestoredMedia } from "../../core/presentation/restoredMedia"
+import { forEachShape } from "../../core/presentation/shapes"
 import { hasReleasedMedia, heldRelationships, keepReleasedMedia } from "../../core/pptx/write/parts"
-import type { Deck, SlideRef } from "../../core/presentation/model"
+import type { Deck, SlideRef, SourceRef } from "../../core/presentation/model"
 import { decodeUtf8, NodeKind, transcodeUtf16, type XmlDocument } from "../../core/xml/index"
 import type { EngineSession } from "./engine"
 import type { DeckHistory, HistoryStep } from "../../core/presentation/edit/history"
@@ -566,9 +570,9 @@ export async function prunePlan(
 	const history = saving ?? (made ? sessionEdits(session).history : undefined)
 
 	if (deck.format === "odp") {
-		// The entries the markup a step holds names (a deleted picture an undo puts back): kept for it when a save lets
-		// them go (core/odp/write/save.ts).
-		const named = history === undefined || (!dropped && !hasHeldOdpMedia(deck)) ? undefined : heldMarkupNames(history)
+		// The entries the markup a step holds names (a deleted picture an undo puts back), and that of what an undo has put
+		// back since the last save: kept for it when a save lets them go (core/odp/write/save.ts).
+		const named = history === undefined || (!dropped && !hasHeldOdpMedia(deck)) ? undefined : heldMarkupNames(deck, history)
 
 		if (named !== undefined) keepHeldOdpMedia(deck, named)
 
@@ -606,11 +610,14 @@ function namedIn(bytes: Uint8Array, pattern: RegExp, normal: (name: string) => s
 	return names
 }
 
-// The entries the markup the history holds names by href (ODP: a deleted shape's, a deleted page's).
-function heldMarkupNames(history: DeckHistory): Set<string> {
+// The entries the markup the history holds names by href (ODP: a deleted shape's, a page's; an object by its folder's
+// name, with or without a slash after it), and the held markup
+// the deck's own pages and shapes are read from: an edit after the undo that put one back drops the step holding it.
+function heldMarkupNames(deck: Deck, history: DeckHistory): Set<string> {
 	const out = new Set<string>()
 	const add = (bytes: Uint8Array | undefined): void => {
-		if (bytes !== undefined) for (const name of namedIn(bytes, HREF, name => name.replace(/^\.\//u, ""))) out.add(name)
+		if (bytes !== undefined)
+			for (const name of namedIn(bytes, HREF, name => name.replace(/^\.\//u, "").replace(/\/$/u, ""))) out.add(name)
 	}
 
 	for (const step of history.steps())
@@ -618,7 +625,22 @@ function heldMarkupNames(history: DeckHistory): Set<string> {
 			if (op.family === "shape" && (op.kind === "insert" || op.kind === "restore")) add(op.raw)
 			else if (op.family === "slide" && op.kind === "restore")
 				for (const slide of op.slides) for (const part of slide.parts) add(part.bytes)
+			else if (op.family === "design") for (const page of heldPageMarkup(op)) add(page)
+			else if (op.family === "transition" && op.kind === "set") for (const page of op.raws ?? []) add(page)
 		}
+
+	const parts = odpParts(deck)
+	const source = parts === undefined ? undefined : odpWriteSource(parts)
+	const addSource = (src: SourceRef | undefined): void => {
+		if (src?.format === "odp" && isRawPart(src.part)) add(source?.fragmentOf(src)?.document.bytes)
+	}
+
+	for (const node of deck.nodes.values()) {
+		addSource(node.src)
+		forEachShape(node.shapes, shape => {
+			addSource(shape.src)
+		})
+	}
 
 	return out
 }
@@ -626,15 +648,18 @@ function heldMarkupNames(history: DeckHistory): Set<string> {
 // A diagram frame names its parts by dgm:relIds r:dm, r:lo, r:qs and r:cs.
 const RELATIONSHIP_ID = /\s[\w.-]+:(?:id|embed|link|pict|dm|lo|qs|cs)="([^"]+)"/gu
 
-// The relationship ids the shapes the history holds as markup (a deleted shape an undo puts back) name, by the part
-// key of the slide they go back into.
-function heldShapeIds(deck: Deck, history: DeckHistory): Map<string, Set<string>> {
+// The relationship ids the markup the history holds (a deleted shape, a background or transition replaced) names, by the
+// part key of the slide it goes back into, and those of what an undo put back on the deck's slides: an edit after the
+// undo drops the step holding it.
+function heldMarkupIds(deck: Deck, history: DeckHistory, document: (name: string) => XmlDocument | undefined): Map<string, Set<string>> {
 	const out = new Map<string, Set<string>>()
+	// Slides a step's undo puts back: their parts' names.
+	const deleted = new Map<SlideRef, string>()
 
-	const note = (slide: SlideRef, raw: Uint8Array): void => {
-		const part = deck.nodes.get(slide)?.part
+	const note = (slide: SlideRef, raw: Uint8Array | undefined): void => {
+		const part = deck.nodes.get(slide)?.part ?? deleted.get(slide)
 
-		if (part === undefined) return
+		if (part === undefined || raw === undefined) return
 
 		const ids = out.get(key(part)) ?? new Set<string>()
 
@@ -649,22 +674,42 @@ function heldShapeIds(deck: Deck, history: DeckHistory): Map<string, Set<string>
 			return
 		}
 
-		if (op.family !== "shape") return
+		if (op.family === "transition" || op.family === "design") {
+			if ((op.kind !== "set" && op.kind !== "setBackground") || op.raws === undefined || op.slides === "all") return
 
-		// A paste's markup names the relationships it carried to its slide.
-		if (op.kind === "paste" || op.kind === "duplicate") {
-			for (const shape of (op.kind === "paste" ? op.shapes : op.carried?.shapes) ?? [])
-				if (shape.raw !== undefined) note(op.slide, shape.raw)
+			for (const [k, slide] of op.slides.entries()) note(slide, op.raws[k])
 
 			return
 		}
 
-		if ((op.kind !== "insert" && op.kind !== "restore") || op.raw === undefined) return
+		if (op.family !== "shape") return
 
-		note(op.kind === "insert" ? op.slide : op.target.slide, op.raw)
+		// A paste's markup names the relationships it carried to its slide.
+		if (op.kind === "paste" || op.kind === "duplicate") {
+			for (const shape of (op.kind === "paste" ? op.shapes : op.carried?.shapes) ?? []) note(op.slide, shape.raw)
+
+			return
+		}
+
+		if (op.kind === "insert" || op.kind === "restore") note(op.kind === "insert" ? op.slide : op.target.slide, op.raw)
 	}
+	const steps = history.steps()
 
-	for (const step of history.steps()) for (const op of [step.op, ...step.inverse.ops]) visit(op)
+	for (const { inverse } of steps)
+		for (const op of inverse.ops)
+			if (op.family === "slide" && op.kind === "restore")
+				for (const { ref, nodes } of op.slides) if (nodes?.[0] !== undefined) deleted.set(ref, nodes[0].part)
+
+	for (const step of steps) for (const op of [step.op, ...step.inverse.ops]) visit(op)
+
+	for (const { ref, background, transition, shapes } of deck.nodes.values()) {
+		if (background !== undefined) note(ref, backgroundRaw(background))
+		if (transition !== undefined) note(ref, transitionRaw(transition))
+
+		forEachShape(shapes, ({ src }) => {
+			if (src !== undefined && isRawPart(src.part)) note(ref, document(src.part)?.bytes)
+		})
+	}
 
 	return out
 }
@@ -817,9 +862,10 @@ async function judgePptx(
 
 	const index = await relationshipIndex(session)
 	const reach = reachOf(session, name => parts.document(`/${name}`)?.bytes ?? parts.document(name)?.bytes, history)
-	const heldIds = history === undefined || !media ? new Map<string, Set<string>>() : heldShapeIds(session.deck, history)
+	const heldIds =
+		history === undefined || !media ? new Map<string, Set<string>>() : heldMarkupIds(session.deck, history, parts.document.bind(parts))
 
-	// What a deleted shape the history holds relates: a save that lets it go keeps its bytes for the undo.
+	// What markup the history holds relates: a save that lets it go keeps its bytes for the undo.
 	if (media) keepReleasedMedia(session.deck, heldIds)
 
 	// A released part left in the package unread (a medium, a part over DEFLATE_HELD) the slide no longer relates: the

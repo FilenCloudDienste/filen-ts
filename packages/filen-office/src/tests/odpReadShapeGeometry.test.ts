@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { PATH_CLOSE, PATH_LINE, PATH_MOVE, type CustomPath, type ShapeNode } from "../core/presentation/model"
+import { PATH_CLOSE, PATH_CUBIC, PATH_LINE, PATH_MOVE, type CustomPath, type ShapeNode } from "../core/presentation/model"
 import { openOdpFixture, page, slideOf } from "./odpFixtures"
 
 const EMU_PER_CM = 360_000
@@ -201,5 +201,74 @@ describe("ODP reader shape geometry", () => {
 		const target = { kind: "slide", slide: opened.deck.slides[1] }
 
 		expect(shapes.map(shape => shape.actions?.click)).toEqual([target, target, target, { kind: "slide", slide: opened.deck.slides[2] }])
+	})
+
+	// draw:kind (ODF 1.3 Part 3 §19.166): the angles run counter-clockwise on the circle the box stretches, so 45 degrees is
+	// at cos 45° of each half side whatever the box (as LibreOffice draws it).
+	it("reads a partial ellipse as its arc, segment or section, an arc never filled", async () => {
+		const part = (kind: string, more = ""): string =>
+			`<draw:ellipse draw:kind="${kind}" ${more} svg:x="1cm" svg:y="1cm" svg:width="8cm" svg:height="2cm"/>`
+		const quarter = 'draw:start-angle="0" draw:end-angle="45"'
+		const shapes = await shapesOf(
+			part("arc", quarter) + part("section", quarter) + part("cut", quarter) + part("section") + part("full", quarter)
+		)
+		const paths = shapes.map(shape => (shape.props?.geometry?.kind === "custom" ? shape.props.geometry.paths[0] : undefined))
+		const [arc, section, cut, whole] = paths
+		const end = [50_000 * (1 + Math.SQRT1_2), 50_000 * (1 - Math.SQRT1_2)]
+		const near = (at: [number, number] | undefined, want: readonly number[]): void => {
+			expect(at?.[0]).toBeCloseTo(want[0] ?? 0, 3)
+			expect(at?.[1]).toBeCloseTo(want[1] ?? 0, 3)
+		}
+
+		expect(shapes.map(shape => shape.xfrm?.cx)).toEqual(Array(5).fill(8 * EMU_PER_CM))
+		expect(paths.slice(0, 4).map(path => [path?.fill, path?.w, path?.h])).toEqual([
+			["none", 100_000, 100_000],
+			["norm", 100_000, 100_000],
+			["norm", 100_000, 100_000],
+			["norm", 100_000, 100_000]
+		])
+		expect(Array.from(arc?.commands ?? [])).toEqual([PATH_MOVE, PATH_CUBIC])
+		near(points(arc)[0], [100_000, 50_000])
+		near(points(arc).at(-1), end)
+		expect(Array.from(section?.commands ?? [])).toEqual([PATH_MOVE, PATH_LINE, PATH_CUBIC, PATH_CLOSE])
+		near(points(section)[0], [50_000, 50_000])
+		near(points(section).at(-1), end)
+		expect(Array.from(cut?.commands ?? [])).toEqual([PATH_MOVE, PATH_CUBIC, PATH_CLOSE])
+		// Without angles, the whole turn.
+		expect(Array.from(whole?.commands ?? []).filter(command => command === PATH_CUBIC)).toHaveLength(4)
+		expect(shapes[4]?.props?.geometry).toEqual({ kind: "preset", preset: "ellipse", guides: [] })
+	})
+
+	it("reads a straight polyline and path whose view box has a zero side in the view box's units", async () => {
+		const shapes = await shapesOf(
+			'<draw:polyline svg:width="10cm" svg:height="0cm" svg:viewBox="0 0 10000 0" draw:points="0,0 5000,0 10000,0"/>' +
+				'<draw:polyline svg:width="0cm" svg:height="6cm" svg:viewBox="0 0 0 6000" draw:points="0,0 0,3000 0,6000"/>' +
+				'<draw:path svg:width="6cm" svg:height="0cm" svg:viewBox="0 0 6000 0" svg:d="M0 0c1000 0 2000 0 3000 0s2000 0 3000 0"/>' +
+				// Without a view box: the shape's size in 1/100 mm.
+				'<draw:polyline svg:width="10cm" svg:height="5cm" draw:points="0,0 10000,5000"/>'
+		)
+		const last = shapes.map(shape => {
+			const path = shape.props?.geometry?.kind === "custom" ? shape.props.geometry.paths[0] : undefined
+			const [x = 0, y = 0] = points(path).at(-1) ?? []
+
+			return [Math.round(x), Math.round(y), path?.w, path?.h]
+		})
+
+		expect(last).toEqual([
+			[100_000, 0, 100_000, 1],
+			[0, 100_000, 1, 100_000],
+			[100_000, 0, 100_000, 1],
+			[100_000, 50_000, 100_000, 50_000]
+		])
+	})
+
+	it("keeps a custom shape whose view box has a zero side in its own size (1/100 mm)", async () => {
+		const [shape] = await shapesOf(
+			'<draw:custom-shape svg:width="4cm" svg:height="2cm"><draw:enhanced-geometry svg:viewBox="0 0 4000 0" draw:type="non-primitive" draw:enhanced-path="M 0 0 L 4000 0 4000 2000 Z N"/></draw:custom-shape>'
+		)
+		const path = shape?.props?.geometry?.kind === "custom" ? shape.props.geometry.paths[0] : undefined
+
+		expect([path?.w, path?.h]).toEqual([100_000, 50_000])
+		expect(points(path).at(-1)).toEqual([100_000, 50_000])
 	})
 })

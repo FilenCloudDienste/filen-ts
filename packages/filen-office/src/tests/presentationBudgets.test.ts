@@ -3,12 +3,13 @@ import { strToU8, unzipSync, zipSync } from "fflate"
 import { bytesSource, type ByteSource } from "../core/opc/index"
 import { imageDimensions, imageWithinBudget } from "../core/opc/mediaPolicy"
 import { openPptx } from "../core/pptx/package"
-import { DEFAULT_PRESENTATION_BUDGETS, type PresentationBudgets } from "../core/presentation/budget"
+import { DEFAULT_PRESENTATION_BUDGETS, DeckTally, type PresentationBudgets } from "../core/presentation/budget"
 import { PresentationError } from "../core/presentation/model"
 import { RenderReport } from "../core/presentation/render/effects"
 import { renderSlide } from "../core/presentation/render/slide"
 import type { Slicing } from "../core/slicing"
 import { openRenderDeck } from "./fixtures/presentation/renderDeck"
+import { openOdpFixture, page } from "./odpFixtures"
 import { buildPptx, body, declare, para, sp, xfrm } from "./pptxFixtures"
 
 const MIB = 1024 * 1024
@@ -212,6 +213,44 @@ describe("per-slide reader budgets", () => {
 		if (ref === undefined) throw new Error("no slide")
 
 		expect(await refusal(opened.parts.slide(ref))).toMatch(/^tooLarge: .*table cells on a slide/u)
+	})
+
+	it("reads markup held outside the deck within the budgets, keeping nothing of it in the deck's totals", () => {
+		const tally = new DeckTally()
+
+		tally.cells = 5
+		tally.partRuns = 3
+		expect(
+			tally.apart(() => {
+				expect(tally.partRuns).toBe(0)
+				tally.cells += 10
+				tally.partCells += 10
+
+				return "read"
+			})
+		).toBe("read")
+		expect([tally.cells, tally.partCells, tally.partRuns]).toEqual([5, 0, 3])
+	})
+
+	it("counts an ODP slide's table cells against the per-slide and per-deck budgets, repeated ones each", async () => {
+		const table =
+			'<draw:frame svg:width="5cm" svg:height="5cm"><table:table><table:table-row><table:table-cell table:number-columns-repeated="30"/></table:table-row></table:table></draw:frame>'
+		const body = page(table + table) + page(table)
+		const open = (limits: Partial<PresentationBudgets>): ReturnType<typeof openOdpFixture> =>
+			openOdpFixture({ body }, { budgets: budgets({ cellsPerTable: 40, ...limits }) })
+		const slides = async (opened: Awaited<ReturnType<typeof open>>): Promise<string> => {
+			for (const ref of opened.deck.slides) {
+				const refused = await refusal(opened.parts.slide(ref))
+
+				if (refused !== "rendered") return refused
+			}
+
+			return "rendered"
+		}
+
+		expect(await slides(await open({ cellsPerSlide: 50 }))).toMatch(/^tooLarge: .*table cells on a slide/u)
+		expect(await slides(await open({ cellsPerDeck: 70 }))).toMatch(/^tooLarge: .*table cells in the deck/u)
+		expect(await slides(await open({ cellsPerSlide: 60, cellsPerDeck: 90 }))).toBe("rendered")
 	})
 })
 

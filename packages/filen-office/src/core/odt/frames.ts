@@ -1,6 +1,16 @@
 import { maxOf, minOf } from "../arrays"
 import { parseLength, parsePercent, type OdfProperties } from "../odf/index"
-import { customGeometry, drawingPath, enhancedOutline, GeometryError, pointsPath, viewBoxOf, type SubPath, type ViewBox } from "./geometry"
+import {
+	customGeometry,
+	drawingPath,
+	enhancedOutline,
+	GeometryError,
+	HMM_PER_PT,
+	pointsPath,
+	viewBoxOf,
+	type SubPath,
+	type ViewBox
+} from "./geometry"
 import type { Translator } from "./translator"
 import { cornerRadiusGuides, presetOfOdfType, type PresetGuide } from "../odf/presetShapes"
 import { color } from "./props"
@@ -1090,7 +1100,7 @@ export class Frames {
 		let placement = this.placement(node, attributes, context)
 		let geometry = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
 		let paths: SubPath[] | undefined
-		let viewBox: ViewBox = viewBoxOf(attributes.get("svg:viewBox"), placement.width, placement.height)
+		let viewBox: ViewBox = viewBoxOf(attributes.get("svg:viewBox"), placement.width * HMM_PER_PT, placement.height * HMM_PER_PT, true)
 		let mirrorX = false
 		let mirrorY = false
 		let textPath = false

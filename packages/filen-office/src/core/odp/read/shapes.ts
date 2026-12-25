@@ -10,9 +10,12 @@ import {
 	type StyleScope
 } from "../../odf/index"
 import {
+	ELLIPSE_VIEW_BOX,
 	GeometryError,
+	HMM_PER_PT,
 	drawingPath,
 	enhancedOutline,
+	partialEllipse,
 	pointsPath,
 	svgPath,
 	viewBoxOf,
@@ -531,7 +534,11 @@ function eventAction(context: OdpContext, fragment: Fragment, node: number): Act
 	return undefined
 }
 
-function altOf(fragment: Fragment, node: number): ShapeNode["alt"] {
+// The graphic properties that mark a style's shapes as decorative: LibreOffice's (it reads and writes no other, and none
+// on the shape's own element), and PowerPoint's.
+export const DECORATIVE = ["loext:decorative", "draw:decorative"] as const
+
+function altOf(fragment: Fragment, node: number, graphic: OdfProperties): ShapeNode["alt"] {
 	const document = fragment.document
 	let title: string | undefined
 	let descr: string | undefined
@@ -543,7 +550,11 @@ function altOf(fragment: Fragment, node: number): ShapeNode["alt"] {
 		else if (name === "svg:desc") descr = document.textContent(child)
 	}
 
-	return title === undefined && descr === undefined ? undefined : { ...(title ? { title } : {}), ...(descr ? { descr } : {}) }
+	const decorative = DECORATIVE.some(name => graphic.attributes.get(name) === "true")
+
+	return title === undefined && descr === undefined && !decorative
+		? undefined
+		: { ...(title ? { title } : {}), ...(descr ? { descr } : {}), ...(decorative ? { decorative } : {}) }
 }
 
 function first(fragment: Fragment, node: number, names: ReadonlySet<string>): number[] {
@@ -629,6 +640,12 @@ function tableOf(context: OdpContext, scope: ShapeScope, node: number, box: Box)
 
 			for (let k = 0; k < repeat; k++) {
 				if (++cells > budgets.cellsPerTable) tooLarge("table cells", budgets.cellsPerTable)
+
+				context.tally.cells++
+				context.tally.partCells++
+
+				if (context.tally.partCells > budgets.cellsPerSlide) tooLarge("table cells on a slide", budgets.cellsPerSlide)
+				if (context.tally.cells > budgets.cellsPerDeck) tooLarge("table cells in the deck", budgets.cellsPerDeck)
 
 				const role = template?.(rowIndex, rowCount, columnIndex, grid.length, flags)
 				// A cell's own style, else its row's or column's default cell style, over its template role's style.
@@ -903,7 +920,7 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 	const masterStyle = masterStyleOf(context, objectMasterName, presentationClass)
 	const style = styleOf(context, fragment, attributes, masterStyle)
 	const wrap = wrapOf(context, fragment, attributes, name, style, masterStyle)
-	const alt = altOf(fragment, node)
+	const alt = altOf(fragment, node, style.graphic)
 	const action = eventAction(context, fragment, node) ?? link
 	const locks = protectionOf(style.graphic.attributes.get("style:protect"))
 	const base = {
@@ -1197,9 +1214,27 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 				break
 			}
 			case "draw:ellipse":
-			case "draw:circle":
-				geometry = { kind: "preset", preset: "ellipse", guides: [] }
+			case "draw:circle": {
+				const part = attributes.get("draw:kind")
+
+				geometry =
+					part === "arc" || part === "cut" || part === "section"
+						? {
+								kind: "custom",
+								guides: [],
+								paths: customPaths(
+									context,
+									partialEllipse(
+										part,
+										parseAngle(attributes.get("draw:start-angle")),
+										parseAngle(attributes.get("draw:end-angle"))
+									),
+									ELLIPSE_VIEW_BOX
+								)
+							}
+						: { kind: "preset", preset: "ellipse", guides: [] }
 				break
+			}
 			case "draw:regular-polygon": {
 				const polygon = regularPolygon(
 					Number(attributes.get("draw:corners") ?? "5"),
@@ -1264,7 +1299,7 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 			case "draw:polyline":
 			case "draw:polygon":
 			case "draw:path": {
-				const viewBox = viewBoxOf(attributes.get("svg:viewBox"), box.w, box.h)
+				const viewBox = viewBoxOf(attributes.get("svg:viewBox"), box.w * HMM_PER_PT, box.h * HMM_PER_PT, true)
 				const paths =
 					name === "draw:path"
 						? drawingPath(attributes.get("svg:d") ?? "")

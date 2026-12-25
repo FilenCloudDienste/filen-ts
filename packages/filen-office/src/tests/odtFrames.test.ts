@@ -86,6 +86,20 @@ describe("ODT frames", () => {
 			'<a:path w="100000" h="100000"><a:moveTo><a:pt x="25000" y="0"/></a:moveTo><a:lnTo><a:pt x="100000" y="50000"/></a:lnTo><a:lnTo><a:pt x="0" y="100000"/></a:lnTo><a:close/></a:path>'
 		)
 	})
+
+	it("draws a straight polyline whose view box has a zero side as long as its frame", async () => {
+		const line = (attributes: string): string => `<text:p><draw:polyline text:anchor-type="paragraph" ${attributes}/></text:p>`
+		const flat = await documentXml({
+			body: line('svg:width="10cm" svg:height="0cm" svg:viewBox="0 0 10000 0" draw:points="0,0 5000,0 10000,0"')
+		})
+		const upright = await documentXml({
+			body: line('svg:width="0cm" svg:height="6cm" svg:viewBox="0 0 0 6000" draw:points="0,0 0,3000 0,6000"')
+		})
+
+		expect([...flat.matchAll(/<a:pt x="(\d+)"/gu)].map(match => match[1])).toEqual(["0", "50000", "100000"])
+		expect(flat).toContain('<a:path w="100000"')
+		expect([...upright.matchAll(/<a:pt x="\d+" y="(\d+)"/gu)].map(match => match[1])).toEqual(["0", "50000", "100000"])
+	})
 })
 
 describe("a custom shape its type draws", () => {

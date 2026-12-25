@@ -735,7 +735,8 @@ export function enhancedPath(path: string, evaluator: Evaluator, scales: readonl
 	return builder.paths
 }
 
-const HMM_PER_PT = 2540 / 72
+// LibreOffice writes the paths of drawings in 1/100 mm.
+export const HMM_PER_PT = 2540 / 72
 
 function numbersOf(value: string | undefined): number[] {
 	return (value ?? "")
@@ -744,12 +745,16 @@ function numbersOf(value: string | undefined): number[] {
 		.map(Number)
 }
 
-// svg:viewBox, or the space `width` x `height` when it is absent, malformed or empty.
-export function viewBoxOf(value: string | undefined, width: number, height: number): ViewBox {
-	const [left = Number.NaN, top = Number.NaN, w = Number.NaN, h = Number.NaN, ...rest] = numbersOf(value)
+// svg:viewBox, or the space `width` x `height` (the shape's size in the path's units) when it is absent, malformed or
+// empty. `flat`: one side may be zero (LibreOffice writes a straight horizontal or vertical polyline so); it is a tiny
+// one then.
+export function viewBoxOf(value: string | undefined, width: number, height: number, flat = false): ViewBox {
+	const numbers = numbersOf(value)
+	const [left = 0, top = 0, w = 0, h = 0] = numbers
+	const sized = flat ? w >= 0 && h >= 0 && (w > 0 || h > 0) : w > 0 && h > 0
 
-	return rest.length === 0 && Number.isFinite(left) && Number.isFinite(top) && Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0
-		? { left, top, width: w, height: h }
+	return numbers.length === 4 && numbers.every(Number.isFinite) && sized
+		? { left, top, width: Math.max(w, 1e-6), height: Math.max(h, 1e-6) }
 		: { left: 0, top: 0, width: Math.max(width, 1e-6), height: Math.max(height, 1e-6) }
 }
 
@@ -1008,6 +1013,26 @@ export function pointsPath(points: string, closed: boolean): SubPath[] {
 	if (closed) builder.close()
 
 	if (!closed) for (const path of builder.paths) path.fill = false
+
+	return builder.paths
+}
+
+// draw:kind of a partial draw:circle or draw:ellipse (ODF 1.3 Part 3 §19.166): the arc alone, never filled ("arc"), with
+// its chord ("cut") or with both radii ("section"). The angles run counter-clockwise from the right, on the circle the
+// box stretches; an absent one is the whole turn's (0 and 360). The box is 2 × 2 units.
+export const ELLIPSE_VIEW_BOX = { left: 0, top: 0, width: 2, height: 2 } as const
+
+export function partialEllipse(kind: "arc" | "cut" | "section", startAngle = 0, endAngle = 360): SubPath[] {
+	const builder = new PathBuilder()
+	const turn = (((endAngle - startAngle) % 360) + 360) % 360
+	const radians = (degrees: number): number => (degrees * Math.PI) / 180
+
+	if (kind === "section") builder.move(1, 1)
+
+	builder.arc(1, 1, 1, 1, -radians(startAngle), -radians(turn === 0 ? 360 : turn), kind === "section" ? "line" : "move")
+
+	if (kind === "arc") builder.noFill()
+	else builder.close()
 
 	return builder.paths
 }

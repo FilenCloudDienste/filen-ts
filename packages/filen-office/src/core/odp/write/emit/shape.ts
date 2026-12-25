@@ -1,8 +1,11 @@
 import { appendAll } from "../../../arrays"
 import type { EmitPiece, EmitRequest, EmitResult } from "../../../pptx/write/types"
 import {
+	PATH_CLOSE,
+	PATH_MOVE,
 	refused,
 	type Action,
+	type CustomPath,
 	type FillProps,
 	type Geometry,
 	type LineEnd,
@@ -43,10 +46,13 @@ import {
 	resizedTypeModifiers
 } from "../../../odf/presetShapes"
 import { canonicalName, parseLength } from "../../../odf/index"
-import { transformMatrix, xfrmOf } from "../../read/shapes"
+import { isRawPart } from "../../../presentation/edit/ops"
+import { forEachShape } from "../../../presentation/shapes"
+import { DECORATIVE, transformMatrix, xfrmOf } from "../../read/shapes"
 import { resourceFillChanges, resourceLineChanges } from "../resources"
 import { BOXED, LENGTHS, LINES, changedLengths, cornerRadiusOn, emuOf } from "./box"
 import { textScaleOf } from "../../../presentation/edit/apply/design"
+import { odpLayoutBox } from "../../../presentation/odpLayoutBox"
 import { keptTextNames, odpKeptTextMarkup, odpResourceFill, odpResourceLine, odpScaledTextChanges, type KeptTextNames } from "./design"
 import { isRefused } from "../../../presentation/refusal"
 import { FORMULA_MEDIA_TYPE } from "../../../convert/text/odtMath"
@@ -352,6 +358,19 @@ export function familyFragment(styles: OdpStyles, context: OdpEmitContext, shape
 	return styles.env.sourceFragment(src) ?? page
 }
 
+// The id a shape's source element has, wherever that is (a connector put back from held markup is glued to a shape of the
+// page).
+export function sourceId(shape: ShapeNode, styles: OdpStyles, context: OdpEmitContext): string | undefined {
+	const src = shape.src
+	const fragment = src?.format === "odp" ? familyFragment(styles, context, shape) : undefined
+
+	if (src === undefined || fragment?.holds(src) !== true) return undefined
+
+	const attributes = fragment.attributes(src.node)
+
+	return attributes.get("xml:id") ?? attributes.get("draw:id")
+}
+
 // Writes the shapes of one page (or of a notes page) as markup: patched source elements, copies by span, new ones.
 export class OdpShapeWriter {
 	readonly context: OdpEmitContext
@@ -489,27 +508,78 @@ export class OdpShapeWriter {
 		// Content a family of its own writes (a table's cells; a picture's image, crop and adjustments): that family writes
 		// the element, patching the frame through this writer for the rest.
 		if (own.frame === true || (own.fill === true && shape.kind === "pic")) {
+			// The families write a shape's box as the page has it: placed by the groups it is in.
 			const request: EmitRequest = {
 				slide: this.slide,
-				shape,
+				shape: moved && shape.xfrm !== undefined ? { ...shape, xfrm: placed(shape.xfrm, m) } : shape,
 				touch: { kind: "shape", slide: this.slide.ref, shape: shape.id, dirt: { kind: "node" } }
 			}
 			const family = this.styles.env.familyOf(request)
 
 			if (family === "table" || family === "picture" || family === "chart") {
-				if (moved) return refused("unsupported", `a ${family} moved with its group`)
-
-				const markup = markupOf(this.styles.env.dispatch(family, request, this.context))
+				const look = { ln: own.ln === true, effects: own.effects === true }
+				const markup = markupOf(this.styles.env.dispatch(family, request, { ...this.context, look }))
 
 				return isRefused(markup) ? markup : [this.withTargetId(shape, markup)]
 			}
 		}
 
-		const changed = hasAspects(own) || moved || force || extraStyle !== undefined
+		// Kept ink given a fill since it was saved (fillsOpenStroke), or read back from its saved outline, whose units are not
+		// the stroke's own (an undo after the save that took it off).
+		if (
+			shape.ink === true &&
+			shape.lock === undefined &&
+			this.fragment?.name(node) === "draw:path" &&
+			(own.geometry === true || fillsOpenStroke(shape))
+		)
+			return this.whole(shape, m)
+
+		const changed =
+			hasAspects(own) || moved || force || extraStyle !== undefined || this.unnamed(shape) || this.looseEnds(shape).length > 0
 
 		if (!changed && (shape.kind !== "grpSp" || !this.membersChanged(shape))) return [{ hole: this.outerNode(node) }]
 
 		return this.patch(shape, node, m, moved ? { ...own, xfrm: true } : own, extraStyle)
+	}
+
+	// Whether the page names a shape whose source has no id.
+	private unnamed(shape: ShapeNode): boolean {
+		const fragment = this.fragment
+		const node = this.sourceNode(shape)
+
+		if (this.context.namedShapes?.has(shape.id) !== true || fragment === undefined || node === undefined) return false
+
+		const ids = fragment.attributes(node)
+
+		return !ids.has("xml:id") && !ids.has("draw:id")
+	}
+
+	// The ends a connector's held markup (a copy's, an undo's) glues to a shape the page does not have.
+	private looseEnds(shape: ShapeNode): AttributeChange[] {
+		const node = this.sourceNode(shape)
+
+		if (shape.kind !== "cxnSp" || shape.src === undefined || !isRawPart(shape.src.part) || node === undefined) return []
+
+		const attributes = this.fragment?.attributes(node)
+
+		return (["start", "end"] as const).flatMap(which => {
+			const ref = attributes?.get(`draw:${which}-shape`)
+
+			if (ref === undefined || shape.connection?.[which] !== undefined) return []
+
+			let found = false
+
+			forEachShape(this.slide.shapes, each => {
+				if ((this.context.targetIds?.get(each.id) ?? sourceId(each, this.styles, this.context)) === ref) found = true
+			})
+
+			return found
+				? []
+				: [
+						{ name: `draw:${which}-shape`, value: null },
+						{ name: `draw:${which}-glue-point`, value: null }
+					]
+		})
 	}
 
 	// Whether a group's members (or their order) differ from its source.
@@ -531,12 +601,21 @@ export class OdpShapeWriter {
 
 		if (outer.length !== shapeChildren.length || outer.some((at, k) => at !== shapeChildren[k])) return true
 
-		return members.some(member => hasAspects(this.aspectsOf(member)) || (member.kind === "grpSp" && this.membersChanged(member)))
+		return members.some(
+			member =>
+				hasAspects(this.aspectsOf(member)) ||
+				this.unnamed(member) ||
+				this.looseEnds(member).length > 0 ||
+				(member.kind === "grpSp" && this.membersChanged(member))
+		)
 	}
 
 	// --- A source element patched. ---
 
-	private patch(shape: ShapeNode, node: number, m: Affine, aspects: Aspects, extraStyle?: StyleChanges): EmitPiece[] | Refused {
+	private patch(edited: ShapeNode, node: number, m: Affine, aspects: Aspects, extraStyle?: StyleChanges): EmitPiece[] | Refused {
+		// A placeholder left to its layout's box (an undo took its own away) is written where it shows.
+		const inherited = aspects.xfrm === true && edited.xfrm === undefined ? this.inheritedBox(edited) : undefined
+		const shape = inherited === undefined ? edited : { ...edited, xfrm: inherited }
 		const fragment = this.fragment as Fragment
 		const document = fragment.document
 		const name = fragment.name(node)
@@ -554,11 +633,10 @@ export class OdpShapeWriter {
 
 		if (this.grouping && drawId !== undefined && !ids.has("xml:id")) changes.push({ name: "xml:id", value: drawId })
 
-		// The id the save gives an animated shape without one (OdpEmitContext.targetIds) goes into its rewritten tag.
+		// The id the save gives a shape without one that the page names (OdpEmitContext.targetIds) goes into its rewritten tag.
 		const target = this.context.targetIds?.get(shape.id)
 
-		if (target !== undefined && !ids.has("xml:id") && !ids.has("draw:id"))
-			changes.push({ name: "xml:id", value: target }, { name: "draw:id", value: target })
+		if (target !== undefined && this.unnamed(shape)) changes.push({ name: "xml:id", value: target }, { name: "draw:id", value: target })
 
 		// A connector's outline is its route, written with its ends.
 		const route = aspects.geometry === true && LINES.has(name)
@@ -570,6 +648,8 @@ export class OdpShapeWriter {
 
 			appendAll(changes, this.lengthSpellings(shape, changedLengths(box, fragment.attributes(node)), fragment.attributes(node)))
 		}
+
+		appendAll(changes, this.looseEnds(shape))
 
 		// A connector's glued ends that changed; a line glued to a shape becomes a connector (draw:line has no ends to glue).
 		let renamed: string | undefined
@@ -600,11 +680,15 @@ export class OdpShapeWriter {
 		// Without the source shape, the mirror the source element's style holds is the flip it had.
 		const before = aspects.pristine?.xfrm === undefined ? undefined : canonicalBox(shape, aspects.pristine.xfrm)
 		const held = box === undefined ? undefined : canonicalBox(shape, box)
-		const flippedBefore = (): boolean => before?.flipH ?? (this.ownMirror(node) ?? "").includes("horizontal")
-		const mirror =
-			shape.kind === "pic" && aspects.xfrm === true && held !== undefined && held.flipH !== flippedBefore()
-				? this.mirrorSpelling(shape, "style:mirror", this.ownMirror(node), pictureMirror(held), held.flipH)
-				: undefined
+		const flippedBefore = (): boolean => before?.flipH ?? (this.ownGraphic(node, "style:mirror") ?? "").includes("horizontal")
+		const flags = aspects.alt === true ? this.decorativeChanges(shape, node) : []
+
+		if (shape.kind === "pic" && aspects.xfrm === true && held !== undefined && held.flipH !== flippedBefore())
+			flags.push({
+				name: "style:mirror",
+				value: this.flagSpelling(shape, "style:mirror", this.ownGraphic(node, "style:mirror"), pictureMirror(held), held.flipH)
+			})
+
 		// A presentation object is a placeholder exactly while it is a prompt (LibreOffice writes the flag on one without
 		// text; read/shapes.ts draws none of its fill, line or shadow): text, or a drawing given to it, takes the flag off,
 		// and taking them back out puts it back.
@@ -625,7 +709,7 @@ export class OdpShapeWriter {
 				changes.push({ name: "presentation:placeholder", value: "true" })
 		}
 
-		const style = this.styleChange(shape, node, styleAspects, mirror, extraStyle)
+		const style = this.styleChange(shape, node, styleAspects, flags, extraStyle)
 
 		if (isRefused(style)) return style
 		if (style !== undefined) changes.push(style)
@@ -1026,7 +1110,7 @@ export class OdpShapeWriter {
 		if (!BOXED.has(name)) return refused("unsupported", `the box of ${name}`)
 
 		// An element without a mirror of its own holds its box as DrawingML means the flips (canonicalBox); a polygon,
-		// polyline or path that stays mirrored holds the mirror in its draw:transform.
+		// polyline, path or partial ellipse that stays mirrored holds the mirror in its draw:transform.
 		const box = name === "draw:custom-shape" ? placed(xfrm, m) : canonicalBox(shape, placed(xfrm, m))
 
 		if ((box.flipH || box.flipV) && name !== "draw:custom-shape" && shape.kind !== "pic") {
@@ -1061,33 +1145,50 @@ export class OdpShapeWriter {
 
 		const out = boxAttributes(name === "draw:custom-shape" ? mirrorTurn(box, trapezoid) : box)
 
-		// A presentation object a save moves is marked user-transformed (ODF 1.3 Part 3 §19.415: LibreOffice then keeps it
-		// off its layout's box). The box it had is kept for the session: moved back there (an undo), the mark goes again.
 		if (attributes.has("presentation:class")) {
-			const boxes = this.styles.env.placeholderBoxes
-			const key = `${String(this.slide.ref)}\u0000${String(shape.id)}`
-			const near = (a: Xfrm, b: Xfrm): boolean =>
-				Math.abs(a.x - b.x) <= 1 &&
-				Math.abs(a.y - b.y) <= 1 &&
-				Math.abs(a.cx - b.cx) <= 1 &&
-				Math.abs(a.cy - b.cy) <= 1 &&
-				a.rot === b.rot
-			const original = boxes?.get(key)
+			// Without the source's shape, one whose box attributes stay as they are has not moved.
+			const moved =
+				pristine !== undefined ||
+				changedLengths(out, attributes).some(({ name, value }) => (attributes.get(name) ?? null) !== value)
+			const mark = moved ? this.transformedMark(shape, box, attributes.get("presentation:user-transformed"), pristine) : undefined
 
-			if (attributes.get("presentation:user-transformed") === "true") {
-				if (original !== undefined && near(original, box)) {
-					out.push({ name: "presentation:user-transformed", value: null })
-					boxes?.delete(key)
-				}
-			} else if (pristine === undefined || !near(pristine, box)) {
-				// The source's box, on its page (an ODP group's members are placed in page space).
-				out.push({ name: "presentation:user-transformed", value: "true" })
-
-				if (pristine !== undefined) boxes?.set(key, pristine)
-			}
+			if (mark !== undefined) out.push({ name: "presentation:user-transformed", value: mark })
 		}
 
 		return out
+	}
+
+	// What a presentation object's new box does to presentation:user-transformed (ODF 1.3 Part 3 §19.415: a marked one
+	// LibreOffice keeps off its layout's box): one a save moves is marked, one put on its layout's box (Reset Slide) is
+	// not. The box the file first had it at is kept for the session, with whether it was marked there: moved back (an
+	// undo), it is marked as it was.
+	private transformedMark(
+		shape: ShapeNode,
+		box: Xfrm,
+		mark: string | undefined,
+		// The source's box, on its page (an ODP group's members are placed in page space).
+		pristine: Xfrm | undefined
+	): string | null | undefined {
+		const boxes = this.styles.env.placeholderBoxes
+		const key = `${String(this.slide.ref)}\u0000${String(shape.id)}`
+		const markedKey = `${key}\u0000marked`
+		const near = (other: Xfrm | undefined): boolean =>
+			other !== undefined &&
+			Math.abs(other.x - box.x) <= 1 &&
+			Math.abs(other.y - box.y) <= 1 &&
+			Math.abs(other.cx - box.cx) <= 1 &&
+			Math.abs(other.cy - box.cy) <= 1 &&
+			other.rot === box.rot
+		const marked = mark === "true" ? undefined : "true"
+		const unmarked = mark === undefined ? undefined : null
+
+		if (near(boxes?.get(key))) return unmarked
+		if (near(boxes?.get(markedKey))) return marked
+		if (near(pristine)) return undefined
+		if (pristine !== undefined && boxes?.has(key) === false && !boxes.has(markedKey))
+			boxes.set(mark === "true" ? markedKey : key, pristine)
+
+		return near(odpLayoutBox(this.context.deck, this.slide, shape)) ? unmarked : marked
 	}
 
 	// --- Style. ---
@@ -1096,12 +1197,13 @@ export class OdpShapeWriter {
 		shape: ShapeNode,
 		node: number,
 		aspects: Aspects,
-		mirror?: string | null,
+		// Graphic properties of the style changed beside its aspects'.
+		flags: readonly AttributeChange[],
 		extra?: StyleChanges
 	): AttributeChange | Refused | undefined {
 		const groups = (["fill", "ln", "effects", "bodyPr"] as const).filter(group => aspects[group] === true)
 
-		if (groups.length === 0 && aspects.text !== true && mirror === undefined && extra === undefined) return undefined
+		if (groups.length === 0 && aspects.text !== true && flags.length === 0 && extra === undefined) return undefined
 
 		const changes = styleChanges()
 
@@ -1111,7 +1213,8 @@ export class OdpShapeWriter {
 			for (const [kind, children] of extra.children) for (const [name, markup] of children) setChild(changes, kind, name, markup)
 		}
 
-		if (mirror !== undefined) setProperty(changes, "graphic", "style:mirror", mirror)
+		for (const { name, value } of flags) setProperty(changes, "graphic", name, value)
+
 		const props = shape.props ?? {}
 		const frame = (this.fragment as Fragment).name(node) === "draw:frame"
 
@@ -1311,11 +1414,36 @@ export class OdpShapeWriter {
 		return own.size === 0 ? root : new Map([...root, ...own])
 	}
 
+	// A shape marked decorative or no longer, as graphic properties of its style (read/shapes.ts DECORATIVE): turned off,
+	// each that says it says "false", as LibreOffice writes one that is not. None when its style says it already.
+	private decorativeChanges(shape: ShapeNode, node: number): AttributeChange[] {
+		const fragment = this.fragment as Fragment
+		const attributes = fragment.attributes(node)
+		const resolved = this.styles.env.context.shapeProperties(
+			attributes.get("draw:style-name"),
+			attributes.get("presentation:style-name"),
+			fragment.scope,
+			"graphic"
+		).attributes
+		const on = shape.alt?.decorative === true
+		const current = DECORATIVE.map(name => ({ name, own: this.ownGraphic(node, name), value: resolved.get(name) }))
+
+		if (on === current.some(({ value }) => value === "true")) return []
+
+		return current
+			.filter(({ name, value }) => (on ? name === DECORATIVE[0] || value !== undefined : value === "true"))
+			.map(({ name, own }) => ({
+				name,
+				// One a parent style says is overridden.
+				value: own === undefined && !on ? "false" : this.flagSpelling(shape, name, own, on ? "true" : "false", on)
+			}))
+	}
+
 	// --- Geometry. ---
-	// The value a mirror attribute is written with (`fresh` for one turned on): the file's own value when the mirror goes
-	// back to what the file had (its spelling, draw:mirror-horizontal="false" or style:mirror="none", or none), kept for
-	// the session from the first save that changed it.
-	private mirrorSpelling(
+	// The value a mirror attribute (or another flag) is written with (`fresh` for one turned on): the file's own value
+	// when it goes back to what the file had (its spelling, draw:mirror-horizontal="false" or style:mirror="none", or
+	// none), kept for the session from the first save that changed it.
+	private flagSpelling(
 		shape: ShapeNode,
 		name: string,
 		current: string | undefined,
@@ -1335,15 +1463,15 @@ export class OdpShapeWriter {
 		return fresh ?? null
 	}
 
-	// A picture's own style:mirror, as the file writes it: in the style the frame is styled through (its presentation
-	// style when it has one, the one styleChange derives from, else its graphic style).
-	private ownMirror(node: number): string | undefined {
+	// A graphic property as the file writes it in the style the element is styled through (its presentation style when it
+	// has one, the one styleChange derives from, else its graphic style).
+	private ownGraphic(node: number, property: string): string | undefined {
 		const attributes = (this.fragment as Fragment).attributes(node)
 		const presentation = attributes.get("presentation:style-name")
 		const name = presentation ?? attributes.get("draw:style-name")
 		const style = name === undefined ? undefined : this.styles.style(presentation === undefined ? "graphic" : "presentation", name)
 
-		return style?.properties.get("graphic")?.attributes.get("style:mirror")
+		return style?.properties.get("graphic")?.attributes.get(property)
 	}
 
 	// What a custom shape's new box does to its draw:enhanced-geometry: an outline evaluated for the box (ooxml-*, a
@@ -1391,7 +1519,7 @@ export class OdpShapeWriter {
 
 				changes.push({
 					name: attribute,
-					value: this.mirrorSpelling(shape, attribute, attributes.get(attribute), on ? "true" : undefined, on)
+					value: this.flagSpelling(shape, attribute, attributes.get(attribute), on ? "true" : undefined, on)
 				})
 			}
 		}
@@ -1463,7 +1591,8 @@ export class OdpShapeWriter {
 		return markupOf(result)
 	}
 
-	// The draw:object of a frame showing a formula object (its manifest type), or undefined.
+	// The draw:object of a frame showing a formula object (its manifest type, or one a save took out that an undo names
+	// again), or undefined.
 	private formulaChild(node: number): number | undefined {
 		const fragment = this.fragment as Fragment
 		const document = fragment.document
@@ -1473,7 +1602,11 @@ export class OdpShapeWriter {
 
 			const path = packagePart(fragment.attributes(child).get("xlink:href"))
 
-			return path !== undefined && this.styles.env.context.mediaType(path) === FORMULA_MEDIA_TYPE ? child : undefined
+			const context = this.styles.env.context
+
+			return path !== undefined && (context.mediaType(path) === FORMULA_MEDIA_TYPE || context.formula(path) !== undefined)
+				? child
+				: undefined
 		}
 
 		return undefined
@@ -1509,9 +1642,15 @@ export class OdpShapeWriter {
 		})
 
 		if (family !== "shape") {
+			// A family writes the box as the page has it, and a frame holds no flip (a freeform's places it itself).
+			const box = shape.xfrm === undefined || family === "ink" ? undefined : canonicalBox(shape, placed(shape.xfrm, m))
 			const result = this.styles.env.dispatch(
 				family,
-				{ slide: this.slide, shape, touch: { kind: "shape", slide: this.slide.ref, shape: shape.id, dirt: { kind: "node" } } },
+				{
+					slide: this.slide,
+					shape: box === undefined || box === shape.xfrm ? shape : { ...shape, xfrm: box },
+					touch: { kind: "shape", slide: this.slide.ref, shape: shape.id, dirt: { kind: "node" } }
+				},
 				this.context
 			)
 			const markup = markupOf(result)
@@ -1624,8 +1763,9 @@ export class OdpShapeWriter {
 		if (xfrm === undefined) return refused("unsupported", "a new shape without a box")
 
 		const box = placed(xfrm, m)
-		const held = boxMarkup(box)
-		const equation = box.flipH || box.flipV ? undefined : formulaEquation(shape)
+		// A formula frame holds no flip: a mirrored rectangle's is its turn alone.
+		const held = canonicalBox(shape, box)
+		const equation = held.flipH || held.flipV ? undefined : formulaEquation(shape)
 
 		// A text box of one equation alone: a frame showing a formula object of its own.
 		if (equation !== undefined) {
@@ -1637,7 +1777,7 @@ export class OdpShapeWriter {
 
 			if (isRefused(style)) return style
 
-			return `<draw:frame${common}${style}${held}>${objectXml(path)}${listeners}${alt}</draw:frame>`
+			return `<draw:frame${common}${style}${boxMarkup(held)}>${objectXml(path)}${listeners}${alt}</draw:frame>`
 		}
 
 		const text = shape.text === undefined ? "" : this.text(shape)
@@ -1654,8 +1794,10 @@ export class OdpShapeWriter {
 		// rectangle outside the placeholders is a custom shape.
 		const fits = (shape.props?.bodyPr?.autofit ?? shape.text?.bodyPr.autofit) === "shape"
 		const isTextFrame = rectangle && (placeholder !== undefined || !fits)
+		// A placeholder is a frame, which holds no flip.
+		const frame = placeholder !== undefined && rectangle ? canonicalBox(shape, box) : box
 
-		if (isTextFrame && !box.flipH && !box.flipV) {
+		if (isTextFrame && !frame.flipH && !frame.flipV) {
 			const style = placeholder === undefined ? this.newStyle(shape, true) : this.newPresentationStyle(shape, placeholder)
 
 			if (isRefused(style)) return style
@@ -1665,7 +1807,7 @@ export class OdpShapeWriter {
 					? ""
 					: ` presentation:class="${placeholder}"${isPrompt(shape) ? ' presentation:placeholder="true"' : ""} presentation:user-transformed="true"`
 
-			return `<draw:frame${common}${style}${classes}${held}><draw:text-box>${text}</draw:text-box>${listeners}${alt}</draw:frame>`
+			return `<draw:frame${common}${style}${classes}${boxMarkup(frame)}><draw:text-box>${text}</draw:text-box>${listeners}${alt}</draw:frame>`
 		}
 
 		if (placeholder !== undefined) return refused("unsupported", "a placeholder with an outline")
@@ -1685,13 +1827,13 @@ export class OdpShapeWriter {
 		// The turn as LibreOffice reads it under the outline's mirrors (mirrorTurn).
 		const mirrored = (attribute: string): boolean => enhanced.includes(` ${attribute}="true"`)
 		const turned = mirrored("draw:mirror-horizontal") !== mirrored("draw:mirror-vertical") && box.rot !== 0
-		const written = turned ? boxMarkup({ ...box, rot: (21_600_000 - box.rot) % 21_600_000 }) : held
+		const written = boxMarkup(turned ? { ...box, rot: (21_600_000 - box.rot) % 21_600_000 } : box)
 
 		return `<draw:custom-shape${common}${style}${written}>${alt}${listeners}${text}${enhanced}</draw:custom-shape>`
 	}
 
-	// The box a new placeholder takes from its layout or master (the model leaves it to inheritance): written, so the
-	// file shows it where the editor did.
+	// The box a placeholder takes from its layout or master when the model leaves it to inheritance: written, so the file
+	// shows it where the editor did.
 	private inheritedBox(shape: ShapeNode): Xfrm | undefined {
 		const ph = shape.ph
 
@@ -1794,7 +1936,11 @@ export class OdpShapeWriter {
 
 		if (!this.targets.has(shape.id)) return undefined
 
-		return this.context.targetIds?.get(shape.id) ?? odpTargetId(shape, this.fragment, this.idPrefix)
+		return (
+			this.context.targetIds?.get(shape.id) ??
+			sourceId(shape, this.styles, this.context) ??
+			odpTargetId(shape, this.fragment, this.idPrefix)
+		)
 	}
 
 	// A frame another family wrote whole (a picture, table, chart, medium): its start tag named by the id the slide's
@@ -1850,6 +1996,8 @@ export class OdpShapeWriter {
 		const changes = styleChanges()
 		const props = shape.props
 
+		setDecorative(changes, shape)
+
 		if (props?.fill !== undefined) {
 			const failed = this.fillChanges(changes, props.fill)
 
@@ -1900,6 +2048,32 @@ function holdsText(shape: ShapeNode): boolean {
 	return shape.text !== undefined || (shape.children ?? []).some(holdsText)
 }
 
+// Whether a path holds a figure without a close.
+export function hasOpenFigure(path: CustomPath): boolean {
+	let open = false
+
+	for (const command of path.commands) {
+		if (command === PATH_MOVE && open) return true
+
+		open = command !== PATH_MOVE && command !== PATH_CLOSE
+	}
+
+	return open
+}
+
+// Whether a kept ink stroke fills an open figure: a draw:path reads back without the fill, so it is a custom shape.
+export function fillsOpenStroke(shape: ShapeNode): boolean {
+	const props = shape.props
+
+	return (
+		shape.ink === true &&
+		props?.fill !== undefined &&
+		props.fill !== "none" &&
+		props.geometry?.kind === "custom" &&
+		props.geometry.paths.some(path => path.fill !== "none" && hasOpenFigure(path))
+	)
+}
+
 function hasText(shape: ShapeNode): boolean {
 	return shape.text?.paragraphs.some(paragraph => paragraph.runs.some(run => run.kind !== "r" || run.text !== "")) ?? false
 }
@@ -1917,8 +2091,15 @@ function isPrompt(shape: ShapeNode): boolean {
 	)
 }
 
-// Elements a mirrored box is written for by a mirroring draw:transform (§19.229 scale with a negative factor).
-const MIRRORED_BY_TRANSFORM: ReadonlySet<string> = new Set(["draw:polygon", "draw:polyline", "draw:path"])
+// Elements a mirrored box is written for by a mirroring draw:transform (§19.229 scale with a negative factor). A
+// circle or ellipse is one when it is partial (draw:kind): LibreOffice mirrors its angles; a whole one is itself.
+export const MIRRORED_BY_TRANSFORM: ReadonlySet<string> = new Set([
+	"draw:polygon",
+	"draw:polyline",
+	"draw:path",
+	"draw:ellipse",
+	"draw:circle"
+])
 
 // A mirrored box as draw:transform "scale (1 -1) rotate (a) translate (x y)" about the element's own origin: its
 // vertical mirror, then its turn (a horizontal mirror is a vertical one half a turn round, ECMA-376 §20.1.7.6 and the
@@ -2078,10 +2259,16 @@ export function altMarkup(shape: ShapeNode): string {
 	)
 }
 
+// Marks a new shape's style as a decorative one's when the shape is.
+export function setDecorative(changes: StyleChanges, shape: ShapeNode): void {
+	if (shape.alt?.decorative === true) setProperty(changes, "graphic", DECORATIVE[0], "true")
+}
+
 // What every element a save writes new shares: its name, the ids `target` names it by and its visibility (§19.124
-// draw:display) as attributes; its title and description; its click action as office:event-listeners (§10.4.2). A hover
-// action (ODF has none) and a click action without an ODF form are refused in `listeners`: a save refuses the shape,
-// the fresh writer leaves the action off and counts it.
+// draw:display) as attributes, and the style of one written without any but marked decorative (a group, a table, a
+// chart, a medium); its title and description; its click action as office:event-listeners (§10.4.2). A hover action (ODF
+// has none) and a click action without an ODF form are refused in `listeners`: a save refuses the shape, the fresh
+// writer leaves the action off and counts it.
 export interface NewElementCommon {
 	readonly attributes: string
 	readonly alt: string
@@ -2093,6 +2280,13 @@ export function newElementCommon(shape: ShapeNode, styles: OdpStylesApi, target?
 
 	if (target !== undefined) attributes += ` xml:id="${escapeAttribute(target)}" draw:id="${escapeAttribute(target)}"`
 	if (shape.hidden) attributes += ' draw:display="none"'
+
+	if (shape.alt?.decorative === true && (shape.kind === "grpSp" || shape.kind === "frame") && styles instanceof OdpStyles) {
+		const changes = styleChanges()
+
+		setDecorative(changes, shape)
+		attributes += ` draw:style-name="${escapeAttribute(styles.derived("graphic", undefined, changes))}"`
+	}
 
 	return { attributes, alt: altMarkup(shape), listeners: listenersMarkup(shape, styles) }
 }

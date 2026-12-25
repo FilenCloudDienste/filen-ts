@@ -110,6 +110,23 @@ export class DeckTally {
 		}
 	}
 
+	// Reads markup that is no part of the deck (what an undo holds): within the budgets, nothing kept in the totals.
+	apart<T>(read: () => T): T {
+		const { characters, cells, partRuns, partCells } = this
+
+		this.partRuns = 0
+		this.partCells = 0
+
+		try {
+			return read()
+		} finally {
+			this.characters = characters
+			this.cells = cells
+			this.partRuns = partRuns
+			this.partCells = partCells
+		}
+	}
+
 	// Gives back a part's share (the part was dropped, or its parse failed after its read).
 	release(ref: SlideRef): void {
 		const share = this.shares.get(ref)
