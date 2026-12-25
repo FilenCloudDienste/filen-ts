@@ -69,11 +69,44 @@ const REFERENCES: readonly (readonly [string, string])[] = [
 	["MOD(ROW(1:1),{2})", "1"],
 	["ROW(A1:A3)+SUM({0})", "1"],
 	["COLUMN((A1:C1))*{1}", "1"],
+	["SUM(ROW(A1:A3)*{1;2;3})", "6"],
+	["SUM(COLUMN(A1:C1),{1,2})", "4"],
+	["SUMPRODUCT(ROW(A1:A3)*{1;2;3})", "14"],
 	['CELL("address",A1:A3)&{""}', "$A$1"],
 	['ISFORMULA(A1:A3)&{""}', "FALSE"],
 	["SHEET(A1:A3)*{1}", "1"],
 	["ROWS(A1:A3)*{1}", "3"],
 	['ISREF(A1:A3)&{""}', "TRUE"]
+]
+
+// Functions whose arguments are arrays, and those of them that take one value.
+const READ_WHOLE: readonly (readonly [string, string])[] = [
+	["SUM(MMULT({1,2,3},ROW(A1:A3)*A2))", "28"],
+	["SUM(MMULT({1,2,3},SQRT(A1:A3^2)))", "14"],
+	["SUM(MMULT(COLUMN(A1:C1),{1;1;1}))", "6"],
+	["SUM(MMULT(TRANSPOSE(ROW(A1:A3)^0),{1;1;1}))", "3"],
+	["SUM(MMULT({1,2,3},A1:A3*1))", "14"],
+	["SUM(MINVERSE(ROW(A1:B2)^{1,0}))", "1"],
+	["SLOPE({3;5;9},ROW(A1:A3)*A2)", "1.5"],
+	["SLOPE({3;5;9},A1:A3*A2)", "1.5"],
+	["ROUND(CORREL({3;5;9},ROW(A1:A3)*A2),4)", "0.982"],
+	["ROUND(PEARSON({3;5;9},ROW(A1:A3)),4)", "0.982"],
+	["ROUND(RSQ({3;5;9},ROW(A1:A3)*A2),4)", "0.9643"],
+	["ROUND(STEYX({3;5;9},ROW(A1:A3)),4)", "0.8165"],
+	["COVAR({3;5;9},ROW(A1:A3))", "2"],
+	["COVARIANCE.S({3;5;9},ROW(A1:A3))", "3"],
+	["ROUND(CHISQ.TEST({3;5;9},ROW(A1:A3)),6)", "0.000035"],
+	["ROUND(TTEST({3;5;9},ROW(A1:A3),2,1),4)", "0.0927"],
+	["ROUND(FTEST({3;5;9},ROW(A1:A3)),4)", "0.1935"],
+	["INTERCEPT({3;5;9},ROW(A1:A3))", "-0.333333333"],
+	["MODE(ROW(A1:A3),{2,5})", "2"],
+	["SUM(FREQUENCY(ROW(A1:A3),{1,2}))", "3"],
+	["PROB(ROW(A1:A3),{0.2;0.3;0.5},2)", "0.3"],
+	// Their one-value arguments are not.
+	['LOOKUP(A1:A6,{0,3,5},{"F","D","C"})', "D"],
+	['LOOKUP(ROW(A1:A3)*A1:A6,{0,3,5},{"F","D","C"})', "D"],
+	["FORECAST(A1:A6,{3;5;9},{1;2;3})", "11.66666667"],
+	["FORECAST(ROW(A1:A3),{3;5;9},{1;2;3})", "2.666666667"]
 ]
 
 describe("array constants in ordinary formulas", () => {
@@ -111,14 +144,17 @@ describe("array constants in ordinary formulas", () => {
 		session.close()
 	})
 
-	it("read arguments taken as references so, in a file without results", async () => {
+	it.each([
+		["read arguments taken as references so", REFERENCES],
+		["read the arguments of functions of arrays whole", READ_WHOLE]
+	])("%s, in a file without results", async (_, formulas) => {
 		const { session } = await openFixture({
 			sheets: [
 				{
 					name: "One",
 					body: sheetBody([
 						...NUMBERS.slice(0, 3).map((value, r) => [value, 0, 0, LETTERS[r] ?? ""]),
-						[4, 0, 0, "c", ...REFERENCES.map(([formula]) => `=${formula}`)],
+						[4, 0, 0, "c", ...formulas.map(([formula]) => `=${formula}`)],
 						...NUMBERS.slice(4).map((value, k) => [value, 0, 0, LETTERS[k + 4] ?? ""])
 					])
 				}
@@ -127,11 +163,11 @@ describe("array constants in ordinary formulas", () => {
 		const shown = async (): Promise<unknown> => {
 			const tile = await firstTile(session, 0)
 
-			return REFERENCES.map(([formula], k) => [formula, tileEntry(tile, 3, k + 4)?.text])
+			return formulas.map(([formula], k) => [formula, tileEntry(tile, 3, k + 4)?.text])
 		}
 
 		changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[9, 0, "=1+1"]]) }))
-		await expect.poll(shown).toEqual(REFERENCES)
+		await expect.poll(shown).toEqual(formulas)
 		session.close()
 	})
 
@@ -191,7 +227,8 @@ describe("array constants in ordinary formulas", () => {
 
 		const tile = await firstTile(session, 0)
 
-		expect(formulas.map((_, k) => tileEntry(tile, 0, k + 2)?.text)).toEqual(formulas.map(() => "10"))
+		// SUBTOTAL of an array of references is calculated.
+		expect(formulas.map((_, k) => tileEntry(tile, 0, k + 2)?.text)).toEqual(["10", "10", "6", "6", "10"])
 		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toContain('<f>INDIRECT({"A1","A2"})</f><v>10</v>')
 		session.close()
 	})
@@ -214,6 +251,61 @@ describe("array constants in ordinary formulas", () => {
 
 		expect([tileEntry(tile, 1, 0)?.text, tileEntry(tile, 2, 0)?.text]).toEqual(["abc", "12"])
 		expect(tileEntry(tile, 2, 1)).toBeNull()
+		session.close()
+	})
+
+	it("leave what numbers rows beside one an array typed, and one number typed with its @", async () => {
+		const { session } = await openFixture({ sheets: [{ name: "One", body: sheetBody([[10], [20], [30], [40], [50]]) }] })
+		const formulas = ["=SUM(SUBTOTAL(9,OFFSET(A1,ROW(A1:A3)-1,0)))+SUM({1})", "=SUM(SUBTOTAL(9,OFFSET(A1,@ROW(A1:A3)-1,0)))+SUM({1})"]
+
+		changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells(formulas.map((formula, r) => [r + 5, 3, formula])) }))
+
+		const tile = await firstTile(session, 0)
+
+		expect(formulas.map((_, r) => tileEntry(tile, r + 5, 3))).toMatchObject([
+			{ input: formulas[0], text: "61" },
+			{ input: formulas[1], text: "11" }
+		])
+		session.close()
+	})
+
+	it("show @ where one value is read, not among arguments read as arrays, and typed again edited mean the same", async () => {
+		const formulas: readonly (readonly [string, string, string])[] = [
+			["SUMPRODUCT(SUBTOTAL(9,OFFSET(A1,ROW(A1:A3)-1,0)))", "SUMPRODUCT(SUBTOTAL(9,OFFSET(A1,ROW(A1:A3)-1,0)))", "60"],
+			["SUMPRODUCT(LEN(A1:A3))", "SUMPRODUCT(LEN(A1:A3))", "6"],
+			["SUMPRODUCT(LEN(INDEX(A1:B3,0,1)))", "SUMPRODUCT(LEN(INDEX(A1:B3,0,1)))", "6"],
+			["LOOKUP(A1:A3,{0,20},A1:A2/LEN(A1:A2))", "LOOKUP(@A1:A3,{0,20},A1:A2/LEN(A1:A2))", "5"],
+			["AGGREGATE(14,6,ROW(A1:A3)/(LEN(A1:A3)=2),1)", "AGGREGATE(14,6,ROW(A1:A3)/(LEN(A1:A3)=2),1)", "3"],
+			["SUM(LARGE(A1:A3,ROW(A1:A3)),{1})", "SUM(LARGE(A1:A3,@ROW(A1:A3)),{1})", "31"]
+		]
+		const { session } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body: sheetBody([
+						[10, 0, ...formulas.map(([f, , v]) => ({ f, v: Number(v) }))],
+						[20, 0],
+						[30, 0]
+					])
+				}
+			]
+		})
+		const opened = await firstTile(session, 0)
+
+		expect(formulas.map((_, k) => tileEntry(opened, 0, k + 2))).toMatchObject(
+			formulas.map(([, shown, text]) => ({ input: `=${shown}`, text }))
+		)
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet: 0,
+				cells: cells(formulas.map((_, k) => [0, k + 2, `${tileEntry(opened, 0, k + 2)?.input ?? ""}+0`]))
+			})
+		)
+
+		const edited = await firstTile(session, 0)
+
+		expect(formulas.map((_, k) => tileEntry(edited, 0, k + 2)?.text)).toEqual(formulas.map(([, , text]) => text))
 		session.close()
 	})
 

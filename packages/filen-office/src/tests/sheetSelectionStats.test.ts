@@ -105,6 +105,17 @@ describe("selection stats", () => {
 		expect(await session.query("selectionStats", { sheet: 0, ranges: [WHOLE] })).toMatchObject({ count: 5, error: true, sum: "" })
 	})
 
+	it("add up a text file's numbers grouped by lakhs and crores where the locale groups so", async () => {
+		const indian = { decimal: ".", group: ",", argument: ",", dateOrder: "dmy", indianGrouping: true } as const
+		const request = { sheet: 0, ranges: [WHOLE] }
+		const text = '"1,23,456","12,34,567"\n"1,234",x'
+		const grouped = await openKeys(text, { settings: { locale: indian } })
+		const plain = await openKeys(text)
+
+		expect(await grouped.session.query("selectionStats", request)).toMatchObject({ count: 4, numericCount: 3, sum: "1359257" })
+		expect(await plain.session.query("selectionStats", request)).toMatchObject({ count: 4, numericCount: 1, sum: "1234" })
+	})
+
 	// Fractions whose sum depends on the order they are added in, text and empty cells among them.
 	const LARGE = Array.from({ length: 12_000 }, (_, row) => [row / 7, row % 5 === 0 ? "x" : -row / 3, row % 11 === 0 ? null : row * 1.1])
 	const LARGE_FILES = [

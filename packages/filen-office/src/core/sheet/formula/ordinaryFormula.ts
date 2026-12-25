@@ -1,19 +1,22 @@
 import { FunctionArgumentType, HyperFormula } from "hyperformula"
-import { takesOneValue } from "../functions/valueArguments"
+import { takesArray, takesOneValue } from "../functions/valueArguments"
 import { engineArrayFormula, engineCellFormula, holdsArrayConstant, referenceSpans } from "../refs/formulaRefs"
 import { isWordChar, readWord, skipQuoted } from "../refs/scan"
 import { registerSheetFunctions } from "./functions/index"
 
 // Ordinary formulas as the engine takes them. Excel calculates one holding an array constant over the constant's every
 // value without Ctrl+Shift+Enter (SUM(LARGE(A1:A9,{1,2,3})) adds the three largest) and the cell takes the first value
-// of what that gives, while a range where one value is read still meets the formula's row or column. The engine takes
-// both as arrays or neither: such a formula is evaluated as an array, those ranges intersected (_xlfn.SINGLE).
+// of what that gives, while a range where one value is read still meets the formula's row or column, and ROW and COLUMN
+// number a range's first alone. The engine takes all as arrays or none: such a formula is evaluated as an array,
+// those ranges and calls read for one value (_xlfn.SINGLE).
 
 // Whether a defined name, with the sheet qualifying it (null for none), may be more than one value.
 type RangeName = (name: string, sheet: string | null) => boolean
 
 // Calls giving a reference, read as a range where they stand.
 const GIVES_RANGE: ReadonlySet<string> = new Set(["INDEX", "INDIRECT", "OFFSET"])
+// Calls numbering a reference's rows or columns: the first alone, but among arguments read as arrays.
+const NUMBERS: ReadonlySet<string> = new Set(["ROW", "COLUMN"])
 // Calls giving one of their arguments, by whether they may give argument `index` (`last`: their last one): a range there
 // is read where the call stands. The others are read for one value.
 const CHOOSES: ReadonlyMap<string, (index: number, last: boolean) => boolean> = new Map([
@@ -22,8 +25,6 @@ const CHOOSES: ReadonlyMap<string, (index: number, last: boolean) => boolean> = 
 	["IFS", index => index % 2 === 1],
 	["SWITCH", (index, last) => index > 0 && (last || index % 2 === 0)]
 ])
-// Calls the engine's text evaluates as arrays (engineFormula), as those its own metadata says so of.
-const SUMS_ARRAYS: ReadonlySet<string> = new Set(["SUMPRODUCT", "SUMX2MY2", "SUMX2PY2", "SUMXMY2"])
 
 // The tokens an operand starts with.
 const OPERANDS: ReadonlySet<string> = new Set(["range", "open", "other"])
@@ -35,11 +36,12 @@ const BRACE_OPEN = 123
 const BRACE_CLOSE = 125
 const ERROR_VALUE = /#[A-Z0-9/_]+[!?]?/iy
 
-// How the engine reads a function's arguments (its own metadata).
+// How a function's arguments are read.
 interface Reading {
-	// As arrays, ranges within them at any depth too, in an ordinary formula as well.
-	readonly arrays: boolean
-	// Whether argument `index` is read for one value.
+	// Whether argument `index` is as an array, ranges within it at any depth too, in an ordinary formula as well: by Excel
+	// or the engine's own metadata.
+	readonly array: (index: number) => boolean
+	// Whether argument `index` is read for one value (the engine's metadata).
 	readonly one: (index: number) => boolean
 }
 
@@ -57,7 +59,7 @@ function readingOf(call: string): Reading {
 	const parameters = metadata?.parameters
 	const repeated = metadata?.repeatLastArgs ?? 0
 	const reading: Reading = {
-		arrays: SUMS_ARRAYS.has(call) || metadata?.enableArrayArithmeticForArguments === true,
+		array: index => takesArray(call, index) || (metadata?.enableArrayArithmeticForArguments === true && !takesOneValue(call, index)),
 		one: index => {
 			if (parameters === undefined) return takesOneValue(call, index)
 			// ROW, CELL and the like read a reference, not what it holds.
@@ -149,7 +151,8 @@ function tokensOf(formula: string, rangeName: RangeName): Token[] {
 	return tokens
 }
 
-// The formula with each range read for one value intersected, those among arguments read as arrays left whole.
+// The formula with each range read for one value intersected and each ROW and COLUMN giving one number, those among
+// arguments read as arrays left whole.
 function intersected(formula: string, rangeName: RangeName): string {
 	const tokens = tokensOf(formula, rangeName)
 	// By token: the "open" it stands within (-1: none) and which argument it is part of there; by "open", its "close".
@@ -172,10 +175,10 @@ function intersected(formula: string, rangeName: RangeName): string {
 	})
 
 	const whole = (at: number): boolean => {
-		for (let open = within[at] ?? -1; open >= 0; open = within[open] ?? -1) {
+		for (let part = at, open = within[at] ?? -1; open >= 0; part = open, open = within[open] ?? -1) {
 			const call = tokens[open]?.call ?? null
 
-			if (call !== null && readingOf(call).arrays) return true
+			if (call !== null && readingOf(call).array(argument[part] ?? 0)) return true
 		}
 
 		return false
@@ -212,7 +215,7 @@ function intersected(formula: string, rangeName: RangeName): string {
 	}
 	// The tokens read as part of the reference an earlier one starts.
 	const joined = new Set<number>()
-	// Where the references intersected start, and how many of them end at a position.
+	// Where the references and calls read for one value start, and how many of them end at a position.
 	const starts = new Set<number>()
 	const ends = new Map<number, number>()
 
@@ -233,7 +236,9 @@ function intersected(formula: string, rangeName: RangeName): string {
 
 		const end = tokens[last]?.end
 
-		if (!range || end === undefined || whole(at) || !single(at, last)) return
+		const numbers = NUMBERS.has(token.call ?? "")
+
+		if (!(range || numbers) || end === undefined || whole(at) || !(numbers || single(at, last))) return
 
 		starts.add(token.start)
 		ends.set(end, (ends.get(end) ?? 0) + 1)

@@ -86,6 +86,18 @@ const ENGINE =
 	"SQRTPI:vxxxxxx TBILLEQ:vvvxxxx TBILLPRICE:vvvxxxx TBILLYIELD:vvvxxxx WORKDAY:vvxxxxx XIRR:xxvxxxx " +
 	"XLOOKUP:xxxxvvx XNPV:vxxxxxx YEARFRAC:vvvxxxx"
 
+// Functions of arrays: each argument of theirs that is not one value (above) is calculated as an array in an ordinary
+// formula too, at any depth. LibreOffice's table classes them ForceArray or, for AGGREGATE, FREQUENCY and LOOKUP,
+// ReferenceOrForceArray; the renamed ones as their old names, GROWTH and TREND as LOGEST and LINEST. It does not class
+// CHISQ.TEST and CHITEST, read as F.TEST is.
+const ARRAY_FUNCTIONS: ReadonlySet<string> = new Set(
+	(
+		"AGGREGATE CHISQ.TEST CHITEST CORREL COVAR COVARIANCE.P COVARIANCE.S F.TEST FORECAST FORECAST.LINEAR " +
+		"FREQUENCY FTEST GROWTH INTERCEPT LINEST LOGEST LOOKUP MDETERM MINVERSE MMULT MODE MODE.MULT MODE.SNGL " +
+		"PEARSON PROB RSQ SLOPE STEYX SUMPRODUCT SUMX2MY2 SUMX2PY2 SUMXMY2 T.TEST TREND TTEST"
+	).split(" ")
+)
+
 // Excel's most arguments, past which nothing is one value.
 const MAX_ARGUMENTS = 255
 const CLASSED = 7
@@ -124,4 +136,9 @@ export function takesOneValue(name: string, index: number): boolean {
 	const at = known.repeat > 1 ? known.min - ((index - known.min) % known.repeat) : known.min
 
 	return known.one[at] === "v"
+}
+
+// Whether argument `index` of the function `name` (as takesOneValue's) is calculated as an array.
+export function takesArray(name: string, index: number): boolean {
+	return ARRAY_FUNCTIONS.has(name) && !takesOneValue(name, index)
 }

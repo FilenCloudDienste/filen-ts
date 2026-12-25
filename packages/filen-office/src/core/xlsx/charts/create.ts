@@ -35,7 +35,7 @@ function dateKind(cell: ChartCell): "day" | "time" | null {
 
 	if (!format.isDate) return null
 
-	for (const { kind } of format.sections[0]?.tokens ?? [])
+	for (const { kind } of format.main.tokens)
 		if (kind === Tok.ELAPSED_HOUR || kind === Tok.ELAPSED_MINUTE || kind === Tok.ELAPSED_SECOND) return null
 
 	return isTimeFormat(format) ? "time" : "day"

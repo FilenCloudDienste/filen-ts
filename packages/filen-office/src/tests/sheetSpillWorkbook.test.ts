@@ -226,6 +226,28 @@ describe("dynamic arrays in a workbook", () => {
 		session.close()
 	})
 
+	it("fill #N/A past the end of a shorter array inside them, and spill there again", async () => {
+		const { session, sheet } = await open(workbook('<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'))
+		const read = () => texts(session, sheet, ["D1", "D2", "D3", "D4"])
+
+		for (const [cell, input] of [
+			["A2", "2"],
+			["A3", "0"],
+			["A4", "4"],
+			["B1", "10"],
+			["B2", "20"],
+			["D1", "=IF(A1:A4,B1:B2)"]
+		] as const)
+			await set(session, sheet, cell, input)
+
+		expect(await read()).toEqual(["10", "20", "FALSE", "#N/A"])
+		await set(session, sheet, "B2", "25")
+		expect(await read()).toEqual(["10", "25", "FALSE", "#N/A"])
+		changeOf(await session.undo())
+		expect(await read()).toEqual(["10", "20", "FALSE", "#N/A"])
+		session.close()
+	})
+
 	it("give a formula reading one its #SPILL!, whatever result it had", async () => {
 		const { session, sheet } = await open(workbook('<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'))
 		const read = () => texts(session, sheet, ["B1", "D1"])

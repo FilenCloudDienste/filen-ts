@@ -37,6 +37,34 @@ describe("inputs shown in the session's locale", () => {
 		expect(await input(0)).toBe("1,5")
 		expect(await input(1)).toBe("=ROUND(A1;2)+0,5")
 	})
+
+	it("shows a time or date no entry can write as its number with the locale's decimal", async () => {
+		const styles =
+			'<numFmts count="1"><numFmt numFmtId="164" formatCode="[h]:mm"/></numFmts>' +
+			'<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>' +
+			'<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+			'<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+			'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+			'<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+			'<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>'
+		const { session, info } = await openFixture(
+			{ sheets: [{ name: "One", body: '<sheetData><row r="1"><c r="A1" s="1"><v>-1.5</v></c></row></sheetData>' }], styles },
+			{ settings: { locale: DE } }
+		)
+		const sheet = info.sheets[0]!.id
+		const cell = async (col: number) => tileEntry(await firstTile(session, sheet), 0, col)
+
+		expect((await cell(0))?.input).toBe("-1,5")
+
+		await session.command({
+			type: "cells.set",
+			sheet,
+			cells: { rows: Uint32Array.of(0, 0), cols: Uint16Array.of(0, 1), inputs: ["-1,5", "=ISNUMBER(A1)"] }
+		})
+
+		expect((await cell(1))?.text).toBe("TRUE")
+		session.close()
+	})
 })
 
 const GERMAN: NumFmtLocale = {

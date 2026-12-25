@@ -289,7 +289,7 @@ describe("chart insertion", () => {
 	})
 
 	it("plots elapsed times, which are amounts and label nothing", () => {
-		for (const format of ["[h]:mm", "[mm]:ss", "[ss].00"]) {
+		for (const format of ["[h]:mm", "[mm]:ss", "[ss].00", '[=0]"";[h]:mm']) {
 			const spent = (hours: number): DateValue => hoursLong(hours, format)
 
 			expect(

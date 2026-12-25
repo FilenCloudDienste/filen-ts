@@ -456,6 +456,15 @@ describe("data validation in a session", () => {
 				rule: { ...LIST, value1: "x;y" }
 			})
 		)
+		// Before the first date there is, a number.
+		ok(
+			await session.command({
+				type: "validation.set",
+				sheet,
+				ranges: [{ startRow: 4, startCol: 0, endRow: 4, endCol: 0 }],
+				rule: { ...LIST, type: "date", operator: "greaterThan", value1: "-1,5" }
+			})
+		)
 
 		const xml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
 
@@ -466,6 +475,7 @@ describe("data validation in a session", () => {
 		expect(await session.query("validation.rule", { sheet, row: 1, col: 0 })).toMatchObject({ value1: "0,25" })
 		expect(await session.query("validation.rule", { sheet, row: 2, col: 0 })).toMatchObject({ value1: "=AND(A3>0;A3<5)" })
 		expect(await session.query("validation.rule", { sheet, row: 3, col: 0 })).toMatchObject({ value1: "x;y" })
+		expect(await session.query("validation.rule", { sheet, row: 4, col: 0 })).toMatchObject({ value1: "-1,5" })
 		session.close()
 	})
 
