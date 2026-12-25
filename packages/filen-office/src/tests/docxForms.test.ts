@@ -1,5 +1,5 @@
 import { unzipSync } from "fflate"
-import { Fragment } from "prosemirror-model"
+import { Fragment, Slice, type Node } from "prosemirror-model"
 import { NodeSelection, TextSelection, type Transaction } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
@@ -23,7 +23,8 @@ import {
 	sourceControl,
 	type ControlState
 } from "../core/docx/forms/controls"
-import type { DocxEditStrings } from "../core/docx/edit/context"
+import { SetAttrsStep } from "../core/docx/edit/attrs"
+import { DEFAULT_EDIT_STRINGS, type DocxEditStrings } from "../core/docx/edit/context"
 import { formatControlDate, parseControlDate } from "../core/docx/forms/dates"
 import { datePicture } from "../core/docx/fields/evaluate"
 import { boundIndex } from "../core/docx/forms/positions"
@@ -126,6 +127,20 @@ function run(command: object, session: DocxEditorSession): boolean {
 
 	return session.execute(parsed)
 }
+
+// The revision marks on a node's inline content.
+function revisionMarks(node: Node): string[] {
+	const out: string[] = []
+
+	node.descendants(child => {
+		for (const mark of child.marks)
+			if (["insertion", "deletion", "move_from", "move_to", "format_change"].includes(mark.type.name)) out.push(mark.type.name)
+	})
+
+	return out
+}
+
+const BOOKMARK = '<w:bookmarkStart w:id="0" w:name="_GoBack"/><w:bookmarkEnd w:id="0"/>'
 
 const CHECKBOX = (checked: boolean, extra = ""): string =>
 	`<w:sdt><w:sdtPr><w:tag w:val="agree"/><w:id w:val="101"/>${extra}<w14:checkbox><w14:checked w14:val="${checked ? "1" : "0"}"/>` +
@@ -1151,6 +1166,155 @@ describe("content controls: tracked form commands", () => {
 	})
 })
 
+describe("content controls: form commands on content with anchors and revisions", () => {
+	const DATE = (content: string, showing = false): string =>
+		`<w:sdt><w:sdtPr><w:id w:val="40"/>${showing ? "<w:showingPlcHdr/>" : ""}<w:date${showing ? "" : ' w:fullDate="2026-05-01T00:00:00Z"'}>` +
+		'<w:dateFormat w:val="d MMMM yyyy"/><w:lid w:val="en-GB"/><w:storeMappedDataAs w:val="dateTime"/><w:calendar w:val="gregorian"/></w:date>' +
+		`</w:sdtPr><w:sdtContent>${content}</w:sdtContent></w:sdt>`
+	const COMMENTED = (shown: string): string =>
+		`<w:commentRangeStart w:id="0"/><w:r><w:t>${shown}</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>`
+	const COMMENTS = '<w:comment w:id="0" w:author="Bo" w:date="2020-01-01T00:00:00Z"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment>'
+	const inside = (control: string, first: string, last = ""): string =>
+		control.replace("<w:sdtContent>", `<w:sdtContent>${first}`).replace("</w:sdtContent>", `${last}</w:sdtContent>`)
+
+	it("toggles a checkbox with a bookmark in it both ways, tracked or not", async () => {
+		for (const box of [inside(CHECKBOX(false), BOOKMARK), inside(CHECKBOX(false), "", BOOKMARK)])
+			for (const tracking of [false, true]) {
+				const opened = await open({ body: inParagraph(box) }, "Ann Lee")
+				const session = opened.session
+
+				opened.context.review.tracking = tracking
+
+				for (const checked of [true, false]) {
+					select(session, findLast(session, checked ? "☐" : "☒"))
+					expect(run({ type: "control.check" }, session)).toBe(true)
+					expect(control(session)?.checked).toBe(checked)
+
+					const xml = part(await save(opened), "word/document.xml")
+
+					expect(xml.match(/<w:sdt>/g)).toHaveLength(1)
+					expect(xml).toContain(`<w14:checked w14:val="${checked ? "1" : "0"}"/>`)
+					expect(xml).toContain(`<w:t>${checked ? "☒" : "☐"}</w:t>`)
+					expect(xml).toContain('w:name="_GoBack"')
+				}
+			}
+	})
+
+	it("saves the date, choice and placeholder set in controls with a comment or bookmark in them", async () => {
+		const dated = await open({ body: inParagraph(DATE(COMMENTED("1 May 2026"))), comments: COMMENTS })
+
+		select(dated.session, find(dated.session, "1 May") + 2)
+		expect(run({ type: "control.date", iso: "2026-06-02" }, dated.session)).toBe(true)
+
+		let xml = part(await save(dated), "word/document.xml")
+
+		expect(xml).toContain('<w:date w:fullDate="2026-06-02T00:00:00Z">')
+		expect(xml).toContain('<w:commentRangeEnd w:id="0"/>')
+		expect(xml.match(/<w:sdt>/g)).toHaveLength(1)
+
+		select(dated.session, find(dated.session, "2 June") + 2)
+		expect(run({ type: "control.clear" }, dated.session)).toBe(true)
+		xml = part(await save(dated), "word/document.xml")
+		expect(xml).toContain("<w:showingPlcHdr/>")
+		expect(xml.match(/<w:sdt>/g)).toHaveLength(1)
+
+		const empty = await open({ body: inParagraph(DATE(`<w:r><w:t>Pick a date</w:t></w:r>${BOOKMARK}`, true)) })
+
+		select(empty.session, find(empty.session, "Pick") + 2)
+		expect(run({ type: "control.date", iso: "2026-06-02" }, empty.session)).toBe(true)
+		xml = part(await save(empty), "word/document.xml")
+		expect(xml).toContain('<w:date w:fullDate="2026-06-02T00:00:00Z">')
+		expect(xml).not.toContain("showingPlcHdr")
+
+		const list = await open({ body: inParagraph(inside(LIST("dropDownList", "Apple"), "", BOOKMARK)) })
+
+		select(list.session, find(list.session, "Apple") + 2)
+		expect(run({ type: "control.choose", value: "P" }, list.session)).toBe(true)
+		expect(part(await save(list), "word/document.xml")).toContain('<w:dropDownList w:lastValue="P">')
+	})
+
+	it("keeps the state of a control nested in one written with an anchor in it", async () => {
+		const nested = `<w:sdt><w:sdtPr><w:id w:val="41"/></w:sdtPr><w:sdtContent>${BOOKMARK}</w:sdtContent></w:sdt>`
+		const opened = await open({ body: inParagraph(inside(CHECKBOX(false), "", nested)) })
+		const session = opened.session
+
+		select(session, find(session, "☐"))
+		expect(run({ type: "control.check" }, session)).toBe(true)
+
+		const xml = part(await save(opened), "word/document.xml")
+
+		expect(xml.match(/<w:sdt>/g)).toHaveLength(2)
+		expect(xml).toMatch(/<w:id w:val="41"\/><\/w:sdtPr><w:sdtContent><w:bookmarkStart [^>]*><w:bookmarkEnd [^>]*><\/w:sdtContent>/)
+		expect(xml).toContain('<w14:checked w14:val="1"/>')
+	})
+
+	it("writes an untracked value as live text after a tracked one", async () => {
+		const steps: [string, string, object, object, string][] = [
+			[CHECKBOX(false), "☐", { type: "control.check" }, { type: "control.check" }, "☐"],
+			[
+				LIST("dropDownList", "Apple"),
+				"Apple",
+				{ type: "control.choose", value: "P" },
+				{ type: "control.choose", value: "A" },
+				"Apple"
+			],
+			[
+				DATE("<w:r><w:t>1 May 2026</w:t></w:r>"),
+				"1 May",
+				{ type: "control.date", iso: "2026-06-02" },
+				{ type: "control.date", iso: "2026-07-03" },
+				"3 July 2026"
+			]
+		]
+
+		for (const [control, shown, tracked, untracked, value] of steps) {
+			const opened = await open({ body: inParagraph(control) }, "Ann Lee")
+			const session = opened.session
+
+			opened.context.review.tracking = true
+			select(session, find(session, shown))
+			expect(run(tracked, session)).toBe(true)
+			expect(new Set(revisionMarks(session.state.doc))).toEqual(new Set(["deletion", "insertion"]))
+
+			opened.context.review.tracking = false
+			expect(run(untracked, session)).toBe(true)
+			expect(session.state.doc.textContent).toBe(`Before ${value} after`)
+			expect(revisionMarks(session.state.doc)).toEqual([])
+			expect(part(await save(opened), "word/document.xml")).toContain(`<w:t>${value}</w:t>`)
+		}
+	})
+
+	it("writes over content that is all deleted as live text in its formatting", async () => {
+		const deleted =
+			'<w:del w:id="70" w:author="Bob" w:date="2020-01-01T00:00:00Z"><w:r><w:rPr><w:b/></w:rPr><w:delText>1 May 2026</w:delText></w:r></w:del>'
+		const opened = await open({ body: inParagraph(DATE(deleted)) })
+		const session = opened.session
+
+		select(session, find(session, "1 May") + 2)
+		expect(run({ type: "control.date", iso: "2026-07-03" }, session)).toBe(true)
+
+		const xml = part(await save(opened), "word/document.xml")
+
+		expect(xml).toMatch(/<w:r><w:rPr><w:b\/><\/w:rPr><w:t>3 July 2026<\/w:t><\/w:r>/)
+		expect(xml).not.toContain("<w:del ")
+	})
+
+	it("keeps a control's formatting when its content starts with a proofing mark or an anchor", async () => {
+		for (const first of ['<w:proofErr w:type="spellStart"/>', BOOKMARK, '<w:commentRangeStart w:id="0"/>']) {
+			const list = LIST("dropDownList", "Apple").replace("<w:r><w:t>", '<w:r><w:rPr><w:b/><w:sz w:val="40"/></w:rPr><w:t>')
+			const last = first.includes("comment") ? '<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>' : ""
+			const opened = await open({ body: inParagraph(inside(list, first, last)), comments: COMMENTS })
+			const session = opened.session
+
+			select(session, find(session, "Apple") + 2)
+			expect(run({ type: "control.choose", value: "P" }, session)).toBe(true)
+			expect(part(await save(opened), "word/document.xml"), first).toMatch(
+				/<w:r><w:rPr><w:b\/><w:sz w:val="40"\/><\/w:rPr><w:t>Pear<\/w:t><\/w:r>/
+			)
+		}
+	})
+})
+
 describe("content controls: pictures", () => {
 	it("lets a picture control's picture be replaced (Change Picture) and nothing typed into it", async () => {
 		const { session } = await open({ body: PICTURE_CONTROL, settings: '<w:documentProtection w:edit="forms" w:enforcement="1"/>' })
@@ -1478,6 +1642,55 @@ describe("content controls: edge cases", () => {
 		expect(session.state.doc.textContent).toBe("Before Ada x yLovelace after")
 	})
 
+	it("keeps hyphens and symbols that come into a plain text control, as content or as plain text", async () => {
+		const plain = '<w:sdt><w:sdtPr><w:id w:val="9"/><w:text/></w:sdtPr><w:sdtContent><w:r><w:t>Value</w:t></w:r></w:sdtContent></w:sdt>'
+		const hyphen = (soft: boolean) => nodes.hyphen.create({ soft })
+		const words = (extra: readonly Node[] = []): Node[] => [
+			docxSchema.text("well"),
+			hyphen(false),
+			docxSchema.text("known"),
+			hyphen(true),
+			docxSchema.text("x"),
+			...extra
+		]
+		const opened = await open({ body: inParagraph(plain) })
+		const session = opened.session
+
+		expect(session.dispatch(session.state.tr.insert(find(session, "Value") + 5, words()))).toBe(true)
+		expect(part(await save(opened), "word/document.xml")).toMatch(
+			/<w:sdtContent><w:r><w:t>Value<\/w:t><\/w:r><w:r><w:t>well<\/w:t><w:noBreakHyphen\/><w:t>known<\/w:t><w:softHyphen\/><w:t>x<\/w:t><\/w:r><\/w:sdtContent>/
+		)
+
+		// A paragraph comes in as its text: symbols as the characters their font draws, but for private use ones.
+		const { session: other } = await open({ body: inParagraph(plain) })
+		const symbols = (
+			[
+				[0x20ac, "Arial"],
+				[0x61, "Symbol"],
+				[0xf061, "Symbol"],
+				[0xfc, "Wingdings"],
+				[0x61, null],
+				[0xf0fc, "Arial"],
+				[0xd800, "Arial"],
+				[0xffff, "Arial"],
+				[-1, "Arial"]
+			] as const
+		).map(([char, font]) => nodes.symbol.create({ char, font }))
+		const at = find(other, "Value") + 1
+
+		select(other, at)
+		expect(
+			other.dispatch(other.state.tr.replaceSelection(new Slice(Fragment.from(nodes.paragraph.create(null, words(symbols))), 0, 0)))
+		).toBe(true)
+		expect(text(other)).toBe("Before Vwell\u2011known\u00adx\u20ac\u03b1\u03b1\u2713aalue after")
+
+		const { session: typed } = await open({ body: inParagraph(plain) })
+
+		select(typed, find(typed, "Value") + 2)
+		expect(run({ type: "insert.symbol", text: "a\u2011b" }, typed)).toBe(true)
+		expect(typed.state.doc.child(0).child(2).type).toBe(nodes.hyphen)
+	})
+
 	it("leaves a copy pasted into a rich text control bound to its node no control of its own", async () => {
 		const opened = await open(withItem(inParagraph(bound(NAME, "Old", "7", "")) + p("End")))
 		const session = opened.session
@@ -1549,6 +1762,460 @@ describe("content controls: edge cases", () => {
 		expect(outcome.tr === null ? false : session.dispatch(outcome.tr as Transaction)).toBe(true)
 		expect(text(session)).toBe("Before Old aftermidBefore Old after")
 		expect(part(await save(opened), "customXml/item1.xml")).toContain("<name>Old</name>")
+	})
+
+	it("keeps hyphens, symbols and field results in a bound value, its other controls and the stored node", async () => {
+		const content =
+			'<w:r><w:t>COVID</w:t><w:noBreakHyphen/><w:t>19 co</w:t><w:softHyphen/><w:t xml:space="preserve">op </w:t><w:sym w:font="Arial" w:char="20AC"/>' +
+			'<w:sym w:font="Symbol" w:char="F061"/><w:sym w:font="Arial" w:char="F0FC"/><w:sym w:font="Arial" w:char="D800"/><w:sym w:font="Arial" w:char="FFFF"/></w:r>' +
+			'<w:fldSimple w:instr=" AUTHOR "><w:r><w:t>Ann</w:t></w:r></w:fldSimple><w:r><w:t xml:space="preserve"> plan</w:t></w:r>'
+		const holding = (id: string): string => bound(NAME, "Old", id).replace("<w:r><w:t>Old</w:t></w:r>", content)
+		const value = "COVID\u201119 co\u00adop \u20ac\u03b1Ann plan"
+		const item = ITEM.replace("Old", value)
+
+		// Alone, beside another control of the node, and with neither edited.
+		for (const [body, edited] of [
+			[inParagraph(holding("7")), true],
+			[inParagraph(holding("7")) + inParagraph(holding("8")), true],
+			[inParagraph(holding("7")) + inParagraph(holding("8")), false]
+		] as const) {
+			const opened = await open(withItem(body + p("End"), item))
+			const session = opened.session
+			const values = (): string[] => [...boundControls(session.story.part, session.state.doc).values()].map(entry => entry.value)
+
+			expect(new Set(values())).toEqual(new Set([value]))
+
+			const at = edited ? find(session, " plan") + 5 : find(session, "End") + 3
+
+			select(session, at)
+			expect(session.dispatch(session.state.tr.insertText("s", at))).toBe(true)
+			expect(new Set(values())).toEqual(new Set([edited ? `${value}s` : value]))
+
+			const again = session.state.doc
+
+			// Settled: an edit elsewhere writes no control again.
+			expect(session.dispatch(session.state.tr.insertText("x", find(session, "End")))).toBe(true)
+			for (let k = 0; k < again.childCount - 1; k++) expect(session.state.doc.child(k)).toBe(again.child(k))
+			expect(part(await save(opened), "customXml/item1.xml")).toBe(edited ? item.replace(value, `${value}s`) : item)
+		}
+	})
+
+	it("passes on what a combo box stores once its entries change, in its story and others", async () => {
+		const combo = (id: string, shown: string, value: string, block: boolean): string => {
+			const kind =
+				`<w:comboBox${value === "" ? "" : ` w:lastValue="${value}"`}><w:listItem w:displayText="Apple" w:value="A"/>` +
+				'<w:listItem w:displayText="Pear" w:value="P"/></w:comboBox>'
+			const control = bound(NAME, shown, id, kind)
+
+			return block ? control.replace(/<w:r>.*<\/w:r>/, run => `<w:p>${run}</w:p>`) : `<w:p>${control}</w:p>`
+		}
+
+		for (const block of [true, false])
+			for (const [shown, value, entries, texts, stored] of [
+				// The entry shown removed: free text.
+				["Pear", "P", [{ text: "Apple", value: "A" }], ["Pear", "Pear", "Pear", "Pear"], "Pear"],
+				// Free text made an entry.
+				["Quince", "", [{ text: "Quince", value: "Q" }], ["Quince", "Q", "Q", "Q"], "Q"]
+			] as const) {
+				const node = value === "" ? shown : value
+				const opened = await open({
+					...withItem(
+						combo("7", shown, value, block) +
+							combo("8", shown, value, block) +
+							`<w:p>${bound(NAME, node, "9")}</w:p>` +
+							'<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>',
+						ITEM.replace("Old", node)
+					),
+					headers: { rIdH: `<w:p>${bound(NAME, node, "10")}</w:p>` }
+				})
+				const story = opened.context.model.stories.find(entry => entry.kind === "header")
+
+				if (story === undefined) throw new Error("no header")
+
+				const body = opened.session
+				const header = new DocxEditorSession(opened.context, { transformer, story })
+				const values = (session: DocxEditorSession): string[] =>
+					[...boundControls(session.story.part, session.state.doc).values()].map(entry => entry.value)
+				const paragraphs = (): string[] => {
+					const out: string[] = []
+
+					for (const session of [body, header])
+						session.state.doc.descendants(child => {
+							if (child.isTextblock && child.content.size > 0) out.push(child.textContent)
+						})
+
+					return out
+				}
+				const before = paragraphs()
+
+				select(body, find(body, shown) + 1)
+				expect(run({ type: "control.items", items: entries }, body)).toBe(true)
+				expect(paragraphs()).toEqual(texts)
+				expect([...values(body), ...values(header)]).toEqual([stored, stored, stored, stored])
+
+				const bytes = (await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: [body, header] })).bytes as Uint8Array
+
+				expect(part(bytes, "customXml/item1.xml")).toContain(`<name>${stored}</name>`)
+
+				expect(body.execute({ type: "history.undo" })).toBe(true)
+				expect(paragraphs()).toEqual(before)
+				expect([...values(body), ...values(header)]).toEqual([node, node, node, node])
+			}
+	})
+
+	it("passes a value holding a non-breaking hyphen to another story's control", async () => {
+		const hyphened = (id: string): string =>
+			bound(NAME, "Old", id).replace("<w:t>Old</w:t>", "<w:t>COVID</w:t><w:noBreakHyphen/><w:t>19 plan</w:t>")
+		const opened = await open({
+			...withItem(
+				inParagraph(hyphened("7")) + '<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>',
+				ITEM.replace("Old", "COVID\u201119 plan")
+			),
+			headers: { rIdH: inParagraph(hyphened("8")) }
+		})
+		const story = opened.context.model.stories.find(entry => entry.kind === "header")
+
+		if (story === undefined) throw new Error("no header")
+
+		const body = opened.session
+		const header = new DocxEditorSession(opened.context, { transformer, story })
+		const at = find(body, "19 plan") + 7
+
+		select(body, at)
+		expect(body.dispatch(body.state.tr.insertText("s", at))).toBe(true)
+		expect(text(header)).toBe("Before COVID\u201119 plans after")
+
+		const bytes = (await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: [body, header] })).bytes as Uint8Array
+
+		expect(part(bytes, "customXml/item1.xml")).toContain("<name>COVID\u201119 plans</name>")
+	})
+
+	it("mirrors a value as live text into a control whose content is a tracked deletion and insertion", async () => {
+		for (const accept of [true, false]) {
+			const opened = await open(withItem(inParagraph(bound(NAME, "Ada", "7")) + inParagraph(bound(NAME, "Ada", "8"))), "Ann Lee")
+			const session = opened.session
+
+			opened.context.review.tracking = true
+
+			const first = find(session, "Ada")
+
+			select(session, first, first + 3)
+			expect(session.dispatch(session.state.tr.insertText("Bob"))).toBe(true)
+
+			const second = findLast(session, "Bob")
+
+			select(session, second, second + 3)
+			expect(session.dispatch(session.state.tr.insertText("Cy"))).toBe(true)
+			expect(session.state.doc.child(0).textContent).toBe("Before Cy after")
+			expect(revisionMarks(session.state.doc.child(0))).toEqual([])
+			expect(part(await save(opened), "customXml/item1.xml")).toContain("<name>Cy</name>")
+
+			const outcome = resolveChanges(session, storyReviewIndex(session), { all: true }, accept)
+
+			expect(outcome.tr === null ? false : session.dispatch(outcome.tr as Transaction)).toBe(true)
+			expect(text(session)).toBe(accept ? "Before Cy afterBefore Cy after" : "Before Bob afterBefore Bob after")
+		}
+	})
+
+	it("keeps a mirrored control with a bookmark in it one control in its new state", async () => {
+		const checkbox = (id: string, inside = ""): string =>
+			`<w:sdt><w:sdtPr><w:id w:val="${id}"/><w:dataBinding w:prefixMappings="xmlns:ns0='urn:x'" w:xpath="${NAME}" w:storeItemID="${STORE}"/>` +
+			`<w14:checkbox><w14:checked w14:val="0"/></w14:checkbox></w:sdtPr><w:sdtContent><w:r><w:t>☐</w:t></w:r>${inside}</w:sdtContent></w:sdt>`
+
+		for (const holder of [0, 1]) {
+			const opened = await open(
+				withItem(
+					inParagraph(checkbox("5", holder === 0 ? BOOKMARK : "")) + inParagraph(checkbox("6", holder === 1 ? BOOKMARK : "")),
+					ITEM.replace("Old", "false")
+				)
+			)
+			const session = opened.session
+
+			select(session, find(session, "☐"))
+			expect(run({ type: "control.check" }, session)).toBe(true)
+			expect(text(session)).toBe("Before ☒ afterBefore ☒ after")
+
+			const bytes = await save(opened)
+			const xml = part(bytes, "word/document.xml")
+
+			expect(xml.match(/<w:sdt>/g)).toHaveLength(2)
+			expect(xml.match(/<w14:checked w14:val="1"\/>/g)).toHaveLength(2)
+			expect(xml).toContain('w:name="_GoBack"')
+			expect(part(bytes, "customXml/item1.xml")).toContain("<name>true</name>")
+		}
+	})
+
+	it("keeps the tracked change a whole control came in or goes out with when its node's value changes", async () => {
+		const revised = (tag: "ins" | "del", id: string): string => {
+			const text = tag === "ins" ? "t" : "delText"
+			const wrap = (run: string): string => `<w:${tag} w:id="${id}0" w:author="Bob" w:date="2020-01-01T00:00:00Z">${run}</w:${tag}>`
+
+			return (
+				`<w:p><w:pPr><w:rPr><w:${tag} w:id="${id}1" w:author="Bob" w:date="2020-01-01T00:00:00Z"/></w:rPr></w:pPr>` +
+				wrap(`<w:r><w:${text} xml:space="preserve">Title: </w:${text}></w:r>`) +
+				bound(NAME, "Old", id).replace("<w:r><w:t>Old</w:t></w:r>", wrap(`<w:r><w:${text}>Old</w:${text}></w:r>`)) +
+				"</w:p>"
+			)
+		}
+
+		for (const tag of ["ins", "del"] as const)
+			for (const first of [true, false])
+				for (const tracking of [true, false])
+					for (const accept of [true, false]) {
+						const label = JSON.stringify({ tag, first, tracking, accept })
+						const own = inParagraph(bound(NAME, "Old", "7"))
+						const opened = await open(
+							withItem((first ? revised(tag, "8") + own : own + revised(tag, "8")) + p("End")),
+							"Ann Lee"
+						)
+						const session = opened.session
+
+						opened.context.review.tracking = tracking
+
+						const at = find(session, "Before ") + 10
+
+						select(session, at)
+						expect(session.dispatch(session.state.tr.insertText("er", at)), label).toBe(true)
+						expect(session.state.doc.child(first ? 0 : 1).textContent, label).toBe("Title: Older")
+
+						const bytes = await save(opened)
+
+						expect(part(bytes, "word/document.xml"), label).toMatch(
+							new RegExp(
+								`<w:sdtContent><w:${tag} [^>]*w:author="Bob"[^>]*><w:r>(<w:rPr/>)?<w:${tag === "ins" ? "t" : "delText"}>Older<`
+							)
+						)
+						expect(part(bytes, "customXml/item1.xml"), label).toContain("<name>Older</name>")
+
+						const outcome = resolveChanges(session, storyReviewIndex(session), { all: true }, accept)
+
+						expect(outcome.tr === null ? false : session.dispatch(outcome.tr as Transaction), label).toBe(true)
+
+						const kept = (tag === "ins") === accept
+						const value = tracking && !accept ? "Old" : "Older"
+						const paragraphs: string[] = []
+
+						session.state.doc.forEach(child => paragraphs.push(child.textContent))
+						expect(paragraphs, label).toEqual(
+							kept
+								? first
+									? [`Title: ${value}`, `Before ${value} after`, "End"]
+									: [`Before ${value} after`, `Title: ${value}`, "End"]
+								: [`Before ${value} after`, "End"]
+						)
+					}
+	})
+
+	it("keeps a tracked paste of a bound control tracked when it takes its node's value", async () => {
+		const opened = await open(withItem(inParagraph(bound(NAME, "Old", "7")) + p("End")), "Ann Lee")
+		const session = opened.session
+		const copied = session.state.doc.slice(0, session.state.doc.child(0).nodeSize)
+		const at = find(session, "Old") + 3
+
+		select(session, at)
+		expect(session.dispatch(session.state.tr.insertText("er", at))).toBe(true)
+
+		opened.context.review.tracking = true
+		select(session, find(session, "End") + 3)
+		expect(session.dispatch(session.state.tr.replaceSelection(copied))).toBe(true)
+		expect(text(session)).toBe("Before Older afterEndBefore Older after")
+
+		const outcome = resolveChanges(session, storyReviewIndex(session), { all: true }, false)
+
+		expect(outcome.tr === null ? false : session.dispatch(outcome.tr as Transaction)).toBe(true)
+		expect(text(session)).toBe("Before Older afterEnd")
+
+		// Part of a placeholder, which comes in whole.
+		const empty = await open({ body: inParagraph(TEXT_PLACEHOLDER()) + p("End"), ...STYLED }, "Ann Lee")
+		const other = empty.session
+		const shown = find(other, "Click")
+		const before = text(other)
+		const some = other.state.doc.slice(shown, shown + 5)
+
+		empty.context.review.tracking = true
+		select(other, find(other, "End") + 3)
+		expect(other.dispatch(other.state.tr.replaceSelection(some))).toBe(true)
+		expect(text(other)).toBe(`${before}Click or tap here to enter text.`)
+
+		const undone = resolveChanges(other, storyReviewIndex(other), { all: true }, false)
+
+		expect(undone.tr === null ? false : other.dispatch(undone.tr as Transaction)).toBe(true)
+		expect(text(other)).toBe(before)
+	})
+
+	it("passes on a change made in a pasted copy of a bound control", async () => {
+		const box = (id: string): string => bound(NAME, "☐", id, '<w14:checkbox><w14:checked w14:val="0"/></w14:checkbox>')
+		const combo = (id: string): string =>
+			bound(
+				NAME,
+				"Pear",
+				id,
+				'<w:comboBox w:lastValue="P"><w:listItem w:displayText="Apple" w:value="A"/><w:listItem w:displayText="Pear" w:value="P"/></w:comboBox>'
+			)
+		const asBlock = (control: string): string => control.replace(/<w:r>.*<\/w:r>/, run => `<w:p>${run}</w:p>`)
+
+		for (const block of [true, false])
+			for (const tracking of [false, true])
+				for (const [control, shown, value, command, after, stored] of [
+					[box("7"), "☐", "false", { type: "control.check" }, "☒", "true"],
+					[combo("7"), "Pear", "P", { type: "control.items", items: [{ text: "Apple", value: "A" }] }, "Pear", "Pear"],
+					[combo("7"), "Pear", "P", { type: "control.choose", value: "A" }, "Apple", "A"]
+				] as const) {
+					const label = JSON.stringify({ block, tracking, command })
+					const opened = await open(
+						withItem((block ? asBlock(control) : inParagraph(control)) + p("End"), ITEM.replace("Old", value)),
+						"Ann Lee"
+					)
+					const session = opened.session
+					const values = (): string[] =>
+						[...boundControls(session.story.part, session.state.doc).values()].map(entry => entry.value)
+					const copied = session.state.doc.slice(0, session.state.doc.child(0).nodeSize)
+
+					select(session, session.state.doc.content.size - 1)
+					expect(session.dispatch(session.state.tr.insert(session.state.doc.content.size, copied.content)), label).toBe(true)
+					expect(values(), label).toEqual([value, value])
+
+					opened.context.review.tracking = tracking
+					select(session, findLast(session, shown))
+					expect(run(command, session), label).toBe(true)
+					expect(values(), label).toEqual([stored, stored])
+					expect(text(session).split(after).length, label).toBeGreaterThan(2)
+					expect(part(await save(opened), "customXml/item1.xml"), label).toContain(`<name>${stored}</name>`)
+
+					expect(session.execute({ type: "history.undo" }), label).toBe(true)
+					expect(values(), label).toEqual([value, value])
+				}
+
+		// All of a copy's text typed over.
+		const opened = await open(withItem(inParagraph(bound(NAME, "Old", "7", "")) + p("End")))
+		const session = opened.session
+
+		expect(session.dispatch(session.state.tr.insert(session.state.doc.content.size, session.state.doc.child(0)))).toBe(true)
+
+		const at = findLast(session, "Old")
+
+		select(session, at, at + 3)
+		expect(session.dispatch(session.state.tr.insertText("New"))).toBe(true)
+		expect(text(session)).toBe("Before New afterEndBefore New after")
+	})
+
+	it("gives a copy pasted over a copy of a bound control the node's value again", async () => {
+		const asBlock = (control: string): string => control.replace(/<w:r>.*<\/w:r>/, run => `<w:p>${run}</w:p>`)
+
+		for (const block of [false, true])
+			for (const range of ["blocks", "text"] as const) {
+				if (block && range === "text") continue
+
+				const own = bound(NAME, "Old", "7", "")
+				const opened = await open(withItem((block ? asBlock(own) : inParagraph(own)) + p("End")))
+				const session = opened.session
+
+				expect(session.dispatch(session.state.tr.insert(session.state.doc.content.size, session.state.doc.child(0)))).toBe(true)
+
+				const start = session.state.doc.child(0).nodeSize + session.state.doc.child(1).nodeSize
+				const [from, to] =
+					range === "blocks" ? [start, session.state.doc.content.size] : [start + 1, session.state.doc.content.size - 1]
+				// The copy's own markup, from before the edit.
+				const copied = session.state.doc.slice(from, to)
+				const at = find(session, "Old")
+
+				select(session, at, at + 3)
+				expect(session.dispatch(session.state.tr.insertText("New"))).toBe(true)
+
+				const edited = text(session)
+
+				expect(edited).not.toContain("Old")
+				expect(session.dispatch(session.state.tr.replace(from, to, copied))).toBe(true)
+				expect(text(session)).toBe(edited)
+
+				const bytes = await save(opened)
+
+				expect(part(bytes, "word/document.xml")).not.toContain("Old")
+				expect(part(bytes, "customXml/item1.xml")).toContain("<name>New</name>")
+			}
+	})
+
+	it("keeps a node's value while a tracked deletion takes out one of its controls", async () => {
+		for (const last of [false, true]) {
+			const opened = await open(
+				withItem(inParagraph(bound(NAME, "Old", "7", "")) + inParagraph(bound(NAME, "Old", "8", "")) + p("End")),
+				"Ann Lee"
+			)
+			const session = opened.session
+			const start = last ? session.state.doc.child(0).nodeSize : 0
+
+			opened.context.review.tracking = true
+			expect(session.dispatch(session.state.tr.delete(start, start + session.state.doc.child(last ? 1 : 0).nodeSize))).toBe(true)
+			expect(text(session)).toBe("Before Old afterBefore Old afterEnd")
+			expect(part(await save(opened), "customXml/item1.xml")).toContain("<name>Old</name>")
+
+			// Its value follows the other one's, by undo and redo too, wherever the caret is.
+			const at = last ? find(session, "Old") : findLast(session, "Old")
+
+			select(session, find(session, "End"))
+			expect(session.dispatch(session.state.tr.insertText("er", at + 3))).toBe(true)
+
+			const edited = text(session)
+
+			expect(edited.match(/Older/g)).toHaveLength(2)
+			expect(session.execute({ type: "history.undo" })).toBe(true)
+			expect(text(session)).toBe("Before Old afterBefore Old afterEnd")
+			expect(session.execute({ type: "history.redo" })).toBe(true)
+			expect(text(session)).toBe(edited)
+			expect(part(await save(opened), "customXml/item1.xml")).toContain("<name>Older</name>")
+		}
+
+		// The only one: the node keeps its value until the deletion is accepted.
+		const alone = await open(withItem(inParagraph(bound(NAME, "Old", "7", "")) + p("End")), "Ann Lee")
+
+		alone.context.review.tracking = true
+		expect(alone.session.dispatch(alone.session.state.tr.delete(0, alone.session.state.doc.child(0).nodeSize))).toBe(true)
+		expect(part(await save(alone), "customXml/item1.xml")).toContain("<name>Old</name>")
+	})
+
+	it("passes on a new result of a field in a bound control, in its story and others", async () => {
+		const field =
+			'<w:r><w:t xml:space="preserve">By </w:t></w:r><w:fldSimple w:instr=" AUTHOR "><w:r><w:t>Ann</w:t></w:r></w:fldSimple>'
+
+		for (const many of [true, false]) {
+			const opened = await open({
+				...withItem(
+					inParagraph(bound(NAME, "Old", "7").replace("<w:r><w:t>Old</w:t></w:r>", field)) +
+						inParagraph(bound(NAME, "By Ann", "8")) +
+						'<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>',
+					ITEM.replace("Old", "By Ann")
+				),
+				headers: { rIdH: inParagraph(bound(NAME, "By Ann", "9")) }
+			})
+			const story = opened.context.model.stories.find(entry => entry.kind === "header")
+
+			if (story === undefined) throw new Error("no header")
+
+			const body = opened.session
+			const header = new DocxEditorSession(opened.context, { transformer, story })
+			let at = -1
+
+			body.state.doc.descendants((node, pos) => {
+				if (node.type === nodes.field) at = pos
+			})
+
+			const tr = body.state.tr
+
+			if (many) tr.step(new SetAttrsStep([{ pos: at, attrs: { result: "Zed" } }]))
+			else tr.setNodeAttribute(at, "result", "Zed")
+
+			expect(body.dispatch(markCommand(tr))).toBe(true)
+			expect(body.state.doc.child(1).textContent).toBe("Before By Zed after")
+			expect(text(header)).toBe("Before By Zed after")
+
+			const bytes = (await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: [body, header] })).bytes as Uint8Array
+
+			expect(part(bytes, "customXml/item1.xml")).toContain("<name>By Zed</name>")
+
+			expect(body.execute({ type: "history.undo" })).toBe(true)
+			expect(body.state.doc.child(1).textContent).toBe("Before By Ann after")
+			expect(text(header)).toBe("Before By Ann after")
+		}
 	})
 
 	it("stores text typed into a combo box as text unless it is an entry's, and a typed date as Word reads it", async () => {
@@ -2150,6 +2817,61 @@ describe("content controls: list entries and new controls' defaults", () => {
 		expect(control(session)?.items.length).toBe(3)
 	})
 
+	it("keeps what a combo box shows when its entries change, as an entry's or free text", async () => {
+		const items = (...texts: string[]): object => ({
+			type: "control.items",
+			items: texts.map(text => ({ text, value: text.slice(0, 1) }))
+		})
+		const rich = '<w:r><w:t xml:space="preserve">Green </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>apple</w:t></w:r>'
+		const inline = (content: string, last = ""): string =>
+			inParagraph(
+				LIST("comboBox", "Apple").replace("<w:r><w:t>Apple</w:t></w:r>", content).replace("<w:comboBox>", `<w:comboBox${last}>`)
+			)
+		const plain = (text: string): string => `<w:r><w:t>${text}</w:t></w:r>`
+		const block =
+			'<w:sdt><w:sdtPr><w:id w:val="102"/><w:comboBox><w:listItem w:displayText="Apple" w:value="A"/></w:comboBox></w:sdtPr>' +
+			`<w:sdtContent>${p("One")}${p("Two")}</w:sdtContent></w:sdt>`
+
+		for (const [body, at, command, value] of [
+			// Free text, entries added and removed.
+			[inline(rich), "Green", items("Apple", "Pear", "Quince"), null],
+			[inline(rich), "Green", items("Pear"), null],
+			[block, "One", items("Apple", "Quince"), null],
+			// The entry shown removed, or a last value naming another one than the text shown.
+			[inline(plain("Apple"), ' w:lastValue="A"'), "Apple", items("Pear"), null],
+			[inline(plain("My fruit"), ' w:lastValue="A"'), "My fruit", items("Apple", "Quince"), null],
+			// The entry shown stays, or is added.
+			[inline(plain("Apple"), ' w:lastValue="A"'), "Apple", items("Apple", "Quince"), "A"],
+			[inline(rich), "Green", items("Green apple"), "G"]
+		] as const) {
+			const opened = await open({ body, ...STYLED })
+			const session = opened.session
+			const before = session.state.doc.textContent
+			const runs = /<w:sdtContent>.*<\/w:sdtContent>/.exec(part(buildDocx({ body }), "word/document.xml"))?.[0] ?? "none"
+
+			select(session, find(session, at) + 2)
+			expect(run(command, session)).toBe(true)
+			expect(session.state.doc.textContent).toBe(before)
+			expect(control(session)).toMatchObject({ value, placeholder: false })
+
+			const xml = part(await save(opened), "word/document.xml")
+
+			expect(xml).toContain(runs)
+			expect(xml).not.toContain("showingPlcHdr")
+			expect(/w:lastValue="([^"]*)"/.exec(xml)?.[1] ?? null).toBe(value)
+
+			expect(session.execute({ type: "history.undo" })).toBe(true)
+			expect(session.state.doc.textContent).toBe(before)
+		}
+
+		// One showing its placeholder goes on showing it.
+		const { session } = await open({ body: inParagraph(LIST("comboBox", "Choose an item.", true)), ...STYLED })
+
+		select(session, find(session, "Choose") + 2)
+		expect(run(items("Quince"), session)).toBe(true)
+		expect(control(session)).toMatchObject({ value: null, placeholder: true })
+	})
+
 	it("changes a new drop-down's entries in its definition, refusing duplicates and other controls", async () => {
 		const opened = await open({ body: p("Pick ") })
 		const session = opened.session
@@ -2233,6 +2955,7 @@ describe("content controls: list entries and new controls' defaults", () => {
 
 describe("content controls: the host's language", () => {
 	const FRENCH: DocxEditStrings = {
+		...DEFAULT_EDIT_STRINGS,
 		placeholders: {
 			text: "Cliquez ou appuyez ici pour entrer du texte.",
 			date: "Cliquez ou appuyez pour entrer une date.",

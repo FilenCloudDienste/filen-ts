@@ -3,7 +3,7 @@ import { Fragment, type Mark, type Node, type Slice } from "prosemirror-model"
 import { closeHistory, isHistoryTransaction } from "prosemirror-history"
 import type { Transaction } from "prosemirror-state"
 import { AddMarkStep, AttrStep, RemoveMarkStep, ReplaceAroundStep, ReplaceStep, StepMap, type Step } from "prosemirror-transform"
-import { blockText, boundValue, inlineText, noteBoundEdit, sharedBindings, unmappedKeys } from "../../forms/binding"
+import { atomText, blockText, boundValue, inlineText, noteBoundEdit, sharedBindings, unmappedKeys } from "../../forms/binding"
 import {
 	blockControlAround,
 	checkboxGlyph,
@@ -33,6 +33,7 @@ import {
 } from "../../forms/positions"
 import { sessionOfDoc } from "../../forms/sessions"
 import type { StoryPart } from "../../model/index"
+import { SetAttrsStep } from "../attrs"
 import type { DocxEditContext } from "../context"
 import {
 	SetMarkSetsStep,
@@ -47,7 +48,7 @@ import {
 import { builtInStyleId } from "../formats"
 import { withoutRunStyles } from "../../math/edit"
 import { lockedStyleViolation, protectionOf, protectionViolation } from "../protection"
-import { NO_SOURCE, docxSchema, markerNodeAttrs, type MarkerList } from "../schema"
+import { NO_SOURCE, ZERO_WIDTH_ATOMS, docxSchema, markerNodeAttrs, type MarkerList } from "../schema"
 import type { DocxEditorSession } from "../session"
 import {
 	insertedSlices,
@@ -84,8 +85,8 @@ const formCommands = new WeakSet<Transaction>()
 const commandOf = new WeakSet<DocxEditorSession>()
 // Sessions holding controls the editor made (a part without source controls is not looked at otherwise).
 const madeIn = new WeakSet<DocxEditorSession>()
-// What placeholder text keeps of the content it stands in for.
-const DROPPED_MARKS = new Set<string>(["insertion", "deletion", "move_from", "move_to", "format_change", "link"])
+// Recorded changes: those of a control's old content are no part of what is written in its place.
+const REVISION_MARKS = new Set<string>(["insertion", "deletion", "move_from", "move_to", "format_change"])
 const PLACEHOLDER_STYLE = "Placeholder Text"
 // Marks a tracked deletion of content sets.
 const DELETIONS: ReadonlySet<string> = new Set(["deletion", "move_from"])
@@ -182,8 +183,26 @@ function isCopy(holder: Node | Mark): boolean {
 	return (holder.attrs["src"] as number) === NO_SOURCE && (state?.copy !== undefined || state?.properties !== undefined)
 }
 
+// The keys of the controls in a line of `doc` that hold all a step replaces: what the step puts there of them is their
+// content. (What replaces more than a control's content brings the control in.)
+function editedControls(doc: Node, step: ReplaceStep | ReplaceAroundStep): ReadonlySet<string> {
+	const out = new Set<string>()
+	const ranges = step instanceof ReplaceStep ? replacesOf(step) : [step]
+
+	for (const { from, to } of ranges) {
+		const $from = doc.resolve(from)
+
+		if (from === to || !$from.parent.inlineContent || to > $from.end()) continue
+
+		for (const span of controlSpans($from.parent, $from.start())) if (span.from <= from && to <= span.to) out.add(controlKey(span.mark))
+	}
+
+	return out
+}
+
 // Records the copies of bound controls the transactions made (only a part holding bindings has any to copy):
-// their keys, and the ranges of the final document holding them.
+// their keys, and the ranges of the final document holding them. A copy given other content or another state is
+// edited, not made.
 function notePasted(
 	session: DocxEditorSession,
 	transactions: readonly Transaction[]
@@ -195,11 +214,11 @@ function notePasted(
 	if (!holdsBindings(session)) return { ranges: out, keys }
 
 	let found = false
-	const add = (holder: Node | Mark): void => {
+	const add = (holder: Node | Mark, edited?: () => ReadonlySet<string>): void => {
 		const info = isCopy(holder) ? controlOf(part, holder) : undefined
 		const binding = info?.binding === null || info === undefined || info.richBinding ? undefined : simpleBinding(info.binding)
 
-		if (binding === undefined) return
+		if (binding === undefined || edited?.().has(controlKey(holder)) === true) return
 
 		found = true
 		keys.add(binding.key)
@@ -241,19 +260,26 @@ function notePasted(
 			if (step instanceof AttrStep) {
 				const node = step.attr === "state" ? (tr.docs[at + 1] ?? tr.doc).nodeAt(step.pos) : null
 
-				if (node?.type === nodes.sdt) add(node)
-				if (found && node !== null) record(index, at, step.pos, step.pos + node.nodeSize)
+				if (node?.type !== nodes.sdt) return
+
+				const was = tr.docs[at]?.nodeAt(step.pos) ?? null
+
+				if (was === null || !isCopy(was) || controlKey(was) !== controlKey(node)) add(node)
+				if (found) record(index, at, step.pos, step.pos + node.nodeSize)
 
 				return
 			}
 
 			if (!(step instanceof ReplaceStep || step instanceof ReplaceAroundStep) || step.slice.size === 0) return
 
+			let inside: ReadonlySet<string> | undefined
+			const edited = (): ReadonlySet<string> => (inside ??= editedControls(tr.docs[at] as Node, step))
+
 			for (const slice of insertedSlices(step))
 				slice.content.descendants(node => {
 					if (node.type === nodes.sdt) add(node)
 
-					for (const mark of node.marks) if (mark.type === marks.content_control) add(mark)
+					for (const mark of node.marks) if (mark.type === marks.content_control) add(mark, edited)
 				})
 
 			if (found) tr.mapping.maps[at]?.forEach((_oldStart, _oldEnd, newStart, newEnd) => record(index, at, newStart, newEnd))
@@ -543,7 +569,7 @@ function structured(slice: Slice, key: string | undefined, multiLine: boolean): 
 	slice.content.descendants(node => {
 		if (found) return false
 		// A line break only where the control holds several lines.
-		if (!node.isText && node.type !== nodes.tab && (node.type !== nodes.break || !multiLine)) found = true
+		if (!node.isText && node.type !== nodes.tab && node.type !== nodes.hyphen && (node.type !== nodes.break || !multiLine)) found = true
 		else if (
 			node.marks.some(mark => PLAIN_MARKS.has(mark.type.name) && (mark.type !== marks.content_control || controlKey(mark) !== key))
 		)
@@ -577,19 +603,18 @@ function maybeStructured(doc: Node, step: ReplaceStep): boolean {
 	return found
 }
 
-// The text of a slice: paragraphs on lines of their own, tabs and line breaks as characters. The empty paragraphs
+// The text of a slice: paragraphs on lines of their own, atoms as plain text. The empty paragraphs
 // open ends leave where content went into a paragraph (a paragraph pasted inside one) add no line.
 function sliceText(slice: Slice): string {
 	const lines: string[] = []
-	const leaf = (node: Node): string => (node.type === nodes.tab ? "\t" : node.type === nodes.break ? "\n" : "")
 
 	if (slice.openStart === 0 && slice.openEnd === 0 && slice.content.firstChild?.isInline === true)
-		return slice.content.textBetween(0, slice.content.size, "\n", leaf)
+		return slice.content.textBetween(0, slice.content.size, "\n", atomText)
 
 	slice.content.descendants(node => {
 		if (!node.isTextblock) return !node.isInline
 
-		lines.push(node.textBetween(0, node.content.size, "\n", leaf))
+		lines.push(node.textBetween(0, node.content.size, "\n", atomText))
 
 		return false
 	})
@@ -869,7 +894,8 @@ function insideControl(doc: Node, from: number, to: number): boolean {
 
 // ---- controls bound to one node -------------------------------------------------------------------------
 
-// Positions of the final document a transaction touched.
+// Positions of the final document a transaction touched, a node whose state or result it set included (a block
+// control's state, a field in a control: what the control stores may change with it).
 export function touchedPoints(tr: Transaction): number[] {
 	const out: number[] = []
 
@@ -881,7 +907,11 @@ export function touchedPoints(tr: Transaction): number[] {
 		const parts = markStepsOf(step)
 
 		if (parts !== undefined) for (const part of parts) out.push(part.from, part.to)
-		else map.forEach((_oldStart, _oldEnd, newStart, newEnd) => out.push(newStart, newEnd))
+		else if (step instanceof AttrStep) {
+			if (step.attr === "state" || step.attr === "result") out.push(step.pos + 1)
+		} else if (step instanceof SetAttrsStep) {
+			for (const entry of step.entries) if ("state" in entry.attrs || "result" in entry.attrs) out.push(entry.pos + 1)
+		} else map.forEach((_oldStart, _oldEnd, newStart, newEnd) => out.push(newStart, newEnd))
 	})
 
 	return out
@@ -979,6 +1009,9 @@ function mirrorBindings(
 
 			fromExisting.delete(found.key)
 
+			// One a tracked deletion takes out has no value to give: the node keeps its own until it goes.
+			if (deletedWhole(doc, found.around)) continue
+
 			if (!values.has(found.key) || holds) values.set(found.key, { value, source: pieceKey(found.around) })
 		}
 	}
@@ -1005,7 +1038,8 @@ function mirrorBindings(
 			)
 
 		if (!values.has(key)) {
-			const first = controls.find(around => !inPasted(around) && outer(around) === undefined)
+			const there = controls.filter(around => !inPasted(around) && outer(around) === undefined)
+			const first = firstLive(doc, there)
 
 			if (first === undefined) continue
 
@@ -1051,19 +1085,17 @@ function mirrorBindings(
 	return kept.length > 0
 }
 
-// Shows a bound node's `value` in a control as its type shows it (an empty value: the placeholder).
+// Shows a bound node's `value` in a control as its type shows it (an empty value: the placeholder). A control that
+// came in or goes out whole as a tracked change stays so: the edit was made elsewhere.
 export function showValue(tr: Transaction, context: DocxEditContext, part: StoryPart, around: ControlAround, value: string): void {
 	const info = around.info
 	const state = controlState(around.holder) ?? {}
+	const revisions = wholeRevisions(tr.doc, around)
+	const write = (text: string, next: ControlState, font: string | null = null): void =>
+		writeControl(tr, context, around, text, next, font, revisions)
 
 	if (value === "") {
-		writeControl(
-			tr,
-			context,
-			around,
-			placeholderText(part, around.holder, info, context.strings.placeholders),
-			placeholderState(around.holder, info, true)
-		)
+		write(placeholderText(part, around.holder, info, context.strings.placeholders), placeholderState(around.holder, info, true))
 
 		return
 	}
@@ -1072,7 +1104,7 @@ export function showValue(tr: Transaction, context: DocxEditContext, part: Story
 		const checked = value === "true" || value === "1"
 		const glyph = checkboxGlyph(info.checkbox, checked)
 
-		writeControl(tr, context, around, glyph.text, { ...state, checked, placeholder: false }, glyph.font)
+		write(glyph.text, { ...state, checked, placeholder: false }, glyph.font)
 
 		return
 	}
@@ -1081,10 +1113,7 @@ export function showValue(tr: Transaction, context: DocxEditContext, part: Story
 		const iso = isoDate(value) ?? parseControlDate(value, info.date.format, info.date.lid, info.date.calendar)
 
 		// A value that is no date shows as it is, the control keeping its last date.
-		writeControl(
-			tr,
-			context,
-			around,
+		write(
 			iso === null ? value : formatControlDate(iso, info.date.format, info.date.lid, info.date.calendar),
 			iso === null ? { ...state, placeholder: false } : { ...state, date: iso, placeholder: false }
 		)
@@ -1095,12 +1124,12 @@ export function showValue(tr: Transaction, context: DocxEditContext, part: Story
 	if (info.type === "dropDownList" || info.type === "comboBox") {
 		const item = info.items.find(entry => entry.value === value)
 
-		writeControl(tr, context, around, item?.text ?? value, { ...state, value: item?.value ?? null, placeholder: false })
+		write(item?.text ?? value, { ...state, value: item?.value ?? null, placeholder: false })
 
 		return
 	}
 
-	writeControl(tr, context, around, value, { ...state, placeholder: false })
+	write(value, { ...state, placeholder: false })
 }
 
 // ---- locks ----------------------------------------------------------------------------------------------
@@ -1411,27 +1440,82 @@ function unifyStates(tr: Transaction, written: ReadonlyMap<string, Mark> | undef
 
 // ---- control content --------------------------------------------------------------------------------------------
 
-// The marks of a control's first inline content (what new content in it takes).
+// What new content in a control takes of the marks of its content, but for recorded changes: those of its first
+// live content, else of its first deleted content, else of its first anchor or proofing mark.
 export function contentMarks(doc: Node, around: ControlAround): readonly Mark[] {
-	if (around.kind === "inline") return doc.nodeAt(around.from)?.marks ?? [around.holder as Mark]
+	let found: readonly Mark[] = around.kind === "inline" ? [around.holder as Mark] : []
+	// Of what `found` is: 0 none, 1 zero-width, 2 deleted, 3 live content.
+	let best = 0
 
+	doc.nodesBetween(around.from, around.to, child => {
+		if (best === 3) return false
+		if (!child.isInline) return true
+
+		const rank = ZERO_WIDTH_ATOMS.has(child.type) ? 1 : child.marks.some(mark => DELETIONS.has(mark.type.name)) ? 2 : 3
+
+		if (rank > best) {
+			found = child.marks
+			best = rank
+		}
+
+		return false
+	})
+
+	return found.filter(mark => !REVISION_MARKS.has(mark.type.name))
+}
+
+// The insertion, deletion and move marks all content of a control carries: the control itself came in or goes out
+// with them.
+function wholeRevisions(doc: Node, around: ControlAround): readonly Mark[] {
 	let found: readonly Mark[] | undefined
 
 	doc.nodesBetween(around.from, around.to, child => {
-		if (found === undefined && child.isInline) found = child.marks
+		if (!child.isInline) return true
 
-		return found === undefined
+		if (!ZERO_WIDTH_ATOMS.has(child.type))
+			found =
+				found === undefined
+					? child.marks.filter(mark => mark.type !== marks.format_change && REVISION_MARKS.has(mark.type.name))
+					: found.filter(mark => mark.type.isInSet(child.marks))
+
+		return false
 	})
 
 	return found ?? []
 }
 
+// Whether a tracked deletion takes a control out whole.
+function deletedWhole(doc: Node, around: ControlAround): boolean {
+	return wholeRevisions(doc, around).some(mark => DELETIONS.has(mark.type.name))
+}
+
+// The first of `controls` (of one node) that no tracked deletion takes out whole.
+export function firstLive(doc: Node, controls: readonly ControlAround[]): ControlAround | undefined {
+	return controls.find(around => !deletedWhole(doc, around))
+}
+
+// The mark of an inline control holding `state`.
+function stateMark(holder: Mark, state: ControlState): Mark {
+	return marks.content_control.create({ ...holder.attrs, state })
+}
+
+// `set` with `mark` in place of the mark it has of the same control (marks of controls around or in it stay).
+function withStateMark(set: readonly Mark[], mark: Mark): readonly Mark[] {
+	const key = controlKey(mark)
+
+	return set.map(other => (other.type === marks.content_control && controlKey(other) === key ? mark : other))
+}
+
 // Replaces a control's content: an inline control's span, or a block one's content with its first paragraph
 // holding `content` (what a control shows is one paragraph's content, line breaks for lines; a control holding
-// other blocks, a table, becomes that paragraph, as Word refreshes a bound control).
-export function replaceContent(tr: Transaction, around: ControlAround, written: readonly Node[]): void {
+// other blocks, a table, becomes that paragraph, as Word refreshes a bound control). An inline control's anchors take
+// its `state`, as its new content has it.
+export function replaceContent(tr: Transaction, around: ControlAround, written: readonly Node[], state: ControlState): void {
 	if (around.kind === "inline") {
-		tr.replaceWith(around.from, around.to, [...written, ...anchorsIn(tr.doc, around.from, around.to, around.to)])
+		const mark = stateMark(around.holder as Mark, state)
+		const anchors = anchorsIn(tr.doc, around.from, around.to, around.to).map(node => node.mark(withStateMark(node.marks, mark)))
+
+		tr.replaceWith(around.from, around.to, [...written, ...anchors])
 
 		return
 	}
@@ -1497,16 +1581,12 @@ function anchorsIn(doc: Node, from: number, to: number, blocksFrom: number): Nod
 	return out
 }
 
-// Marks for new content of a control: its first content's, with the control mark (inline) holding `state`,
+// Marks for new content of a control: its content's (contentMarks), with the control mark (inline) holding `state`,
 // and the placeholder style only while the placeholder shows.
 export function newContentMarks(context: DocxEditContext, doc: Node, around: ControlAround, state: ControlState): readonly Mark[] {
 	let set = contentMarks(doc, around)
 
-	if (around.kind === "inline") {
-		const mark = around.holder as Mark
-
-		set = marks.content_control.create({ ...mark.attrs, state }).addToSet(mark.removeFromSet(set))
-	}
+	if (around.kind === "inline") set = withStateMark(set, stateMark(around.holder as Mark, state))
 
 	if (state.placeholder === true) return placeholderMarks(context, set)
 
@@ -1540,18 +1620,23 @@ export function withFont(set: readonly Mark[], font: string | null): readonly Ma
 	return marks.font.create({ ascii: font, hAnsi: font, eastAsia: font, hint: "eastAsia" }).addToSet(marks.font.removeFromSet(set))
 }
 
-// Replaces a control's content with `text` (a checkbox glyph in its `font`) and sets its state.
+// Replaces a control's content with `text` (a checkbox glyph in its `font`; under the tracked changes `revisions`)
+// and sets its state.
 export function writeControl(
 	tr: Transaction,
 	context: DocxEditContext,
 	around: ControlAround,
 	text: string,
 	state: ControlState,
-	font: string | null = null
+	font: string | null = null,
+	revisions: readonly Mark[] = []
 ): void {
-	const set = withFont(newContentMarks(context, tr.doc, around, state), font)
+	const set = revisions.reduce(
+		(all: readonly Mark[], mark) => mark.addToSet(all),
+		withFont(newContentMarks(context, tr.doc, around, state), font)
+	)
 
-	replaceContent(tr, around, state.placeholder === true ? placeholderContent(text, set) : textContent(text, set))
+	replaceContent(tr, around, state.placeholder === true ? placeholderContent(text, set) : textContent(text, set), state)
 
 	if (around.kind === "block") tr.setNodeAttribute(around.pos, "state", state)
 }
@@ -1598,7 +1683,7 @@ export function setControlState(tr: Transaction, around: ControlAround, state: C
 	const mark = around.holder as Mark
 
 	tr.removeMark(around.from, around.to, mark)
-	tr.addMark(around.from, around.to, marks.content_control.create({ ...mark.attrs, state }))
+	tr.addMark(around.from, around.to, stateMark(mark, state))
 }
 
 // Placeholder text as inline content with `markSet` (a tab as a tab node).
@@ -1617,7 +1702,7 @@ export function placeholderContent(text: string, markSet: readonly Mark[]): Node
 // formatting change, the placeholder style (Word's built-in one, added to a document that lacks it).
 export function placeholderMarks(context: DocxEditContext, markSet: readonly Mark[]): readonly Mark[] {
 	const style = placeholderStyle(context) ?? builtInStyleId(context, PLACEHOLDER_STYLE)
-	const kept = markSet.filter(mark => mark.type !== marks.char_style && !DROPPED_MARKS.has(mark.type.name))
+	const kept = markSet.filter(mark => mark.type !== marks.char_style && mark.type !== marks.link && !REVISION_MARKS.has(mark.type.name))
 
 	return marks.char_style.create({ styleId: style }).addToSet(kept)
 }
@@ -2054,7 +2139,15 @@ function wholePlaceholders(tr: Transaction, session: DocxEditorSession, from: nu
 
 		const before = tr.steps.length
 
-		writeControl(tr, session.context, around, text, placeholderState(around.holder, around.info, true))
+		writeControl(
+			tr,
+			session.context,
+			around,
+			text,
+			placeholderState(around.holder, around.info, true),
+			null,
+			wholeRevisions(tr.doc, around)
+		)
 
 		for (const step of tr.steps.slice(before)) pasteSteps.add(step)
 	}

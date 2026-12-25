@@ -2,9 +2,12 @@ import type { Mark, Node } from "prosemirror-model"
 import { relationshipKind, type DocxPackage } from "../package"
 import type { StoryPart } from "../model/index"
 import type { DocxEditContext } from "../edit/context"
+import { ZERO_WIDTH_ATOMS } from "../edit/schema"
 import { corePropertiesPart } from "../../opc/coreProperties"
+import { symbolTable, symbolToUnicode } from "../../fonts/symbols"
 import { OpcError, ZipError } from "../../opc/errors"
 import { Namespaces, XmlError, type XmlDocument } from "../../xml/index"
+import { shownFieldText } from "../layout/fields"
 import { controlKey, controlOf, simpleBinding, sourceControl, storeId, type ControlInfo, type SimpleBinding } from "./controls"
 import { formatControlDate, parseControlDate, storedDate } from "./dates"
 
@@ -170,19 +173,42 @@ export interface BoundControl {
 
 const DELETED = new Set(["deletion", "move_from"])
 
-// The text of inline content as a binding stores it: deleted text left out, tabs and breaks as characters.
-export function inlineText(node: Node): string {
-	if (node.marks.some(mark => DELETED.has(mark.type.name))) return ""
-	if (node.isText) return node.text ?? ""
+// Whether a code point is a character on its own, in XML too (no control character, surrogate, private use code or
+// U+FFFE/U+FFFF).
+function plainCharacter(code: number): boolean {
+	return (code >= 0x20 && code <= 0xd7ff) || (code >= 0xf900 && code <= 0xfffd) || (code >= 0x10000 && code <= 0xeffff)
+}
 
+// An inline atom as plain text: tabs, breaks and hyphens as characters, a symbol the character its font
+// draws (none for a private use code of another font), a field what it shows; anything else is no text.
+export function atomText(node: Node): string {
 	switch (node.type.name) {
 		case "tab":
 			return "\t"
 		case "break":
 			return "\n"
+		case "hyphen":
+			return node.attrs["soft"] === true ? "\u00ad" : "\u2011"
+		case "symbol": {
+			const char = node.attrs["char"] as number
+			const font = node.attrs["font"] as string | null
+			const table = font === null ? undefined : symbolTable(font)
+			const code = table === undefined ? char : symbolToUnicode(table, char) || char
+
+			return plainCharacter(code) ? String.fromCodePoint(code) : ""
+		}
+		case "field":
+			return shownFieldText(node.attrs["result"] as string, node.attrs["instruction"] as string)
 		default:
 			return ""
 	}
+}
+
+// The text of inline content as a binding stores it: deleted text left out, atoms as plain text.
+export function inlineText(node: Node): string {
+	if (node.marks.some(mark => DELETED.has(mark.type.name))) return ""
+
+	return node.isText ? (node.text ?? "") : atomText(node)
 }
 
 export function blockText(node: Node): string {
@@ -204,10 +230,30 @@ export function blockText(node: Node): string {
 	return lines.join("\n")
 }
 
+// Whether content that takes room is there, all of it in tracked deletions.
+function allDeleted(content: readonly Node[]): boolean {
+	const shown = content.filter(node => !ZERO_WIDTH_ATOMS.has(node.type))
+
+	return shown.length > 0 && shown.every(node => node.marks.some(mark => DELETED.has(mark.type.name)))
+}
+
+function deletedBlock(block: Node): boolean {
+	const content: Node[] = []
+
+	block.descendants(node => {
+		if (node.isInline) content.push(node)
+
+		return !node.isInline
+	})
+
+	return allDeleted(content)
+}
+
 const boundOf = new WeakMap<Node, ReadonlyMap<string, BoundControl>>()
 
 // The controls of `doc` (a story of `part`) bound by a path the editor updates, by control (controlKey), with
-// what each stores; a control showing its placeholder stores nothing. Kept per document.
+// what each stores; a control showing its placeholder stores nothing. Without those a tracked deletion takes out
+// whole: until it is accepted the node keeps their value. Kept per document.
 export function boundControls(part: StoryPart, doc: Node): ReadonlyMap<string, BoundControl> {
 	const known = boundOf.get(doc)
 
@@ -215,10 +261,10 @@ export function boundControls(part: StoryPart, doc: Node): ReadonlyMap<string, B
 
 	const out = new Map<string, BoundControl>()
 	// A control split over paragraphs counts once, as its first piece (mirroring keeps the pieces alike).
-	const add = (holder: Node | Mark, text: () => string): void => {
+	const add = (holder: Node | Mark, deleted: boolean, text: () => string): void => {
 		const key = controlKey(holder)
 
-		if (out.has(key)) return
+		if (deleted || out.has(key)) return
 
 		const info = controlOf(part, holder)
 		const binding = info?.binding === null || info === undefined || info.richBinding ? undefined : simpleBinding(info.binding)
@@ -229,12 +275,12 @@ export function boundControls(part: StoryPart, doc: Node): ReadonlyMap<string, B
 	}
 
 	doc.descendants(node => {
-		if (node.type.name === "sdt") add(node, () => blockText(node))
+		if (node.type.name === "sdt") add(node, deletedBlock(node), () => blockText(node))
 
 		if (!node.inlineContent) return !node.isInline
 
 		// Each control's first run of content in the paragraph (a later piece is a control of its own).
-		const spans: { mark: Mark; text: string; open: boolean }[] = []
+		const spans: { mark: Mark; text: string; open: boolean; content: Node[] }[] = []
 
 		node.forEach(child => {
 			const here = new Set<string>()
@@ -247,14 +293,17 @@ export function boundControls(part: StoryPart, doc: Node): ReadonlyMap<string, B
 
 				here.add(key)
 
-				if (span === undefined) spans.push({ mark, text: inlineText(child), open: true })
-				else if (span.open) span.text += inlineText(child)
+				if (span === undefined) spans.push({ mark, text: inlineText(child), open: true, content: [child] })
+				else if (span.open) {
+					span.text += inlineText(child)
+					span.content.push(child)
+				}
 			}
 
 			for (const span of spans) if (!here.has(controlKey(span.mark))) span.open = false
 		})
 
-		for (const span of spans) add(span.mark, () => span.text)
+		for (const span of spans) add(span.mark, allDeleted(span.content), () => span.text)
 
 		return false
 	})

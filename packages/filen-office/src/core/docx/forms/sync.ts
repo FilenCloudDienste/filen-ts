@@ -2,7 +2,7 @@ import type { EditorState, Transaction } from "prosemirror-state"
 import type { DocxEditContext } from "../edit/context"
 import { markInternal } from "../edit/invariants/core"
 import { exemptFromProtection } from "../edit/protection"
-import { boundAt, controlText, showValue, touchedPoints } from "../edit/invariants/forms"
+import { boundAt, controlText, firstLive, showValue, touchedPoints } from "../edit/invariants/forms"
 import type { DocxEditorSession } from "../edit/session"
 import { liveSessions, storySessionOf } from "./sessions"
 import type { StoryPart } from "../model/index"
@@ -120,8 +120,8 @@ function storiesOf(context: DocxEditContext, key: string, own: number): number[]
 }
 
 // The values the story's controls of the keys `transactions` touched hold now: each key's first control in the
-// story, its first piece (what a save stores in the node, forms/binding.ts boundControls; the forms stage keeps
-// the story's controls of a key alike).
+// story no tracked deletion takes out, its first piece (what a save stores in the node,
+// forms/binding.ts boundControls; the forms stage keeps the story's controls of a key alike).
 function touchedValues(
 	session: DocxEditorSession,
 	keys: ReadonlySet<string>,
@@ -151,7 +151,7 @@ function touchedValues(
 	const index = boundIndex(part, doc)
 
 	for (const key of touched) {
-		const first = boundAround(part, doc, index, key)[0]
+		const first = firstLive(doc, boundAround(part, doc, index, key))
 
 		if (first !== undefined) out.set(key, first.info.showingPlaceholder ? "" : boundValue(first.info, controlText(doc, first)))
 	}

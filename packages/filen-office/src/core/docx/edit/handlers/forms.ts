@@ -34,6 +34,7 @@ import type { StoryPart } from "../../model/index"
 import type { DocxControlKind } from "../commands/forms"
 import { caretMarks } from "../formats"
 import {
+	controlText,
 	formCommand,
 	formsAfter,
 	formsBefore,
@@ -42,6 +43,7 @@ import {
 	placeholderContent,
 	placeholderMarks,
 	placeholderState,
+	setControlState,
 	textContent,
 	withFont,
 	writeControl
@@ -271,8 +273,9 @@ function distinctItems(items: readonly { readonly text: string; readonly value: 
 	return texts.size === items.length && values.size === items.length
 }
 
-// A list's entries replaced (Word's Properties: Add, Remove): the choice stays where its entry does, else the
-// placeholder shows again (a drop-down's w:lastValue must name one of its entries).
+// A list's entries replaced (Word's Properties: Add, Remove): the choice stays where its entry does. Without it a
+// drop-down shows its placeholder again (its w:lastValue must name one of its entries); what a combo box shows stays
+// as it is, its choice the entry of that text or none (free text).
 const items: StoryCommandHandler<"control.items"> = {
 	enabled(context) {
 		const around = controlAt(context)
@@ -294,8 +297,17 @@ const items: StoryCommandHandler<"control.items"> = {
 		)
 		const next: ControlState =
 			state.made !== undefined ? { ...state, made: { ...state.made, items: entries } } : { ...state, items: entries }
+		const shown = controlText(context.state.doc, around)
+
+		if (around.info.type === "comboBox" && !around.info.showingPlaceholder) {
+			const tr = context.state.tr
+
+			setControlState(tr, around, { ...next, value: entries.find(item => item.text === shown)?.value ?? null, placeholder: false })
+
+			return formCommand(tr.scrollIntoView(), context.session)
+		}
+
 		// The entry shown: by w:lastValue, else (a file without one) by the text it shows.
-		const shown = context.state.doc.textBetween(around.from, around.to)
 		const chosen = around.info.showingPlaceholder
 			? undefined
 			: around.info.lastValue !== null
