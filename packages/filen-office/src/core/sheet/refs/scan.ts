@@ -21,6 +21,11 @@ export function isNameChar(code: number): boolean {
 	return code !== 36 && isWordChar(code)
 }
 
+// Space, tab, line feed, carriage return: what may stand between a formula's tokens.
+export function isSpace(code: number): boolean {
+	return code === 32 || code === 9 || code === 10 || code === 13
+}
+
 // Past the word starting at `start` (`start` itself when none does).
 export function readWord(text: string, start: number): number {
 	let end = start

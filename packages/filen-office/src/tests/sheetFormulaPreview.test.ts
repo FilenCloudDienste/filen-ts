@@ -57,6 +57,17 @@ describe("writtenFormulaProblem", () => {
 		expect(writtenFormulaProblem("=SUM(B2:B4)", TARGET)).toBeNull()
 		expect(writtenFormulaProblem("='Other sheet'!B5", TARGET)).toBeNull()
 	})
+
+	it("refuses it in a range written end first too", () => {
+		expect(writtenFormulaProblem("=SUM(B5:B2)", TARGET)).toEqual({ kind: "circular" })
+		expect(writtenFormulaProblem("=SUM(C5:A1)", TARGET)).toEqual({ kind: "circular" })
+		expect(writtenFormulaProblem("=SUM(C1:A5)", TARGET)).toEqual({ kind: "circular" })
+		expect(writtenFormulaProblem("=SUM(A6:C2)", TARGET)).toEqual({ kind: "circular" })
+		expect(writtenFormulaProblem("=SUM(B:A)", TARGET)).toEqual({ kind: "circular" })
+		expect(writtenFormulaProblem("=SUM(6:4)", TARGET)).toEqual({ kind: "circular" })
+		expect(writtenFormulaProblem("=SUM(B4:B2)", TARGET)).toBeNull()
+		expect(writtenFormulaProblem("=SUM(D6:C1)", TARGET)).toBeNull()
+	})
 })
 
 describe("the formulaPreview query", () => {

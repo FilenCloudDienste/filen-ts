@@ -1,6 +1,6 @@
 import { referenceSpans, referenceText, type RefArea, type ReferenceSpan } from "../refs/formulaRefs"
 import { ARGUMENT_LABELS, sheetFunctions, type ArgumentId, type SheetFunction } from "./catalogue"
-import { skipQuoted } from "../refs/scan"
+import { isSpace, skipQuoted } from "../refs/scan"
 
 // What the formula being typed offers at the caret, from its text alone (no engine): the function names a word
 // could become (autocomplete), the call the caret is in and which argument (signature help), whether a click on a
@@ -45,7 +45,7 @@ function isNameChar(code: number): boolean {
 }
 
 // Characters after which a reference may start: an operator, a separator, an open parenthesis or the "=".
-const POINT_AFTER = new Set(["=", "(", "+", "-", "*", "/", "^", "&", "<", ">", ":", "{", "%"])
+const POINT_AFTER = new Set(["=", "(", "+", "-", "*", "/", "^", "&", "<", ">", ":", "{"])
 
 // The context at `caret`, or null when the entry is no formula.
 export function formulaContext(text: string, caret: number, separator = ","): FormulaContext | null {
@@ -142,7 +142,7 @@ export function formulaContext(text: string, caret: number, separator = ","): Fo
 
 	let before = end - 1
 
-	while (before > 0 && text[before] === " ") before--
+	while (before > 0 && isSpace(text.charCodeAt(before))) before--
 
 	const last = text[before] ?? ""
 

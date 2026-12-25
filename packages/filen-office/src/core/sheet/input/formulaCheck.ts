@@ -61,8 +61,11 @@ export function writtenFormulaProblem(input: string, target: WrittenFormulaTarge
 
 		if (cell === undefined || lastSheet !== null || (sheet !== null && !sameSheet(sheet, target.sheet))) continue
 
-		const rows = area.kind === "cols" || (cell.row >= area.startRow && cell.row <= area.endRow)
-		const cols = area.kind === "rows" || (cell.col >= area.startCol && cell.col <= area.endCol)
+		// The corners stand as written, the end possibly first.
+		const rows =
+			area.kind === "cols" || (cell.row >= Math.min(area.startRow, area.endRow) && cell.row <= Math.max(area.startRow, area.endRow))
+		const cols =
+			area.kind === "rows" || (cell.col >= Math.min(area.startCol, area.endCol) && cell.col <= Math.max(area.startCol, area.endCol))
 
 		if (rows && cols) return { kind: "circular" }
 	}

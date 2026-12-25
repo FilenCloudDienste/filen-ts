@@ -36,6 +36,21 @@ describe("the formula being typed", () => {
 		expect(formulaContext("=SUM(A1)", 8)?.points).toBe(false)
 	})
 
+	it("does not point after a percent sign, which ends an operand", () => {
+		expect(formulaContext("=B1*19%", 7)?.points).toBe(false)
+		expect(formulaContext("=B1*19% ", 8)?.points).toBe(false)
+		expect(formulaContext("=B1*19%+", 8)?.points).toBe(true)
+	})
+
+	it("points past any white space of the formula grammar", () => {
+		expect(formulaContext("=\n", 2)?.points).toBe(true)
+		expect(formulaContext("=SUM(\n", 6)?.points).toBe(true)
+		expect(formulaContext("=SUM(\r\n\t", 8)?.points).toBe(true)
+		expect(formulaContext("=IF(A1>0,\n  ", 12)?.points).toBe(true)
+		expect(formulaContext("=IF(A1>0;\n", 10, ";")?.points).toBe(true)
+		expect(formulaContext("=A1\n", 4)?.points).toBe(false)
+	})
+
 	it("suggests functions by their names' start and takes one", () => {
 		expect(functionSuggestions("sumi").map(entry => entry.name)).toEqual(["SUMIF", "SUMIFS"])
 		expect(functionSuggestions("")).toEqual([])
