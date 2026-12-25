@@ -151,6 +151,24 @@ export class PathBuilder {
 		this.open = false
 	}
 
+	// Closes every open figure with a segment; a move alone stays one.
+	closeFigures(): void {
+		const commands: number[] = []
+		let segments = false
+
+		for (const command of this.commands) {
+			if (command === PathCommand.MOVE && segments) commands.push(PathCommand.CLOSE)
+
+			commands.push(command)
+			segments = command !== PathCommand.MOVE && command !== PathCommand.CLOSE
+		}
+
+		if (segments) commands.push(PathCommand.CLOSE)
+
+		this.commands = commands
+		this.open = false
+	}
+
 	rect(x0: number, y0: number, x1: number, y1: number): void {
 		this.moveTo(x0, y0)
 		this.lineTo(x1, y0)
@@ -367,6 +385,16 @@ export class Output {
 		if (clipIndex >= 0) list.setItemClip(item, clipIndex)
 	}
 
+	// Removes the last `count` items (their paths stay in the list, unused).
+	takeBack(count: number): void {
+		const list = this.list
+
+		for (let k = 0; k < count && list.itemCount > 0; k++) {
+			list.setItemClip(list.itemCount - 1, -1)
+			list.itemCount--
+		}
+	}
+
 	// A path item placed by `matrix` (for paints laid over a local box, such as text backgrounds).
 	placedPath(path: PathBuilder, matrix: Matrix, fill: number, clip: ClipNode | null): void {
 		if (fill < 0 || path.empty || clip?.hidesAll === true) return
@@ -449,7 +477,7 @@ export class Output {
 		const scale = scaleOf(matrix)
 
 		if ((text.kind === "glyphs" || text.kind === "block") && scale > 0 && Math.abs(scale - 1) > 1e-6) {
-			const run = { ...text.run, size: text.run.size * scale }
+			const run = { ...text.run, size: text.run.size * scale, spacing: text.run.spacing * scale }
 
 			text =
 				text.kind === "glyphs"

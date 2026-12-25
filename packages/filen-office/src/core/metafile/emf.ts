@@ -2,7 +2,7 @@ import type { Bytes } from "./bytes"
 import { parseDib, type Dib, type DibTransparency } from "./dib"
 import { appendConversion } from "./embed"
 import { EmfPlus } from "./emfplus"
-import { Gdi, Rop, rgb, solidPen, type GdiObject } from "./gdi"
+import { ETO_OPAQUE, Gdi, Rop, rgb, solidPen, type GdiObject } from "./gdi"
 import { MAX_REGION_RECTS, MetafileLimit } from "./limits"
 import { Output, mul } from "./output"
 import { decodeAnsi, metafileFont } from "./text"
@@ -17,6 +17,9 @@ const EMF_PLUS = 0x2b464d45
 const GDI_COMMENT = 0x43494447
 const MULTIFORMATS = 0x40000004
 const STOCK_OBJECT = 0x80000000
+const ETO_GLYPH_INDEX = 0x10
+const ETO_NO_RECT = 0x100
+const GM_ADVANCED = 2
 
 export type NestedConverter = (bytes: Uint8Array) => MetafileConversion
 
@@ -172,7 +175,8 @@ function pointsS(bytes: Bytes, at: number, count: number): Float64Array {
 	return out
 }
 
-// RegionData ([MS-EMF] 2.2.24): rectangles in device units, or null for an empty region.
+// RegionData ([MS-EMF] 2.2.24): rectangles, in device units for a clip region and logical units otherwise, or
+// null for an empty region.
 function regionRects(bytes: Bytes, at: number, size: number): number[] | null {
 	if (size < 32) return null
 
@@ -492,7 +496,7 @@ function play(bytes: Bytes, head: Header, gdi: Gdi, plus: EmfPlus | undefined, n
 				const brush = type === 71 ? gdi.objects.get(u32(28)) : gdi.dc.brush
 				const rects = regionRects(bytes, at + (type === 71 ? 32 : 28), Math.min(dataSize, size - (type === 71 ? 32 : 28)))
 
-				if (rects !== null && brush?.kind === "brush") gdi.fillRects(gdi.deviceRects(rects), brush)
+				if (rects !== null && brush?.kind === "brush") gdi.fillLogicalRects(rects, brush)
 
 				break
 			}
@@ -500,14 +504,14 @@ function play(bytes: Bytes, head: Header, gdi: Gdi, plus: EmfPlus | undefined, n
 				const brush = gdi.objects.get(u32(28))
 				const rects = regionRects(bytes, at + 40, Math.min(u32(24), size - 40))
 
-				if (rects !== null && brush?.kind === "brush") gdi.frameRects(gdi.deviceRects(rects), i32(32), i32(36), brush)
+				if (rects !== null && brush?.kind === "brush") gdi.frameRects(rects, i32(32), i32(36), brush)
 
 				break
 			}
 			case 73: {
 				const rects = regionRects(bytes, at + 28, Math.min(u32(24), size - 28))
 
-				if (rects !== null) gdi.invertRects(gdi.deviceRects(rects))
+				if (rects !== null) gdi.invertRects(rects)
 
 				break
 			}
@@ -731,21 +735,19 @@ function play(bytes: Bytes, head: Header, gdi: Gdi, plus: EmfPlus | undefined, n
 				// (8-bit with ETO_SMALL_CHARS).
 				const options = u32(20)
 				const count = Math.min(u32(16), 65_536)
-				const hasRect = (options & 0x100) === 0
+				const hasRect = (options & ETO_NO_RECT) === 0
 				const textAt = at + 36 + (hasRect ? 16 : 0)
 				const small = (options & 0x200) !== 0
 
-				if (count === 0 || textAt + count * (small ? 1 : 2) > end || gdi.suppress) break
+				if (textAt + count * (small ? 1 : 2) > end || gdi.suppress) break
 
-				// ETO_GLYPH_INDEX, as in EmrText.
-				if ((options & 0x10) !== 0) {
-					out.unsupported++
-					break
-				}
+				const rect = hasRect ? [i32(36), i32(40), i32(44), i32(48)] : null
+
+				if (withoutCharacters(gdi, count, options, rect)) break
 
 				const units = small ? decodeAnsi(bytes.sub(textAt, count), gdi.dc.font.charset) : bytes.utf16(textAt, count, false)
 
-				gdi.text(i32(8), i32(12), units, null, 1, options & 0x6, hasRect ? [i32(36), i32(40), i32(44), i32(48)] : null)
+				gdi.text(i32(8), i32(12), units, null, 1, options & 0x6, rect, u32(24) === GM_ADVANCED)
 				break
 			}
 			case 118:
@@ -792,6 +794,20 @@ function play(bytes: Bytes, head: Header, gdi: Gdi, plus: EmfPlus | undefined, n
 	return true
 }
 
+// Text that names no characters: an empty string, or glyph ids of the selected font (ETO_GLYPH_INDEX) without its
+// cmap. Only its ETO_OPAQUE rectangle is drawn.
+function withoutCharacters(gdi: Gdi, count: number, options: number, rect: readonly number[] | null): boolean {
+	if (count > 0) {
+		if ((options & ETO_GLYPH_INDEX) === 0) return false
+
+		gdi.out.unsupported++
+	}
+
+	gdi.text(0, 0, "", null, 1, options & ETO_OPAQUE, rect)
+
+	return true
+}
+
 // An EmrText at `emr` inside the record at `at`.
 function text(bytes: Bytes, at: number, emr: number, end: number, wide: boolean, gdi: Gdi): void {
 	const count = Math.min(bytes.u32(emr + 8), 65_536)
@@ -800,14 +816,14 @@ function text(bytes: Bytes, at: number, emr: number, end: number, wide: boolean,
 	const dxOffset = bytes.u32(emr + 36)
 	const stringBytes = count * (wide ? 2 : 1)
 
-	if (count === 0 || stringAt + stringBytes > end || gdi.suppress) return
+	// The offset of an empty string means nothing.
+	if ((count > 0 && stringAt + stringBytes > end) || emr + 36 > end || gdi.suppress) return
 
-	// ETO_GLYPH_INDEX: glyph ids of the selected font, which name no characters without its cmap.
-	if ((options & 0x10) !== 0) {
-		gdi.out.unsupported++
+	const bounds = [bytes.i32(emr + 20), bytes.i32(emr + 24), bytes.i32(emr + 28), bytes.i32(emr + 32)]
+	// Recorders write 0, 0, -1, -1 for no rectangle.
+	const rect = (options & ETO_NO_RECT) !== 0 || bounds.join() === "0,0,-1,-1" ? null : bounds
 
-		return
-	}
+	if (withoutCharacters(gdi, count, options, rect)) return
 
 	const units = wide ? bytes.utf16(stringAt, count, false) : decodeAnsi(bytes.sub(stringAt, count), gdi.dc.font.charset)
 	const stride = (options & 0x2000) !== 0 ? 2 : 1
@@ -819,10 +835,17 @@ function text(bytes: Bytes, at: number, emr: number, end: number, wide: boolean,
 		for (let k = 0; k < count * stride; k++) dx[k] = bytes.i32(at + dxOffset + k * 4)
 	}
 
-	const rect = [bytes.i32(emr + 20), bytes.i32(emr + 24), bytes.i32(emr + 28), bytes.i32(emr + 32)]
-
 	// 8-bit text in a multi-byte code page decodes to fewer units: its advances no longer line up.
-	gdi.text(bytes.i32(emr), bytes.i32(emr + 4), units, dx !== null && units.length === count ? dx : null, stride, options, rect)
+	gdi.text(
+		bytes.i32(emr),
+		bytes.i32(emr + 4),
+		units,
+		dx !== null && units.length === count ? dx : null,
+		stride,
+		options,
+		rect,
+		bytes.u32(at + 24) === GM_ADVANCED
+	)
 }
 
 // GRADIENT_FILL_RECT_H / _V as linear gradients; triangles as vertex-shaded paints.

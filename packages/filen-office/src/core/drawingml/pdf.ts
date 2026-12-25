@@ -977,18 +977,10 @@ class DrawingPainter {
 			return
 		}
 
-		const shaped = await this.shape(run.text, run, false)
-		const width = (shaped.width * size) / 1000
+		const piece = { shaped: await this.shape(run.text, run, false), text: run.text, scale: 1 }
+		const width = pieceWidth(piece, size, letterSpacing(run))
 
-		this.show(
-			[{ shaped, text: run.text, scale: 1 }],
-			run,
-			text.anchor === "middle" ? -width / 2 : text.anchor === "end" ? -width : 0,
-			0,
-			size,
-			opacity,
-			color
-		)
+		this.show([piece], run, text.anchor === "middle" ? -width / 2 : text.anchor === "end" ? -width : 0, 0, size, opacity, color)
 	}
 
 	private async blockItem(text: Extract<DrawingText, { kind: "block" }>, opacity: number): Promise<void> {

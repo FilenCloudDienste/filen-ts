@@ -179,6 +179,29 @@ describe("small capitals of drawing text in PDF", () => {
 	})
 })
 
+describe("glyph runs in PDF", () => {
+	it("anchor letter-spaced text by the width it draws", async () => {
+		const placed = async (anchor: "start" | "middle" | "end"): Promise<Shown | undefined> => {
+			const list = new DrawingList()
+
+			list.width = 400
+			list.height = 100
+
+			const text = list.text({ kind: "glyphs", run: run("Hello", { spacing: 3 }), positions: null, anchor })
+
+			list.addItem(ItemKind.TEXT, IDENTITY, 0, 0, 400, 100, 0, 0, -1, -1, text, -1, 0, 0)
+
+			return (await shown(drawingDataOf(list))).texts[0]
+		}
+		const width = (await placed("start"))?.width ?? 0
+
+		// Five characters, 4 px apart.
+		expect(width).toBeGreaterThan(20)
+		expect((await placed("middle"))?.options.x).toBeCloseTo(-width / 2, 4)
+		expect((await placed("end"))?.options.x).toBeCloseTo(-width, 4)
+	})
+})
+
 describe("right-to-left pieces of drawing text in PDF", () => {
 	it("are placed by their left edge and shaped right to left", async () => {
 		const { texts } = await shown(drawing([run("שלום, "), run("abc", { bold: true }), run(" עולם.")], { rtl: true, align: "r" }))

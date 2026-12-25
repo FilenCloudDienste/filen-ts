@@ -1,3 +1,4 @@
+import { unzlibSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { recolorPixels } from "../core/drawingml/paintShared"
 import { rampColor, shadeRaster } from "../core/drawingml/shade"
@@ -8,14 +9,18 @@ import {
 	ItemFloat,
 	ItemInt,
 	ItemKind,
+	PathCommand,
 	type DrawingImage,
 	type DrawingText,
 	type Paint,
-	type ShadeRamp
+	type ShadeRamp,
+	type Stroke
 } from "../core/drawingml/displayList"
 import { encodePng, passThrough } from "../core/metafile/dib"
 import { effectImage, pictureEffect } from "../core/metafile/effects"
+import { Gdi } from "../core/metafile/gdi"
 import { expandMetafiles } from "../core/metafile/index"
+import { Output } from "../core/metafile/output"
 import { combineRects, normalizeRects } from "../core/metafile/region"
 import {
 	ByteWriter,
@@ -30,7 +35,9 @@ import {
 	plusHeader,
 	plusRecord,
 	rectangle,
-	wmf
+	wmf,
+	wmfFontParams,
+	wmfTextParams
 } from "./metafileFixtures"
 
 const free = (): void => undefined
@@ -969,7 +976,7 @@ describe("shading", () => {
 
 describe("EMF region frames, inversions and small text", () => {
 	// The record's fields, then RGNDATA: header (size, type, count, buffer size, bounds) and the rectangles in
-	// device units.
+	// logical units.
 	const region =
 		(fields: readonly number[], rects: readonly number[]): ((writer: ByteWriter) => void) =>
 		writer => {
@@ -979,7 +986,7 @@ describe("EMF region frames, inversions and small text", () => {
 
 	it("frames a region with its brush, Width across and Height down (EMR_FRAMERGN)", () => {
 		// Bounds, RgnDataSize, ihBrush, Width, Height.
-		const builder = brush(emf(), 1, 0x0000ff).record(72, region([0, 0, 0, 0, 48, 1, 250, 125], [0, 0, 96, 96]))
+		const builder = brush(emf(), 1, 0x0000ff).record(72, region([0, 0, 0, 0, 48, 1, 250, 125], [0, 0, 1000, 1000]))
 		const result = converted(builder.build())
 		const list = result.list
 
@@ -1000,7 +1007,7 @@ describe("EMF region frames, inversions and small text", () => {
 
 	it("frames the inner corner of an L-shaped region as well as its outline", () => {
 		// An L: the top band full width, the bottom band only its left half.
-		const builder = brush(emf(), 1, 0x0000ff).record(72, region([0, 0, 0, 0, 64, 1, 125, 125], [0, 0, 96, 48, 0, 48, 48, 96]))
+		const builder = brush(emf(), 1, 0x0000ff).record(72, region([0, 0, 0, 0, 64, 1, 125, 125], [0, 0, 1000, 500, 0, 500, 500, 1000]))
 		const list = converted(builder.build()).list
 		const coords = coordsOf(list)
 
@@ -1012,7 +1019,7 @@ describe("EMF region frames, inversions and small text", () => {
 
 	it("inverts a region as white differenced with the destination (EMR_INVERTRGN)", () => {
 		// Bounds, RgnDataSize.
-		const builder = emf().record(73, region([0, 0, 0, 0, 48], [0, 0, 48, 48]))
+		const builder = emf().record(73, region([0, 0, 0, 0, 48], [0, 0, 500, 500]))
 		const result = converted(builder.build())
 		const list = result.list
 
@@ -1023,15 +1030,46 @@ describe("EMF region frames, inversions and small text", () => {
 		expect(bounds(list, 0)).toEqual([0, 0, 48, 48])
 	})
 
+	it("maps filled, painted and inverted regions like the shapes around them", () => {
+		const builder = brush(emf(), 1, 0x0000ff).record(10, writer => writer.i32(-100).i32(-200))
+		const rects = [0, 0, 500, 500]
+
+		rectangle(builder, 0, 0, 500, 500)
+			// Bounds, RgnDataSize and, for EMR_FILLRGN, ihBrush.
+			.record(71, region([0, 0, 0, 0, 48, 1], rects))
+			.record(74, region([0, 0, 0, 0, 48], rects))
+			.record(73, region([0, 0, 0, 0, 48], rects))
+			.record(72, region([0, 0, 0, 0, 48, 1, 50, 50], rects))
+
+		const list = converted(builder.build()).list
+
+		expect(bounds(list, 0)).toEqual([9.6, 19.2, 57.6, 67.2])
+
+		for (const item of [1, 2, 3, 4]) expect(bounds(list, item)).toEqual(bounds(list, 0))
+	})
+
+	it("turns framed and inverted regions with a rotated world transform", () => {
+		const builder = brush(emf(), 1, 0x0000ff)
+			// 45 degrees about the origin, then to the middle.
+			.record(35, writer => {
+				for (const value of [Math.SQRT1_2, Math.SQRT1_2, -Math.SQRT1_2, Math.SQRT1_2, 500, 0]) writer.f32(value)
+			})
+			.record(72, region([0, 0, 0, 0, 48, 1, 50, 50], [0, 0, 500, 500]))
+			.record(73, region([0, 0, 0, 0, 48], [0, 0, 500, 500]))
+		const list = converted(builder.build()).list
+
+		for (const item of [0, 1]) expect(bounds(list, item)).toEqual([14.06, 0, 81.94, 67.88])
+	})
+
 	// x, y, cChars, fuOptions (with ETO_SMALL_CHARS), iGraphicsMode, exScale, eyScale, Bounds unless ETO_NO_RECT.
 	const smallText =
-		(options: number): ((writer: ByteWriter) => void) =>
+		(options: number, text: string = "Hi"): ((writer: ByteWriter) => void) =>
 		writer => {
 			const rect = (options & 0x100) === 0 ? [0, 0, 500, 500] : []
 
-			for (const value of [0, 0, 2, options | 0x200, 1, 0, 0, ...rect]) writer.i32(value)
+			for (const value of [0, 0, text.length, options | 0x200, 1, 0, 0, ...rect]) writer.i32(value)
 
-			writer.ascii("Hi").pad(4)
+			writer.ascii(text).pad(4)
 		}
 
 	it("fills EMR_SMALLTEXTOUT's Bounds with the background colour for ETO_OPAQUE", () => {
@@ -1068,5 +1106,541 @@ describe("EMF region frames, inversions and small text", () => {
 		expect(glyphIndex.list.itemCount).toBe(0)
 		expect(glyphIndex.unsupported).toBe(1)
 		expect(overlong.list.itemCount).toBe(0)
+	})
+
+	it("fills EMR_SMALLTEXTOUT's Bounds without characters to show, only for ETO_OPAQUE", () => {
+		const empty = converted(emf().record(108, smallText(0x2, "")).build())
+		const glyphIndex = converted(emf().record(108, smallText(0x12)).build())
+
+		expect([empty.list.itemCount, empty.unsupported]).toEqual([1, 0])
+		expect(bounds(empty.list, 0)).toEqual([0, 0, 48, 48])
+		expect([glyphIndex.list.itemCount, glyphIndex.unsupported]).toEqual([1, 1])
+
+		for (const options of [0, 0x4, 0x102]) expect(converted(emf().record(108, smallText(options, "")).build()).list.itemCount).toBe(0)
+	})
+})
+
+// An EMR_EXTTEXTOUTW body: Bounds, iGraphicsMode, exScale, eyScale, then the EmrText and its string.
+function textOut(
+	text: string,
+	{
+		mode = 1,
+		options = 0,
+		at = [0, 0],
+		rect = [0, 0, -1, -1],
+		offset = 76
+	}: { mode?: number; options?: number; at?: readonly number[]; rect?: readonly number[]; offset?: number }
+): (writer: ByteWriter) => void {
+	return writer => {
+		for (const value of [0, 0, 0, 0, mode, 0, 0, ...at, text.length, offset, options, ...rect, 0]) writer.i32(value)
+
+		writer.utf16(text)
+	}
+}
+
+describe("EMF text records", () => {
+	const red = (): EmfBuilder => emf().record(25, writer => writer.u32(0x0000ff))
+	const rect = [0, 0, 500, 500]
+
+	it("fills the ETO_OPAQUE rectangle of a string without characters to show", () => {
+		// An empty string's offset names nothing.
+		for (const offset of [0, 76, 5000]) {
+			const result = converted(
+				red()
+					.record(84, textOut("", { options: 0x2, rect, offset }))
+					.build()
+			)
+
+			expect([result.list.itemCount, result.unsupported]).toEqual([1, 0])
+			expect(paintOf(result.list, 0)).toEqual({ kind: "solid", color: 0xff0000ff })
+			expect(bounds(result.list, 0)).toEqual([0, 0, 48, 48])
+		}
+
+		const glyphIndex = converted(
+			red()
+				.record(84, textOut("Hi", { options: 0x12, rect }))
+				.build()
+		)
+
+		expect([glyphIndex.list.itemCount, glyphIndex.unsupported]).toEqual([1, 1])
+	})
+
+	it("draws nothing for an empty string without a rectangle to fill, or an overlong one", () => {
+		const bodies = [
+			textOut("", { rect }),
+			textOut("", { options: 0x4, rect }),
+			// ETO_NO_RECT, and the rectangle recorders write for none.
+			textOut("", { options: 0x102, rect }),
+			textOut("", { options: 0x2 }),
+			textOut("Hi", { options: 0x2, rect, offset: 5000 })
+		]
+
+		for (const body of bodies) expect(converted(red().record(84, body).build()).list.itemCount).toBe(0)
+	})
+
+	const matrixOf = (list: DrawingList, item: number): number[] =>
+		Array.from({ length: 6 }, (_, k) => Math.round(list.itemFloat(item, ItemFloat.A + k) * 100) / 100 + 0)
+	const world =
+		(values: readonly number[]): ((writer: ByteWriter) => void) =>
+		writer => {
+			for (const value of values) writer.f32(value)
+		}
+	const placed = (values: readonly number[], mode: number, builder: EmfBuilder = emf()): number[] =>
+		matrixOf(
+			converted(
+				builder
+					.record(35, world(values))
+					.record(84, textOut("Hello", { mode, at: [100, 200] }))
+					.build()
+			).list,
+			0
+		).slice(0, 4)
+
+	it("turns text with the world transform in the advanced graphics mode only", () => {
+		// 90 degrees.
+		const quarter = [0, 1, -1, 0, 0, 0]
+
+		expect(placed(quarter, 2)).toEqual([0, 1, -1, 0])
+		expect(placed(quarter, 1)).toEqual([1, 0, 0, 1])
+		expect(placed(quarter, 0)).toEqual([1, 0, 0, 1])
+	})
+
+	it("keeps text readable under mirrored axes in the advanced graphics mode", () => {
+		const up = (): EmfBuilder => emf().record(11, writer => writer.i32(96).i32(-96))
+		const left = (): EmfBuilder => emf().record(11, writer => writer.i32(-96).i32(96))
+		const identity = [1, 0, 0, 1, 0, 0]
+
+		expect(placed([1, 0, 0, -1, 0, 0], 2)).toEqual([1, 0, 0, 1])
+		expect(placed([-1, 0, 0, 1, 0, 0], 2)).toEqual([1, 0, 0, 1])
+		expect(placed(identity, 2, up())).toEqual([1, 0, 0, 1])
+		expect(placed(identity, 2, left())).toEqual([1, 0, 0, 1])
+		// Counter-clockwise by 135 degrees where y points up.
+		expect(placed([-Math.SQRT1_2, Math.SQRT1_2, -Math.SQRT1_2, -Math.SQRT1_2, 0, 0], 2, up())).toEqual([-0.71, -0.71, 0.71, -0.71])
+	})
+
+	it("sizes a font without a height alike in both graphics modes", () => {
+		const sizes = [1, 2].map(mode => glyphs(converted(emf().record(84, textOut("Hello", { mode })).build()).list)[0]?.run.size)
+
+		expect(sizes[0]).toBeCloseTo(9, 5)
+		expect(sizes[1]).toBeCloseTo(9, 5)
+	})
+
+	it("leaves arcs their direction after advanced text", () => {
+		const arc = (builder: EmfBuilder): number[] => {
+			const list = converted(
+				builder.record(45, writer => writer.i32(0).i32(0).i32(500).i32(500).i32(500).i32(250).i32(250).i32(0)).build()
+			).list
+
+			return bounds(list, list.itemCount - 1)
+		}
+		const flipped = (): EmfBuilder => emf().record(11, writer => writer.i32(96).i32(-96))
+
+		expect(arc(flipped().record(84, textOut("Hello", { mode: 2 })))).toEqual(arc(flipped()))
+	})
+})
+
+function strokeOf(list: DrawingList, item: number = 0): Stroke | undefined {
+	return list.strokes[list.itemInt(item, ItemInt.STROKE)]
+}
+
+describe("dashed GDI pens", () => {
+	// EMR_CREATEPEN (style, width) drawing a line at `extent` device pixels to 1000 logical units.
+	const line = (style: number, width: number, extent: number = 96): Stroke | undefined =>
+		strokeOf(
+			converted(
+				emf()
+					.record(11, writer => writer.i32(extent).i32(extent))
+					.record(38, writer => writer.u32(1).u32(style).i32(width).i32(0).u32(0x808080))
+					.record(37, writer => writer.u32(1))
+					.record(54, writer => writer.i32(1000).i32(0))
+					.build()
+			).list
+		)
+	const wmfLine = (style: number, width: number): Stroke | undefined =>
+		strokeOf(
+			converted(wmf().record(0x2fa, [style, width, 0, 0, 0]).record(0x12d, [0]).record(0x213, [0, 1440]).build([0, 0, 1440, 720]))
+				.list
+		)
+
+	it("draws CreatePen's patterns in device pixels with open gaps up to one pixel wide", () => {
+		const patterns = [
+			[18, 6],
+			[3, 3],
+			[9, 6, 3, 6],
+			[9, 3, 3, 3, 3, 3]
+		]
+
+		patterns.forEach((pattern, k) => {
+			for (const stroke of [
+				line(k + 1, 0),
+				line(k + 1, 1),
+				line(k + 1, 1, 1000),
+				line(k + 1, 1, 1003),
+				wmfLine(k + 1, 1),
+				wmfLine(k + 1, 15)
+			]) {
+				expect(stroke?.cap).toBe("flat")
+				expect(Array.from(stroke?.customDash ?? [], length => Math.round(length * (stroke?.width ?? 0)))).toEqual(pattern)
+			}
+		})
+	})
+
+	it("draws wider CreatePen pens and solid ones solid with round caps", () => {
+		for (const stroke of [line(1, 5, 1000), line(4, 50), line(0, 1), wmfLine(2, 60)])
+			expect(stroke).toMatchObject({ dash: "solid", customDash: null, cap: "round" })
+	})
+
+	// EMR_EXTCREATEPEN, 50 wide in a solid brush, with PS_USERSTYLE lengths.
+	const extLine = (style: number, dashes: readonly number[] = []): Stroke | undefined =>
+		strokeOf(
+			converted(
+				emf()
+					.record(95, writer => {
+						for (const value of [1, 0, 0, 0, 0, style, 50, 0, 0x808080, 0, dashes.length, ...dashes]) writer.u32(value)
+					})
+					.record(37, writer => writer.u32(1))
+					.record(54, writer => writer.i32(1000).i32(0))
+					.build()
+			).list
+		)
+
+	it("keeps the dashes of wide geometric pens, their gaps open", () => {
+		// PS_GEOMETRIC | PS_DASH.
+		expect(extLine(0x10001)).toMatchObject({ dash: "sysDash", customDash: null, cap: "flat" })
+	})
+
+	it("keeps the caps of geometric pens with their own dash lengths, which draw the dots of empty dashes", () => {
+		// PS_GEOMETRIC | PS_USERSTYLE with PS_ENDCAP_ROUND, SQUARE and FLAT.
+		for (const [style, cap] of [
+			[0x10007, "round"],
+			[0x10107, "square"],
+			[0x10207, "flat"]
+		] as const) {
+			const stroke = extLine(style, [0, 100])
+
+			expect(stroke?.cap).toBe(cap)
+			expect(Array.from(stroke?.customDash ?? [])).toEqual([0, 2])
+		}
+
+		// PS_COSMETIC lines have no caps.
+		expect(extLine(7, [3, 3])?.cap).toBe("flat")
+	})
+})
+
+describe("binary raster operations of shapes", () => {
+	const WHITE = { kind: "solid", color: 0xffffffff }
+	const pen = (builder: EmfBuilder, index: number, color: number, width: number = 100): EmfBuilder =>
+		builder.record(38, writer => writer.u32(index).u32(0).i32(width).i32(0).u32(color)).record(37, writer => writer.u32(index))
+	const rop2 = (builder: EmfBuilder, mode: number): EmfBuilder => builder.record(20, writer => writer.u32(mode))
+	// A filled square under a raster operation, its COLORREF 0x00bbggrr.
+	const square = (mode: number, color: number): ReturnType<typeof converted> =>
+		converted(rectangle(rop2(brush(emf(), 1, color), mode), 0, 0, 500, 500).build())
+	const drawn = ({ list, unsupported }: ReturnType<typeof converted>): unknown[] =>
+		Array.from({ length: list.itemCount }, (_, item) => [paintOf(list, item), blendOf(list, item)]).concat([[unsupported]])
+
+	it("composites the operations blends reproduce", () => {
+		const solid = (color: number): Paint => ({ kind: "solid", color })
+
+		expect(drawn(square(13, 0x3399cc))).toEqual([[solid(0xcc9933ff), 0], [0]])
+		// R2_NOT, whatever the brush; R2_NOTCOPYPEN; R2_MASKPEN; R2_MERGEPEN.
+		expect(drawn(square(6, 0x3399cc))).toEqual([[WHITE, ItemFlag.BLEND_DIFFERENCE], [0]])
+		expect(drawn(square(4, 0x3399cc))).toEqual([[solid(0x3366ccff), 0], [0]])
+		expect(drawn(square(9, 0x3399cc))).toEqual([[solid(0xcc9933ff), ItemFlag.BLEND_MULTIPLY], [0]])
+		expect(drawn(square(15, 0x3399cc))).toEqual([[solid(0xcc9933ff), ItemFlag.BLEND_LIGHTEN], [0]])
+		// R2_XORPEN and R2_NOTXORPEN in primary colours.
+		expect(drawn(square(7, 0x00ffff))).toEqual([[solid(0xffff00ff), ItemFlag.BLEND_DIFFERENCE], [0]])
+		expect(drawn(square(10, 0x00ffff))).toEqual([[solid(0x0000ffff), ItemFlag.BLEND_DIFFERENCE], [0]])
+	})
+
+	it("copies and counts the operations no blend reproduces", () => {
+		const copy = [{ kind: "solid", color: 0xcc9933ff }, 0]
+
+		for (const mode of [2, 3, 5, 7, 8, 10, 12, 14]) expect(drawn(square(mode, 0x3399cc))).toEqual([copy, [1]])
+	})
+
+	it("draws nothing for a shape that leaves the destination as it is", () => {
+		for (const [mode, color] of [
+			[9, 0xffffff],
+			[15, 0],
+			[7, 0],
+			[10, 0xffffff]
+		] as const) {
+			const result = square(mode, color)
+
+			expect([result.list.itemCount, result.list.background, result.unsupported]).toEqual([0, undefined, 0])
+		}
+	})
+
+	it("copies black under AND and white under OR, which leaves the picture transparent", () => {
+		const result = ({ list, unsupported }: ReturnType<typeof converted>): unknown[] => [
+			Array.from({ length: list.itemCount }, (_, item) => blendOf(list, item)),
+			list.background,
+			unsupported
+		]
+
+		for (const [mode, color, other] of [
+			[9, 0, 0xffffff],
+			[15, 0xffffff, 0]
+		] as const) {
+			expect(result(square(mode, color))).toEqual([[0], undefined, 0])
+
+			// A fill and an outline, a line, and hatching on a clear and on an opaque background.
+			const shape = pen(brush(rop2(emf(), mode), 1, color), 2, color)
+
+			rectangle(shape, 0, 0, 500, 500)
+			shape.record(54, writer => writer.i32(1000).i32(1000))
+			expect(result(converted(shape.build()))).toEqual([[0, 0], undefined, 0])
+
+			const hatched = (bkMode: number, bkColor: number): ReturnType<typeof converted> => {
+				const builder = rop2(emf(), mode)
+					.record(18, writer => writer.u32(bkMode))
+					.record(25, writer => writer.u32(bkColor))
+					.record(39, writer => writer.u32(1).u32(2).u32(color).u32(0))
+					.record(37, writer => writer.u32(1))
+					.record(37, writer => writer.u32(0x80000008))
+
+				return converted(rectangle(builder, 0, 0, 500, 500).build())
+			}
+			const blend = mode === 9 ? ItemFlag.BLEND_MULTIPLY : ItemFlag.BLEND_LIGHTEN
+
+			expect(result(hatched(1, other))).toEqual([[0], undefined, 0])
+			expect(result(hatched(2, other))).toEqual([[blend], 0xffffffff, 0])
+
+			// An outline in another colour still blends.
+			const mixed = pen(brush(rop2(emf(), mode), 1, color), 2, 0x3399cc)
+
+			expect(result(converted(rectangle(mixed, 0, 0, 500, 500).build()))).toEqual([[blend], 0xffffffff, 0])
+		}
+	})
+
+	it("inverts the outline and the fill once where they overlap", () => {
+		const builder = brush(emf(), 1, 0)
+
+		rectangle(rop2(pen(builder, 2, 0x0000ff), 6), 250, 250, 750, 750)
+		builder.record(37, writer => writer.u32(0x80000005))
+		rectangle(builder, 250, 250, 750, 750)
+
+		const list = converted(builder.build()).list
+
+		// The fill, then the outline outside it; without a brush the whole outline.
+		expect(list.itemCount).toBe(3)
+		expect([0, 1, 2].map(item => blendOf(list, item))).toEqual(new Array(3).fill(ItemFlag.BLEND_DIFFERENCE))
+		expect([strokeOf(list, 0), paintOf(list, 1), paintOf(list, 2)]).toEqual([undefined, undefined, undefined])
+		expect(list.clips[list.itemClip(1)]?.subtract).toHaveLength(1)
+		expect(list.itemClip(2)).toBe(-1)
+		expect(list.paints[strokeOf(list, 2)?.paint ?? -1]).toEqual(WHITE)
+	})
+
+	it("keeps a pen's own colour across raster operations", () => {
+		const builder = pen(emf(), 1, 0x3399cc)
+
+		for (const mode of [13, 6, 4, 13]) rop2(builder, mode).record(54, writer => writer.i32(1000).i32(1000))
+
+		const list = converted(builder.build()).list
+
+		expect([0, 1, 2, 3].map(item => list.paints[strokeOf(list, item)?.paint ?? -1])).toEqual(
+			[0xcc9933ff, 0xffffffff, 0x3366ccff, 0xcc9933ff].map(color => ({ kind: "solid", color }))
+		)
+	})
+
+	it("inverts hatched and bitmap brushes as tiles of their own", () => {
+		const { info, bits } = dib24(4, 2, 0x112233)
+		const builder = emf()
+			.record(39, writer => writer.u32(1).u32(2).u32(0x3399cc).u32(0))
+			.record(37, writer => writer.u32(1))
+			.record(37, writer => writer.u32(0x80000008))
+
+		rectangle(rop2(builder, 13), 0, 0, 500, 500)
+		rectangle(rop2(builder, 4), 0, 0, 500, 500)
+		builder
+			.record(94, writer =>
+				writer
+					.u32(2)
+					.u32(0)
+					.u32(32)
+					.u32(info.length)
+					.u32(32 + info.length)
+					.u32(bits.length)
+					.raw(info)
+					.raw(bits)
+			)
+			.record(37, writer => writer.u32(2))
+		rectangle(rop2(builder, 13), 0, 0, 500, 500)
+		rectangle(rop2(builder, 4), 0, 0, 500, 500)
+
+		const list = converted(builder.build()).list
+		const images = [0, 1, 2, 3].map(item => {
+			const paint = paintOf(list, item)
+
+			return paint?.kind === "image" ? paint.image : -1
+		})
+
+		expect(new Set(images).size).toBe(4)
+		// The decoded, inverted copy of a bitmap shown as stored.
+		expect(images.slice(2).map(image => list.images[image]?.format)).toEqual(["bmp", "png"])
+	})
+
+	// A WMF fill of XOR, an AND with a 2 x 1 black and white pattern one unit larger, and XOR again.
+	const stipple = (color: readonly number[], last: readonly number[] = color): WmfBuilder => {
+		const pattern = new ByteWriter()
+			.u16(5)
+			.u16(0)
+			.u32(40)
+			.i32(2)
+			.i32(1)
+			.u16(1)
+			.u16(1)
+			.u32(0)
+			.u32(4)
+			.u32(0)
+			.u32(0)
+			.u32(2)
+			.u32(0)
+			.u32(0)
+			.u32(0xffffff)
+			.raw([0x40, 0, 0, 0])
+			.done()
+		const polygon = [4, 100, 100, 700, 100, 700, 400, 100, 400]
+
+		return wmf()
+			.record(0x2fa, [5, 0, 0, 0, 0])
+			.record(0x12d, [0])
+			.record(0x104, [7])
+			.record(0x2fc, [0, ...color, 0])
+			.record(0x12d, [1])
+			.record(0x324, polygon)
+			.record(0x104, [11])
+			.record(0x324, polygon)
+			.record(0x104, [9])
+			.recordBytes(0x142, pattern)
+			.record(0x12d, [2])
+			.record(0x41b, [401, 701, 100, 100])
+			.record(0x104, [7])
+			.record(0x2fc, [0, ...last, 0])
+			.record(0x12d, [3])
+			.record(0x324, polygon)
+	}
+
+	it("draws XOR, a stippled AND and XOR as the stipple in the colour, clear between its dots", () => {
+		// Mid grey.
+		const result = converted(stipple([0x8080 - 0x10000, 0x80]).build([0, 0, 1440, 720]))
+		const list = result.list
+		const paint = paintOf(list, 0)
+		const image = paint?.kind === "image" ? list.images[paint.image] : undefined
+		const png = image?.bytes ?? new Uint8Array()
+
+		expect([list.itemCount, result.unsupported, list.background, blendOf(list, 0)]).toEqual([1, 0, undefined, 0])
+		expect(bounds(list, 0)).toEqual([6.67, 6.67, 46.67, 26.67])
+		// Scanline filter byte, then a grey dot and a clear one.
+		expect(image?.format).toBe("png")
+		expect(Array.from(unzlibSync(png.subarray(41, png.length - 16))).slice(1)).toEqual([0x80, 0x80, 0x80, 0xff, 0x80, 0x80, 0x80, 0])
+	})
+
+	it("keeps the three fills of an XOR sequence in different colours", () => {
+		const result = converted(stipple([0x8080 - 0x10000, 0x80], [0x4040, 0x40]).build([0, 0, 1440, 720]))
+
+		expect(result.list.itemCount).toBe(3)
+		expect(result.unsupported).toBe(2)
+	})
+})
+
+describe("path brackets", () => {
+	const bracket = (draw: number, points: readonly (readonly [number, number, number])[]): number[] => {
+		const builder = emf()
+			.record(38, writer => writer.u32(1).u32(0).i32(20).i32(0).u32(0))
+			.record(37, writer => writer.u32(1))
+			.record(59)
+
+		// MoveToEx 27, LineTo 54, CloseFigure 61.
+		for (const [type, x, y] of points) builder.record(type, writer => (type === 61 ? undefined : writer.i32(x).i32(y)))
+
+		const list = converted(
+			builder
+				.record(60)
+				.record(draw, writer => writer.i32(0).i32(0).i32(0).i32(0))
+				.build()
+		).list
+
+		expect(list.itemCount).toBe(1)
+
+		return Array.from(list.commands.subarray(0, list.commandCount))
+	}
+	const { MOVE, LINE, CLOSE } = PathCommand
+	const corner = [
+		[27, 0, 0],
+		[54, 900, 0],
+		[54, 900, 900]
+	] as const
+
+	it("closes the open figures of StrokeAndFillPath", () => {
+		expect(bracket(63, corner)).toEqual([MOVE, LINE, LINE, CLOSE])
+		expect(bracket(63, [...corner, ...corner])).toEqual([MOVE, LINE, LINE, CLOSE, MOVE, LINE, LINE, CLOSE])
+		// A closed figure and moves without a segment stay as they are.
+		expect(bracket(63, [[27, 5, 5], ...corner, [61, 0, 0], [27, 5, 5]])).toEqual([MOVE, MOVE, LINE, LINE, CLOSE, MOVE])
+	})
+
+	it("leaves the figures of StrokePath open", () => {
+		expect(bracket(64, corner)).toEqual([MOVE, LINE, LINE])
+	})
+})
+
+describe("WMF text without advances", () => {
+	const text = (builder: WmfBuilder, value: string, dx: readonly number[] | null = null): WmfBuilder =>
+		builder.recordBytes(0xa32, wmfTextParams(300, 300, value, dx))
+	const build = (builder: WmfBuilder): DrawingList => converted(builder.build([0, 0, 1440, 720])).list
+	// 30 units of character spacing are 2 px, 1.5 pt.
+	const spaced = (align: number): WmfBuilder =>
+		wmf().recordBytes(0x2fb, wmfFontParams(-240, "Arial")).record(0x12d, [0]).record(0x12e, [align]).record(0x108, [30])
+
+	it("carries SetTextCharExtra as letter spacing instead of placing characters", () => {
+		for (const [align, anchor] of [
+			[0, "start"],
+			[2, "end"],
+			[6, "middle"]
+		] as const) {
+			const list = build(text(spaced(align), "Hello!"))
+
+			expect(glyphs(list)[0]).toMatchObject({ positions: null, anchor })
+			expect(glyphs(list)[0]?.run.spacing).toBeCloseTo(1.5, 5)
+			// 16 px type, estimated at 0.55 em per character, and the spacing.
+			expect(list.itemFloat(0, ItemFloat.WIDTH)).toBeCloseTo(6 * (16 * 0.55 + 2), 3)
+		}
+	})
+
+	it("adds SetTextCharExtra to the advances of text that has them", () => {
+		const [glyph] = glyphs(build(text(spaced(0), "Hi", [150, 150])))
+
+		expect(glyph?.run.spacing).toBe(0)
+		expect(Array.from(glyph?.positions ?? [])).toEqual([5, 17])
+	})
+
+	it("scales the letter spacing of advanced text with its size", () => {
+		const out = new Output(96, 96)
+		const gdi = new Gdi(out, { kind: "wmf", frameWidth: 96, frameHeight: 96 }, [1, 0, 0, 1, 0, 0], [0, 0], [960, 960])
+
+		gdi.setCharExtra(20)
+		gdi.text(0, 0, "Hi", null, 1, 0, null, true)
+
+		expect(glyphs(out.list)[0]?.run.spacing).toBeCloseTo(1.5, 5)
+	})
+
+	it("moves the current position past the text", () => {
+		// TA_UPDATECP with left, right and centred alignment.
+		const origins = (align: number, dx: readonly number[] | null = null): number[] => {
+			const builder = wmf()
+				.recordBytes(0x2fb, wmfFontParams(-240, "Arial"))
+				.record(0x12d, [0])
+				.record(0x12e, [align | 1])
+				.record(0x214, [300, 600])
+			const list = build(text(text(builder, "Hello ", dx), "world"))
+
+			return [0, 1].map(item => Math.round(list.itemFloat(item, ItemFloat.A + 4) * 100) / 100)
+		}
+
+		// Six characters of 16 px type at 0.55 em.
+		expect(origins(0)).toEqual([40, 92.8])
+		expect(origins(2)).toEqual([40, -12.8])
+		expect(origins(6)).toEqual([40, 40])
+		expect(origins(0, [15, 15, 15, 15, 15, 15])).toEqual([40, 46])
 	})
 })

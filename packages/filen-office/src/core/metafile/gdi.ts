@@ -1,5 +1,5 @@
 import { ItemFlag, type DashPreset, type Rgba, type Stroke } from "../drawingml/displayList"
-import { dibBits, dibImage, monoTile, NO_ADJUST, OPAQUE, type Dib, type DibTransparency, type PixelAdjust } from "./dib"
+import { decodeDib, dibBits, dibImage, monoTile, NO_ADJUST, OPAQUE, type Dib, type DibTransparency, type PixelAdjust } from "./dib"
 import { MAX_OBJECTS, MAX_REGION_RECTS, MAX_SAVE_DEPTH, MAX_TEXT_CHARS, MetafileLimit } from "./limits"
 import { combineClips, intersectClips, offsetClip, pathClip, rectClip, rectsClip, type ClipNode } from "./clip"
 import { combineRects, normalizeRects, translateRects } from "./region"
@@ -36,13 +36,25 @@ const BS_HATCHED = 2
 const BS_PATTERN = 3
 
 const ALTERNATE = 1
-const GM_ADVANCED = 2
 
 const R2_BLACK = 1
+const R2_NOTMERGEPEN = 2
+const R2_MASKNOTPEN = 3
+const R2_NOTCOPYPEN = 4
+const R2_MASKPENNOT = 5
+const R2_NOT = 6
+const R2_XORPEN = 7
+const R2_NOTMASKPEN = 8
+const R2_MASKPEN = 9
+const R2_NOTXORPEN = 10
 const R2_NOP = 11
+const R2_MERGENOTPEN = 12
+const R2_COPYPEN = 13
+const R2_MERGEPENNOT = 14
+const R2_MERGEPEN = 15
 const R2_WHITE = 16
 
-const ETO_OPAQUE = 0x2
+export const ETO_OPAQUE = 0x2
 const ETO_CLIPPED = 0x4
 
 const TA_UPDATECP = 1
@@ -84,6 +96,8 @@ export interface PenObject {
 	readonly dashes: readonly number[] | null
 	// One device pixel wide whatever the width (PS_COSMETIC, or a zero width).
 	readonly cosmetic: boolean
+	// Made by CreatePen, whose dash styles need a pen of at most one device pixel and are solid beyond it.
+	readonly created: boolean
 }
 
 // The bitmap of a pattern brush: a DIB in its own colours, or monochrome bits a brush draws in the text
@@ -136,20 +150,51 @@ export function rgb(r: number, g: number, b: number): Rgba {
 const BLACK = rgb(0, 0, 0)
 const WHITE = rgb(255, 255, 255)
 
+function inverted(color: Rgba): Rgba {
+	return (color ^ 0xffffff00) >>> 0
+}
+
+// Whether every channel is 0 or 255: a difference blend with such a colour is an exclusive or.
+function primary(color: Rgba): boolean {
+	return [24, 16, 8].every(shift => ((color >>> shift) & 255) % 255 === 0)
+}
+
+function sameNumbers(a: readonly number[], b: readonly number[]): boolean {
+	return a.length === b.length && a.every((value, k) => value === b[k])
+}
+
+// The bounds of x, y pairs: left, top, right, bottom.
+function pointBounds(coords: readonly number[]): number[] {
+	const out = [Infinity, Infinity, -Infinity, -Infinity]
+
+	for (let k = 0; k + 1 < coords.length; k += 2) {
+		const x = coords[k] ?? 0
+		const y = coords[k + 1] ?? 0
+
+		out[0] = Math.min(out[0] ?? x, x)
+		out[1] = Math.min(out[1] ?? y, y)
+		out[2] = Math.max(out[2] ?? x, x)
+		out[3] = Math.max(out[3] ?? y, y)
+	}
+
+	return out
+}
+
 const STOCK_BRUSHES: readonly Rgba[] = [WHITE, rgb(192, 192, 192), rgb(128, 128, 128), rgb(64, 64, 64), BLACK]
 
 export function solidBrush(color: Rgba): BrushObject {
 	return { kind: "brush", style: BS_SOLID, color, hatch: 0 }
 }
 
+// Without `cosmetic`, a CreatePen pen.
 export function solidPen(
 	style: number,
 	width: number,
 	color: Rgba,
 	dashes: readonly number[] | null = null,
-	cosmetic: boolean = width <= 0
+	cosmetic?: boolean
 ): PenObject {
-	return { kind: "pen", style, width, color, dashes, cosmetic }
+	return { kind: "pen", style, width, color, dashes, cosmetic: cosmetic ?? width <= 0, created: cosmetic === undefined }
 }
 
 const NULL_BRUSH: BrushObject = { kind: "brush", style: BS_NULL, color: BLACK, hatch: 0 }
@@ -167,7 +212,6 @@ interface Dc {
 	vpExtX: number
 	vpExtY: number
 	world: number[]
-	graphicsMode: number
 	pen: PenObject
 	brush: BrushObject
 	font: MetafileFont
@@ -192,11 +236,44 @@ function copyDc(dc: Dc): Dc {
 	return { ...dc, world: dc.world.slice() }
 }
 
+// An XOR-ed fill as drawn, which a stippled AND and the same XOR may follow (Gdi.maskStipple).
+interface XorFill {
+	readonly color: Rgba
+	readonly commands: readonly number[]
+	readonly coords: readonly number[]
+	readonly clip: ClipNode | null
+	// The list before it, and whether it was counted as unsupported.
+	readonly items: number
+	readonly background: Rgba | undefined
+	readonly counted: boolean
+	// The AND-ed stipple in the fill's colour, once drawn; -1 before.
+	readonly stipple: number
+}
+
 // How logical units reach the device: EMF through its reference device and mapping mode; WMF onto its
 // picture frame through the window.
 export type DeviceModel =
 	| { readonly kind: "emf"; readonly pxPerMmX: number; readonly pxPerMmY: number }
 	| { readonly kind: "wmf"; readonly frameWidth: number; readonly frameHeight: number }
+
+// The pixels of a black and white bitmap, 1 for white; undefined for one of other colours.
+function blackWhiteBits(dib: Dib, out: Output, palette: readonly Rgba[] | null): Uint8Array | undefined {
+	const rgba = decodeDib(dib, false, out, index => palette?.[index] ?? BLACK)
+
+	if (rgba === undefined) return undefined
+
+	const bits = new Uint8Array(rgba.length / 4)
+
+	for (let k = 0; k < bits.length; k++) {
+		const value = rgba[k * 4] ?? 0
+
+		if (value % 255 !== 0 || rgba[k * 4 + 1] !== value || rgba[k * 4 + 2] !== value) return undefined
+
+		bits[k] = value & 1
+	}
+
+	return bits
+}
 
 export class Gdi {
 	readonly out: Output
@@ -223,6 +300,7 @@ export class Gdi {
 	private readonly images = new Map<string, number>()
 	private readonly objectIds = new WeakMap<object, number>()
 	private objectCount = 0
+	private xorFill: XorFill | undefined
 
 	constructor(out: Output, device: DeviceModel, deviceToOutput: Matrix, windowOrg: readonly number[], windowExt: readonly number[]) {
 		this.out = out
@@ -240,7 +318,6 @@ export class Gdi {
 			vpExtX: device.kind === "wmf" ? device.frameWidth : 1,
 			vpExtY: device.kind === "wmf" ? device.frameHeight : 1,
 			world: [1, 0, 0, 1, 0, 0],
-			graphicsMode: 1,
 			pen: BLACK_PEN,
 			brush: solidBrush(WHITE),
 			font: DEFAULT_FONT,
@@ -250,7 +327,7 @@ export class Gdi {
 			bkMode: BkMode.OPAQUE,
 			polyFill: ALTERNATE,
 			textAlign: 0,
-			rop2: 13,
+			rop2: R2_COPYPEN,
 			miterLimit: 10,
 			arcClockwise: false,
 			charExtra: 0,
@@ -401,10 +478,6 @@ export class Gdi {
 
 	setWorld(xform: Matrix): void {
 		this.modifyWorld(xform, 4)
-	}
-
-	setGraphicsMode(mode: number): void {
-		this.dc.graphicsMode = mode
 	}
 
 	// --- State ---
@@ -602,12 +675,14 @@ export class Gdi {
 		}
 	}
 
-	private fill(): number {
+	// The brush as a paint (-1 for none), its colours inverted with `invert`.
+	private fill(invert: boolean = false): number {
 		const brush = this.dc.brush
 
 		if (brush.style === BS_NULL) return -1
 
-		const color = this.overrideColor(brush.color)
+		const tint = (value: Rgba): Rgba => (invert ? inverted(value) : value)
+		const color = tint(this.overrideColor(brush.color))
 
 		if (this.dc.rop2 === R2_BLACK || this.dc.rop2 === R2_WHITE || brush.style === BS_SOLID) return this.out.solid(color)
 
@@ -616,7 +691,7 @@ export class Gdi {
 		let height: number
 
 		if (brush.style === BS_HATCHED) {
-			const background = this.dc.bkMode === BkMode.OPAQUE ? this.dc.bkColor : (this.dc.bkColor & 0xffffff00) >>> 0
+			const background = tint(this.dc.bkMode === BkMode.OPAQUE ? this.dc.bkColor : (this.dc.bkColor & 0xffffff00) >>> 0)
 			const bits = new Uint8Array(64)
 			const rows = HATCH_BITS[brush.hatch] ?? HATCH_BITS[0] ?? []
 
@@ -631,8 +706,8 @@ export class Gdi {
 			if (pattern === undefined) return this.out.solid(color)
 
 			if (pattern.kind === "mono") {
-				const text = this.dc.textColor
-				const background = this.dc.bkColor
+				const text = tint(this.dc.textColor)
+				const background = tint(this.dc.bkColor)
 
 				image = this.tileImage(`m${this.objectId(pattern)},${text},${background}`, () =>
 					monoTile(pattern.bits, pattern.width, pattern.height, text, background)
@@ -640,17 +715,25 @@ export class Gdi {
 				width = pattern.width
 				height = pattern.height
 			} else {
-				image = this.tileImage(`d${this.objectId(pattern)}`, () =>
-					dibImage(pattern.dib, OPAQUE, this.out, index => this.dc.palette?.[index] ?? BLACK)
+				image = this.tileImage(`d${this.objectId(pattern)}${invert ? "i" : ""}`, () =>
+					dibImage(
+						pattern.dib,
+						OPAQUE,
+						this.out,
+						index => this.dc.palette?.[index] ?? BLACK,
+						invert ? { invert, tint: undefined } : NO_ADJUST
+					)
 				)
 				width = pattern.dib.width
 				height = pattern.dib.height
 			}
 		}
 
-		if (image < 0) return this.out.solid(color)
+		return image < 0 ? this.out.solid(color) : this.tilePaint(image, width, height)
+	}
 
-		// Tiles are device pixels, anchored at the brush origin.
+	// Tiles are device pixels, anchored at the brush origin.
+	private tilePaint(image: number, width: number, height: number): number {
 		const px = this.devicePx
 		const ox = transformX(this.deviceToOutput, this.dc.brushOriginX, this.dc.brushOriginY)
 		const oy = transformY(this.deviceToOutput, this.dc.brushOriginX, this.dc.brushOriginY)
@@ -690,7 +773,8 @@ export class Gdi {
 		return this.objectCount
 	}
 
-	private stroke(): number {
+	// The pen as a stroke in `color` (-1 for none).
+	private stroke(color: Rgba): number {
 		const pen = this.dc.pen
 		const style = pen.style & 0xf
 
@@ -699,37 +783,33 @@ export class Gdi {
 		const m = this.matrix()
 		const cosmetic = pen.cosmetic
 		const width = Math.max(this.devicePx, cosmetic ? this.devicePx : pen.width * scaleOf(m))
-		const cached = this.penStrokes.get(pen)
+		// Strokes are kept in their pen's own colour.
+		const cached = color === pen.color ? this.penStrokes.get(pen) : undefined
 
-		if (
-			cached !== undefined &&
-			cached.width === width &&
-			cached.miterLimit === this.dc.miterLimit &&
-			this.dc.rop2 !== R2_BLACK &&
-			this.dc.rop2 !== R2_WHITE
-		)
-			return cached.index
+		if (cached !== undefined && cached.width === width && cached.miterLimit === this.dc.miterLimit) return cached.index
 
 		let dash: DashPreset = "solid"
 		let customDash: Float32Array | null = null
-		// Cosmetic patterns are fixed in device pixels; geometric ones scale with the width.
+		// Cosmetic patterns, and those of thin CreatePen pens (their width in whole device pixels), are fixed in
+		// device pixels; geometric ones scale with the width.
+		const thin = cosmetic || (pen.created && Math.round(width / this.devicePx) <= 1)
 		const device = (lengths: readonly number[]): Float32Array => Float32Array.from(lengths, length => (length * this.devicePx) / width)
 
-		switch (style) {
+		switch (pen.created && !thin ? 0 : style) {
 			case 1:
-				if (cosmetic) customDash = device([18, 6])
+				if (thin) customDash = device([18, 6])
 				else dash = "sysDash"
 				break
 			case 2:
-				if (cosmetic) customDash = device([3, 3])
+				if (thin) customDash = device([3, 3])
 				else dash = "sysDot"
 				break
 			case 3:
-				if (cosmetic) customDash = device([9, 6, 3, 6])
+				if (thin) customDash = device([9, 6, 3, 6])
 				else dash = "sysDashDot"
 				break
 			case 4:
-				if (cosmetic) customDash = device([9, 3, 3, 3, 3, 3])
+				if (thin) customDash = device([9, 3, 3, 3, 3, 3])
 				else dash = "sysDashDotDot"
 				break
 			case PS_ALTERNATE:
@@ -749,12 +829,15 @@ export class Gdi {
 
 		const capBits = pen.style & 0xf00
 		const joinBits = pen.style & 0xf000
+		// Any other cap would reach into the gaps between dashes, closing the short ones. Geometric user-style pens
+		// keep theirs: their lengths allow for it, and an empty dash is only its caps.
+		const flat = dash !== "solid" || (customDash !== null && (cosmetic || style !== PS_USERSTYLE))
 		const stroke: Stroke = {
 			width,
-			paint: this.out.solid(this.overrideColor(pen.color)),
+			paint: this.out.solid(color),
 			dash,
 			customDash,
-			cap: capBits === 0x100 ? "square" : capBits === 0x200 ? "flat" : "round",
+			cap: flat || capBits === 0x200 ? "flat" : capBits === 0x100 ? "square" : "round",
 			join: joinBits === 0x1000 ? "bevel" : joinBits === 0x2000 ? "miter" : "round",
 			miterLimit: this.dc.miterLimit,
 			compound: "sng",
@@ -762,8 +845,7 @@ export class Gdi {
 		}
 		const index = this.out.stroke(stroke)
 
-		if (this.dc.rop2 !== R2_BLACK && this.dc.rop2 !== R2_WHITE)
-			this.penStrokes.set(pen, { width, miterLimit: this.dc.miterLimit, index })
+		if (color === pen.color) this.penStrokes.set(pen, { width, miterLimit: this.dc.miterLimit, index })
 
 		return index
 	}
@@ -780,9 +862,184 @@ export class Gdi {
 	}
 
 	private finish(builder: PathBuilder, filled: boolean, stroked: boolean): void {
-		if (this.inPath || this.suppress || this.dc.rop2 === R2_NOP) return
+		if (!this.inPath) this.drawShape(builder, filled, stroked)
+	}
 
-		this.out.path(builder, filled ? this.fill() : -1, stroked ? this.stroke() : -1, this.dc.polyFill === ALTERNATE, this.dc.clip)
+	// A shape in the brush and pen under the binary raster operation: AND multiplies, OR lightens, XOR
+	// differences where that is exact. The operations left are drawn as copies and counted as unsupported.
+	private drawShape(path: PathBuilder, filled: boolean, stroked: boolean): void {
+		const { brush, clip, pen, rop2 } = this.dc
+		const out = this.out
+		const list = out.list
+		const fills = filled && brush.style !== BS_NULL
+		const strokes = stroked && (pen.style & 0xf) !== PS_NULL
+
+		if (this.suppress || rop2 === R2_NOP || path.empty || (!fills && !strokes)) return
+
+		const evenOdd = this.dc.polyFill === ALTERNATE
+		const xorFill = rop2 === R2_XORPEN && brush.style === BS_SOLID && !strokes
+		const stipple = rop2 === R2_MASKPEN && !strokes ? this.maskStipple(path) : -1
+
+		if (xorFill && this.drawStipple(path, evenOdd)) return
+
+		const items = list.itemCount
+		const background = list.background
+		let flags = 0
+		let invert = false
+		let counted = false
+
+		switch (rop2) {
+			case R2_NOTCOPYPEN:
+				invert = true
+				break
+			case R2_MASKPEN:
+				flags = ItemFlag.BLEND_MULTIPLY
+				break
+			case R2_MERGEPEN:
+				flags = ItemFlag.BLEND_LIGHTEN
+				break
+			case R2_NOT:
+				flags = ItemFlag.BLEND_DIFFERENCE
+				break
+			case R2_XORPEN:
+			case R2_NOTXORPEN:
+				if ((!fills || this.brushOnly(primary)) && (!strokes || primary(pen.color))) {
+					flags = ItemFlag.BLEND_DIFFERENCE
+					invert = rop2 === R2_NOTXORPEN
+				} else {
+					counted = true
+				}
+
+				break
+			case R2_NOTMERGEPEN:
+			case R2_MASKNOTPEN:
+			case R2_MASKPENNOT:
+			case R2_NOTMASKPEN:
+			case R2_MERGENOTPEN:
+			case R2_MERGEPENNOT:
+				counted = true
+				break
+			default:
+				break
+		}
+
+		if (counted) out.unsupported++
+
+		const penColor = rop2 === R2_NOT ? WHITE : invert ? inverted(pen.color) : this.overrideColor(pen.color)
+		let fill = !fills ? -1 : rop2 === R2_NOT ? out.solid(WHITE) : this.fill(invert)
+		let stroke = strokes ? this.stroke(penColor) : -1
+
+		if (flags !== 0) {
+			// Blends with this colour leave the destination as it is.
+			const neutral = flags === ItemFlag.BLEND_MULTIPLY ? WHITE : BLACK
+			const fillPaint = list.paints[fill]
+
+			if (fillPaint?.kind === "solid" && fillPaint.color === neutral) fill = -1
+			if (penColor === neutral) stroke = -1
+
+			// Black under AND and white under OR replace the destination: a copy, which needs no surface below.
+			const absorbing = inverted(neutral)
+			const absorbs =
+				flags !== ItemFlag.BLEND_DIFFERENCE &&
+				(fill < 0 || this.brushOnly(color => color === absorbing)) &&
+				(stroke < 0 || penColor === absorbing)
+
+			if (absorbs) flags = 0
+		}
+
+		if (flags === ItemFlag.BLEND_DIFFERENCE && fill >= 0 && stroke >= 0) {
+			// Outside the fill only: where they overlap, the two would undo each other.
+			const outside = combineClips(clip, pathClip(path.commands, path.coords, evenOdd, out.env), RegionMode.DIFF, out.env)
+
+			out.path(path, fill, -1, evenOdd, clip, flags)
+			out.path(path, -1, stroke, evenOdd, outside, flags)
+		} else {
+			out.path(path, fill, stroke, evenOdd, clip, flags)
+		}
+
+		if (xorFill)
+			this.xorFill = {
+				color: brush.color,
+				commands: path.commands.slice(),
+				coords: path.coords.slice(),
+				clip,
+				items,
+				background,
+				counted,
+				stipple: -1
+			}
+		else if (this.xorFill !== undefined) this.xorFill = stipple < 0 ? undefined : { ...this.xorFill, stipple }
+	}
+
+	// Whether every colour the brush draws passes `test`; false for a bitmap, whose colours are not looked at.
+	private brushOnly(test: (color: Rgba) => boolean): boolean {
+		const { bkColor, bkMode, brush, textColor } = this.dc
+
+		if (brush.style === BS_PATTERN) return brush.pattern?.kind === "mono" && test(textColor) && test(bkColor)
+
+		return test(brush.color) && (brush.style === BS_SOLID || bkMode !== BkMode.OPAQUE || test(bkColor))
+	}
+
+	// XOR c, AND a black and white pattern, XOR c over one shape leave c where the pattern is black and the
+	// destination where it is white, which blends reproduce for primary colours only: the three are drawn as the
+	// pattern in c, clear where it is white. This is the pattern in c for an AND that follows such an XOR (its
+	// shape may differ by a logical unit), or -1.
+	private maskStipple(path: PathBuilder): number {
+		const xor = this.xorFill
+		const { bkColor, brush, clip, palette, textColor } = this.dc
+		const pattern = brush.pattern
+		const out = this.out
+
+		if (xor === undefined || pattern === undefined || xor.clip !== clip || out.list.itemCount !== xor.items + 1) return -1
+		if (pattern.kind === "mono" && (textColor !== BLACK || bkColor !== WHITE)) return -1
+
+		const m = this.matrix()
+		const unit = Math.max(this.devicePx, Math.hypot(m[0] ?? 0, m[1] ?? 0), Math.hypot(m[2] ?? 0, m[3] ?? 0)) + 1e-6
+		const outer = pointBounds(path.coords)
+
+		if (!sameNumbers(path.commands, xor.commands)) return -1
+		if (!pointBounds(xor.coords).every((side, k) => Math.abs(side - (outer[k] ?? 0)) <= unit)) return -1
+
+		const { width, height } = pattern.kind === "mono" ? pattern : pattern.dib
+		const key = `s${this.objectId(pattern)},${xor.color}`
+		let image = this.images.get(key)
+
+		if (image === undefined) {
+			const bits = pattern.kind === "mono" ? pattern.bits : blackWhiteBits(pattern.dib, out, palette)
+
+			image = bits === undefined ? -1 : out.embed(monoTile(bits, width, height, xor.color, (xor.color & 0xffffff00) >>> 0))
+			this.images.set(key, image)
+		}
+
+		return image < 0 ? -1 : this.tilePaint(image, width, height)
+	}
+
+	// The closing XOR of such a sequence: the pattern in place of the two fills before it.
+	private drawStipple(path: PathBuilder, evenOdd: boolean): boolean {
+		const xor = this.xorFill
+		const { brush, clip } = this.dc
+		const out = this.out
+
+		if (
+			xor === undefined ||
+			xor.stipple < 0 ||
+			out.list.itemCount !== xor.items + 2 ||
+			xor.clip !== clip ||
+			xor.color !== brush.color ||
+			!sameNumbers(xor.commands, path.commands) ||
+			!sameNumbers(xor.coords, path.coords)
+		)
+			return false
+
+		out.takeBack(2)
+		out.list.background = xor.background
+
+		if (xor.counted) out.unsupported--
+
+		out.path(path, xor.stipple, -1, evenOdd, clip)
+		this.xorFill = undefined
+
+		return true
 	}
 
 	// --- Drawing (logical coordinates) ---
@@ -970,10 +1227,10 @@ export class Gdi {
 	}
 
 	// The sweep sign of GDI arcs in logical space: counter-clockwise as seen on the device unless the arc
-	// direction is clockwise (advanced mode measures in logical space).
+	// direction is clockwise.
 	private arcSign(): number {
 		const m = this.matrix()
-		const flipped = this.dc.graphicsMode !== GM_ADVANCED && (m[0] ?? 1) * (m[3] ?? 1) - (m[1] ?? 0) * (m[2] ?? 0) < 0
+		const flipped = (m[0] ?? 1) * (m[3] ?? 1) - (m[1] ?? 0) * (m[2] ?? 0) < 0
 		const clockwise = this.dc.arcClockwise !== flipped
 
 		return clockwise ? 1 : -1
@@ -1136,33 +1393,20 @@ export class Gdi {
 		}
 	}
 
-	// Rectangles in output space filled with a brush (FillRgn, PaintRgn).
-	fillRects(rects: ArrayLike<number>, brush: BrushObject): void {
+	// InvertRgn: logical rectangles, white differenced with the destination.
+	invertRects(rects: readonly number[]): void {
 		if (this.suppress || rects.length === 0) return
 
-		const saved = this.dc.brush
-		const builder = this.outputRectPath(rects)
-
-		this.dc.brush = brush
-		this.out.path(builder, this.fill(), -1, false, this.dc.clip)
-		this.dc.brush = saved
+		this.out.path(this.logicalRectPath(rects), this.out.solid(WHITE), -1, false, this.dc.clip, ItemFlag.BLEND_DIFFERENCE)
 	}
 
-	// InvertRgn: rectangles in output space, white differenced with the destination.
-	invertRects(rects: ArrayLike<number>): void {
+	// FrameRgn: logical rectangles minus their erosion by `width` across and `height` down, the region shifted
+	// each way and intersected, filled with the brush.
+	frameRects(rects: readonly number[], width: number, height: number, brush: BrushObject): void {
 		if (this.suppress || rects.length === 0) return
 
-		this.out.path(this.outputRectPath(rects), this.out.solid(WHITE), -1, false, this.dc.clip, ItemFlag.BLEND_DIFFERENCE)
-	}
-
-	// FrameRgn: rectangles in output space minus their erosion by `width` across and `height` down (logical
-	// units), the region shifted each way and intersected, filled with the brush.
-	frameRects(rects: ArrayLike<number>, width: number, height: number, brush: BrushObject): void {
-		if (this.suppress || rects.length === 0) return
-
-		const m = this.matrix()
-		const w = Math.abs(width) * Math.hypot(m[0] ?? 0, m[1] ?? 0)
-		const h = Math.abs(height) * Math.hypot(m[2] ?? 0, m[3] ?? 0)
+		const w = Math.abs(width)
+		const h = Math.abs(height)
 		const charge = this.out.env.charge
 		const region = normalizeRects(rects, charge)
 		let inner = combineRects(region, translateRects(region, -w, 0, charge), "and", charge)
@@ -1171,18 +1415,7 @@ export class Gdi {
 		inner = combineRects(inner, translateRects(region, 0, -h, charge), "and", charge)
 		inner = combineRects(inner, translateRects(region, 0, h, charge), "and", charge)
 
-		this.fillRects(combineRects(region, inner, "diff", charge), brush)
-	}
-
-	private outputRectPath(rects: ArrayLike<number>): PathBuilder {
-		const builder = this.scratch
-
-		builder.clear()
-		builder.setMatrix([1, 0, 0, 1, 0, 0])
-
-		for (let k = 0; k + 3 < rects.length; k += 4) builder.rect(rects[k] ?? 0, rects[k + 1] ?? 0, rects[k + 2] ?? 0, rects[k + 3] ?? 0)
-
-		return builder
+		this.fillLogicalRects(combineRects(region, inner, "diff", charge), brush)
 	}
 
 	// --- Path bracket ---
@@ -1210,22 +1443,16 @@ export class Gdi {
 		this.widened = true
 	}
 
-	// FillPath, StrokePath and StrokeAndFillPath; a widened path fills as its outline.
+	// FillPath, StrokePath and StrokeAndFillPath, which closes the open figures; a widened path fills as its
+	// outline.
 	drawPath(fill: boolean, stroke: boolean): void {
 		this.inPath = false
 
-		if (!this.suppress && this.dc.rop2 !== R2_NOP && !this.path.empty) {
-			const outline = this.widened && fill && !stroke
+		const outline = this.widened && fill && !stroke
 
-			this.out.path(
-				this.path,
-				fill && !outline ? this.fill() : -1,
-				stroke || outline ? this.stroke() : -1,
-				this.dc.polyFill === ALTERNATE,
-				this.dc.clip
-			)
-		}
+		if (fill && stroke) this.path.closeFigures()
 
+		this.drawShape(this.path, fill && !outline, stroke || outline)
 		this.path.clear()
 		this.widened = false
 	}
@@ -1292,7 +1519,7 @@ export class Gdi {
 	}
 
 	// Logical rectangles as a path through the mapping, in the scratch builder.
-	private logicalRectPath(rects: readonly number[]): PathBuilder {
+	private logicalRectPath(rects: ArrayLike<number>): PathBuilder {
 		const builder = this.scratch
 
 		builder.clear()
@@ -1304,8 +1531,8 @@ export class Gdi {
 		return builder
 	}
 
-	// A WMF region filled with a brush.
-	fillLogicalRects(rects: readonly number[], brush: BrushObject): void {
+	// A region of logical rectangles filled with a brush (FillRgn, PaintRgn).
+	fillLogicalRects(rects: ArrayLike<number>, brush: BrushObject): void {
 		if (this.suppress || rects.length === 0) return
 
 		const saved = this.dc.brush
@@ -1353,7 +1580,8 @@ export class Gdi {
 	// --- Text ---
 
 	// ExtTextOut: `units` decoded, one `dx` advance (logical) per UTF-16 unit at stride `dxStride` (2 with
-	// ETO_PDY), `rect` (left, top, right, bottom) for ETO_OPAQUE / ETO_CLIPPED.
+	// ETO_PDY), `rect` (left, top, right, bottom) for ETO_OPAQUE / ETO_CLIPPED. In the `advanced` graphics mode
+	// text turns and scales with the whole transform.
 	text(
 		x: number,
 		y: number,
@@ -1361,7 +1589,8 @@ export class Gdi {
 		dx: ArrayLike<number> | null,
 		dxStride: number,
 		options: number,
-		rect: readonly number[] | null
+		rect: readonly number[] | null,
+		advanced: boolean = false
 	): void {
 		const dc = this.dc
 		const font = dc.font
@@ -1401,19 +1630,22 @@ export class Gdi {
 			// so a substitute face of other widths stays where the original drew.
 			if (drawn !== 0 && !(drawn === 0x20 && dx !== null)) {
 				codes.push(drawn)
-				offsets.push(dx === null ? advance : advance + step / 2)
+				offsets.push(advance + step / 2)
 			}
 
 			advance += step + extra
 		}
 
-		const known = dx !== null || extra !== 0
+		const known = dx !== null
 		const horizontal = align & TA_CENTER
+		const movePen = (by: number): void => {
+			if ((align & TA_UPDATECP) === 0) return
 
-		if ((align & TA_UPDATECP) !== 0 && known) {
-			if (horizontal === TA_RIGHT) dc.curX = x - advance
-			else if (horizontal !== TA_CENTER) dc.curX = x + advance
+			if (horizontal === TA_RIGHT) dc.curX = x - by
+			else if (horizontal !== TA_CENTER) dc.curX = x + by
 		}
+
+		if (known) movePen(advance)
 
 		if (codes.length === 0) return
 
@@ -1422,12 +1654,11 @@ export class Gdi {
 		if (this.textChars > MAX_TEXT_CHARS) throw new MetafileLimit("text")
 
 		const m = this.matrix()
-		const advanced = dc.graphicsMode === GM_ADVANCED
 		// Advanced mode draws in logical units through the whole transform; compatible mode keeps glyphs
 		// upright in output space, sized by the transform's vertical scale.
 		const unitX = advanced ? 1 : Math.hypot(m[0] ?? 1, m[1] ?? 0)
-		const unitY = advanced ? 1 : Math.hypot(m[2] ?? 0, m[3] ?? 1)
-		const em = emHeight(font, 12 / Math.max(1e-6, unitY)) * unitY
+		const scaleY = Math.hypot(m[2] ?? 0, m[3] ?? 1)
+		const em = emHeight(font, 12 / Math.max(1e-6, scaleY)) * (advanced ? 1 : scaleY)
 
 		if (!(em > 0) || !Number.isFinite(em)) return
 
@@ -1441,9 +1672,14 @@ export class Gdi {
 		let placement: number[]
 
 		if (advanced) {
-			const flip = (m[0] ?? 1) * (m[3] ?? 1) - (m[1] ?? 0) * (m[2] ?? 0) < 0 ? -1 : 1
+			// A mirrored axis does not mirror the glyphs: they are flipped back along it.
+			const page = this.page()
+			const mirror = (page[0] ?? 1) * (page[3] ?? 1) < 0 ? page : dc.world
+			const mirrored = (m[0] ?? 1) * (m[3] ?? 1) - (m[1] ?? 0) * (m[2] ?? 0) < 0
+			const flipX = mirrored && (mirror[0] ?? 1) < 0 && (mirror[3] ?? 1) > 0 ? -1 : 1
+			const flipY = mirrored && flipX > 0 ? -1 : 1
 
-			placement = mul(m, [cos, -sin * flip, sin, cos * flip, x, y])
+			placement = mul(m, [cos * flipX, -sin * flipY, sin * flipX, cos * flipY, x, y])
 		} else {
 			placement = [cos, -sin, sin, cos, transformX(m, x, y), transformY(m, x, y)]
 		}
@@ -1456,19 +1692,13 @@ export class Gdi {
 			: piece > 0
 				? Float32Array.of((piece * em) / 2)
 				: null
-		const anchor =
-			piece > 0
-				? "middle"
-				: dx !== null
-					? "middle"
-					: known
-						? "start"
-						: horizontal === TA_CENTER
-							? "middle"
-							: horizontal === TA_RIGHT
-								? "end"
-								: "start"
-		const width = known ? Math.abs(total) : piece > 0 ? piece * em : codes.length * em * 0.55
+		const anchor = piece > 0 || known || horizontal === TA_CENTER ? "middle" : horizontal === TA_RIGHT ? "end" : "start"
+		// Character spacing the renderer adds, as the characters have no positions.
+		const spacing = positions === null ? extra * unitX : 0
+		const width = known ? Math.abs(total) : piece > 0 ? piece * em : Math.max(0, codes.length * (em * 0.55 + spacing))
+
+		if (!known && unitX > 0) movePen(width / unitX)
+
 		const boxX = known ? Math.min(0, total) : piece > 0 ? 0 : anchor === "middle" ? -width / 2 : anchor === "end" ? -width : 0
 		const top = -font.ascent * em
 		const height = (font.ascent + font.descent) * em
@@ -1478,7 +1708,7 @@ export class Gdi {
 			clip = intersectClips(clip, rectClip(rect[0] ?? 0, rect[1] ?? 0, rect[2] ?? 0, rect[3] ?? 0, m, this.out.env), this.out.env)
 		}
 
-		if (dc.bkMode === BkMode.OPAQUE && (options & ETO_OPAQUE) === 0) {
+		if (dc.bkMode === BkMode.OPAQUE && ((options & ETO_OPAQUE) === 0 || rect === null)) {
 			const background = this.scratch
 
 			background.clear()
@@ -1505,7 +1735,7 @@ export class Gdi {
 					font: displayFace(font),
 					baseline: 0,
 					caps: "none",
-					spacing: 0,
+					spacing: spacing * 0.75,
 					lineBreak: false
 				},
 				positions,
