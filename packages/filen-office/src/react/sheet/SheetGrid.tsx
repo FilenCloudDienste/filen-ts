@@ -80,7 +80,7 @@ import {
 	type SheetGridModel,
 	type SheetGridSizes
 } from "./model"
-import { keyMove, mergeAt, stepFrom, type GridKey, type GridKeyMove } from "./navigation"
+import { extendFrom, keyMove, mergeAt, mergeStart, pageStep, screenCol, stepFrom, type GridKey, type GridKeyMove } from "./navigation"
 import { sheetFaces } from "./paint/faces"
 import { GridRenderer, type GridHit } from "./renderer"
 import {
@@ -88,7 +88,9 @@ import {
 	axisMove,
 	axisSelection,
 	cellSelection,
-	extendSelection,
+	extendAround,
+	extendAxis,
+	movingEnd,
 	outlineCommand,
 	spanOf,
 	wholeAxis,
@@ -207,8 +209,9 @@ export interface SheetGridProps {
 interface Drag {
 	readonly pointerId: number
 	readonly kind: "cells" | "rows" | "cols"
-	// The press kept the ranges selected before it (Ctrl added one, Shift extended the last).
-	readonly add: boolean
+	// Where the range goes from: a Shift+press's own may have gone from the active cell instead (extendAround), and the
+	// drag back goes from here again.
+	readonly anchor: GridPoint
 	readonly from: DragStart
 	// The cell the pointer reached.
 	at: GridPoint
@@ -671,7 +674,8 @@ export function SheetGrid({
 	// (before onChange reads it) would put back the text it held.
 	const backdrop = editing === null ? null : editorBackdrop(extensions, editing.text)
 	const describe = describeCell ?? defaultDescription
-	const cellText = describe(cellName(selection.active.row, selection.active.col), active.text)
+	const activeAt = mergeStart(selection.active, layout === null ? [] : grid.merges(layout))
+	const cellText = describe(cellName(activeAt.row, activeAt.col), active.text)
 	// While a pointer drags the selection wider, the range said is the one it started from: the range it settles on
 	// is said once, when the pointer lets go (a drag would say every range it passes through).
 	const phrase = heldPhrase === undefined ? selectionPhrase(selection, describeSelection) : heldPhrase
@@ -837,9 +841,7 @@ export function SheetGrid({
 
 	// The cell a pointer's cell stands for: the first of its merge, which holds what the merge shows.
 	function cellAt(row: number, col: number): GridPoint {
-		const merge = mergeAt(merges(), row, col)
-
-		return merge === undefined ? { row, col } : { row: merge.startRow, col: merge.startCol }
+		return mergeStart({ row, col }, merges())
 	}
 
 	// The cell a selection (or an extension's drag) from `anchor` runs to: the pointer's own, so a key goes on from
@@ -884,8 +886,6 @@ export function SheetGrid({
 	// Selects what a press is on: what a drag from there extends, "all" for the corner; null when nothing was selected.
 	function selectHit(hit: GridHit, shift: boolean, add: boolean): Drag["kind"] | "all" | null {
 		const current = grid.getSnapshot().selection
-		// Shift extends the last range and keeps the others.
-		const earlier = current.ranges.length > 1 ? { ...current, ranges: current.ranges.slice(0, -1) } : null
 
 		switch (hit.kind) {
 			case "corner":
@@ -902,14 +902,14 @@ export function SheetGrid({
 					: null
 			case "colHeader": {
 				const next = shift
-					? axisSelection("cols", current.anchor.col, hit.col, current.active, earlier)
+					? extendAxis(current, "cols", hit.col)
 					: axisSelection("cols", hit.col, hit.col, headerActive("cols", hit.col), add ? current : null)
 
 				return select(next, null) ? "cols" : null
 			}
 			case "rowHeader": {
 				const next = shift
-					? axisSelection("rows", current.anchor.row, hit.row, current.active, earlier)
+					? extendAxis(current, "rows", hit.row)
 					: axisSelection("rows", hit.row, hit.row, headerActive("rows", hit.row), add ? current : null)
 
 				return select(next, null) ? "rows" : null
@@ -917,7 +917,7 @@ export function SheetGrid({
 			case "cell": {
 				const point = cellAt(hit.row, hit.col)
 				const next = shift
-					? extendSelection(current, focusAt(current.anchor, { row: hit.row, col: hit.col }), merges())
+					? extendAround(current, focusAt(current.anchor, { row: hit.row, col: hit.col }), merges())
 					: add
 						? addSelection(current, point, merges())
 						: cellSelection(point, merges())
@@ -1072,24 +1072,21 @@ export function SheetGrid({
 	}
 
 	function extendDrag(drag: Drag, row: number | null, col: number | null): void {
-		const current = grid.getSnapshot().selection
+		const current = { ...grid.getSnapshot().selection, anchor: drag.anchor }
 
 		if (drag.kind === "cells") {
 			drag.at = { row: row ?? drag.at.row, col: col ?? drag.at.col }
 
 			const focus = focusAt(current.anchor, drag.at)
 
-			if (focus.row !== current.focus.row || focus.col !== current.focus.col) grid.select(extendSelection(current, focus, merges()))
+			if (focus.row !== current.focus.row || focus.col !== current.focus.col) grid.select(extendAround(current, focus, merges()))
 		} else {
 			const kind = drag.kind
 			const index = kind === "cols" ? col : row
 
 			if (index === null || index === (kind === "cols" ? current.focus.col : current.focus.row)) return
 
-			const start = kind === "cols" ? current.anchor.col : current.anchor.row
-			const previous = drag.add ? { ...current, ranges: current.ranges.slice(0, -1) } : null
-
-			grid.select(axisSelection(kind, start, index, current.active, previous))
+			grid.select(extendAxis(current, kind, index))
 		}
 	}
 
@@ -1832,6 +1829,7 @@ export function SheetGrid({
 		if (grid.cellless()) return
 
 		const add = event.ctrlKey || event.metaKey
+		const { anchor } = grid.getSnapshot().selection
 		const kind = selectHit(hit, event.shiftKey, add)
 
 		// Select-all is made on the press: nothing is dragged.
@@ -1841,9 +1839,13 @@ export function SheetGrid({
 				row: hit.kind === "cell" || hit.kind === "rowHeader" ? hit.row : 0,
 				col: hit.kind === "cell" || hit.kind === "colHeader" ? hit.col : 0
 			}
-			const from = dragStart(event.clientX, event.clientY, at.row, at.col)
-
-			dragRef.current = { pointerId: event.pointerId, kind, add: add || event.shiftKey, from, at }
+			dragRef.current = {
+				pointerId: event.pointerId,
+				kind,
+				anchor: event.shiftKey ? anchor : grid.getSnapshot().selection.anchor,
+				from: dragStart(event.clientX, event.clientY, at.row, at.col),
+				at
+			}
 			setHeldPhrase(selectionPhrase(grid.getSnapshot().selection, describeSelection))
 			event.currentTarget.setPointerCapture(event.pointerId)
 		}
@@ -2173,16 +2175,23 @@ export function SheetGrid({
 
 	function navigate(direction: "up" | "down" | "left" | "right", extend: boolean): void {
 		void jump(
-			(sheet, current) => {
-				const from = extend ? current.focus : current.active
+			async (sheet, current) => {
+				const move = extend
+					? extendFrom(current, direction)
+					: {
+							from: cellAt(current.active.row, current.active.col),
+							extend: (_: GridSelection, point: GridPoint, merged: readonly SheetRange[]) => cellSelection(point, merged)
+						}
 
-				return grid.session.query("navigate", { sheet, row: from.row, col: from.col, direction, to: "dataEdge" })
+				if (move === null) return null
+
+				const { row, col } = await grid.session.query("navigate", { sheet, ...move.from, direction, to: "dataEdge" })
+
+				return { point: { row, col }, extend: move.extend }
 			},
 			extend,
 			(to, _, current) => {
-				const point = { row: to.row, col: to.col }
-
-				select(extend ? extendSelection(current, point, merges()) : cellSelection(point, merges()), point)
+				if (to !== null) select(to.extend(current, to.point, merges()), to.point)
 			}
 		)
 	}
@@ -2363,7 +2372,7 @@ export function SheetGrid({
 	// Ctrl+' and Ctrl+Shift+": an entry starts from the cell above's formula (as typed there) or its value.
 	function fromAbove(value: boolean): void {
 		const { sheet, selection: current } = grid.getSnapshot()
-		const { row, col } = current.active
+		const { row, col } = cellAt(current.active.row, current.active.col)
 
 		if (row === 0 || !grid.canEdit()) return
 
@@ -2501,8 +2510,14 @@ export function SheetGrid({
 				return true
 			case "screenLeft":
 			case "screenRight": {
-				const step = renderer.pageCols() * (shortcut === "screenLeft" ? -1 : 1)
-				const point = { row: current.active.row, col: Math.max(0, Math.min(SHEET_MAX_COLS - 1, current.active.col + step)) }
+				const { layout } = grid.getSnapshot()
+				const axes = grid.axes(sheet)
+
+				if (layout === null || axes === null) return true
+
+				const { row, col } = current.active
+				const steps = pageStep(renderer.currentView()?.cols, 8)
+				const point = { row, col: screenCol(axes.cols, layout, col, steps, shortcut === "screenLeft" ? -1 : 1) }
 
 				if (grid.choose(cellSelection(point, merges_))) renderer.page(current.active, point)
 
@@ -2566,18 +2581,24 @@ export function SheetGrid({
 		const current = grid.getSnapshot().selection
 		const point = { row: pane.rows > 0 ? pane.firstRow + pane.rows : 0, col: pane.cols > 0 ? pane.firstCol + pane.cols : 0 }
 
-		select(event.shiftKey ? extendSelection(current, point, merges()) : cellSelection(point, merges()), point)
+		select(event.shiftKey ? extendAround(current, point, merges()) : cellSelection(point, merges()), point)
 
 		return true
+	}
+
+	// The rows Page Up and Page Down move by.
+	function pageRows(): number {
+		return pageStep(renderer.currentView()?.rows, 20)
 	}
 
 	// On a protected sheet a move passes over the cells it may not select, as Tab goes from one unlocked cell to the next
 	// in Excel: where the first step of `key` goes on to; null with none that way.
 	function passUnselectable(key: GridKey, first: SelectMove, sheet: SheetId, axes: GridAxes, layout: SheetLayout): SelectMove | null {
+		const rows = pageRows()
 		let landed = first
 
 		for (let step = 0; step < MAX_PROTECTED_STEPS && !grid.selectable(sheet, landed.selection.active); step++) {
-			const next = keyMove(key, landed.selection, axes, layout, grid.merges(layout), renderer.pageRows())
+			const next = keyMove(key, landed.selection, axes, layout, grid.merges(layout), rows)
 			const { row, col } = landed.selection.active
 
 			if (next?.kind !== "select" || (next.selection.active.row === row && next.selection.active.col === col)) return null
@@ -2665,7 +2686,7 @@ export function SheetGrid({
 
 		if (current !== null && axes !== null) {
 			const tabOrigin = grid.tabOrigin()
-			const move = keyMove(event, currentSelection, axes, current, grid.merges(current), renderer.pageRows(), tabOrigin)
+			const move = keyMove(event, currentSelection, axes, current, grid.merges(current), pageRows(), tabOrigin)
 
 			// A move is the grid's alone: Mod+Shift+Arrow selects to the edge, and must not also reach the page's own keys
 			// (the audio player's skip).
@@ -2681,13 +2702,17 @@ export function SheetGrid({
 
 				const landed = passUnselectable(event, move, sheet, axes, current)
 
-				if (landed === null) return
+				if (landed === null || landed.selection === currentSelection) return
 
 				// Page Up and Page Down scroll a screen with the cell they move.
 				if (event.key === "PageDown" || event.key === "PageUp") {
 					if (grid.choose(landed.selection))
-						renderer.page(event.shiftKey ? currentSelection.focus : currentSelection.active, landed.reveal)
-				} else select(landed.selection, landed.reveal, event.key === "Tab" ? currentSelection.active : undefined)
+						renderer.page(event.shiftKey ? movingEnd(currentSelection) : currentSelection.active, landed.reveal)
+				} else {
+					const { row, col } = currentSelection.active
+
+					select(landed.selection, landed.reveal, event.key === "Tab" ? cellAt(row, col) : undefined)
+				}
 
 				return
 			}
@@ -3025,13 +3050,13 @@ export function SheetGrid({
 					<div
 						ref={activeRef}
 						role="row"
-						aria-rowindex={selection.active.row + 1}
+						aria-rowindex={activeAt.row + 1}
 						className="fo-sheet-a11y"
 					>
 						<div
 							id={activeId}
 							role="gridcell"
-							aria-colindex={selection.active.col + 1}
+							aria-colindex={activeAt.col + 1}
 							aria-selected="true"
 							aria-readonly={readOnly}
 						>

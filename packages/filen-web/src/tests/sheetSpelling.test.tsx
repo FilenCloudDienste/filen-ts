@@ -165,6 +165,29 @@ describe("the sheet's spelling check", () => {
 		expect(await cellText(model, 1, 0)).toBe("dgo")
 	})
 
+	it("checks the whole sheet from cells merged while selected", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [["cat", null], ["dgo"]] }]), "xlsx")
+		const range = { startRow: 0, startCol: 0, endRow: 0, endCol: 1 }
+		const visited: string[] = []
+		const held = show(model, cell => visited.push(`${String(cell.row)},${String(cell.col)}`))
+
+		act(() => {
+			model.select({ active: { row: 0, col: 0 }, anchor: { row: 0, col: 0 }, focus: { row: 0, col: 1 }, ranges: [range] })
+		})
+		await act(async () => {
+			await model.command({ type: "merge.cells", sheet: 0, ranges: [range], mode: "center" })
+		})
+		await waitFor(() => {
+			expect(model.getSnapshot().layout?.merges.length).toBe(4)
+		})
+		act(() => {
+			held.shortcut?.("spelling")
+		})
+		await waitFor(() => {
+			expect(visited).toEqual(["1,0"])
+		})
+	})
+
 	it("changes every later occurrence with Change all, and remembers Add to dictionary", async () => {
 		const model = await openGrid(await workbook([{ name: "One", rows: [["teh"], ["Zorp"], ["teh"]] }]), "xlsx")
 		const held = show(model)

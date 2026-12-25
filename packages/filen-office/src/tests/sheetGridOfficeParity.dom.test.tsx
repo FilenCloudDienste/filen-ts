@@ -2,7 +2,7 @@
 import { act } from "react"
 import { describe, expect, it } from "vitest"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRefusal } from "../core/sheet/protocol"
-import type { SheetGridHandle, SheetGridModel } from "../react/sheet/index"
+import type { GridPoint, SheetGridHandle, SheetGridModel } from "../react/sheet/index"
 import { type MountedGrid, key, mountGrid, pointer, registerSheetGridDom, settleGrid } from "./sheetGridDomFixtures.dom"
 import { sheetBody } from "./sheetKeysFixtures"
 import { buildFixture, firstTile, tileEntry } from "./sheetSessionFixtures"
@@ -338,5 +338,44 @@ describe("Page Down and Page Up", () => {
 
 		expect(active.col).toBeGreaterThan(3)
 		expect(cellBox(handle, 0, active.col).x).toBe(before.x)
+	})
+
+	it("move by the rows and columns shown, not the hidden ones between", async () => {
+		const rows =
+			'<row r="11" hidden="1"><c r="A11"><v>1</v></c></row><row r="12" hidden="1"/><row r="13" hidden="1"/><row r="14" hidden="1"/>'
+		const cols = '<cols><col min="3" max="12" width="9" hidden="1" customWidth="1"/></cols>'
+		const { model, handle, scroller } = await mount({ sheets: [{ name: "One", body: `${cols}<sheetData>${rows}</sheetData>` }] })
+		const active = (): GridPoint => model.getSnapshot().selection.active
+
+		act(() => handle.goTo({ row: 0, col: 0 }))
+		key(scroller, { key: "PageDown", code: "PageDown" })
+
+		// Four of the rows up to the one it goes to are hidden.
+		const page = active().row - 4
+
+		act(() => handle.goTo({ row: 0, col: 0 }))
+		act(() => handle.goTo({ row: 14, col: 0 }))
+		key(scroller, { key: "PageDown", code: "PageDown" })
+		expect(active().row).toBe(14 + page)
+		key(scroller, { key: "PageUp", code: "PageUp" })
+		expect(active().row).toBe(14)
+
+		act(() => handle.goTo({ row: 0, col: 0 }))
+		key(scroller, { key: "PageDown", code: "PageDown", altKey: true })
+
+		const screen = active().col - 10
+
+		expect(screen).toBeGreaterThan(3)
+		act(() => handle.goTo({ row: 0, col: 0 }))
+		act(() => handle.goTo({ row: 0, col: 12 }))
+		key(scroller, { key: "PageDown", code: "PageDown", altKey: true })
+		expect(active().col).toBe(12 + screen)
+
+		// On past the columns drawn so far.
+		const drawn = model.axes(0)?.cols.count ?? 0
+
+		for (let press = 0; press < 5; press++) key(scroller, { key: "PageDown", code: "PageDown", altKey: true })
+
+		expect(active().col).toBeGreaterThan(drawn)
 	})
 })

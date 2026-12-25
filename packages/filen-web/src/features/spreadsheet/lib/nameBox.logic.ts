@@ -318,10 +318,10 @@ export function nameBoxSelection(range: SheetRange, merges: readonly SheetRange[
 }
 
 // What the box shows: the active cell, as Excel's Name Box shows it (a merge by its top-left cell).
-export function nameBoxShown(selection: GridSelection): string {
+export function nameBoxShown(selection: GridSelection, merges: readonly SheetRange[]): string {
 	const last = selection.ranges[selection.ranges.length - 1]
 
-	return singleCell(selection) && last !== undefined
+	return singleCell(selection, merges) && last !== undefined
 		? cellName(last.startRow, last.startCol)
 		: cellName(selection.active.row, selection.active.col)
 }

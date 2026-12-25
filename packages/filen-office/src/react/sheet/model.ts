@@ -38,6 +38,7 @@ import { tableExpansion } from "../../core/sheet/tables"
 import { createGridAxis, type GridAxis } from "./axis"
 import { blankLocked } from "./blankLock"
 import { checkEntry, type SheetEntryHook } from "./layers"
+import { mergeStart } from "./navigation"
 import { RowFitter, type TextMeasure } from "./rowFit"
 import { axisMove, cellSelection, fromSelectionState, mergeRanges, singleCell, type GridPoint, type GridSelection } from "./selection"
 import { TileCache, entryInput, entryOf, entryText, regionHoldsTile, type GridEntry } from "./tiles"
@@ -520,7 +521,7 @@ export class SheetGridModel {
 		next.unsettled = this.open > 0 && !next.state.dirty
 
 		if (patch.active === undefined) {
-			const active = this.activeCell(next.sheet, next.selection.active)
+			const active = this.activeCell(next.sheet, this.cellOf(next.sheet, next.selection.active))
 
 			next.active = sameActive(active, previous.active) ? previous.active : active
 		}
@@ -573,6 +574,19 @@ export class SheetGridModel {
 		}
 
 		return ranges
+	}
+
+	// A sheet's merges, none while its layout is not held.
+	private mergesOf(sheet: SheetId): readonly SheetRange[] {
+		const layout = this.layouts.get(sheet)
+
+		return layout === undefined ? [] : this.merges(layout)
+	}
+
+	// The cell a cell stands for: the first of its merge, which holds what the merge shows. The active cell may be another
+	// of its cells (cells selected backwards, then merged).
+	private cellOf(sheet: SheetId, point: GridPoint): GridPoint {
+		return mergeStart(point, this.mergesOf(sheet))
 	}
 
 	// The app's zoom in percent over the sheet's own (null: the sheet's).
@@ -793,7 +807,7 @@ export class SheetGridModel {
 
 		// The active cell's tile is kept and fetched whatever is in view: the formula bar and the editor read it.
 		if (sheet === this.snapshot.sheet) {
-			const { row, col } = this.snapshot.selection.active
+			const { row, col } = this.cellOf(sheet, this.snapshot.selection.active)
 			const key = cellTileKey(sheet, row, col)
 
 			if (!needed.has(key)) {
@@ -1082,8 +1096,9 @@ export class SheetGridModel {
 	select(selection: GridSelection, tabFrom?: GridPoint): void {
 		const sheet = this.snapshot.sheet
 		const prior = this.selections.get(sheet)
+		const merges = this.mergesOf(sheet)
 
-		if (tabFrom !== undefined && singleCell(selection) && (prior === undefined || singleCell(prior))) {
+		if (tabFrom !== undefined && singleCell(selection, merges) && (prior === undefined || singleCell(prior, merges))) {
 			const run = this.tabRun
 			const goesOn =
 				run !== null &&
@@ -1116,7 +1131,7 @@ export class SheetGridModel {
 		const run = this.tabRun
 		const { sheet, selection } = this.snapshot
 
-		if (run === null || run.sheet !== sheet || !singleCell(selection)) return null
+		if (run === null || run.sheet !== sheet || !singleCell(selection, this.mergesOf(sheet))) return null
 
 		return run.at.row === selection.active.row && run.at.col === selection.active.col ? run.origin : null
 	}
@@ -1277,12 +1292,12 @@ export class SheetGridModel {
 		return this.entryHeld
 	}
 
-	// Starts an entry in the active cell from `text`, or from what the cell holds (its input) when null. False when
-	// the cell cannot be edited.
+	// Starts an entry in the active cell (a merge's first) from `text`, or from what the cell holds (its input) when
+	// null. False when the cell cannot be edited.
 	startEditing(text: string | null, mode: GridEditing["mode"]): boolean {
 		if (!this.canEdit()) {
 			const { sheet, selection } = this.snapshot
-			const { row, col } = selection.active
+			const { row, col } = this.cellOf(sheet, selection.active)
 
 			this.refuseLocked(() => ({
 				type: "cells.set",
@@ -1294,7 +1309,7 @@ export class SheetGridModel {
 		}
 
 		const { sheet, selection, active } = this.snapshot
-		const { row, col } = selection.active
+		const { row, col } = this.cellOf(sheet, selection.active)
 		const initial = active.known ? active.input : null
 
 		void this.intent()
@@ -1389,9 +1404,7 @@ export class SheetGridModel {
 	}
 
 	private entryCell(editing: GridEditing): GridSelection {
-		const layout = this.layouts.get(editing.sheet)
-
-		return cellSelection({ row: editing.row, col: editing.col }, layout === undefined ? [] : this.merges(layout))
+		return cellSelection({ row: editing.row, col: editing.col }, this.mergesOf(editing.sheet))
 	}
 
 	// An entry the extensions let through (with the text they leave), or what they said instead; the entry is reopened
@@ -1573,7 +1586,13 @@ export class SheetGridModel {
 			if (checked.verdict !== "commit") return false
 
 			void this.intent()
-			command = { type: "fill.entry", sheet: editing.sheet, ranges: selection.ranges, entry: checked.text, from: selection.active }
+			command = {
+				type: "fill.entry",
+				sheet: editing.sheet,
+				ranges: selection.ranges,
+				entry: checked.text,
+				from: { row: editing.row, col: editing.col }
+			}
 			sent = this.command(command, false, true, origin)
 		} finally {
 			leave(sent !== null)

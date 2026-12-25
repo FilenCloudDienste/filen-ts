@@ -9,9 +9,11 @@ import {
 	type SheetSelectionState
 } from "../../core/sheet/protocol"
 import type {} from "../../core/xlsx/edit/outline"
+import { sameRange } from "./fill"
 
-// A sheet's selection as Excel keeps it: one or more ranges (Ctrl adds one), the active cell inside the last, and
-// the last range's anchor and moving end (Shift extends from the anchor, the active cell staying put).
+// A sheet's selection as Excel keeps it: one or more ranges (Ctrl adds one), the active cell inside one of them (the
+// last, until Tab, Enter or a search moves it to another), and the last range's anchor and moving end (Shift extends
+// from the anchor, the active cell staying put).
 
 export interface GridPoint {
 	readonly row: number
@@ -53,6 +55,60 @@ export function extendSelection(selection: GridSelection, focus: GridPoint, merg
 	}
 }
 
+// extendSelection for Shift with a key, a click or a drag: where the anchor has the range leave the active cell out (it had
+// moved off the anchor, or whole lines were selected around it), the range goes from the active cell instead.
+export function extendAround(selection: GridSelection, focus: GridPoint, merges: readonly SheetRange[]): GridSelection {
+	const next = extendSelection(selection, focus, merges)
+	const { active, anchor } = selection
+
+	if (selectionContains(next, active.row, active.col)) return next
+
+	const span = spanOf(anchor, focus)
+
+	return extendSelection(
+		{
+			...selection,
+			anchor: {
+				row: active.row < span.startRow || active.row > span.endRow ? active.row : anchor.row,
+				col: active.col < span.startCol || active.col > span.endCol ? active.col : anchor.col
+			}
+		},
+		focus,
+		merges
+	)
+}
+
+// Whether a range is whole rows (columns).
+export function wholeRows(range: SheetRange | undefined): boolean {
+	return range !== undefined && range.startCol === 0 && range.endCol >= SHEET_MAX_COLS - 1
+}
+
+export function wholeCols(range: SheetRange | undefined): boolean {
+	return range !== undefined && range.startRow === 0 && range.endRow >= SHEET_MAX_ROWS - 1
+}
+
+// The last range's moving end as a key moves it on: on whole rows (columns) in the active cell's column (row), not at
+// the sheet's far edge.
+export function movingEnd(selection: GridSelection): GridPoint {
+	const range = selection.ranges[selection.ranges.length - 1]
+
+	return {
+		row: wholeCols(range) ? selection.active.row : selection.focus.row,
+		col: wholeRows(range) ? selection.active.col : selection.focus.col
+	}
+}
+
+// extendAround from movingEnd to `point`, whole rows (columns) staying whole.
+export function extendLines(selection: GridSelection, point: GridPoint, merges: readonly SheetRange[]): GridSelection {
+	const range = selection.ranges[selection.ranges.length - 1]
+
+	return extendAround(
+		selection,
+		{ row: wholeCols(range) ? selection.focus.row : point.row, col: wholeRows(range) ? selection.focus.col : point.col },
+		merges
+	)
+}
+
 // Ctrl+click: another range, starting at `point`.
 export function addSelection(selection: GridSelection, point: GridPoint, merges: readonly SheetRange[]): GridSelection {
 	return { active: point, anchor: point, focus: point, ranges: [...selection.ranges, grown(spanOf(point, point), merges)] }
@@ -76,18 +132,33 @@ export function axisSelection(
 	return { active, anchor, focus, ranges: previous === null ? [range] : [...previous.ranges, range] }
 }
 
+// The last range as whole rows (columns) from its anchor to `to`, for Shift on a header and a header's drag; from the
+// active cell's row (column) where the anchor's would leave it out, as extendAround.
+export function extendAxis(selection: GridSelection, axis: "rows" | "cols", to: number): GridSelection {
+	const { active, anchor } = selection
+	const line = axis === "rows" ? "row" : "col"
+	const earlier = { ...selection, ranges: selection.ranges.slice(0, -1) }
+	const next = axisSelection(axis, anchor[line], to, active, earlier)
+
+	return selectionContains(next, active.row, active.col) ? next : axisSelection(axis, active[line], to, active, earlier)
+}
+
 export function selectionContains(selection: GridSelection, row: number, col: number): boolean {
 	return selection.ranges.some(range => row >= range.startRow && row <= range.endRow && col >= range.startCol && col <= range.endCol)
 }
 
-// The selection holds one cell (or one merge).
-export function singleCell(selection: GridSelection): boolean {
-	return selection.ranges.length === 1 && selection.anchor.row === selection.focus.row && selection.anchor.col === selection.focus.col
+// The selection holds one cell (or one merge, however it was selected).
+export function singleCell(selection: GridSelection, merges: readonly SheetRange[]): boolean {
+	const range = selection.ranges.length === 1 ? selection.ranges[0] : undefined
+
+	if (range === undefined) return false
+
+	return (range.startRow === range.endRow && range.startCol === range.endCol) || merges.some(merge => sameRange(merge, range))
 }
 
 function rangeAxis(range: SheetRange): "rows" | "cols" | null {
-	const rows = range.startCol === 0 && range.endCol >= SHEET_MAX_COLS - 1
-	const cols = range.startRow === 0 && range.endRow >= SHEET_MAX_ROWS - 1
+	const rows = wholeRows(range)
+	const cols = wholeCols(range)
 
 	return rows === cols ? null : rows ? "rows" : "cols"
 }

@@ -242,8 +242,10 @@ describe("name box", () => {
 
 		const active = { row: 1, col: 2 }
 
-		expect(nameBoxShown({ active, anchor: { row: 0, col: 0 }, focus: { row: 2, col: 2 }, ranges: [range] })).toBe("C2")
-		expect(nameBoxShown(nameBoxSelection({ startRow: 1, startCol: 1, endRow: 1, endCol: 1 }, [merge]))).toBe("A1")
+		expect(nameBoxShown({ active, anchor: { row: 0, col: 0 }, focus: { row: 2, col: 2 }, ranges: [range] }, [])).toBe("C2")
+		expect(nameBoxShown(nameBoxSelection({ startRow: 1, startCol: 1, endRow: 1, endCol: 1 }, [merge]), [merge])).toBe("A1")
+		// The merge made of cells selected backwards.
+		expect(nameBoxShown({ active, anchor: active, focus: { row: 0, col: 0 }, ranges: [range] }, [range])).toBe("A1")
 	})
 })
 

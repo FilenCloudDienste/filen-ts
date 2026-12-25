@@ -9,7 +9,14 @@ import {
 	type SheetSpellingIssue,
 	type SheetSpellingSource
 } from "@filen/office/core/sheet"
-import { selectionContains, singleCell, type SheetGridHandle, type SheetGridState, type SheetShortcut } from "@filen/office/react/sheet"
+import {
+	selectionContains,
+	singleCell,
+	type SheetGridHandle,
+	type SheetGridSnapshot,
+	type SheetGridState,
+	type SheetShortcut
+} from "@filen/office/react/sheet"
 import { useOfficeSettings } from "@/features/office/lib/officeSettings"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import { SheetSpellingDialog, type SpellingAction } from "@/features/spreadsheet/spelling/spellingDialog"
@@ -55,12 +62,17 @@ export function useSheetSpelling({ grid, gridRef, canEdit }: SheetSpellingHookOp
 		[]
 	)
 
+	// The ranges checked: the selection of more than one cell (a merge is one), else the whole sheet.
+	const selected = ({ selection, layout }: SheetGridSnapshot): readonly SheetRange[] | undefined =>
+		singleCell(selection, layout === null ? [] : model.merges(layout)) ? undefined : selection.ranges
+
 	const show = (issue: SheetSpellingIssue): void => {
-		const { selection } = model.getSnapshot()
+		const snapshot = model.getSnapshot()
+		const { selection } = snapshot
 		const cell = { row: issue.row, col: issue.col }
 
 		// Checking a selection keeps it: the active cell moves inside it.
-		if (!singleCell(selection) && selectionContains(selection, issue.row, issue.col)) {
+		if (selected(snapshot) !== undefined && selectionContains(selection, issue.row, issue.col)) {
 			model.select({ ...selection, active: cell })
 			gridRef.current?.reveal(cell)
 		} else {
@@ -114,8 +126,9 @@ export function useSheetSpelling({ grid, gridRef, canEdit }: SheetSpellingHookOp
 			return
 		}
 
-		const { sheet, selection } = model.getSnapshot()
-		const within: readonly SheetRange[] | undefined = singleCell(selection) ? undefined : selection.ranges
+		const snapshot = model.getSnapshot()
+		const { sheet, selection } = snapshot
+		const within = selected(snapshot)
 		const source: SheetSpellingSource = {
 			cells: (from, start) =>
 				model.session.query("spelling.cells", { sheet, ...(within && { within }), from, start, limit: SHEET_SPELLING_BATCH }),

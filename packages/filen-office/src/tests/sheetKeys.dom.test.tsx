@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act, useSyncExternalStore } from "react"
 import { describe, expect, it, onTestFinished, vi } from "vitest"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../core/sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRange } from "../core/sheet/protocol"
 import { SheetGrid, type SheetGridModel } from "../react/sheet/index"
 import type { SheetKeyBindings, SheetShortcut } from "../react/sheet/keys"
 import {
@@ -824,6 +824,273 @@ describe("Enter after a run of Tabs", () => {
 		key(scroller, { key: "Tab", code: "Tab" })
 		key(scroller, { key: "Enter", code: "Enter" })
 		expect(model.getSnapshot().selection.active).toEqual({ row: 1, col: 0 })
+	})
+})
+
+describe("Enter and Tab with several cells selected", () => {
+	const editor = (): HTMLTextAreaElement => document.querySelector<HTMLTextAreaElement>("textarea.fo-sheet-editor") as HTMLTextAreaElement
+
+	function type(scroller: HTMLElement, typed: string, end: "Enter" | "Tab"): void {
+		key(scroller, { key: typed })
+		key(editor(), { key: end, code: end })
+	}
+
+	it("types past hidden rows, whose cells keep what they hold", async () => {
+		const body = sheetBody([[10], [20], [30], [40], [50]]).replaceAll(/<row r="([34])"/g, '<row r="$1" hidden="1"')
+		const { model, scroller } = await mount({ sheets: [{ name: "One", body }] })
+
+		act(() =>
+			model.select({
+				active: { row: 1, col: 0 },
+				anchor: { row: 1, col: 0 },
+				focus: { row: 4, col: 0 },
+				ranges: [{ startRow: 1, startCol: 0, endRow: 4, endCol: 0 }]
+			})
+		)
+		type(scroller, "7", "Enter")
+		type(scroller, "8", "Enter")
+		await settleGrid()
+
+		expect(model.getSnapshot().selection.active).toEqual({ row: 1, col: 0 })
+		expect(await Promise.all([1, 2, 3, 4].map(row => text(model, row, 0)))).toEqual(["7", "30", "40", "8"])
+	})
+
+	it("goes on from an active cell in an earlier range, asking for no cell outside the sheet", async () => {
+		const { model, session, scroller } = await mount()
+		const tiles = vi.spyOn(session, "tiles")
+
+		act(() =>
+			model.select({
+				active: { row: 0, col: 0 },
+				anchor: { row: 2, col: 0 },
+				focus: { row: 9, col: 2 },
+				ranges: [
+					{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+					{ startRow: 2, startCol: 0, endRow: 9, endCol: 2 }
+				]
+			})
+		)
+		key(scroller, { key: "Tab", code: "Tab" })
+		await settleGrid()
+
+		expect(model.getSnapshot().selection.active).toEqual({ row: 2, col: 0 })
+		expect(tiles.mock.calls.length).toBeLessThan(3)
+	})
+
+	it("leaves a merge selected as the file opens", async () => {
+		const views = '<sheetViews><sheetView workbookViewId="0"><selection activeCell="A1" sqref="A1:C1"/></sheetView></sheetViews>'
+		const merged = `${sheetBody([["Title"], [2]])}<mergeCells count="1"><mergeCell ref="A1:C1"/></mergeCells>`
+		const { model, scroller } = await mount({ sheets: [{ name: "One", body: `${views}${merged}` }] })
+
+		expect(model.getSnapshot().selection.ranges).toEqual([{ startRow: 0, startCol: 0, endRow: 0, endCol: 2 }])
+		type(scroller, "x", "Tab")
+		expect(model.getSnapshot().selection.active).toEqual({ row: 0, col: 3 })
+		// Back below the merge, where the entries began.
+		key(scroller, { key: "Enter", code: "Enter" })
+		expect(model.getSnapshot().selection.active).toEqual({ row: 1, col: 0 })
+		await settleGrid()
+	})
+
+	it("leaves cells merged while selected, the entry in the merge's first cell", async () => {
+		// Selected forwards, and backwards: the active cell is then one the merge covers.
+		for (const active of [0, 2]) {
+			const { model, scroller } = await mount({ sheets: [{ name: "One", body: sheetBody([["Title"], [2]]) }] })
+			const range = { startRow: 0, startCol: 0, endRow: 0, endCol: 2 }
+
+			act(() =>
+				model.select({
+					active: { row: 0, col: active },
+					anchor: { row: 0, col: active },
+					focus: { row: 0, col: 2 - active },
+					ranges: [range]
+				})
+			)
+			await act(async () => {
+				await model.command({ type: "merge.cells", sheet: 0, ranges: [range], mode: "center" })
+			})
+			await settleGrid()
+
+			expect(model.getSnapshot().active.input).toBe("Title")
+			type(scroller, "a", "Enter")
+			expect(model.getSnapshot().selection.active).toEqual({ row: 1, col: 0 })
+			type(scroller, "b", "Enter")
+			await settleGrid()
+
+			expect([await text(model, 0, 0), await text(model, 1, 0), await text(model, 0, 2)]).toEqual(["a", "b", ""])
+			unmountGrids()
+		}
+	})
+})
+
+describe("Shift and an arrow on whole rows and columns", () => {
+	it("extends them whole, the view staying on the cells", async () => {
+		const { model, handle, scroller } = await mount()
+		const ranges = (): readonly SheetRange[] => model.getSnapshot().selection.ranges
+		const scrolled = (): (number | undefined)[] => {
+			const view = handle.renderer.currentView()
+
+			return [view?.rows.scroll, view?.cols.scroll]
+		}
+		const drawn = model.axes(0)?.cols.count
+
+		key(scroller, { key: " ", code: "Space", shiftKey: true })
+		key(scroller, { key: "ArrowDown", code: "ArrowDown", shiftKey: true })
+		expect(ranges()).toEqual([{ startRow: 0, startCol: 0, endRow: 1, endCol: SHEET_MAX_COLS - 1 }])
+		key(scroller, { key: "PageDown", code: "PageDown", shiftKey: true })
+		expect(ranges()[0]?.endCol).toBe(SHEET_MAX_COLS - 1)
+		expect(ranges()[0]?.endRow).toBeGreaterThan(10)
+		key(scroller, { key: "PageUp", code: "PageUp", shiftKey: true })
+		expect(ranges()).toEqual([{ startRow: 0, startCol: 0, endRow: 1, endCol: SHEET_MAX_COLS - 1 }])
+
+		// To the data region's edge, and along the rows: nowhere.
+		key(scroller, { key: "ArrowDown", code: "ArrowDown", ctrlKey: true, shiftKey: true })
+		await settleGrid()
+		expect(ranges()).toEqual([{ startRow: 0, startCol: 0, endRow: 2, endCol: SHEET_MAX_COLS - 1 }])
+		key(scroller, { key: "ArrowRight", code: "ArrowRight", ctrlKey: true, shiftKey: true })
+		key(scroller, { key: "ArrowRight", code: "ArrowRight", shiftKey: true })
+		await settleGrid()
+		expect(ranges()).toEqual([{ startRow: 0, startCol: 0, endRow: 2, endCol: SHEET_MAX_COLS - 1 }])
+		expect(scrolled()).toEqual([0, 0])
+		expect(model.axes(0)?.cols.count).toBe(drawn)
+
+		act(() => handle.goTo({ row: 0, col: 0 }))
+		key(scroller, { key: " ", code: "Space", ctrlKey: true })
+		key(scroller, { key: "ArrowRight", code: "ArrowRight", shiftKey: true })
+		expect(ranges()).toEqual([{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: 1 }])
+		expect(scrolled()).toEqual([0, 0])
+		expect(model.axes(0)?.rows.count).toBeLessThan(200)
+	})
+
+	it("goes back to the data with Ctrl+Shift+arrow after going past it", async () => {
+		const { model, handle, scroller } = await mount({ sheets: [{ name: "One", body: sheetBody([[1, 2, 3], [4], [5]]) }] })
+		const press = async (arrow: string): Promise<readonly SheetRange[]> => {
+			key(scroller, { key: arrow, code: arrow, ctrlKey: true, shiftKey: true })
+			await settleGrid()
+
+			return model.getSnapshot().selection.ranges
+		}
+		const column = { startRow: 0, startCol: 0, endRow: 2, endCol: 0 }
+		const row = { startRow: 0, startCol: 0, endRow: 0, endCol: 2 }
+
+		expect(await press("ArrowDown")).toEqual([column])
+		expect(await press("ArrowDown")).toEqual([{ ...column, endRow: SHEET_MAX_ROWS - 1 }])
+		expect(await press("ArrowDown")).toEqual([{ ...column, endRow: SHEET_MAX_ROWS - 1 }])
+		expect(await press("ArrowUp")).toEqual([column])
+
+		act(() => handle.goTo({ row: 0, col: 0 }))
+		expect(await press("ArrowRight")).toEqual([row])
+		expect(await press("ArrowRight")).toEqual([{ ...row, endCol: SHEET_MAX_COLS - 1 }])
+		expect(await press("ArrowRight")).toEqual([{ ...row, endCol: SHEET_MAX_COLS - 1 }])
+		expect(await press("ArrowLeft")).toEqual([row])
+
+		// A column selected whole is cut to its cells, the active cell staying.
+		act(() => handle.goTo({ row: 0, col: 0 }))
+		key(scroller, { key: " ", code: "Space", ctrlKey: true })
+		expect(await press("ArrowUp")).toEqual([column])
+		expect(model.getSnapshot().selection.active).toEqual({ row: 0, col: 0 })
+
+		// Grown upwards from the last row: Down goes back, Up stays.
+		act(() =>
+			model.select({
+				active: { row: SHEET_MAX_ROWS - 1, col: 0 },
+				anchor: { row: SHEET_MAX_ROWS - 1, col: 0 },
+				focus: { row: 0, col: 0 },
+				ranges: [{ ...column, endRow: SHEET_MAX_ROWS - 1 }]
+			})
+		)
+		expect(await press("ArrowUp")).toEqual([{ ...column, endRow: SHEET_MAX_ROWS - 1 }])
+		expect(await press("ArrowDown")).toEqual([{ ...column, startRow: 2, endRow: SHEET_MAX_ROWS - 1 }])
+
+		// Whole rows and columns taken past the data to the whole sheet: back to it whole.
+		const all = [{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 }]
+
+		const rows = { startRow: 0, startCol: 0, endRow: 2, endCol: SHEET_MAX_COLS - 1 }
+
+		act(() => handle.goTo({ row: 0, col: 0 }))
+		key(scroller, { key: " ", code: "Space", shiftKey: true })
+		expect(await press("ArrowDown")).toEqual([rows])
+		expect(await press("ArrowDown")).toEqual(all)
+		expect(await press("ArrowDown")).toEqual(all)
+		expect(await press("ArrowUp")).toEqual([rows])
+
+		const cols = { startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: 2 }
+
+		act(() => handle.goTo({ row: 0, col: 0 }))
+		key(scroller, { key: " ", code: "Space", ctrlKey: true })
+		expect(await press("ArrowRight")).toEqual([cols])
+		expect(await press("ArrowRight")).toEqual(all)
+		expect(await press("ArrowRight")).toEqual(all)
+		expect(await press("ArrowLeft")).toEqual([cols])
+
+		// A block taken past the data both ways, back one way and then the other.
+		act(() => handle.goTo({ row: 0, col: 0 }))
+		for (const arrow of ["ArrowDown", "ArrowDown", "ArrowRight"]) await press(arrow)
+		expect(await press("ArrowRight")).toEqual(all)
+		expect(await press("ArrowUp")).toEqual([rows])
+		expect(await press("ArrowLeft")).toEqual([column])
+	})
+
+	it("keeps the active cell in the selection when Shift takes the range back past it", async () => {
+		const { model, handle, scroller } = await mount({ sheets: [{ name: "One", body: sheetBody([[1, 2, 3], [4], [5]]) }] })
+		const press = async (name: string, ctrlKey = true): Promise<readonly SheetRange[]> => {
+			key(scroller, { key: name, code: name, ctrlKey, shiftKey: true })
+			await settleGrid()
+
+			return model.getSnapshot().selection.ranges
+		}
+
+		// A column selected whole from below the data: back up to it from the active cell, press after press.
+		act(() => handle.goTo({ row: 9, col: 0 }))
+		key(scroller, { key: " ", code: "Space", ctrlKey: true })
+		expect(await press("ArrowUp")).toEqual([{ startRow: 2, startCol: 0, endRow: 9, endCol: 0 }])
+		expect(await press("ArrowUp")).toEqual([{ startRow: 0, startCol: 0, endRow: 9, endCol: 0 }])
+		expect(model.getSnapshot().selection.active).toEqual({ row: 9, col: 0 })
+
+		// A row selected whole from beside it.
+		act(() => handle.goTo({ row: 0, col: 5 }))
+		key(scroller, { key: " ", code: "Space", shiftKey: true })
+		expect(await press("ArrowLeft")).toEqual([{ startRow: 0, startCol: 2, endRow: 0, endCol: 5 }])
+		expect(model.getSnapshot().selection.active).toEqual({ row: 0, col: 5 })
+
+		// The whole sheet: the rows stay whole.
+		act(() =>
+			model.select({
+				active: { row: 9, col: 0 },
+				anchor: { row: 0, col: 0 },
+				focus: { row: SHEET_MAX_ROWS - 1, col: SHEET_MAX_COLS - 1 },
+				ranges: [{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 }]
+			})
+		)
+		expect(await press("ArrowUp")).toEqual([{ startRow: 2, startCol: 0, endRow: 9, endCol: SHEET_MAX_COLS - 1 }])
+
+		// Tab has taken the active cell to the end of a block that Shift then makes smaller.
+		act(() =>
+			model.select({
+				active: { row: 2, col: 2 },
+				anchor: { row: 0, col: 0 },
+				focus: { row: 2, col: 2 },
+				ranges: [{ startRow: 0, startCol: 0, endRow: 2, endCol: 2 }]
+			})
+		)
+		expect(await press("ArrowUp", false)).toEqual([{ startRow: 1, startCol: 0, endRow: 2, endCol: 2 }])
+		expect(await press("Home")).toEqual([{ startRow: 0, startCol: 0, endRow: 2, endCol: 2 }])
+
+		// One in an earlier range is in the selection still.
+		act(() =>
+			model.select({
+				active: { row: 5, col: 5 },
+				anchor: { row: 0, col: 0 },
+				focus: { row: 2, col: 0 },
+				ranges: [
+					{ startRow: 5, startCol: 5, endRow: 5, endCol: 5 },
+					{ startRow: 0, startCol: 0, endRow: 2, endCol: 0 }
+				]
+			})
+		)
+		expect(await press("ArrowUp", false)).toEqual([
+			{ startRow: 5, startCol: 5, endRow: 5, endCol: 5 },
+			{ startRow: 0, startCol: 0, endRow: 1, endCol: 0 }
+		])
 	})
 })
 

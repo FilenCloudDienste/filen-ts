@@ -297,6 +297,38 @@ describe("sheet annotations around the author name and links to other sheets", (
 		}
 	})
 
+	it("opens a merge's note with one of the cells it covers active", { timeout: 30_000 }, async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [["Title"], ["a", "b", "c"]] }]), "xlsx")
+		const sheet = model.getSnapshot().sheet
+		const range = { startRow: 0, startCol: 0, endRow: 0, endCol: 2 }
+
+		configureAuthor(model, "Jan")
+		expect((await model.command({ type: "note.set", sheet, row: 0, col: 0, text: "on the title" })).ok).toBe(true)
+
+		const probe = mount(model)
+
+		await waitFor(() => {
+			expect(model.entry(sheet, 0, 0)).not.toBeNull()
+		})
+		// Selected backwards, then merged.
+		act(() => {
+			model.select({ active: { row: 0, col: 2 }, anchor: { row: 0, col: 2 }, focus: { row: 0, col: 0 }, ranges: [range] })
+		})
+		await act(async () => {
+			expect((await model.command({ type: "merge.cells", sheet, ranges: [range], mode: "merge" })).ok).toBe(true)
+		})
+		await waitFor(() => {
+			expect(model.getSnapshot().active.flags & CellFlag.NOTE).not.toBe(0)
+		})
+		act(() => {
+			expect(probe.shortcut?.("note")).toBe(true)
+		})
+
+		const field = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: label("previewSheetNoteText") }, { timeout: 10_000 })
+
+		expect(field.value).toBe("on the title")
+	})
+
 	it("keeps a reply's field and text while the author name is declined", { timeout: 30_000 }, async () => {
 		const model = await openGrid(await workbook([{ name: "One", rows: [["a", "b"]] }]), "xlsx")
 		const sheet = model.getSnapshot().sheet

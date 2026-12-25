@@ -9,11 +9,14 @@ import {
 	entryText,
 	filterButtonAt,
 	inFilterButton,
+	mergeStart,
+	type GridPoint,
 	type SheetCellPointer,
 	type SheetCellPointerResult,
 	type SheetGridExtension,
 	type SheetGridHandle,
 	type SheetGridModel,
+	type SheetGridSnapshot,
 	type SheetGridState,
 	type SheetShortcut
 } from "@filen/office/react/sheet"
@@ -184,7 +187,7 @@ export function useSheetSortFilter({ grid, gridRef, handle, canEdit, text, run }
 	const { t } = useTranslation("preview")
 	const model = grid.model
 	const open = useSortFilterOpen(model)
-	const { layout, selection } = grid
+	const { layout } = grid
 	const rightToLeft = layout?.rightToLeft ?? false
 	const usable = canEdit && !text
 
@@ -219,10 +222,15 @@ export function useSheetSortFilter({ grid, gridRef, handle, canEdit, text, run }
 		}
 	}
 
+	// The active cell, a merge's first for any of its cells.
+	function activeCell(shown: SheetGridSnapshot): GridPoint {
+		return mergeStart(shown.selection.active, shown.layout === null ? [] : model.merges(shown.layout))
+	}
+
 	// Filter by the active cell's value (or fill colour): in the filter it is in, or in a new one on its data.
 	async function filterBySelected(by: "value" | "color"): Promise<void> {
 		const snapshot = model.getSnapshot()
-		const { row, col } = snapshot.selection.active
+		const { row, col } = activeCell(snapshot)
 		const found = model.entry(snapshot.sheet, row, col)
 		const fill = found === null ? undefined : model.style(found.tile.styles[found.entry] ?? 0).fill
 		const criteria: SheetFilterCriteria =
@@ -295,7 +303,7 @@ export function useSheetSortFilter({ grid, gridRef, handle, canEdit, text, run }
 		return (key === "sortAscending" || key === "sortDescending") && shortcut(key)
 	}
 
-	const active = selection.active
+	const active = activeCell(grid)
 	const inFilter = filterAt(layout, active.row, active.col)
 	const filtered = clearTarget(layout, active.row, active.col) !== null
 	const menuRange = open?.type === "menu" ? filterAt(layout, open.row, open.col) : null

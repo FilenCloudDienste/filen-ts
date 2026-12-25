@@ -1,16 +1,16 @@
 // @vitest-environment happy-dom
 import { act } from "react"
 import { describe, expect, it, vi } from "vitest"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../core/sheet/protocol"
-import type { SheetCellPointer, SheetGridProps } from "../react/sheet/index"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRange } from "../core/sheet/protocol"
+import type { GridSelection, SheetCellPointer, SheetGridProps } from "../react/sheet/index"
 import type { GridView } from "../react/sheet/view"
 import { type MountedGrid, key, mountGrid, pointer, registerSheetGridDom, settleGrid } from "./sheetGridDomFixtures.dom"
 import { sheetBody } from "./sheetKeysFixtures"
 import { buildFixture } from "./sheetSessionFixtures"
 
 // What a mouse press means on the grid: a merge is its first cell wherever it is pressed, a Mac's Control+click is the
-// secondary one, a header drag keeps the ranges its press kept, and a drag scrolls towards the start only from the
-// scrolled part, staying on the frozen panes it began in.
+// secondary one, a header drag keeps the ranges its press kept, Shift keeps the active cell in the selection, and a drag
+// scrolls towards the start only from the scrolled part, staying on the frozen panes it began in.
 
 registerSheetGridDom()
 
@@ -244,6 +244,69 @@ describe("Shift+click on a header", () => {
 				[2, 5]
 			])
 		}
+	})
+})
+
+describe("Shift with the pointer after the active cell moved off the anchor", () => {
+	const down = (active: number): GridSelection => ({
+		active: { row: active, col: 0 },
+		anchor: { row: 0, col: 0 },
+		focus: { row: 7, col: 0 },
+		ranges: [{ startRow: 0, startCol: 0, endRow: 7, endCol: 0 }]
+	})
+
+	it("keeps the active cell in the selection wherever a press on a cell is dragged", async () => {
+		const grid = await mount(sheetBody([[1, 2, 3]]))
+		const { model, scroller } = grid
+		const rows = (): number[][] => model.getSnapshot().selection.ranges.map(range => [range.startRow, range.endRow])
+
+		act(() => model.select(down(4)))
+		pointer(scroller, "pointerdown", { ...inCell(grid, 6, 0), shiftKey: true })
+		expect(rows()).toEqual([[0, 6]])
+
+		pointer(scroller, "pointermove", { ...inCell(grid, 2, 0), shiftKey: true, buttons: 1 })
+		expect(rows()).toEqual([[2, 4]])
+
+		// Back past the active cell, the range goes from the anchor again.
+		pointer(scroller, "pointermove", { ...inCell(grid, 5, 0), shiftKey: true, buttons: 1 })
+		expect(rows()).toEqual([[0, 5]])
+
+		pointer(scroller, "pointermove", { ...inCell(grid, 1, 0), shiftKey: true, buttons: 1 })
+		pointer(scroller, "pointerup", inCell(grid, 1, 0))
+		expect(rows()).toEqual([[1, 4]])
+		expect(model.getSnapshot().selection.active).toEqual({ row: 4, col: 0 })
+	})
+
+	it("keeps it in the rows or columns a press on a header takes and is dragged over", async () => {
+		const grid = await mount(sheetBody([[1, 2, 3]]))
+		const { model, scroller } = grid
+		const view = viewOf(grid)
+		const row = (at: number): At => ({ clientX: view.cols.header / 2, clientY: inCell(grid, at, 0).clientY })
+		const col = (at: number): At => ({ clientX: inCell(grid, 0, at).clientX, clientY: view.rows.header / 2 })
+		const range = (): SheetRange | undefined => model.getSnapshot().selection.ranges[0]
+
+		act(() => model.select(down(7)))
+		pointer(scroller, "pointerdown", { ...row(2), shiftKey: true })
+		expect(range()).toEqual({ startRow: 2, startCol: 0, endRow: 7, endCol: SHEET_MAX_COLS - 1 })
+
+		pointer(scroller, "pointermove", { ...row(9), shiftKey: true, buttons: 1 })
+		expect(range()).toMatchObject({ startRow: 0, endRow: 9 })
+
+		pointer(scroller, "pointermove", { ...row(4), shiftKey: true, buttons: 1 })
+		pointer(scroller, "pointerup", row(4))
+		expect(range()).toMatchObject({ startRow: 4, endRow: 7 })
+		expect(model.getSnapshot().selection.active).toEqual({ row: 7, col: 0 })
+
+		act(() =>
+			model.select({
+				active: { row: 0, col: 4 },
+				anchor: { row: 0, col: 0 },
+				focus: { row: 0, col: 4 },
+				ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 4 }]
+			})
+		)
+		click(grid, col(2), { shiftKey: true })
+		expect(range()).toEqual({ startRow: 0, startCol: 2, endRow: SHEET_MAX_ROWS - 1, endCol: 4 })
 	})
 })
 

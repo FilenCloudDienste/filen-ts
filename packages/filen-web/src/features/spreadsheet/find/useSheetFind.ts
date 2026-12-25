@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import type { SheetId, SheetQueryRequest, SheetRange } from "@filen/office/core/sheet"
-import { selectionContains, singleCell, type SheetGridHandle } from "@filen/office/react/sheet"
+import { selectionContains, singleCell, type SheetGridHandle, type SheetGridSnapshot } from "@filen/office/react/sheet"
 import type { GridFields } from "@/features/spreadsheet/hooks/useGridFields"
 import type { DocxFindControls } from "@/features/preview/components/docxViewer.logic"
 import { closeSheetFind } from "@/features/spreadsheet/find/findState"
@@ -104,6 +104,9 @@ export function useSheetFind({
 		options.within === "sheet" ? String(grid.sheet) : ""
 	}:${format ?? ""}`
 	const order = grid.sheets.map(sheet => sheet.id)
+	// Whether the selection is more than one cell (a merge is one): what a sheet search searches, as in Excel.
+	const several = ({ selection, layout }: SheetGridSnapshot): boolean =>
+		!singleCell(selection, layout === null ? [] : model.merges(layout))
 
 	const go = (cell: SheetFindCell): void => {
 		const show = (): void => {
@@ -112,7 +115,7 @@ export function useSheetFind({
 		const snapshot = model.getSnapshot()
 
 		// Searching a selection keeps it: the active cell moves inside it.
-		if (cell.sheet === snapshot.sheet && !singleCell(snapshot.selection) && selectionContains(snapshot.selection, cell.row, cell.col)) {
+		if (cell.sheet === snapshot.sheet && several(snapshot) && selectionContains(snapshot.selection, cell.row, cell.col)) {
 			model.select({ ...snapshot.selection, active: { row: cell.row, col: cell.col } })
 			gridRef.current?.reveal({ row: cell.row, col: cell.col })
 
@@ -227,9 +230,10 @@ export function useSheetFind({
 		}
 
 		// Another sheet is searched within its own selection, not the one searched before.
-		const { sheet, selection } = model.getSnapshot()
+		const snapshot = model.getSnapshot()
+		const { sheet, selection } = snapshot
 		const within =
-			search.sheet === sheet ? search.within : options.within === "sheet" && !singleCell(selection) ? selection.ranges : undefined
+			search.sheet === sheet ? search.within : options.within === "sheet" && several(snapshot) ? selection.ranges : undefined
 		const unanswered = found.search !== search
 		// Nor is it searched from a cell of that one.
 		const from = unanswered && (options.within === "workbook" || search.from?.cell.sheet === sheet) ? search.from : undefined
@@ -249,10 +253,9 @@ export function useSheetFind({
 		pending: !shown,
 		active: shown ? found.active : -1,
 		search: (query, caseSensitive) => {
-			const { selection } = model.getSnapshot()
+			const snapshot = model.getSnapshot()
 
-			// A selection of more than one cell is what a sheet search searches, as in Excel.
-			run(query, caseSensitive, options.within === "sheet" && !singleCell(selection) ? selection.ranges : undefined, true)
+			run(query, caseSensitive, options.within === "sheet" && several(snapshot) ? snapshot.selection.ranges : undefined, true)
 		},
 		step: direction => {
 			if (count === 0) {

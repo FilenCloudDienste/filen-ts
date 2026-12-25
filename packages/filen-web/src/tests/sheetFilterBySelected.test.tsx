@@ -402,6 +402,24 @@ describe("Filter by selected cell's value outside the sheet's filter", () => {
 		expect(await stored(opened, 6, 3)).toEqual(criteria("Oslo"))
 	})
 
+	it("filters a merge's own column with its other end active", async () => {
+		const opened = await open()
+		const { made, model, sheet } = opened
+		const merge = { startRow: 2, startCol: 0, endRow: 2, endCol: 1 }
+
+		await made({ type: "filter.toggle", sheet, range: LIST, active: { row: 0, col: 0 } })
+		await made({ type: "cells.clear", sheet, ranges: [{ ...merge, startCol: 1 }], what: "contents" })
+		// Selected backwards, then merged: the active cell is one the merge covers.
+		model.select({ active: { row: 2, col: 1 }, anchor: { row: 2, col: 1 }, focus: { row: 2, col: 0 }, ranges: [merge] })
+		await made({ type: "merge.cells", sheet, ranges: [merge], mode: "merge" })
+		await loaded(opened, "fig")
+		await filterBySelected(opened)
+
+		expect(opened.refused).toEqual([])
+		expect(await stored(opened, 0, 0)).toEqual(criteria("fig"))
+		expect(await stored(opened, 0, 1)).toBeNull()
+	})
+
 	it("makes a filter on a sheet without one", async () => {
 		const opened = await open()
 

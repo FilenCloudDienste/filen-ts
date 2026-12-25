@@ -100,7 +100,7 @@ function NameBox({
 	}, [focusOnShow])
 	const { selection, model } = grid
 	const cellless = celllessSheet(grid)
-	const shown = cellless ? "" : nameBoxShown(selection)
+	const shown = cellless ? "" : nameBoxShown(selection, grid.layout === null ? [] : model.merges(grid.layout))
 	// What is typed while the box has focus; null shows the selection.
 	const [typed, setTyped] = useState<string | null>(null)
 	// The workbook's names, asked for as the box takes focus (an edit elsewhere may have changed them).

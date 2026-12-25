@@ -6,6 +6,7 @@ import {
 	ANNOTATION_DECORATORS,
 	entryText,
 	isMacPlatform,
+	mergeStart,
 	selectionContains,
 	structureEditable,
 	type SheetCellPointer,
@@ -211,7 +212,8 @@ export function useSheetAnnotations({ grid, gridRef, handle, canEdit, text, onCa
 	const session = handle.session
 	const { sheet, selection, layout } = grid
 	const version = grid.state.version
-	const active = selection.active
+	// A merge's notes and links are its first cell's, whichever of its cells is active.
+	const active = mergeStart(selection.active, layout === null ? [] : grid.model.merges(layout))
 	const activeKind = annotationOf(grid.active.flags)
 	const rightToLeft = layout?.rightToLeft ?? false
 	const shownCells = layout?.extensions?.shownNotes

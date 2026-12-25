@@ -8,6 +8,8 @@ export interface GridBounds {
 	lastUsedRow: number
 	lastUsedCol: number
 	pageRows: number
+	// The row a page key goes to from `row`, where it is not `pageRows` rows on (hidden rows are not counted).
+	page?: (row: number, direction: 1 | -1) => number
 	// Hidden rows and columns, which moves pass over.
 	hiddenRow?: (row: number) => boolean
 	hiddenCol?: (col: number) => boolean
@@ -106,10 +108,10 @@ export function gridMove(event: KeyLike, selection: Selection, bounds: GridBound
 			col = settle(bounds.lastUsedCol, colCount, hiddenCol, -1)
 			break
 		case "PageUp":
-			row = settle(focus.row - bounds.pageRows, rowCount, hiddenRow, -1)
+			row = settle(bounds.page?.(focus.row, -1) ?? focus.row - bounds.pageRows, rowCount, hiddenRow, -1)
 			break
 		case "PageDown":
-			row = settle(focus.row + bounds.pageRows, rowCount, hiddenRow, 1)
+			row = settle(bounds.page?.(focus.row, 1) ?? focus.row + bounds.pageRows, rowCount, hiddenRow, 1)
 			break
 		case "a":
 		case "A":

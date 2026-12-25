@@ -75,7 +75,7 @@ export {
 	type ShortcutEntry,
 	type ShortcutKey
 } from "./keys"
-export { keyMove, stepFrom, visualKey, type GridKey, type GridKeyMove } from "./navigation"
+export { keyMove, mergeStart, stepFrom, visualKey, type GridKey, type GridKeyMove } from "./navigation"
 export { roundedGeneral } from "./paint/cells"
 export { GridRenderer, type GridElements, type GridHit } from "./renderer"
 export { MAX_SCROLL_PX, domExtent, toDom, toVirtual } from "./scroll"

@@ -626,6 +626,22 @@ describe("the spreadsheet find bar", { timeout: 30_000 }, () => {
 		expect(within(grid).getByRole("gridcell").getAttribute("aria-colindex")).toBe("1")
 	})
 
+	it("searches the whole sheet from a merge selected by its range", async () => {
+		const bytes = await writeXlsx({
+			sheets: [{ name: "Fruit", rows: FRUIT, merges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 1 }] }]
+		})
+		const grid = await openSheetViewer(bytes, { name: "fruit.xlsx", documentKey: "find" })
+
+		await goTo("A1:B1")
+		fireEvent.keyDown(grid, { key: "f", code: "KeyF", ctrlKey: true })
+		fireEvent.change(await screen.findByRole("searchbox", { name: preview.previewDocxFindPlaceholder }), {
+			target: { value: "pear" }
+		})
+		await waitFor(() => {
+			expect(nameBox()).toBe("A3")
+		})
+	})
+
 	it("replaces every match as one step with Mod+H", async () => {
 		const grid = await openViewer()
 
