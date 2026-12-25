@@ -14,7 +14,7 @@ import { ExternalFunctions } from "./external"
 import { GroupFunctions } from "./groupby"
 import { IndirectFunctions } from "./indirect"
 import { InfoFunctions } from "./info"
-import { LambdaFunctions } from "./lambda"
+import { LambdaFunctions, nameCell, type NameVertex } from "./lambda"
 import { LogicalFunctions } from "./logical"
 import { installTableLookups, installWildcardMatch, LookupFunctions } from "./lookup"
 import { MathFunctions } from "./math"
@@ -22,11 +22,11 @@ import { MatrixFunctions } from "./matrix"
 import { MiscFunctions } from "./misc"
 import { OpenDocumentFunctions } from "./openDocument"
 import { PivotDataFunctions } from "./pivotData"
-import { installNamedReferenceArguments, installSheetPositions, ReferenceFunctions } from "./reference"
+import { installFirstNumbers, installNamedReferenceArguments, installSheetPositions, ReferenceFunctions } from "./reference"
 import { SpillFunctions } from "./spill"
 import { RegexFunctions } from "./regex"
 import { ShapeFunctions } from "./shape"
-import { StatisticalFunctions } from "./statistical"
+import { installOrderStatistics, StatisticalFunctions } from "./statistical"
 import { TableFunctions } from "./table"
 import { Statistics2Functions } from "./statistics2"
 import { TextFunctions } from "./text"
@@ -88,11 +88,15 @@ export function registerSheetFunctions(): void {
 	installExcelArguments()
 	installDraws()
 	installComplexPrecision()
+	installOrderStatistics()
 	installWildcardMatch()
 	installTableLookups()
 	installBlankTails(ARRAY_RESULTS)
 	// Over the wraps above: a name argument reaches them as the reference it names.
-	installNamedReferenceArguments()
+	installNamedReferenceArguments((plugin, vertex) => {
+		nameCell(plugin, vertex as NameVertex)
+	})
+	installFirstNumbers()
 	installSheetPositions()
 }
 

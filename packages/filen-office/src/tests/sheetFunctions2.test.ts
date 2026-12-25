@@ -184,6 +184,12 @@ describe("INTERCEPT", () => {
 			])
 		).toEqual({ C1: -1, D1: "!#N/A", E1: "!#N/A", F1: "!#DIV/0!" })
 	})
+
+	it("gives #DIV/0! for one x whose sum over its count is not the x itself", () => {
+		expect(
+			values("INTERCEPT({1,2,3},{0.1,0.1,0.1})", "FORECAST(5,{1,2,3},{0.1,0.1,0.1})", 'INTERCEPT({"a",1,2,3},{9,0.1,0.1,0.1})')
+		).toEqual(["!#DIV/0!", "!#DIV/0!", "!#DIV/0!"])
+	})
 })
 
 describe("PERMUT and PERMUTATIONA", () => {
@@ -259,14 +265,23 @@ describe("PERCENTRANK, PERCENTRANK.INC and PERCENTRANK.EXC", () => {
 		).toEqual([0.083, 0.916, 0.66, 0.25, 0.6666])
 	})
 
-	it("gives #NUM! for no numbers or a significance below 1, and #VALUE! for x outside the numbers", () => {
+	it("gives #NUM! for no numbers or a significance below 1, and #N/A for x outside the numbers", () => {
 		// "If the array is empty, PERCENTRANK returns the #NUM! error value." "If significance < 1, PERCENTRANK
-		// returns the #NUM! error value."
+		// returns the #NUM! error value." The pages are silent on x outside the numbers: Excel gives #N/A, which IFNA
+		// catches.
 		expect(
 			calculate([
 				["'a", "=PERCENTRANK(A1:A2,1)", "=PERCENTRANK.INC({1,2},1,0)", "=PERCENTRANK.EXC({1,2},0)", "=PERCENTRANK.INC({1,2},3)"]
 			])
-		).toEqual({ B1: "!#NUM!", C1: "!#NUM!", D1: "!#VALUE!", E1: "!#VALUE!" })
+		).toEqual({ B1: "!#NUM!", C1: "!#NUM!", D1: "!#N/A", E1: "!#N/A" })
+		expect(
+			values(
+				'IFNA(PERCENTRANK({1,2},0),"out")',
+				'IFNA(PERCENTRANK.INC({1,2},3),"out")',
+				'IFNA(PERCENTRANK.EXC({1,2},3),"out")',
+				"PERCENTRANK.INC({1,2},3,0)"
+			)
+		).toEqual(["out", "out", "out", "!#NUM!"])
 	})
 })
 
@@ -531,6 +546,30 @@ describe("LINEST, LOGEST and GROWTH", () => {
 		// "if the data points of the known_y's argument are 0 and the data points of the known_x's argument are 1:
 		// LINEST returns a value of 0."
 		expect(grid("LINEST({0;0;0},{1;1;1})", 1, 2)).toEqual([[0, 0]])
+	})
+
+	it("leaves a constant predictor out whatever its rounding, and keeps one that varies far from 0", () => {
+		// 0.1 three times over sums to more than 0.3; 0.1+0.2 is not 0.3 in the last digit.
+		for (const xs of ["{0.1;0.1;0.1}", "{0.3;0.30000000000000004;0.3}"]) {
+			const slope = values(`INDEX(LINEST({2;4;7},${xs}),1,1)`, `INDEX(LOGEST({2;4;7},${xs}),1,1)`)
+
+			expect(slope).toEqual([0, 1])
+			expect(rounded(values(`INDEX(LINEST({2;4;7},${xs}),1,2)`, `INDEX(GROWTH({2;4;7},${xs},4),1,1)`))).toEqual([
+				4.333333333, 3.825862366
+			])
+		}
+
+		expect(
+			rounded(
+				values(
+					"INDEX(LINEST({1;2;3;4},{10000001;10000002;10000003;10000004}),1,1)",
+					"INDEX(LINEST({1;2;3},{1000000000000001;1000000000000002;1000000000000003}),1,1)",
+					"INDEX(LINEST({1;2;3},{45000.00001;45000.00002;45000.00003}),1,1)/100000",
+					"INDEX(LINEST({1;2;3},{1E+200;2E+200;3E+200}),1,1)"
+				),
+				4
+			)
+		).toEqual([1, 1, 1, "!#NUM!"])
 	})
 
 	it("gives #N/A for seb without a constant, and #VALUE! for text in the data", () => {

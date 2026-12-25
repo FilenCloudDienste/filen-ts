@@ -12,6 +12,7 @@ import {
 	type PluginState
 } from "./plugin"
 import { given } from "./shape"
+import { centre } from "./statistics"
 
 // Matrix and regression functions as support.microsoft.com defines them: MDETERM, MINVERSE, MUNIT, LINEST, LOGEST
 // and GROWTH.
@@ -166,20 +167,35 @@ export interface Fit {
 // nothing ("collinearity", LINEST's page): it is left out, its coefficient and standard error 0.
 const REDUNDANT = 1e-12
 
-// The fit by modified Gram-Schmidt (orthogonalized twice) on the predictors, centered when there is a constant.
-export function regress(ys: Float64Array, xs: readonly Float64Array[], withConstant: boolean): Fit {
+// So is one whose remainder is no more than rounding: that of its values, or that of the predictors before it as far as
+// it is made of them. A constant column's is, when its values differ in their last digit (0.3 and 0.1+0.2); so is that of
+// a column of hours after the dates and times it repeats. A power of fine steps on large numbers (the cube of hourly dates
+// and times over a day or two) comes that close too and is left out with them.
+const ROUNDING = 2
+
+// The rounding in the length of a predictor: an EPSILON of its largest value in each, none in whole numbers.
+function roundingOf(values: Float64Array): number {
+	let most = 0
+	let whole = true
+
+	for (const value of values) {
+		most = Math.max(most, Math.abs(value))
+		whole &&= Number.isSafeInteger(value)
+	}
+
+	return whole ? 0 : most * Math.sqrt(values.length) * Number.EPSILON
+}
+
+// The fit by modified Gram-Schmidt (orthogonalized twice) on the predictors, centered when there is a constant; #NUM!
+// where the sums overflow.
+export function regress(ys: Float64Array, xs: readonly Float64Array[], withConstant: boolean): Fit | CellError {
 	const n = ys.length
 	const k = xs.length
-	const mean = (values: Float64Array): number => {
-		let sum = 0
-
-		for (const value of values) sum += value
-
-		return sum / values.length
-	}
-	const yMean = withConstant ? mean(ys) : 0
-	const xMeans = xs.map(x => (withConstant ? mean(x) : 0))
+	const yMean = withConstant ? centre(ys) : 0
+	const xMeans = xs.map(x => (withConstant ? centre(x) : 0))
 	const basis: Float64Array[] = []
+	// The rounding in each vector of the basis, as a share of its length.
+	const noise: number[] = []
 	// R by columns of the predictors in the model: column j holds R[0..j][j].
 	const columns: Float64Array[] = []
 	const used: boolean[] = []
@@ -191,6 +207,12 @@ export function regress(ys: Float64Array, xs: readonly Float64Array[], withConst
 		const v = new Float64Array(n)
 
 		for (let i = 0; i < n; i++) v[i] = (x[i] as number) - shift
+
+		// The mean of large numbers is rounded: what that leaves of it in the deviations goes too, or a column repeating
+		// another but for a constant would keep it as a remainder.
+		const left = withConstant ? centre(v) : 0
+
+		if (left !== 0) for (let i = 0; i < n; i++) v[i] = (v[i] as number) - left
 
 		const length = Math.sqrt(dot(v, v))
 		const r = new Float64Array(basis.length + 1)
@@ -206,7 +228,16 @@ export function regress(ys: Float64Array, xs: readonly Float64Array[], withConst
 
 		const rest = Math.sqrt(dot(v, v))
 
-		if (length === 0 || rest <= length * REDUNDANT) {
+		if (!Number.isFinite(length) || !Number.isFinite(rest)) return numError()
+
+		const own = roundingOf(x)
+		let squares = own ** 2
+
+		for (let index = 0; index < basis.length; index++) squares += ((r[index] as number) * (noise[index] as number)) ** 2
+
+		const rounding = Math.sqrt(squares)
+
+		if (rest <= Math.max(length * REDUNDANT, own * ROUNDING, rounding)) {
 			used.push(false)
 			continue
 		}
@@ -215,6 +246,7 @@ export function regress(ys: Float64Array, xs: readonly Float64Array[], withConst
 
 		r[basis.length] = rest
 		basis.push(v)
+		noise.push(rounding / rest)
 		columns.push(r)
 		used.push(true)
 		kept.push(j)
@@ -270,6 +302,8 @@ export function regress(ys: Float64Array, xs: readonly Float64Array[], withConst
 		slopes[column] = beta[index] as number
 		constant -= (beta[index] as number) * (xMeans[column] as number)
 	})
+
+	if (!Number.isFinite(constant) || !slopes.every(slope => Number.isFinite(slope))) return numError()
 
 	const ssresid = dot(residual, residual)
 	const df = n - m - (withConstant ? 1 : 0)
@@ -504,7 +538,9 @@ export class MatrixFunctions extends SheetFunctionPlugin {
 
 				if (ys === null) return numError()
 
-				return regressionArray(regress(ys, data.xs, withConstant), withConstant, stats, exponential)
+				const fit = regress(ys, data.xs, withConstant)
+
+				return fit instanceof CellError ? fit : regressionArray(fit, withConstant, stats, exponential)
 			}
 		)
 	}
@@ -546,6 +582,9 @@ export class MatrixFunctions extends SheetFunctionPlugin {
 				if (ys === null) return numError()
 
 				const fit = regress(ys, data.xs, withConstant)
+
+				if (fit instanceof CellError) return fit
+
 				const k = data.xs.length
 				const at = (values: ArrayLike<number>): number => {
 					let sum = fit.constant

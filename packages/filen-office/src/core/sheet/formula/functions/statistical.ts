@@ -1,18 +1,29 @@
-import { CellError, EmptyValue, FunctionArgumentType, SimpleRangeValue, type ImplementedFunctions } from "hyperformula"
+import {
+	CellError,
+	EmptyValue,
+	FunctionArgumentType,
+	HyperFormula,
+	SimpleRangeValue,
+	type FunctionPlugin,
+	type ImplementedFunctions
+} from "hyperformula"
+import { regress } from "./matrix"
 import {
 	ARRAY_ARGUMENTS,
 	naError,
 	numError,
 	rawNumber,
+	refError,
 	SheetFunctionPlugin,
 	unwrap,
 	valueError,
 	type PluginAst,
 	type PluginCall,
 	type PluginScalar,
-	type PluginState
+	type PluginState,
+	type PluginValue
 } from "./plugin"
-import { kurtosis, linearFit, mode, modes, rangeNumbers } from "./statistics"
+import { countBelow, keptNumbers, kurtosis, linearFit, mode, modes, rangeNumbers, sortedNumbers } from "./statistics"
 
 // Statistical functions the engine lacks, as support.microsoft.com defines them.
 
@@ -31,98 +42,6 @@ const FORECASTS = {
 		{ argumentType: FunctionArgumentType.RANGE }
 	],
 	...ARRAY_ARGUMENTS
-}
-
-// Least squares over columns of predictors (each row one observation), with or without an intercept: the
-// coefficients [b, m1, m2, ...] (b 0 without one), or #NUM! when the predictors are not independent. With an intercept
-// the predictors and ys are centred on their means first, so an offset (dates) cannot cancel the spread away. The
-// normal equations are scaled to unit diagonal before solving, so whether predictors are independent does not depend
-// on the units of any of them.
-function leastSquares(ys: readonly number[], xs: readonly (readonly number[])[], intercept: boolean): number[] | CellError {
-	const k = xs[0]?.length ?? 0
-	const n = ys.length
-	const xMeans = new Array<number>(k).fill(0)
-	let yMean = 0
-
-	if (intercept && n > 0) {
-		ys.forEach((y, row) => {
-			const observed = xs[row]
-
-			yMean += y
-
-			for (let j = 0; j < k; j++) xMeans[j] = (xMeans[j] ?? 0) + (observed?.[j] ?? 0)
-		})
-
-		yMean /= n
-
-		for (let j = 0; j < k; j++) xMeans[j] = (xMeans[j] ?? 0) / n
-	}
-
-	// The normal equations, augmented: [XᵀX | Xᵀy].
-	const matrix = Array.from({ length: k }, () => new Array<number>(k + 1).fill(0))
-	const line = new Array<number>(k).fill(0)
-
-	ys.forEach((y, row) => {
-		const observed = xs[row]
-		const target = y - yMean
-
-		for (let j = 0; j < k; j++) line[j] = (observed?.[j] ?? 0) - (xMeans[j] ?? 0)
-
-		for (let i = 0; i < k; i++) {
-			const equation = matrix[i] as number[]
-			const value = line[i] ?? 0
-
-			for (let j = 0; j < k; j++) equation[j] = (equation[j] ?? 0) + value * (line[j] ?? 0)
-
-			equation[k] = (equation[k] ?? 0) + value * target
-		}
-	})
-
-	// Each equation and unknown divided by the square root of its column's sum of squares (a constant column, or an
-	// empty one, is no predictor), so every diagonal entry is 1 whatever the units of each column.
-	const roots = matrix.map((equation, index) => Math.sqrt(equation[index] ?? 0))
-
-	if (!roots.every(root => root > 0 && Number.isFinite(root))) return numError()
-
-	matrix.forEach((equation, i) => {
-		const root = roots[i] ?? 1
-
-		for (let j = 0; j < k; j++) equation[j] = (equation[j] ?? 0) / (root * (roots[j] ?? 1))
-
-		equation[k] = (equation[k] ?? 0) / root
-	})
-
-	// Gauss-Jordan elimination down the diagonal (the matrix is symmetric and positive semi-definite, which needs no row
-	// exchanges). A pivot is then 1 - R² of its column on the columns before it, free of units and of the order of the
-	// rows: next to nothing when the column is a combination of them.
-	for (let column = 0; column < k; column++) {
-		const top = matrix[column] as number[]
-		const pivot = top[column] ?? 0
-
-		if (!(pivot > 1e-12)) return numError()
-
-		for (let row = 0; row < k; row++) {
-			if (row === column) continue
-
-			const equation = matrix[row] as number[]
-			const factor = (equation[column] ?? 0) / pivot
-
-			if (factor === 0) continue
-
-			for (let j = column; j <= k; j++) equation[j] = (equation[j] ?? 0) - factor * (top[j] ?? 0)
-		}
-	}
-
-	// Back to each column's own units.
-	const slopes = matrix.map((equation, index) => (equation[k] ?? 0) / (equation[index] ?? 1) / (roots[index] ?? 1))
-
-	if (!intercept) return [0, ...slopes]
-
-	let constant = yMean
-
-	for (let j = 0; j < k; j++) constant -= (slopes[j] ?? 0) * (xMeans[j] ?? 0)
-
-	return [constant, ...slopes]
 }
 
 export class StatisticalFunctions extends SheetFunctionPlugin {
@@ -221,17 +140,27 @@ export class StatisticalFunctions extends SheetFunctionPlugin {
 
 	private rank(ast: PluginCall, state: PluginState, name: string, average: boolean): unknown {
 		return this.runFunction(ast.args, state, this.metadata(name), (number: number, ref: SimpleRangeValue, order: number) => {
-			const numbers: number[] = []
-			const error = rangeNumbers(ref.data, numbers)
-
-			if (error !== null) return error
-
+			const sorted = keptNumbers(this.dependencyGraph, ref)
 			let before = 0
 			let ties = 0
 
-			for (const value of numbers) {
-				if (value === number) ties++
-				else if (order === 0 ? value > number : value < number) before++
+			if (sorted instanceof CellError) return sorted
+
+			if (sorted !== null) {
+				const below = countBelow(sorted, number, false)
+
+				ties = countBelow(sorted, number, true) - below
+				before = order === 0 ? sorted.length - below - ties : below
+			} else {
+				const numbers: number[] = []
+				const error = rangeNumbers(ref.data, numbers)
+
+				if (error !== null) return error
+
+				for (const value of numbers) {
+					if (value === number) ties++
+					else if (order === 0 ? value > number : value < number) before++
+				}
 			}
 
 			if (ties === 0) return naError()
@@ -265,7 +194,9 @@ export class StatisticalFunctions extends SheetFunctionPlugin {
 	}
 
 	// TREND(known_ys, [known_xs], [new_xs], [const]): the least-squares line (or plane, with several predictors) at
-	// new_xs, as an array of new_xs's shape. known_xs defaults to 1, 2, 3, ...; new_xs to known_xs.
+	// new_xs, as an array of new_xs's shape. known_xs defaults to 1, 2, 3, ...; new_xs to known_xs. A predictor that adds
+	// nothing (constant, or a combination of those before it) is left out of the fit, as LINEST leaves it out; new_xs
+	// without a value for each of several predictors is #REF!.
 	trend(ast: PluginCall, state: PluginState): unknown {
 		return this.runFunction(
 			ast.args,
@@ -307,14 +238,18 @@ export class StatisticalFunctions extends SheetFunctionPlugin {
 				if (known instanceof CellError) return known
 				if (known.length !== n) return naError()
 
-				const coefficients = leastSquares(ys, known, intercept)
+				const k = known[0]?.length ?? 1
+				const fit = regress(
+					Float64Array.from(ys),
+					Array.from({ length: k }, (_, j) => Float64Array.from(known, values => values[j] ?? 0)),
+					intercept
+				)
 
-				if (coefficients instanceof CellError) return coefficients
+				if (fit instanceof CellError) return fit
 
 				const targetRows = newXs?.data ?? xRows
-				const k = known[0]?.length ?? 1
 				const predict = (values: readonly number[]): number =>
-					values.reduce((total, value, index) => total + value * (coefficients[index + 1] ?? 0), coefficients[0] ?? 0)
+					values.reduce((total, value, index) => total + value * (fit.slopes[index] ?? 0), fit.constant)
 
 				if (k === 1) {
 					const out: number[][] = []
@@ -339,6 +274,7 @@ export class StatisticalFunctions extends SheetFunctionPlugin {
 				const targets = observations(targetRows, false)
 
 				if (targets instanceof CellError) return targets
+				if (targets[0]?.length !== k) return refError()
 
 				const results = targets.map(predict)
 
@@ -378,6 +314,73 @@ export class StatisticalFunctions extends SheetFunctionPlugin {
 			}
 
 			return SimpleRangeValue.onlyNumbers(counts.map(count => [count]))
+		})
+	}
+}
+
+type EngineMethod = (this: FunctionPlugin, ast: PluginCall, state: PluginState) => unknown
+
+let installed = false
+
+// The engine's MEDIAN, LARGE, SMALL, PERCENTILE and QUARTILE (which copy and sort their range at every call) reading the
+// numbers kept in order for the calls over it (sortedNumbers), once. Otherwise as the engine's: k truncated, past the
+// count #NUM!, as is any of them of no numbers.
+export function installOrderStatistics(): void {
+	if (installed) return
+
+	installed = true
+
+	const prototype = HyperFormula.getFunctionPlugin("MEDIAN")?.prototype as unknown as
+		| Partial<Record<"median" | "large" | "small", EngineMethod>>
+		| undefined
+
+	if (prototype?.median === undefined || prototype.large === undefined || prototype.small === undefined) throw new Error("No MEDIAN")
+
+	// What PERCENTILE, QUARTILE and their variants read their range with.
+	const percentiles = HyperFormula.getFunctionPlugin("PERCENTILE.INC")?.prototype as unknown as
+		| { getSortedValues?: (this: FunctionPlugin, range: SimpleRangeValue) => Float64Array | CellError }
+		| undefined
+
+	if (percentiles?.getSortedValues === undefined) throw new Error("No PERCENTILE")
+
+	percentiles.getSortedValues = function (range) {
+		const sorted = sortedNumbers(this.dependencyGraph, range)
+
+		return sorted instanceof CellError || sorted.length > 0 ? sorted : numError()
+	}
+
+	prototype.median = function (ast, state) {
+		return this.runFunction(ast.args, state, this.metadata("MEDIAN"), (...args: PluginValue[]) => {
+			const [only] = args
+			const numbers =
+				args.length === 1 && only instanceof SimpleRangeValue
+					? sortedNumbers(this.dependencyGraph, only)
+					: this.arithmeticHelper.coerceNumbersExactRanges(args)
+
+			if (numbers instanceof CellError) return numbers
+
+			const sorted = numbers instanceof Float64Array ? numbers : Float64Array.from(numbers).sort()
+			const upper = sorted[sorted.length >> 1]
+
+			if (upper === undefined) return numError()
+
+			return sorted.length % 2 === 0 ? ((sorted[sorted.length / 2 - 1] as number) + upper) / 2 : upper
+		})
+	}
+
+	prototype.large = function (ast, state) {
+		return this.runFunction(ast.args, state, this.metadata("LARGE"), (range: SimpleRangeValue, k: number) => {
+			const sorted = sortedNumbers(this.dependencyGraph, range)
+
+			return sorted instanceof CellError ? sorted : (sorted[sorted.length - Math.trunc(k)] ?? numError())
+		})
+	}
+
+	prototype.small = function (ast, state) {
+		return this.runFunction(ast.args, state, this.metadata("SMALL"), (range: SimpleRangeValue, k: number) => {
+			const sorted = sortedNumbers(this.dependencyGraph, range)
+
+			return sorted instanceof CellError ? sorted : (sorted[Math.trunc(k) - 1] ?? numError())
 		})
 	}
 }

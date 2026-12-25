@@ -1,3 +1,6 @@
+import { CellError } from "hyperformula"
+import { rawNumber, type PluginScalar } from "./functions/plugin"
+
 // What COUNTIF, COUNTIFS, SUMIF, SUMIFS, AVERAGEIF, AVERAGEIFS, MAXIFS and MINIFS (functions/criteria.ts) keep between
 // calls. A column of n SUMIF(B:B,Bn,C:C) reads its ranges n times at each recalculation. The calls over one set of ranges
 // (a group) keep their results by function and criteria, for a column whose criteria repeat. The ranges starting at one
@@ -11,6 +14,8 @@
 // Within one recalculation every cell a range covers is calculated before what reads the range, but not those below it:
 // columns are read only as far down as the range of the call, so what they hold stays true until the next change
 // reported.
+// RANK, PERCENTRANK, PERCENTILE, QUARTILE and their variants, MEDIAN, LARGE and SMALL (functions/statistics.ts
+// sortedNumbers) read one range in the same way: its group keeps the range's numbers in order.
 
 export interface CriteriaGraph {
 	readonly lazilyTransformingAstService: { version(): number }
@@ -39,6 +44,9 @@ export interface CriteriaGroup {
 	// The area each operand of a call reads (COUNTIF reads one range as both values and condition).
 	readonly slots: readonly number[]
 	results: Map<string, number> | null
+	// The numbers of a group of one range in ascending order, or the range's first error; undefined before the first call
+	// that wants them, null until they are read.
+	numbers: Float64Array | CellError | null | undefined
 }
 
 // The key an equality criterion finds a cell's value by, undefined for one none finds.
@@ -144,6 +152,8 @@ function dropGroup(registry: Registry, key: string, group: CriteriaGroup): void 
 		registry.columns.delete(columns.key)
 		registry.columns.set(columns.key, columns)
 	}
+
+	if (group.numbers instanceof Float64Array) registry.cells -= group.numbers.length
 }
 
 // The columns longest without a group reading them, which make way for others; undefined where there are none. Those
@@ -339,7 +349,7 @@ export function criteriaGroup(graph: CriteriaGraph, ranges: readonly CriteriaRan
 		})
 	}
 
-	const group: CriteriaGroup = { areas, slots, results: null }
+	const group: CriteriaGroup = { areas, slots, results: null, numbers: undefined }
 
 	groups.set(key, group)
 
@@ -410,6 +420,56 @@ export function criteriaValues(graph: CriteriaGraph, group: CriteriaGroup, opera
 	registry.cells += count - from
 
 	return values
+}
+
+// The numbers of a range in ascending order (text, logical values and empty cells left out), or its first error row by
+// row, read once from the second call over it; null where the caller reads the range itself (as criteriaValues). Not to
+// be changed by the caller.
+export function criteriaNumbers(graph: CriteriaGraph, range: CriteriaRange): Float64Array | CellError | null {
+	const count = range.height * range.width
+
+	if (count < MIN_CELLS) return null
+
+	const group = criteriaGroup(graph, [range])
+
+	if (group === null) return null
+
+	const known = group.numbers
+
+	if (known !== null && known !== undefined) return known
+
+	const registry = registries.get(graph)
+
+	if (known === undefined || registry === undefined || !room(registry, count, true)) {
+		group.numbers = null
+
+		return null
+	}
+
+	const numbers = new Float64Array(count)
+	const { sheet, top, left, height, width } = range
+	let found = 0
+
+	for (let row = 0; row < height; row++) {
+		for (let col = 0; col < width; col++) {
+			const value = graph.getScalarValue({ sheet, row: top + row, col: left + col })
+
+			if (value instanceof CellError) {
+				group.numbers = value
+
+				return value
+			}
+
+			const number = rawNumber(value as PluginScalar)
+
+			if (number !== undefined) numbers[found++] = number
+		}
+	}
+
+	group.numbers = (found === count ? numbers : numbers.slice(0, found)).sort()
+	registry.cells += found
+
+	return group.numbers
 }
 
 // Where a group's operand holds a value whose key (`keyOf`) is one of `keys`, from the index of its values by that key;

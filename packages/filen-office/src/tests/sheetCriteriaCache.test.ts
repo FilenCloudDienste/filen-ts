@@ -10,6 +10,8 @@ import {
 } from "../core/sheet/formula/criteriaCache"
 import { engineCellFormula } from "../core/sheet/refs/formulaRefs"
 import { rng } from "./mulberry32"
+import { cells, changeOf, firstTile, openFixture, tileTexts } from "./sheetSessionFixtures"
+import { budget, cpuMs } from "./timing"
 
 type Typed = string | number | boolean | null
 
@@ -556,6 +558,332 @@ describe("criteria functions finding equal cells by index", () => {
 			for (const row of [0, 7, 8, n - 1]) expect(engine.result(0, row, 3)).toEqual(fresh.result(0, row, 3))
 		} finally {
 			fresh.destroy()
+			engine.destroy()
+		}
+	})
+})
+
+// The functions orderFormulas gives.
+const ORDERS = 13
+
+// The rank and order functions over one block, calculated here from its values row by row (an error as "!" and its
+// text): what the engine gives whether it reads the block or the numbers kept of it.
+function naive(block: readonly Typed[], x: number, k: number): unknown[] {
+	const error = block.find(value => typeof value === "string" && value.startsWith("!"))
+
+	if (error !== undefined) return Array.from({ length: ORDERS }, () => error)
+
+	const numbers = block.filter(value => typeof value === "number")
+	const sorted = [...numbers].sort((a, z) => a - z)
+	const n = numbers.length
+	const below = numbers.filter(value => value < x).length
+	const equal = numbers.filter(value => value === x).length
+	const above = n - below - equal
+	const ranked = (place: number): unknown => (equal === 0 ? "!#N/A" : place)
+	const share = (exclusive: boolean): unknown => {
+		if (n === 0) return "!#NUM!"
+
+		const place = (count: number): number => (n === 1 ? 1 : exclusive ? (count + 1) / (n + 1) : count / (n - 1))
+		const cut = (value: number): number => Math.floor(Number((value * 1e6).toPrecision(15))) / 1e6
+
+		if (equal > 0) return cut(place(below))
+		if (below === 0 || above === 0) return "!#N/A"
+
+		const lower = sorted[below - 1] ?? 0
+		const upper = sorted[below] ?? 0
+		const low = place(sorted.indexOf(lower))
+
+		return cut(low + ((x - lower) / (upper - lower)) * (place(below) - low))
+	}
+	const middle = n >> 1
+	// The value at a place counted from 1, between two values where it is no whole number.
+	const between = (place: number): unknown => {
+		const lower = sorted[Math.floor(place) - 1]
+
+		return lower === undefined || place > n ? "!#NUM!" : lower + (place % 1) * ((sorted[Math.floor(place)] ?? lower) - lower)
+	}
+
+	return [
+		ranked(above + 1),
+		ranked(below + 1),
+		ranked(above + (equal + 1) / 2),
+		share(false),
+		share(true),
+		sorted[n - k] ?? "!#NUM!",
+		sorted[k - 1] ?? "!#NUM!",
+		n === 0 ? "!#NUM!" : n % 2 === 0 ? ((sorted[middle - 1] ?? 0) + (sorted[middle] ?? 0)) / 2 : sorted[middle],
+		n === 0 ? "!#NUM!" : ((sorted[0] ?? 0) + (sorted[n - 1] ?? 0)) / 2,
+		between((k / 128) * (n - 1) + 1),
+		between((k / 128) * (n + 1)),
+		between(((k % 5) / 4) * (n - 1) + 1),
+		between((((k % 3) + 1) / 4) * (n + 1))
+	].map(value => (value === 0 ? 0 : value))
+}
+
+function orderFormulas(block: string, x: string, k: string): Typed[] {
+	return [
+		`=RANK(${x},${block})`,
+		`=RANK.EQ(${x},${block},1)`,
+		`=RANK.AVG(${x},${block})`,
+		`=PERCENTRANK.INC(${block},${x},6)`,
+		`=PERCENTRANK.EXC(${block},${x},6)`,
+		// Truncated to k.
+		`=LARGE(${block},${k}+0.9)`,
+		`=SMALL(${block},${k})`,
+		`=MEDIAN(${block})`,
+		`=MEDIAN(LARGE(${block},1),SMALL(${block},1))`,
+		`=PERCENTILE(${block},${k}/128)`,
+		`=PERCENTILE.EXC(${block},${k}/128)`,
+		// Truncated to the quartile.
+		`=QUARTILE(${block},MOD(${k},5)+0.9)`,
+		`=QUARTILE.EXC(${block},MOD(${k},3)+1)`
+	]
+}
+
+// A value of the block as the sheet's column B makes it of column A: a formula, so its change is the engine's to report.
+function doubled(value: Typed): Typed {
+	return typeof value === "number" ? value * 2 : (value ?? 0)
+}
+
+const ERRORS: Record<string, Typed> = { "=1/0": "!#DIV/0!", "=NA()": "!#N/A" }
+
+function read(value: Typed): Typed {
+	return (typeof value === "string" ? ERRORS[value] : undefined) ?? value
+}
+
+describe("rank and order functions keeping their range's numbers in order", () => {
+	const HEIGHT = 40
+	const VALUES: Typed[] = [3, 3, 7, -2, 0, -0, 12.5, 7, 1, "x", "'9", true, null, 5, 3]
+
+	// Values in A, their formulas in B, an x and a k in C and D, and in E.. the functions over A:B.
+	function orderSheet(values: readonly Typed[], count: number): Typed[][] {
+		return values.map((value, r) => {
+			const n = String(r + 1)
+
+			return [
+				value,
+				`=IF(ISNUMBER(A${n}),A${n}*2,A${n})`,
+				(r % 30) - 6 + (r % 3 === 0 ? 0.5 : 0),
+				r * 2 + 1,
+				...orderFormulas(`$A$1:$B$${String(count)}`, `$C${n}`, `$D${n}`)
+			]
+		})
+	}
+
+	function shown(engine: FormulaEngine, row: number): unknown[] {
+		return Array.from({ length: ORDERS }, (_, index) => {
+			const result = engine.result(0, row, 4 + index)
+
+			return result.error === true ? `!${String(result.value)}` : result.value
+		})
+	}
+
+	function expectOrders(engine: FormulaEngine, rows: readonly (readonly Typed[])[], values: readonly Typed[], message: string): void {
+		const block = values.flatMap(value => [read(value), read(doubled(value))])
+
+		rows.forEach((row, r) => {
+			if (row.length < 5) return
+
+			expect(shown(engine, r), `${message}, row ${String(r + 1)}`).toEqual(naive(block, Number(row[2]), Number(row[3])))
+		})
+	}
+
+	it("give what the range's values give after every edit: ties, text, blanks, errors and recalculated values", () => {
+		const next = rng(11)
+		const values = Array.from({ length: HEIGHT }, () => VALUES[Math.floor(next() * VALUES.length)] ?? null)
+		const rows = orderSheet(values, HEIGHT)
+		const engine = build(rows)
+		const failed = new Set<number>()
+
+		try {
+			expectOrders(engine, rows, values, "built")
+
+			for (let step = 0; step < 60; step++) {
+				// An error typed now and then, all taken out again a few steps later.
+				const clearing = step % 6 === 5
+				const edits = clearing ? [...failed] : [Math.floor(next() * HEIGHT)]
+
+				if (clearing) failed.clear()
+
+				const changes = edits.map(row => {
+					const kind = next()
+					const value =
+						!clearing && kind < 0.15
+							? "=1/0"
+							: !clearing && kind < 0.3
+								? "=NA()"
+								: (VALUES[Math.floor(next() * VALUES.length)] ?? null)
+
+					if (typeof value === "string" && value.startsWith("=")) failed.add(row)
+					else failed.delete(row)
+
+					values[row] = value
+
+					return { row, col: 0, content: content(value) }
+				})
+
+				if (changes.length > 0) engine.set(0, changes)
+
+				expectOrders(engine, rows, values, `step ${String(step)}`)
+			}
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	it("follow rows inserted into and removed from their range", () => {
+		const values: Typed[] = Array.from({ length: HEIGHT }, (_, r) => (r * 7) % 13)
+		const rows = orderSheet(values, HEIGHT)
+		const engine = build(rows)
+
+		try {
+			expectOrders(engine, rows, values, "built")
+
+			// The new rows hold a value in A alone: B's blank there is no 0.
+			engine.insert(0, "rows", 10, 2)
+			engine.set(0, [
+				{ row: 10, col: 0, content: 6 },
+				{ row: 11, col: 0, content: 100 }
+			])
+			rows.splice(10, 0, [], [])
+
+			const block = [...values.flatMap(value => [value, doubled(value)]), 6, 100]
+			const expected = (row: readonly Typed[]): unknown[] => naive(block, Number(row[2]), Number(row[3]))
+
+			rows.forEach((row, r) => {
+				if (row.length > 0) expect(shown(engine, r), `inserted, row ${String(r + 1)}`).toEqual(expected(row))
+			})
+
+			engine.remove(0, "rows", 10, 2)
+			rows.splice(10, 2)
+			expectOrders(engine, rows, values, "removed")
+
+			engine.remove(0, "rows", 0, 3)
+			rows.splice(0, 3)
+			values.splice(0, 3)
+			expectOrders(engine, rows, values, "removed from the top")
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	it("read a circle's latest values at each round of an iteration", () => {
+		// C1 = B1 and C1:C40's largest is read three times in each round: B1 = 1 + B1/2 settles at 2, or at 6 with a 10 in C2.
+		const rows: EngineSheet["rows"] = [[null, "=1+(LARGE(C1:C40,1)+LARGE(C1:C40,1)+LARGE(C1:C40,1))/6", "=B1"]]
+
+		for (let r = 1; r < 40; r++) rows.push([null, null, 0])
+
+		const engine = new FormulaEngine(
+			[{ name: "S", rows, formulas: [] }],
+			[],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			{ count: 100, delta: 0.000_001 }
+		)
+
+		try {
+			expect(engine.result(0, 0, 1).value).toBeCloseTo(2, 4)
+			engine.set(0, [{ row: 1, col: 2, content: 10 }])
+			expect(engine.result(0, 0, 1).value).toBeCloseTo(6, 4)
+			engine.set(0, [{ row: 1, col: 2, content: 0 }])
+			expect(engine.result(0, 0, 1).value).toBeCloseTo(2, 4)
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	// A1:A40 holds 1 to 40. D1 reads it several times, F1 again; the table gives D1 for A1 = 100, 0 and 7. What the
+	// table calculates with the input's other values is not kept for the cells calculated after it.
+	it("read a data table's input value for it alone, and an edit undone", async () => {
+		const row = (n: number, more = ""): string => `<row r="${String(n)}"><c r="A${String(n)}"><v>${String(n)}</v></c>${more}</row>`
+		const formula = "LARGE(A1:A40,1)+1000*SMALL(A1:A40,1)+1000000*RANK(A2,A1:A40,1)"
+		const tables = [100, 0, 7].map(
+			(value, index) =>
+				`<c r="H${String(index + 3)}"><v>${String(value)}</v></c><c r="I${String(index + 3)}">${index === 0 ? '<f t="dataTable" ref="I3:I5" dt2D="0" dtr="0" r1="A1"/>' : ""}<v>0</v></c>`
+		)
+		const body = Array.from({ length: 40 }, (_, index) => {
+			const n = index + 1
+
+			if (n === 1) return row(n, `<c r="D1"><f>${formula}</f><v>0</v></c><c r="F1"><f>${formula}</f><v>0</v></c>`)
+			if (n === 2) return row(n, '<c r="I2"><f>D1</f><v>0</v></c>')
+
+			return row(n, tables[n - 3] ?? "")
+		}).join("")
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: `<sheetData>${body}</sheetData>` }] })
+		const sheet = info.sheets[0]?.id ?? 0
+		const read = async (): Promise<(string | undefined)[]> => {
+			const texts = tileTexts(await firstTile(session, sheet))
+
+			return ["0,3", "0,5", "2,8", "3,8", "4,8"].map(key => texts.get(key))
+		}
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[39, 0, "50"]]) }))
+		expect(await read()).toEqual(["2001050", "2001050", "1002100", "2000050", "1002050"])
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[1, 0, "60"]]) }))
+		expect(await read()).toEqual(["40001060", "40001060", "39003100", "40000060", "40003060"])
+		await session.undo()
+		expect(await read()).toEqual(["2001050", "2001050", "1002100", "2000050", "1002050"])
+		session.close()
+	})
+
+	it("read their range a few times per recalculation, not once per call", () => {
+		const n = 1000
+
+		for (const formula of [
+			"RANK(A?,A$1:A$#)",
+			"RANK.AVG(A?,A$1:A$#,1)",
+			"PERCENTRANK(A$1:A$#,A?)",
+			"LARGE(A$1:A$#,?)",
+			"MEDIAN(A$1:A$#)",
+			"PERCENTILE(A$1:A$#,?/#)",
+			"PERCENTILE.EXC(A$1:A$#,0.9)",
+			"QUARTILE(A$1:A$#,3)",
+			"QUARTILE.EXC(A$1:A$#,1)"
+		]) {
+			const engine = build(
+				Array.from({ length: n }, (_, r) => [
+					(r * 7919) % n,
+					`=${formula.replaceAll("?", String(r + 1)).replaceAll("#", String(n))}`
+				])
+			)
+
+			try {
+				const inner = Reflect.get(engine, "engine") as {
+					dependencyGraph: { getScalarValue: (address: unknown) => unknown; getCellValue: (address: unknown) => unknown }
+				}
+				const scalars = vi.spyOn(inner.dependencyGraph, "getScalarValue")
+				const values = vi.spyOn(inner.dependencyGraph, "getCellValue")
+
+				try {
+					engine.set(0, [{ row: 5, col: 0, content: 1_000_000 }])
+					expect(scalars.mock.calls.length + values.mock.calls.length, formula).toBeLessThan(n * 10)
+				} finally {
+					scalars.mockRestore()
+					values.mockRestore()
+				}
+			} finally {
+				engine.destroy()
+			}
+		}
+	})
+
+	it("rank 8,000 values in little time", () => {
+		const n = 8000
+		const engine = build(Array.from({ length: n }, (_, r) => [(r * 7919) % n, `=RANK(A${String(r + 1)},A$1:A$${String(n)})`]))
+
+		try {
+			const started = cpuMs()
+
+			engine.set(0, [{ row: 0, col: 0, content: n }])
+
+			expect(cpuMs() - started).toBeLessThan(budget(500))
+			expect(engine.result(0, 0, 1).value).toBe(1)
+		} finally {
 			engine.destroy()
 		}
 	})

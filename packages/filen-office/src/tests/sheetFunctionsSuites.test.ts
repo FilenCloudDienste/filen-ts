@@ -302,6 +302,8 @@ const LO_CONVERT_MTON = 'CONVERT: "Measurement ton (freight ton)" "MTON" is 40 c
 const LO_CONVERT_HWEIGHT = 'CONVERT: "Imperial hundredweight" is "uk_cwt" or "lcwt" ("hweight"), one unit: 1 exactly'
 const LO_PERCENTRANK =
 	'PERCENTRANK: significance counts decimals and cuts, not rounds ("If omitted, PERCENTRANK uses three digits (0.xxx)"; the pages give 0.555 for 5/9 and PERCENTRANK.EXC(A2:A10,5.43,1) as 0.3)'
+const LO_PERCENTRANK_OUTSIDE =
+	"PERCENTRANK: Microsoft's pages are silent on x outside the numbers; Excel gives #N/A (what IFNA(PERCENTRANK.INC(…),…) relies on), LibreOffice #VALUE!"
 const LO_SIGNIFICANCE = '"If significance < 1, PERCENTRANK returns the #NUM! error value."'
 const LO_TRIMMEAN = 'TRIMMEAN: "If percent < 0 or percent > 1, TRIMMEAN returns the #NUM! error value." (1 itself is not out of range)'
 const LO_ENCODEURL =
@@ -547,6 +549,8 @@ const LIBREOFFICE_DEVIATIONS: Readonly<Record<string, string>> = {
 	"statistical/fods/percentrank.exc.fods Sheet2!A12": LO_PERCENTRANK,
 	"statistical/fods/percentrank.exc.fods Sheet2!A13": LO_PERCENTRANK,
 	"statistical/fods/percentrank.exc.fods Sheet2!A25": LO_PERCENTRANK,
+	"statistical/fods/percentrank.exc.fods Sheet2!A19": LO_PERCENTRANK_OUTSIDE,
+	"statistical/fods/percentrank.exc.fods Sheet2!A20": LO_PERCENTRANK_OUTSIDE,
 	"statistical/fods/percentrank.exc.fods Sheet2!A21": LO_SIGNIFICANCE,
 	"statistical/fods/percentrank.exc.fods Sheet2!A22": LO_SIGNIFICANCE,
 	"statistical/fods/percentrank.fods Sheet2!A2": LO_PERCENTRANK,
@@ -558,6 +562,8 @@ const LIBREOFFICE_DEVIATIONS: Readonly<Record<string, string>> = {
 	"statistical/fods/percentrank.fods Sheet2!A12": LO_PERCENTRANK,
 	"statistical/fods/percentrank.fods Sheet2!A14": LO_PERCENTRANK,
 	"statistical/fods/percentrank.fods Sheet2!A15": LO_PERCENTRANK,
+	"statistical/fods/percentrank.fods Sheet2!A19": LO_PERCENTRANK_OUTSIDE,
+	"statistical/fods/percentrank.fods Sheet2!A20": LO_PERCENTRANK_OUTSIDE,
 	"statistical/fods/percentrank.fods Sheet2!A21": LO_SIGNIFICANCE,
 	"statistical/fods/percentrank.fods Sheet2!A22": LO_SIGNIFICANCE,
 	"statistical/fods/percentrank.inc.fods Sheet2!A2": LO_PERCENTRANK,
@@ -572,6 +578,8 @@ const LIBREOFFICE_DEVIATIONS: Readonly<Record<string, string>> = {
 	"statistical/fods/percentrank.inc.fods Sheet2!A25": LO_PERCENTRANK,
 	"statistical/fods/percentrank.inc.fods Sheet2!A27": LO_PERCENTRANK,
 	"statistical/fods/percentrank.inc.fods Sheet2!A28": LO_PERCENTRANK,
+	"statistical/fods/percentrank.inc.fods Sheet2!A19": LO_PERCENTRANK_OUTSIDE,
+	"statistical/fods/percentrank.inc.fods Sheet2!A20": LO_PERCENTRANK_OUTSIDE,
 	"statistical/fods/percentrank.inc.fods Sheet2!A21": LO_SIGNIFICANCE,
 	"statistical/fods/percentrank.inc.fods Sheet2!A22": LO_SIGNIFICANCE,
 	"statistical/fods/permut.fods Sheet2!A15": 'PERMUT: "If number ≤ 0 or if number_chosen < 0, PERMUT returns the #NUM! error value."',

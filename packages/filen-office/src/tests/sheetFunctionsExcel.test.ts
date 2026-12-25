@@ -444,6 +444,17 @@ describe("the app's functions, from their pages' examples", () => {
 		).toEqual({ A4: 4, B4: 4, C4: 3, D4: -0.151799637, E4: 3.25, F4: "!#N/A" })
 	})
 
+	it("KURT and the deviations of SUBTOTAL are 0 for one value over and over, whatever its rounding", () => {
+		// "If there are fewer than four data points, or if the standard deviation of the sample equals zero, KURT returns
+		// the #DIV/0! error value." Ten times 0.1 sums to less than 1.
+		expect(
+			calculate([
+				Array.from({ length: 10 }, () => 0.1),
+				["=KURT(A1:J1)", "=SUBTOTAL(7,A1:J1)", "=AGGREGATE(10,6,A1:J1)", "=KURT(5,5,5,5)"]
+			])
+		).toEqual({ A2: "!#DIV/0!", B2: 0, C2: 0, D2: "!#DIV/0!" })
+	})
+
 	it("TAKE, DROP, CHOOSECOLS and CHOOSEROWS", () => {
 		expect(
 			calculate([
@@ -1291,16 +1302,164 @@ describe("TREND's fit whatever the units of x", () => {
 		).toEqual({ A1: 3, B1: 2 })
 	})
 
-	it("gives #NUM! for collinear predictors, small or large", () => {
-		expect(
-			calculate([
-				[1, 1, 2, 10000001, 130000003],
-				[3, 2, 4, 10000002, 130000006],
-				[2, 3, 6, 10000003, 130000009],
-				[5, 4, 8, 10000004, 130000012],
-				["=INDEX(TREND(A1:A4,B1:C4),1,1)", "=INDEX(TREND(A1:A4,D1:E4),1,1)"]
+	it("leaves a collinear predictor out, small or large: the fit of the first alone", () => {
+		// LINEST, whose fit TREND's is, "checks for collinearity and removes any redundant X columns from the regression
+		// model" (support.microsoft.com "LINEST function").
+		const out = calculate([
+			[1, 1, 2, 10000001, 130000003],
+			[3, 2, 4, 10000002, 130000006],
+			[2, 3, 6, 10000003, 130000009],
+			[5, 4, 8, 10000004, 130000012],
+			[
+				"=INDEX(TREND(A1:A4,B1:C4),1,1)",
+				"=INDEX(TREND(A1:A4,D1:E4),1,1)",
+				"=INDEX(TREND(A1:A4,B1:B4),1,1)",
+				"=INDEX(TREND({1;2;3;4;5},{1,2;3,4;4,5;6,7;7,8},{9,11;12,14}),1,1)",
+				"=INDEX(TREND(A1:A4,D1:E4),4,1)"
+			]
+		])
+
+		// D5: the exponent of the page's example for GROWTH of e to those ys (learn.microsoft.com "Excel statistical
+		// functions: GROWTH"), 472.43 from Excel 2003 on.
+		expect(rounded(out)).toEqual({ A5: 1.1, B5: 1.1, C5: 1.1, D5: 6.157894737, E5: 4.4 })
+	})
+
+	it("leaves out a time given twice, as a date and in hours, in either order, whatever the rounding of the date", () => {
+		const known = [120, 95, 131, 104, 140, 99, 150, 118, 109, 160, 125, 138]
+		const out = calculate([
+			...known.map((y, index) => [y, 46000 + (index + 7) / 24, index + 7, 46000 + (index + 7) / 24]),
+			[
+				"=INDEX(TREND(A1:A12,B1:B12,46001),1,1)",
+				"=INDEX(TREND(A1:A12,B1:C12,{46001,24}),1,1)",
+				"=INDEX(TREND(A1:A12,C1:D12,{24,46001}),1,1)",
+				"=INDEX(LINEST(A1:A12,B1:C12),1,1)",
+				"=INDEX(LINEST(A1:A12,C1:D12),1,1)"
+			]
+		])
+
+		expect(rounded(out, 6)).toEqual({ A13: 151.4662, B13: 151.4662, C13: 151.4662, D13: 0, E13: 0 })
+	})
+
+	it("leaves out a whole number repeated but for a constant, in either order, at irregular steps", () => {
+		const days = [3, 4, 6, 9, 10, 11, 16, 17, 20, 24, 25, 27]
+		const hours = [0, 1, 3, 4, 7, 9, 10]
+		const cases = [
+			{ known: [12, 15, 14, 19, 22, 21, 30, 28, 35, 40, 39, 44], x: days.map(day => [20260100 + day, day]) },
+			{ known: [1, 2, 2, 3, 5, 5, 6], x: hours.map(hour => [1767225600 + hour * 3600, hour]) },
+			{ known: [1, 2, 2, 3, 5, 5, 6], x: hours.map(hour => [1767225600 + hour * 86400, hour]) }
+		]
+
+		for (const { known, x } of cases) {
+			const n = String(known.length)
+			const fit = (columns: string, row: number, column: number): string =>
+				`=INDEX(LINEST(A1:A${n},${columns}1:${columns === "B" ? "C" : "D"}${n},TRUE,TRUE),${String(row)},${String(column)})`
+			const out = calculate([
+				...known.map((y, at) => [y, x[at]?.[0] ?? 0, x[at]?.[1] ?? 0, x[at]?.[0] ?? 0]),
+				[fit("B", 1, 1), fit("C", 1, 1), fit("B", 4, 2), fit("C", 4, 2)]
 			])
-		).toEqual({ A5: "!#NUM!", B5: "!#NUM!" })
+			const row = String(known.length + 1)
+
+			expect([out[`A${row}`], out[`B${row}`], out[`C${row}`], out[`D${row}`]]).toEqual([0, 0, known.length - 2, known.length - 2])
+		}
+	})
+
+	it("keeps the powers of a date in the fit: the leading coefficient is that of the days counted from 0", () => {
+		const known = [120, 95, 131, 104, 140, 99, 150, 118, 109, 160, 125, 138]
+		const out = calculate([
+			...known.map((y, index) => [y, 46000 + index, index]),
+			[
+				"=INDEX(LINEST(A1:A12,B1:B12^{1,2}),1,1)",
+				"=INDEX(LINEST(A1:A12,C1:C12^{1,2}),1,1)",
+				"=INDEX(LINEST(A1:A12,B1:B12^{1,2,3}),1,1)",
+				"=INDEX(LINEST(A1:A12,C1:C12^{1,2,3}),1,1)"
+			]
+		])
+
+		expect(rounded(out, 4)).toEqual({ A13: 0.0407, B13: 0.0407, C13: -0.0219, D13: -0.0219 })
+	})
+
+	it("keeps the powers of days, hours and months in the fit where rounding leaves them enough", () => {
+		const cases = [
+			{ rows: 60, powers: "{1,2,3,4}", x: (at: number) => [46000 + at, at] },
+			{ rows: 30, powers: "{1,2,3,4}", x: (at: number) => [46000 + at, at] },
+			{ rows: 60, powers: "{1,2,3}", x: (at: number) => [46000 + at / 24, at / 24] },
+			{ rows: 10, powers: "{1,2,3}", x: (at: number) => [202401 + at, at] }
+		]
+
+		for (const { rows, powers, x } of cases) {
+			const last = String(rows)
+			const fit = (column: string, row: number): string =>
+				`=INDEX(LINEST(A1:A${last},${column}1:${column}${last}^${powers},TRUE,TRUE),${String(row)},1)`
+			const out = calculate([
+				...Array.from({ length: rows }, (_, at) => [100 + 30 * Math.sin((at * 5) / rows) + ((at * 7) % 5), ...x(at)]),
+				[fit("B", 1), fit("C", 1), fit("B", 3), fit("C", 3)]
+			])
+			const [far, near, farR2, nearR2] = ["A", "B", "C", "D"].map(column => Number(out[`${column}${String(rows + 1)}`]))
+
+			expect(Math.abs((far ?? 0) / (near ?? 0) - 1)).toBeLessThan(0.06)
+			expect(farR2).toBeCloseTo(nearR2 ?? 0, 2)
+		}
+	})
+
+	it("gives the mean of y for a constant x, whatever its rounding, and for a single observation", () => {
+		expect(
+			rounded(
+				calculate([
+					[
+						"=INDEX(TREND({2;4;7},{5;5;5},4),1,1)",
+						"=INDEX(TREND({2;4;7},{0.1;0.1;0.1},4),1,1)",
+						"=INDEX(TREND({2;4;7},{0.3;0.30000000000000004;0.3},4),1,1)",
+						"=INDEX(TREND({5},{1}),1,1)",
+						"=INDEX(TREND({1;2;4;5},{0.1,1;0.1,2;0.1,3;0.1,4}),1,1)",
+						"=INDEX(TREND({2;4;7},{0;0;0},4,FALSE),1,1)"
+					]
+				])
+			)
+		).toEqual({ A1: 4.333333333, B1: 4.333333333, C1: 4.333333333, D1: 5, E1: 0.9, F1: 0 })
+	})
+
+	it("fits an x far from 0 that varies, and gives #NUM! where its squares overflow", () => {
+		expect(
+			rounded(
+				calculate([
+					[
+						"=INDEX(TREND({1;2;3;4},{10000001;10000002;10000003;10000004},10000006),1,1)",
+						"=INDEX(TREND({1;2;3},{1E+200;2E+200;3E+200}),1,1)",
+						"=INDEX(TREND({1;2;3;4},{1E+200,1;2E+200,2;3E+200,4;4E+200,5}),1,1)"
+					]
+				]),
+				6
+			)
+		).toEqual({ A1: 6, B1: "!#NUM!", C1: "!#NUM!" })
+	})
+
+	it("gives #REF! for new x's without a value for each of several predictors", () => {
+		// "if known_y's is in a single column, known_x's and new_x's must have the same number of columns"
+		// (support.microsoft.com "TREND function").
+		const column = (xs: string): string => `=INDEX(TREND({1;2;4;5},{1,5;2,3;3,8;4,1}${xs}),1,1)`
+		const row = (xs: string): string => `=INDEX(TREND({1,2,4,5},{1,2,3,4;5,3,8,1}${xs}),1,1)`
+
+		expect(
+			rounded(
+				calculate([
+					[column(",{5}"), column(",{5,2}"), column(",{5,2,9}"), column(',{5,"a",9}')],
+					[row(",{5}"), row(",{5;2}"), row(",{5;2;9}"), row(",{5,6;2,3}")],
+					[`${column("").slice(0, -4)}4,1)`, `${row("").slice(0, -4)}1,4)`, "=INDEX(TREND({1;2;4},{1;2;3},{4,5,6}),1,3)"]
+				])
+			)
+		).toEqual({
+			A1: "!#REF!",
+			B1: 6.46090535,
+			C1: "!#REF!",
+			D1: "!#VALUE!",
+			A2: "!#REF!",
+			B2: 6.46090535,
+			C2: "!#REF!",
+			D2: 6.46090535,
+			A3: 4.927983539,
+			B3: 4.927983539,
+			C3: 8.333333333
+		})
 	})
 
 	it("keeps the fit through the origin without const", () => {

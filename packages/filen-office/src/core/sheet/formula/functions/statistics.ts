@@ -1,4 +1,5 @@
 import { CellError, EmptyValue, type SimpleRangeValue } from "hyperformula"
+import { criteriaNumbers, type CriteriaGraph } from "../criteriaCache"
 import { divError, naError, numError, rawNumber, type PluginScalar } from "./plugin"
 
 // Statistics over plain numbers, as the Excel functions of the same names define them (support.microsoft.com), and
@@ -18,6 +19,49 @@ export function rangeNumbers(rows: readonly (readonly PluginScalar[])[], out: nu
 	return null
 }
 
+// The numbers of a reference in ascending order as its engine (its dependency graph) keeps them for the calls over it
+// (criteriaCache.ts), or its first error; null where none are kept: a computed array, a small range, or the first call.
+export function keptNumbers(graph: unknown, value: SimpleRangeValue): Float64Array | CellError | null {
+	const range = value.range
+
+	if (range === undefined) return null
+
+	return criteriaNumbers(graph as CriteriaGraph, {
+		sheet: range.sheet,
+		top: range.start.row,
+		left: range.start.col,
+		height: value.height(),
+		width: value.width()
+	})
+}
+
+// The numbers of a range or array in ascending order, or its first error: those kept, else sorted for this call.
+export function sortedNumbers(graph: unknown, value: SimpleRangeValue): Float64Array | CellError {
+	const kept = keptNumbers(graph, value)
+
+	if (kept !== null) return kept
+
+	const numbers: number[] = []
+
+	return rangeNumbers(value.data, numbers) ?? Float64Array.from(numbers).sort()
+}
+
+// How many of `sorted`, ascending, are below `value` (`orEqual`: or equal to it).
+export function countBelow(sorted: Float64Array, value: number, orEqual: boolean): number {
+	let low = 0
+	let high = sorted.length
+
+	while (low < high) {
+		const mid = (low + high) >>> 1
+		const number = sorted[mid] as number
+
+		if (number < value || (orEqual && number === value)) low = mid + 1
+		else high = mid
+	}
+
+	return low
+}
+
 // The value at `index` of a range or array read row by row.
 export function at(value: SimpleRangeValue, index: number): PluginScalar {
 	const width = value.width()
@@ -32,14 +76,17 @@ export interface LinearFit {
 }
 
 // The least-squares line through the paired numbers of two arrays of one size, by position (row by row), centred on
-// the means; a pair is left out where either is not a number. Arrays of different sizes, or no pairs, are #N/A; the
-// first error of a pair raised; no spread in x is #DIV/0!. Two passes, nothing copied.
+// the means (taken as centre takes one, from the first pair); a pair is left out where either is not a number. Arrays of
+// different sizes, or no pairs, are #N/A; the first error of a pair raised; no spread in x is #DIV/0!. Two passes,
+// nothing copied.
 export function linearFit(ys: SimpleRangeValue, xs: SimpleRangeValue): LinearFit | CellError {
 	const size = ys.width() * ys.height()
 
 	if (size !== xs.width() * xs.height()) return naError()
 
 	let count = 0
+	let yFirst = 0
+	let xFirst = 0
 	let ySum = 0
 	let xSum = 0
 
@@ -55,15 +102,20 @@ export function linearFit(ys: SimpleRangeValue, xs: SimpleRangeValue): LinearFit
 
 		if (yNumber === undefined || xNumber === undefined) continue
 
+		if (count === 0) {
+			yFirst = yNumber
+			xFirst = xNumber
+		}
+
 		count++
-		ySum += yNumber
-		xSum += xNumber
+		ySum += yNumber - yFirst
+		xSum += xNumber - xFirst
 	}
 
 	if (count === 0) return naError()
 
-	const yMean = ySum / count
-	const xMean = xSum / count
+	const yMean = yFirst + ySum / count
+	const xMean = xFirst + xSum / count
 	let covariance = 0
 	let variance = 0
 
@@ -90,9 +142,20 @@ export function mean(numbers: readonly number[]): number {
 	return total / numbers.length
 }
 
-// The sum of squared deviations from the mean, in two passes (exact for constant data).
+// The mean deviations are taken from: the first number plus the mean distance from it, so it is the number itself where
+// all are one (ten times 0.1 summed and divided by ten is not 0.1).
+export function centre(numbers: ArrayLike<number>): number {
+	const first = numbers[0] ?? 0
+	let total = 0
+
+	for (let index = 1; index < numbers.length; index++) total += (numbers[index] as number) - first
+
+	return first + total / numbers.length
+}
+
+// The sum of squared deviations from the mean, in two passes (exactly 0 for constant data).
 function squares(numbers: readonly number[]): number {
-	const average = mean(numbers)
+	const average = centre(numbers)
 	let total = 0
 
 	for (const number of numbers) total += (number - average) ** 2
@@ -200,7 +263,7 @@ export function kurtosis(numbers: readonly number[]): number | CellError {
 
 	if (n < 4) return divError()
 
-	const average = mean(numbers)
+	const average = centre(numbers)
 	let second = 0
 	let fourth = 0
 

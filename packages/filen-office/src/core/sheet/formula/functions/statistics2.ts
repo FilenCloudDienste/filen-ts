@@ -11,7 +11,7 @@ import {
 	type PluginScalar,
 	type PluginState
 } from "./plugin"
-import { at, linearFit, rangeNumbers } from "./statistics"
+import { at, countBelow, keptNumbers, linearFit, rangeNumbers } from "./statistics"
 
 // Statistical and math functions as support.microsoft.com defines them (each on its own page).
 
@@ -159,6 +159,69 @@ function truncated(value: number, digits: number): number {
 	const scale = 10 ** digits
 
 	return Math.floor(Number((value * scale).toPrecision(15))) / scale
+}
+
+// Where a value stands among the numbers of a range or array: how many there are, how many are below it and equal to
+// it, and the numbers next to it (infinite where there is none), with how many equal the one below.
+interface Standing {
+	readonly n: number
+	readonly below: number
+	readonly equal: number
+	readonly lower: number
+	readonly lowerCount: number
+	readonly upper: number
+}
+
+// The standing of x among the numbers of an array, or the array's first error. Read off the kept numbers of a range
+// (keptNumbers), else in one pass.
+function standing(graph: unknown, array: SimpleRangeValue, x: number): Standing | CellError {
+	const sorted = keptNumbers(graph, array)
+
+	if (sorted instanceof CellError) return sorted
+
+	let n = 0
+	let below = 0
+	let equal = 0
+	let lower = Number.NEGATIVE_INFINITY
+	let lowerCount = 0
+	let upper = Number.POSITIVE_INFINITY
+
+	if (sorted !== null) {
+		n = sorted.length
+		below = countBelow(sorted, x, false)
+		equal = countBelow(sorted, x, true) - below
+		upper = sorted[below + equal] ?? upper
+
+		if (below > 0) {
+			lower = sorted[below - 1] as number
+			lowerCount = below - countBelow(sorted, lower, false)
+		}
+
+		return { n, below, equal, lower, lowerCount, upper }
+	}
+
+	for (const row of array.data)
+		for (const cell of row) {
+			if (cell instanceof CellError) return cell
+
+			const number = rawNumber(cell)
+
+			if (number === undefined) continue
+
+			n++
+
+			if (number < x) {
+				below++
+
+				if (number > lower) {
+					lower = number
+					lowerCount = 1
+				} else if (number === lower) lowerCount++
+			} else if (number > x) upper = Math.min(upper, number)
+			else equal++
+		}
+
+	return { n, below, equal, lower, lowerCount, upper }
 }
 
 const RANKS = {
@@ -321,37 +384,15 @@ export class Statistics2Functions extends SheetFunctionPlugin {
 	// PERCENTRANK, PERCENTRANK.INC and PERCENTRANK.EXC(array, x, [significance]): x's rank among the numbers of array,
 	// interpolated between the numbers either side of it, cut to `significance` decimals (3 by default). A number's
 	// rank is the count below it over n - 1 (inclusive) or, plus 1, over n + 1 (exclusive). No numbers, or significance
-	// below 1, is #NUM!; x outside the numbers is #VALUE! (the pages are silent; LibreOffice's reading).
+	// below 1, is #NUM!; x outside the numbers is #N/A (the pages are silent; what Excel gives).
 	private percentrank(ast: PluginCall, state: PluginState, name: string, exclusive: boolean): unknown {
 		return this.runFunction(ast.args, state, this.metadata(name), (array: SimpleRangeValue, x: number, significance: number) => {
 			const digits = Math.trunc(significance)
-			let n = 0
-			let below = 0
-			let equal = 0
-			let lower = Number.NEGATIVE_INFINITY
-			let lowerCount = 0
-			let upper = Number.POSITIVE_INFINITY
+			const found = standing(this.dependencyGraph, array, x)
 
-			for (const row of array.data)
-				for (const cell of row) {
-					if (cell instanceof CellError) return cell
+			if (found instanceof CellError) return found
 
-					const number = rawNumber(cell)
-
-					if (number === undefined) continue
-
-					n++
-
-					if (number < x) {
-						below++
-
-						if (number > lower) {
-							lower = number
-							lowerCount = 1
-						} else if (number === lower) lowerCount++
-					} else if (number > x) upper = Math.min(upper, number)
-					else equal++
-				}
+			const { n, below, equal, lower, lowerCount, upper } = found
 
 			if (n === 0 || digits < 1) return numError()
 
@@ -359,7 +400,7 @@ export class Statistics2Functions extends SheetFunctionPlugin {
 			const rank = (count: number): number => (n === 1 ? 1 : exclusive ? (count + 1) / (n + 1) : count / (n - 1))
 
 			if (equal > 0) return truncated(rank(below), digits)
-			if (lower === Number.NEGATIVE_INFINITY || upper === Number.POSITIVE_INFINITY) return valueError()
+			if (lower === Number.NEGATIVE_INFINITY || upper === Number.POSITIVE_INFINITY) return naError()
 
 			const low = rank(below - lowerCount)
 			const high = rank(below)
