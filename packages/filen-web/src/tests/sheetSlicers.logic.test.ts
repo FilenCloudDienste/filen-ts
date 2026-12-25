@@ -23,6 +23,30 @@ describe("slicer selection", () => {
 		expect(slicerSelection(selecting(["b"]), "b", { toggle: true, range: false }, null)).toEqual(["b"])
 		expect(slicerSelection(selecting(["a", "b", "c"]), "d", { toggle: true, range: false }, null)).toBeNull()
 	})
+
+	it("names the items clicked when they are all it lists: it may hide others", () => {
+		const only = ITEMS.slice(0, 1)
+
+		expect(slicerSelection(only, "a", { toggle: false, range: false }, null)).toEqual(["a"])
+		expect(slicerSelection(ITEMS, "d", { toggle: false, range: true }, "a")).toEqual(["a", "b", "c", "d"])
+	})
+
+	it("keeps the state of the items it does not list when one is toggled", () => {
+		const toggle = { toggle: true, range: false }
+		const [a, b, c, d] = selecting(["a", "b", "c"])
+
+		if (a === undefined || b === undefined || c === undefined || d === undefined) throw new Error("no items")
+
+		// Selected ones stay, also when every item was selected.
+		expect(slicerSelection([a, b], "b", toggle, null, [c, d])).toEqual(["a", "c"])
+		expect(slicerSelection([a, b], "b", toggle, null, [c])).toEqual(["a", "c"])
+		// One not selected is not turned on by selecting every item listed.
+		expect(slicerSelection([a, { ...b, selected: false }], "b", toggle, null, [d])).toEqual(["a", "b"])
+		expect(slicerSelection([a, { ...b, selected: false }], "b", toggle, null, [c])).toBeNull()
+		// A click and a span take the listed items alone.
+		expect(slicerSelection([a, b], "b", { toggle: false, range: false }, null, [c, d])).toEqual(["b"])
+		expect(slicerSelection([a, b], "b", { toggle: false, range: true }, "a", [c, d])).toEqual(["a", "b"])
+	})
 })
 
 describe("timeline periods", () => {

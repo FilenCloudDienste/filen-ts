@@ -96,6 +96,37 @@ describe("slicer and timeline views", () => {
 		])
 	})
 
+	it("keeps the items a slicer does not list as they are, and shows it as usable when it lists none", async () => {
+		const run = vi.fn((_command: SheetCommand) => Promise.resolve(true))
+		const north = { key: "north", label: "North", selected: true, data: false }
+		const view = (slicer: SheetSlicer, version: number) => (
+			<SheetSlicerView
+				handle={handleOf({ "slicer.get": slicer })}
+				sheet={0}
+				name="Region"
+				version={version}
+				width={200}
+				height={200}
+				scale={1}
+				usable
+				run={run}
+			/>
+		)
+		const { rerender } = render(view({ ...SLICER, unlisted: [north] }, 1))
+
+		fireEvent.click(await screen.findByRole("button", { name: "East" }), { ctrlKey: true })
+		expect(run.mock.calls[0]?.[0]).toEqual({ type: "slicer.select", sheet: 0, name: "Region", keys: ["north"] })
+
+		rerender(view({ ...SLICER, items: [], unlisted: [north] }, 2))
+		await waitFor(() => {
+			expect(screen.queryByRole("button", { name: "East" })).toBeNull()
+		})
+		expect(screen.queryByText("previewSheetSlicerUnavailable")).toBeNull()
+
+		rerender(view({ ...SLICER, items: [] }, 3))
+		expect(await screen.findByText("previewSheetSlicerUnavailable")).toBeDefined()
+	})
+
 	it("selects a timeline's month", async () => {
 		const run = vi.fn((_command: SheetCommand) => Promise.resolve(true))
 		const { container } = render(

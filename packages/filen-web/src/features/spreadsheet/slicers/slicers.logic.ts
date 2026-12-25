@@ -9,38 +9,31 @@ export interface SlicerClick {
 	readonly range: boolean
 }
 
-// The keys selected after a click on `key` (null: every item, the filter cleared). A click selects that item alone;
-// toggling never leaves none selected (the last one stays), as Excel's slicers do.
+// The keys selected after a click on `key` (null: every item, the filter cleared). A click selects that item alone and
+// Shift those listed between, also when that is every item listed: the slicer may hide others (`unlisted`). Toggling
+// keeps the hidden ones as they are and never leaves none selected (the last one stays), as Excel's slicers do.
 export function slicerSelection(
 	items: readonly SheetSlicerItem[],
 	key: string,
 	click: SlicerClick,
-	anchor: string | null
+	anchor: string | null,
+	unlisted: readonly SheetSlicerItem[] = []
 ): readonly string[] | null {
-	const selected = items.filter(item => item.selected).map(item => item.key)
-	const all = selected.length === items.length
-
 	if (click.range && anchor !== null) {
 		const from = items.findIndex(item => item.key === anchor)
 		const to = items.findIndex(item => item.key === key)
 
 		if (from >= 0 && to >= 0) {
-			const span = items.slice(Math.min(from, to), Math.max(from, to) + 1).map(item => item.key)
-
-			return span.length === items.length ? null : span
+			return items.slice(Math.min(from, to), Math.max(from, to) + 1).map(item => item.key)
 		}
 	}
 
-	if (!click.toggle) return items.length === 1 ? null : [key]
+	if (!click.toggle) return [key]
 
-	// Every item selected: a toggle takes this one away.
-	const next = all
-		? items.filter(item => item.key !== key).map(item => item.key)
-		: selected.includes(key)
-			? selected.filter(entry => entry !== key)
-			: [...selected, key]
+	const selected = [...items, ...unlisted].filter(item => item.selected).map(item => item.key)
+	const next = selected.includes(key) ? selected.filter(entry => entry !== key) : [...selected, key]
 
 	if (next.length === 0) return selected
 
-	return next.length === items.length ? null : next
+	return next.length === items.length + unlisted.length ? null : next
 }

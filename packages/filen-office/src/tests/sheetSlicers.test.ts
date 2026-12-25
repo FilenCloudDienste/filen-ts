@@ -5,7 +5,7 @@ import { decodeUtf8, encodeUtf8 } from "../core/xml/index"
 import { TYPES, relationship, rels } from "./xlsxRefsFixtures"
 import { buildFixture, type Fixture } from "./xlsxWriteFixtures"
 import { settle } from "./sheetNotesFixtures"
-import { changeOf, openFixture, refusalOf, savedBytes, tileTexts } from "./sheetSessionFixtures"
+import { changeOf, firstTile, openFixture, refusalOf, savedBytes, tileTexts } from "./sheetSessionFixtures"
 
 // Slicers and timelines: listed as the drawing's frames show them, their items and ranges read from their caches,
 // and used: a table slicer sets its column's filter, a pivot slicer hides the other items in its pivot table and
@@ -371,35 +371,37 @@ describe("pivot slicers and timelines", () => {
 	})
 })
 
+// pivotBook with a second pivot table (Q, H1:I4) on its cache, the slicer connected to both.
+function sharedPivotBook(): Uint8Array {
+	const files: Record<string, Uint8Array> = unzipSync(pivotBook())
+	const second = PIVOT_TABLE.replace('name="P"', 'name="Q"').replace('ref="E1:F4"', 'ref="H1:I4"')
+
+	files["xl/pivotTables/pivotTable2.xml"] = encodeUtf8(second)
+	files["xl/pivotTables/_rels/pivotTable2.xml.rels"] = encodeUtf8(
+		rels(relationship("rId1", "pivotCacheDefinition", "../pivotCache/pivotCacheDefinition1.xml"))
+	)
+	files["xl/worksheets/_rels/sheet1.xml.rels"] = encodeUtf8(
+		text(files, "xl/worksheets/_rels/sheet1.xml.rels").replace(
+			"</Relationships>",
+			`${relationship("rId9", "pivotTable", "../pivotTables/pivotTable2.xml")}</Relationships>`
+		)
+	)
+	files["[Content_Types].xml"] = encodeUtf8(
+		text(files, "[Content_Types].xml").replace(
+			"</Types>",
+			`<Override PartName="/xl/pivotTables/pivotTable2.xml" ContentType="${TYPES.pivotTable}"/></Types>`
+		)
+	)
+	files["xl/slicerCaches/slicerCache1.xml"] = encodeUtf8(
+		PIVOT_SLICER_CACHE.replace('<pivotTable tabId="1" name="P"/>', '<pivotTable tabId="1" name="P"/><pivotTable tabId="1" name="Q"/>')
+	)
+
+	return zipSync(files)
+}
+
 describe("a slicer over pivot tables sharing a cache", () => {
 	it("filters each of them, the cache read once per version of its bytes", async () => {
-		const files: Record<string, Uint8Array> = unzipSync(pivotBook())
-		const second = PIVOT_TABLE.replace('name="P"', 'name="Q"').replace('ref="E1:F4"', 'ref="H1:I4"')
-
-		files["xl/pivotTables/pivotTable2.xml"] = encodeUtf8(second)
-		files["xl/pivotTables/_rels/pivotTable2.xml.rels"] = encodeUtf8(
-			rels(relationship("rId1", "pivotCacheDefinition", "../pivotCache/pivotCacheDefinition1.xml"))
-		)
-		files["xl/worksheets/_rels/sheet1.xml.rels"] = encodeUtf8(
-			text(files, "xl/worksheets/_rels/sheet1.xml.rels").replace(
-				"</Relationships>",
-				`${relationship("rId9", "pivotTable", "../pivotTables/pivotTable2.xml")}</Relationships>`
-			)
-		)
-		files["[Content_Types].xml"] = encodeUtf8(
-			text(files, "[Content_Types].xml").replace(
-				"</Types>",
-				`<Override PartName="/xl/pivotTables/pivotTable2.xml" ContentType="${TYPES.pivotTable}"/></Types>`
-			)
-		)
-		files["xl/slicerCaches/slicerCache1.xml"] = encodeUtf8(
-			PIVOT_SLICER_CACHE.replace(
-				'<pivotTable tabId="1" name="P"/>',
-				'<pivotTable tabId="1" name="P"/><pivotTable tabId="1" name="Q"/>'
-			)
-		)
-
-		const { session, sheet } = await open(zipSync(files))
+		const { session, sheet } = await open(sharedPivotBook())
 
 		expect((await session.query("slicer.get", { sheet, name: "Region" }))?.refusal).toBeNull()
 		changeOf(await session.command({ type: "slicer.select", sheet, name: "Region", keys: ["1"] }))
@@ -452,6 +454,12 @@ function plainPivotBook(cache = PIVOT_CACHE): Uint8Array {
 }
 
 const FROM = { row: 0, col: 8, rowOff: 0, colOff: 0 }
+
+// The pivot cache with its date field's items listed: a second field a slicer can filter.
+const TWO_FIELD_CACHE = PIVOT_CACHE.replace(
+	/(<cacheField name="Date".*?)\/><\/cacheField>/,
+	`$1 count="4">${["01-15", "02-10", "03-05", "04-21"].map(day => `<d v="2020-${day}T00:00:00"/>`).join("")}</sharedItems></cacheField>`
+)
 
 describe("inserting slicers and timelines", () => {
 	it("inserts a table slicer that filters, saves the parts Excel reads and reads them back", async () => {
@@ -559,6 +567,186 @@ describe("inserting slicers and timelines", () => {
 		)
 		expect(text(files, "xl/workbook.xml")).toMatch(/<ext uri="\{BBE1A952-AA13-448e-AADC-164F8A28A991\}"[^>]*><x14:slicerCaches>/)
 		expect(text(files, "xl/worksheets/sheet1.xml")).toMatch(/<ext uri="\{A8765BA9-456A-4dab-B4F3-ACF838C121DE\}"[^>]*><x14:slicerList>/)
+		session.close()
+	})
+
+	it("shares a pivot slicer's cache with a second slicer of its field, and undoes the second alone", async () => {
+		const { session, sheet } = await open(plainPivotBook(TWO_FIELD_CACHE))
+		const insert = (fields: readonly string[]) => ({ type: "slicer.insert" as const, sheet, row: 1, col: 4, fields, from: FROM })
+		const selected = async (name: string) => (await session.query("slicer.get", { sheet, name }))?.items.map(item => item.selected)
+		const caches = (files: Record<string, Uint8Array>) => Object.keys(files).filter(name => name.startsWith("xl/slicerCaches/"))
+
+		changeOf(await session.command(insert(["Region"])))
+
+		const first = unzipSync(await savedBytes(session))
+
+		changeOf(await session.command(insert(["region"])))
+		expect((await session.layout(sheet)).extensions?.drawings?.objects.map(object => object.control)).toEqual(["Region", "Region 1"])
+
+		changeOf(await session.command({ type: "slicer.select", sheet, name: "Region", keys: ["1"] }))
+		expect([await selected("Region"), await selected("Region 1")]).toEqual([
+			[false, true],
+			[false, true]
+		])
+		changeOf(await session.command({ type: "slicer.select", sheet, name: "Region 1", keys: ["0"] }))
+		expect([await selected("Region"), await selected("Region 1")]).toEqual([
+			[true, false],
+			[true, false]
+		])
+
+		const second = unzipSync(await savedBytes(session))
+
+		expect(caches(second)).toEqual(["xl/slicerCaches/slicerCache1.xml"])
+		expect(text(second, "xl/slicers/slicer2.xml")).toContain('<slicer name="Region 1" cache="Slicer_Region" ')
+		expect(text(second, "xl/workbook.xml")).toBe(text(first, "xl/workbook.xml"))
+
+		// The selections, then the second insert.
+		for (let k = 0; k < 3; k++) await session.undo()
+
+		expect((await session.layout(sheet)).extensions?.drawings?.objects.map(object => object.control)).toEqual(["Region"])
+		expect(text(unzipSync(await savedBytes(session)), "xl/slicerCaches/slicerCache1.xml")).toBe(
+			text(first, "xl/slicerCaches/slicerCache1.xml")
+		)
+		changeOf(await session.command({ type: "slicer.select", sheet, name: "Region", keys: ["1"] }))
+		expect(await selected("Region")).toEqual([false, true])
+
+		// A field without a slicer takes a cache of its own beside one that has.
+		changeOf(await session.command(insert(["Region", "Date"])))
+
+		const mixed = unzipSync(await savedBytes(session))
+
+		expect(caches(mixed)).toEqual(["xl/slicerCaches/slicerCache1.xml", "xl/slicerCaches/slicerCache2.xml"])
+		expect(text(mixed, "xl/slicerCaches/slicerCache2.xml")).toContain('name="Slicer_Date" sourceName="Date"')
+		expect(text(mixed, "xl/workbook.xml")).not.toContain("Slicer_Region1")
+		expect(await selected("Region 1")).toEqual([false, true])
+		session.close()
+	})
+
+	it("brings a shared cache in step with its pivot table, as it was once undone", async () => {
+		// The table filtered without its slicer: West hidden there, selected in the cache.
+		const files: Record<string, Uint8Array> = unzipSync(pivotBook())
+
+		files["xl/pivotTables/pivotTable1.xml"] = encodeUtf8(PIVOT_TABLE.replace('<item x="1"/>', '<item x="1" h="1"/>'))
+
+		const { session, sheet } = await open(zipSync(files))
+
+		changeOf(await session.command({ type: "slicer.insert", sheet, row: 1, col: 4, fields: ["Region"], from: FROM }))
+
+		for (const name of ["Region", "Region 1"])
+			expect((await session.query("slicer.get", { sheet, name }))?.items.map(item => item.selected)).toEqual([true, false])
+
+		// The pivot cache is not written: no slicer cache was added to name it.
+		expect(text(unzipSync(await savedBytes(session)), "xl/pivotCache/pivotCacheDefinition1.xml")).toBe(PIVOT_CACHE)
+		await session.undo()
+		expect(text(unzipSync(await savedBytes(session)), "xl/slicerCaches/slicerCache1.xml")).toBe(PIVOT_SLICER_CACHE)
+		session.close()
+	})
+
+	it("leaves a shared cache's items beyond the field's shared items as they are", async () => {
+		const files: Record<string, Uint8Array> = unzipSync(pivotBook())
+		const cache = PIVOT_SLICER_CACHE.replace(
+			/<items count="2">.*<\/items>/,
+			'<items count="4"><i x="0" s="1"/><i x="1" s="1"/><i x="2"/><i x="3"/></items>'
+		)
+
+		files["xl/slicerCaches/slicerCache1.xml"] = encodeUtf8(cache)
+
+		const { session, sheet } = await open(zipSync(files))
+
+		changeOf(await session.command({ type: "slicer.insert", sheet, row: 1, col: 4, fields: ["Region"], from: FROM }))
+
+		const saved = unzipSync(await savedBytes(session))
+
+		expect(text(saved, "xl/slicers/slicer2.xml")).toContain('cache="Slicer_Region1"')
+		expect(text(saved, "xl/slicerCaches/slicerCache1.xml")).toBe(cache)
+		session.close()
+	})
+
+	it("shares a slicer cache on a sheet that keeps its pivot tables from being filtered", async () => {
+		const both = PIVOT_SLICER_CACHE.replace("</pivotTables>", '<pivotTable tabId="1" name="Q"/></pivotTables>')
+
+		for (const cache of [PIVOT_SLICER_CACHE, both]) {
+			const files: Record<string, Uint8Array> = unzipSync(pivotBook())
+			const edit = (name: string, before: string, after: string): void => {
+				files[name] = encodeUtf8(text(files, name).replace(before, after))
+			}
+
+			// Objects can be added, pivot tables not used.
+			edit("xl/worksheets/sheet1.xml", "</sheetData>", '</sheetData><sheetProtection sheet="1"/>')
+			edit(
+				"xl/worksheets/_rels/sheet1.xml.rels",
+				"</Relationships>",
+				`${relationship("rId9", "pivotTable", "../pivotTables/pivotTable2.xml")}</Relationships>`
+			)
+			edit(
+				"[Content_Types].xml",
+				"</Types>",
+				`<Override PartName="/xl/pivotTables/pivotTable2.xml" ContentType="${TYPES.pivotTable}"/></Types>`
+			)
+			files["xl/pivotTables/pivotTable2.xml"] = encodeUtf8(
+				PIVOT_TABLE.replace('name="P"', 'name="Q"').replace('ref="E1:F4"', 'ref="H1:I4"')
+			)
+			files["xl/pivotTables/_rels/pivotTable2.xml.rels"] = files["xl/pivotTables/_rels/pivotTable1.xml.rels"] ?? new Uint8Array()
+			files["xl/slicerCaches/slicerCache1.xml"] = encodeUtf8(cache)
+
+			const { session, sheet } = await open(zipSync(files))
+
+			changeOf(await session.command({ type: "slicer.insert", sheet, row: 1, col: 4, fields: ["Region"], from: FROM }))
+			expect((await session.query("slicer.get", { sheet, name: "Region 1" }))?.refusal).toEqual({
+				reason: "protectedSheet",
+				detail: "pivotTables"
+			})
+
+			const saved = unzipSync(await savedBytes(session))
+
+			expect(Object.keys(saved).filter(name => name.startsWith("xl/slicerCaches/"))).toEqual(["xl/slicerCaches/slicerCache1.xml"])
+			expect(text(saved, "xl/slicers/slicer2.xml")).toContain('<slicer name="Region 1" cache="Slicer_Region1" ')
+			session.close()
+		}
+	})
+
+	it("gives a slicer a cache of its own when the field's names another pivot table, lacks an item or cannot be used", async () => {
+		for (const cache of [
+			PIVOT_SLICER_CACHE.replace('name="P"', 'name="Q"'),
+			PIVOT_SLICER_CACHE.replace('tabId="1"', 'tabId="2"'),
+			// Also filters a pivot table the file lacks: no selection in it is taken.
+			PIVOT_SLICER_CACHE.replace("</pivotTables>", '<pivotTable tabId="1" name="Q"/></pivotTables>'),
+			PIVOT_SLICER_CACHE.replace('<items count="2"><i x="0" s="1"/>', '<items count="1">')
+		]) {
+			const files: Record<string, Uint8Array> = unzipSync(pivotBook())
+
+			files["xl/slicerCaches/slicerCache1.xml"] = encodeUtf8(cache)
+
+			const { session, sheet } = await open(zipSync(files))
+
+			changeOf(await session.command({ type: "slicer.insert", sheet, row: 1, col: 4, fields: ["Region"], from: FROM }))
+
+			const slicer = await session.query("slicer.get", { sheet, name: "Region 1" })
+
+			expect(slicer?.refusal).toBeNull()
+			expect(slicer?.items.map(item => item.label)).toEqual(["East", "West"])
+			expect(text(unzipSync(await savedBytes(session)), "xl/slicerCaches/slicerCache1.xml")).toBe(cache)
+			session.close()
+		}
+	})
+
+	it("leaves the other pivot tables alone when the slicer connected to them was deleted before", async () => {
+		const { session, sheet } = await open(sharedPivotBook())
+		const [slicer] = (await session.layout(sheet)).extensions?.drawings?.objects ?? []
+
+		if (slicer === undefined) throw new Error("no slicer")
+
+		changeOf(await session.command({ type: "drawing.delete", sheet, objects: [{ key: slicer.key, stamp: slicer.stamp }] }))
+		changeOf(await session.command({ type: "slicer.insert", sheet, row: 1, col: 4, fields: ["Region"], from: FROM }))
+
+		const inserted = (await session.layout(sheet)).extensions?.drawings?.objects.find(object => object.kind === "slicer")?.control ?? ""
+
+		changeOf(await session.command({ type: "slicer.select", sheet, name: inserted, keys: ["1"] }))
+
+		const texts = tileTexts(await firstTile(session, sheet))
+
+		// The file leaves Q's cells out: a filter would write them.
+		expect(["1,4", "1,5", "1,7", "1,8"].map(key => texts.get(key) ?? "")).toEqual(["West", "27", "", ""])
 		session.close()
 	})
 
@@ -750,6 +938,139 @@ describe("tables a slicer reads", () => {
 // --- Reading ---
 
 describe("slicer lists", () => {
+	const HIDE = `<x:ext uri="{470722E0-AACD-4C17-9CDC-17EF765DBC7E}" xmlns:x15="${X15}"><x15:slicerCacheHideItemsWithNoData/></x:ext>`
+
+	// A book's slicer cache with `crossFilter` set, and its items without data hidden.
+	function crossFiltered(book: Uint8Array, value: string | null, hide: boolean): Uint8Array {
+		const files: Record<string, Uint8Array> = unzipSync(book)
+		let cache = text(files, "xl/slicerCaches/slicerCache1.xml")
+
+		if (value !== null) cache = cache.replace(/<(x15:tableSlicerCache|tabular)/, `<$1 crossFilter="${value}"`)
+		if (hide)
+			cache = cache.includes("</extLst>")
+				? cache.replace("</extLst>", `${HIDE}</extLst>`)
+				: cache.replace("</slicerCacheDefinition>", `<extLst>${HIDE}</extLst></slicerCacheDefinition>`)
+
+		files["xl/slicerCaches/slicerCache1.xml"] = encodeUtf8(cache)
+
+		return zipSync(files)
+	}
+
+	async function listed(book: Uint8Array) {
+		const { session, sheet } = await open(book)
+		const slicer = await session.query("slicer.get", { sheet, name: "Region" })
+
+		session.close()
+
+		return {
+			items: slicer?.items.map(item => [item.label, item.selected, item.data]),
+			filtered: slicer?.filtered,
+			...(slicer?.unlisted === undefined ? {} : { unlisted: slicer.unlisted.map(item => [item.label, item.selected]) })
+		}
+	}
+
+	it("lists a table slicer's items without data as its cache asks", async () => {
+		// West is not selected, and the other column lets only East's rows through.
+		const book = tableSlicerBook(
+			'<autoFilter ref="A1:B5"><filterColumn colId="0"><filters><filter val="East"/><filter val="North"/></filters></filterColumn>' +
+				'<filterColumn colId="1"><filters><filter val="10"/><filter val="7"/></filters></filterColumn></autoFilter>'
+		)
+
+		expect(await listed(book)).toEqual({
+			items: [
+				["East", true, true],
+				["North", true, false],
+				["West", false, false]
+			],
+			filtered: true
+		})
+		expect(await listed(crossFiltered(book, "none", false))).toEqual({
+			items: [
+				["East", true, true],
+				["North", true, true],
+				["West", false, true]
+			],
+			filtered: true
+		})
+
+		for (const value of [null, "none"])
+			expect(await listed(crossFiltered(book, value, true))).toEqual({
+				items: [["East", true, true]],
+				filtered: true,
+				unlisted: [
+					["North", true],
+					["West", false]
+				]
+			})
+	})
+
+	it("selects an item a table slicer hides when a selection names it", async () => {
+		const { session, sheet } = await open(
+			crossFiltered(
+				tableSlicerBook(
+					'<autoFilter ref="A1:B5"><filterColumn colId="1"><filters><filter val="10"/><filter val="20"/></filters></filterColumn></autoFilter>'
+				),
+				null,
+				true
+			)
+		)
+		const slicer = await session.query("slicer.get", { sheet, name: "Region" })
+
+		expect(slicer?.items.map(item => item.key)).toEqual(["east", "west"])
+		expect(slicer?.unlisted).toEqual([{ key: "north", label: "North", selected: true, data: false }])
+
+		// West toggled off.
+		changeOf(await session.command({ type: "slicer.select", sheet, name: "Region", keys: ["east", "north"] }))
+		expect(text(unzipSync(await savedBytes(session)), "xl/tables/table1.xml")).toContain(
+			'<filterColumn colId="0"><filters><filter val="East"/><filter val="North"/></filters></filterColumn>'
+		)
+		session.close()
+	})
+
+	it("lists a pivot slicer's items without data as its cache asks", async () => {
+		const files: Record<string, Uint8Array> = unzipSync(pivotBook())
+
+		files["xl/slicerCaches/slicerCache1.xml"] = encodeUtf8(PIVOT_SLICER_CACHE.replace('<i x="0" s="1"/>', '<i x="0" s="1" nd="1"/>'))
+
+		const book = zipSync(files)
+
+		expect((await listed(book)).items).toEqual([
+			["West", true, true],
+			["East", true, false]
+		])
+		expect((await listed(crossFiltered(book, "none", false))).items).toEqual([
+			["East", true, true],
+			["West", true, true]
+		])
+
+		// What the file marks as without data may have gained some since: dimmed, never left out.
+		for (const value of [null, "none"])
+			expect(await listed(crossFiltered(book, value, true))).toEqual({
+				items: [
+					["West", true, true],
+					["East", true, false]
+				],
+				filtered: false
+			})
+	})
+
+	it("keeps every item of a pivot slicer to pick from once a timeline gives those without data some", async () => {
+		const files: Record<string, Uint8Array> = unzipSync(pivotBook())
+
+		files["xl/slicerCaches/slicerCache1.xml"] = encodeUtf8(PIVOT_SLICER_CACHE.replace('<i x="0" s="1"/>', '<i x="0" s="1" nd="1"/>'))
+
+		const { session, sheet } = await open(crossFiltered(zipSync(files), null, true))
+
+		// East's first sale only.
+		changeOf(await session.command({ type: "timeline.select", sheet, name: "Date", range: { start: 43845, end: 43845 } }))
+		expect((await pivotTexts(session, sheet)).slice(0, 2)).toEqual(["East", "10"])
+
+		const slicer = await session.query("slicer.get", { sheet, name: "Region" })
+
+		expect(slicer?.items.map(item => item.label).sort()).toEqual(["East", "West"])
+		session.close()
+	})
+
 	it("dims a listed item only no let-through row holds, past the list's limit too, and a blank only when no such row is blank", async () => {
 		const rows = [`<row r="1">${inline("A1", "Region")}${inline("B1", "Kind")}</row>`]
 

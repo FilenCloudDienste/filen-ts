@@ -44,7 +44,8 @@ export interface SheetSlicerItem {
 	readonly key: string
 	readonly label: string
 	readonly selected: boolean
-	// The rows (records) other filters let through hold it.
+	// False when no row (record) the other filters let through holds it; always true when the slicer does not mark such
+	// items.
 	readonly data: boolean
 }
 
@@ -58,9 +59,11 @@ export interface SheetSlicer {
 	readonly style: string
 	readonly look: SheetSlicerLook
 	readonly items: readonly SheetSlicerItem[]
+	// The items without data it hides, when it hides some: a selection not naming one deselects it.
+	readonly unlisted?: readonly SheetSlicerItem[]
 	// More items than listed.
 	readonly more: boolean
-	// Some item is not selected.
+	// Some item, listed or not, is not selected.
 	readonly filtered: boolean
 	// Why a selection is refused, null when one is taken.
 	readonly refusal: SheetRefusal | null
@@ -186,24 +189,46 @@ async function pivotPlaces(document: XlsxDocument, tables: readonly SlicerPivotT
 	return places.length === 0 ? unavailable("pivot table") : places
 }
 
+// Why a pivot table cannot be filtered by the field here, its sheet's protection aside; null when it can.
+async function tableRefusal(document: XlsxDocument, place: PivotPlace, field: string): Promise<SheetRefusal | null> {
+	const open = await keptPivot(document, place.part)
+
+	if (open === null) return unavailable("pivot table")
+	if (open.definition.refreshRefusal !== null) return { reason: "pivotUnsupported", detail: open.definition.refreshRefusal }
+
+	return open.definition.fieldNames.some(name => sameName(name, field)) ? null : unavailable("field")
+}
+
 // Why the pivot tables cannot be filtered here, null when they can.
 async function pivotRefusal(document: XlsxDocument, places: readonly PivotPlace[], field: string): Promise<SheetRefusal | null> {
 	for (const place of places) {
-		const open = await keptPivot(document, place.part)
+		const refusal = (await tableRefusal(document, place, field)) ?? document.protects(place.sheet, "pivotTables")
 
-		if (open === null) return unavailable("pivot table")
-		if (open.definition.refreshRefusal !== null) return { reason: "pivotUnsupported", detail: open.definition.refreshRefusal }
-		if (!open.definition.fieldNames.some(name => sameName(name, field))) return unavailable("field")
-
-		const protection = document.protects(place.sheet, "pivotTables")
-
-		if (protection !== null) return protection
+		if (refusal !== null) return refusal
 	}
 
 	return null
 }
 
-function sameName(a: string, b: string): boolean {
+// Whether a pivot slicer's cache can be used here as well as one naming only `own`, a table it names: each pivot table is
+// found, and the others can be filtered whenever `own` can (what stops `own`, as its sheet's protection, stops either).
+export async function pivotCacheUsable(document: XlsxDocument, cache: SlicerCacheRecord, own: SlicerPivotTable): Promise<boolean> {
+	const places = await pivotPlaces(document, cache.pivot?.tables ?? [])
+
+	if ("reason" in places) return false
+
+	for (const place of places) {
+		const { tabId, name } = place.table
+
+		if (tabId === own.tabId && name === own.name) continue
+		if ((await tableRefusal(document, place, cache.sourceName)) !== null) return false
+		if (tabId !== own.tabId && document.protects(place.sheet, "pivotTables") !== null) return false
+	}
+
+	return true
+}
+
+export function sameName(a: string, b: string): boolean {
 	return a.trim().toLowerCase() === b.trim().toLowerCase()
 }
 
@@ -233,11 +258,12 @@ async function tableColumn(
 function ordered(cache: SlicerCacheRecord, items: SheetSlicerItem[]): SheetSlicerItem[] {
 	const sorted = cache.sortOrder === "descending" ? items.reverse() : items
 
-	if (cache.crossFilter === "none") return sorted.filter(item => item.data)
+	// Items to hide that are listed all the same (a pivot slicer's) are told apart.
+	const crossFilter = cache.hidesNoData ? "showItemsWithDataAtTop" : cache.crossFilter
 
-	return cache.crossFilter === "showItemsWithDataAtTop"
-		? [...sorted.filter(item => item.data), ...sorted.filter(item => !item.data)]
-		: sorted
+	if (crossFilter === "none") return sorted.map(item => (item.data ? item : { ...item, data: true }))
+
+	return crossFilter === "showItemsWithDataAtTop" ? [...sorted.filter(item => item.data), ...sorted.filter(item => !item.data)] : sorted
 }
 
 const BLANK_KEY = ""
@@ -358,9 +384,18 @@ async function slicerOf(document: XlsxDocument, sheet: SheetId, name: string): P
 			: cache.pivot !== null
 				? { ...(await pivotItems(document, { ...cache, pivot: cache.pivot })), more: false }
 				: { items: [], more: false, refusal: unavailable("cache") }
-	const items = ordered(cache, read.items)
+	// Only a table slicer hides items: which of a pivot slicer's have no data is as the file was saved, not as its pivot
+	// tables are filtered now, and one hidden could not be picked again.
+	const unlisted = cache.table !== null && cache.hidesNoData ? read.items.filter(item => !item.data) : []
 
-	return { ...base, items, more: read.more, filtered: items.some(item => !item.selected), refusal: read.refusal }
+	return {
+		...base,
+		items: ordered(cache, unlisted.length === 0 ? read.items : read.items.filter(item => item.data)),
+		...(unlisted.length === 0 ? {} : { unlisted }),
+		more: read.more,
+		filtered: read.items.some(item => !item.selected),
+		refusal: read.refusal
+	}
 }
 
 async function timelineOf(document: XlsxDocument, sheet: SheetId, name: string): Promise<SheetTimeline | null> {

@@ -25,7 +25,8 @@ import { lastSegment } from "../refs/plan"
 import { refState } from "../refs/state"
 import { rootTag } from "../write/markup"
 import { namespacesOf, relationshipType } from "../write/namespaces"
-import { keptFieldCells, partsOfType } from "./feature"
+import { drawnSlicerCaches, parsedPart } from "./drawn"
+import { keptFieldCells, partsOfType, pivotCacheUsable, sameName } from "./feature"
 import {
 	SLICER_CACHE_TYPE,
 	TIMELINE_CACHE_TYPE,
@@ -34,18 +35,22 @@ import {
 	readTimelineCache,
 	readTimelines,
 	serialIso,
+	slicerCacheWithItems,
+	type SlicerCacheRecord,
 	type SlicerPivotTable
 } from "./parts"
 import { timelinePeriods } from "./periods"
 
 // Insert > Slicer and Insert > Timeline as Excel writes them ([MS-XLSX] 2.1.4 slicer cache, 2.1.5 slicers, and the
-// timeline cache and timeline parts): one slicer per field picked, of the table or pivot table the cell is in; a timeline
-// of a pivot table's date field. Each takes a cache part related from the workbook and listed in its extLst, a defined
-// name of the cache's name ("#N/A"), a slicers or timelines part related from the sheet and listed in its extLst, and
-// a frame in the sheet's drawing (a shape as the fallback older readers show). A pivot slicer lists its cache field's
-// shared items and names the pivot cache by its x14 pivotCacheId (given one when it has none); a timeline reads a copy
-// of the pivot table's cache marked as a timeline's (timelineData), as a timeline's cache MUST NOT be one its pivot
-// tables read. The insert is one edit: undone as a whole.
+// timeline cache and timeline parts): one slicer per field picked, of the table or pivot table the cell is in; a
+// timeline of a pivot table's date field. Each takes a slicers or timelines part related from the sheet and listed in
+// its extLst, a frame in the sheet's drawing (a shape as the fallback older readers show), and a cache part related from
+// the workbook and listed in its extLst with a defined name of the cache's name ("#N/A"). A pivot slicer whose field
+// already has a cache for the pivot table shares that one instead (two would hold selections of their own), its items
+// brought in step with the table. A pivot slicer's cache lists its cache field's shared items and names the pivot cache
+// by its x14 pivotCacheId (given one when it has none); a timeline reads a copy of the pivot table's cache marked as a
+// timeline's (timelineData), as a timeline's cache MUST NOT be one its pivot tables read. The insert is one edit: undone
+// as a whole.
 
 export interface SheetSlicerSource {
 	readonly kind: "table" | "pivot"
@@ -690,6 +695,62 @@ function failure(error: unknown): { readonly refused: SheetRefusal } {
 
 // --- Slicers ---
 
+type PivotSource = Extract<Source, { kind: "pivot" }>
+
+// The slicer cache already filtering the pivot table by the field, holding each of its `count` items and as usable
+// here as a new one; undefined for none. One filtering other pivot tables too counts only while a slicer shows it: the
+// new slicer would filter them unseen.
+async function pivotSlicerCache(
+	document: XlsxDocument,
+	table: SlicerPivotTable,
+	field: string,
+	count: number
+): Promise<SlicerCacheRecord | undefined> {
+	let drawn: ReadonlySet<string> | null = null
+
+	for (const part of partsOfType(document, SLICER_CACHE_TYPE)) {
+		const record = await parsedPart(document, SLICER_CACHE_TYPE, part, bytes => readSlicerCache(part, bytes))
+
+		if (record === null || record.pivot === null || !sameName(record.sourceName, field)) continue
+		if (!record.pivot.tables.some(other => other.tabId === table.tabId && other.name === table.name)) continue
+
+		const held = new Set(record.pivot.items.map(item => item.x))
+
+		if (!Array.from({ length: count }, (_, x) => x).every(x => held.has(x)) || !(await pivotCacheUsable(document, record, table)))
+			continue
+
+		if (record.pivot.tables.length > 1) {
+			drawn ??= await drawnSlicerCaches(document)
+
+			if (!drawn.has(partKey(record.part))) continue
+		}
+
+		return record
+	}
+
+	return undefined
+}
+
+// The pivot table filtered without its slicer, or its slicer deleted, leaves the cache's items as they were: they are
+// selected as the table shows them (one that is no shared item, as a group, stays as it is).
+async function refreshItems(context: Context, source: PivotSource, field: number, cache: SlicerCacheRecord): Promise<void> {
+	const keys = keptCacheKeys(context.document, source.open.cache, source.open.cacheBytes)[field] ?? []
+	const hidden = source.open.definition.layout.hidden.get(field)
+	const held = cache.pivot?.items ?? []
+	const items = held.map(item => {
+		const key = keys[item.x]
+
+		return key === undefined ? item : { ...item, selected: hidden?.has(key) !== true }
+	})
+
+	if (items.every((item, k) => item.selected === held[k]?.selected)) return
+
+	const bytes = await partBytes(context.document.workbook, cache.part)
+	const written = bytes === null ? null : slicerCacheWithItems(bytes, items)
+
+	if (written !== null) context.writes.setPart(cache.part, SLICER_CACHE_TYPE, written)
+}
+
 async function insertSlicers(
 	document: XlsxDocument,
 	command: {
@@ -728,14 +789,31 @@ async function insertSlicers(
 	const workbook = document.workbook
 	const cacheNames = await takenNames(document, SLICER_CACHE_TYPE, readSlicerCache)
 	const views = await viewNames(document, SLICER_TYPE, readSlicers)
-	const caches = indexes.map(index => {
-		const field = known[index] ?? ""
+	const slicers: {
+		readonly field: string
+		readonly index: number
+		readonly cache: string
+		readonly shared: SlicerCacheRecord | undefined
+		readonly view: string
+	}[] = []
 
-		return { field, index, cache: cacheName("Slicer_", field, cacheNames), view: viewName(field, views) }
-	})
+	for (const index of indexes) {
+		const field = known[index] ?? ""
+		const shared = source.kind === "pivot" ? await pivotSlicerCache(document, source.table, field, keys[index]?.length ?? 0) : undefined
+
+		slicers.push({
+			field,
+			index,
+			cache: shared?.name ?? cacheName("Slicer_", field, cacheNames),
+			shared,
+			view: viewName(field, views)
+		})
+	}
+
+	const added = slicers.filter(entry => entry.shared === undefined)
 	const named = await addWorkbookNames(
 		document,
-		caches.map(entry => ({ name: entry.cache, formula: "#N/A" })),
+		added.map(entry => ({ name: entry.cache, formula: "#N/A" })),
 		changes
 	)
 
@@ -746,7 +824,10 @@ async function insertSlicers(
 	try {
 		let pivotCacheId = 0
 
-		if (source.kind === "pivot") {
+		if (source.kind === "pivot")
+			for (const { index, shared } of slicers) if (shared !== undefined) await refreshItems(context, source, index, shared)
+
+		if (source.kind === "pivot" && added.length > 0) {
 			const given = withPivotCacheId(
 				source.open.cacheBytes,
 				freeId(await pivotCacheIds(document), source.open.definition.cacheId),
@@ -769,7 +850,7 @@ async function insertSlicers(
 			pivotCacheId = given.id
 		}
 
-		for (const { field, index, cache } of caches) {
+		for (const { field, index, cache } of added) {
 			const part = freePartName(workbook, n => `${folder}slicerCaches/slicerCache${String(n)}.xml`)
 			const head = `${DECLARATION}<slicerCacheDefinition xmlns="${X14_NS}" xmlns:mc="${MC_NS}" mc:Ignorable="x" xmlns:x="${namespacesOf(context.strict).main}" name="${escapeAttribute(cache)}" sourceName="${xstringAttribute(field)}">`
 			let body: string
@@ -791,7 +872,7 @@ async function insertSlicers(
 					`<data><tabular pivotCacheId="${String(pivotCacheId)}"><items count="${String(cells.length)}">${items}</items></tabular></data>`
 			}
 
-			const added = addCache(
+			const cached = addCache(
 				context,
 				part,
 				SLICER_CACHE_TYPE,
@@ -805,14 +886,14 @@ async function insertSlicers(
 				}
 			)
 
-			if (!added) {
+			if (!cached) {
 				await abandon(context, named, changes)
 
 				return unavailable("extLst")
 			}
 		}
 
-		const slicers = caches
+		const markup = slicers
 			.map(
 				({ field, cache, view }) =>
 					`<slicer name="${xstringAttribute(view)}" cache="${escapeAttribute(cache)}" caption="${xstringAttribute(field)}" rowHeight="${String(ROW_HEIGHT)}"/>`
@@ -824,7 +905,7 @@ async function insertSlicers(
 			viewsPart,
 			SLICER_TYPE,
 			`${RELATIONSHIPS_2007}/slicer`,
-			`${DECLARATION}<slicers xmlns="${X14_NS}" xmlns:mc="${MC_NS}" mc:Ignorable="x" xmlns:x="${namespacesOf(context.strict).main}">${slicers}</slicers>`,
+			`${DECLARATION}<slicers xmlns="${X14_NS}" xmlns:mc="${MC_NS}" mc:Ignorable="x" xmlns:x="${namespacesOf(context.strict).main}">${markup}</slicers>`,
 			{
 				uri: source.kind === "table" ? SHEET_EXTS.tableSlicerList : SHEET_EXTS.slicerList,
 				declarations: source.kind === "table" ? `${X15} ${X14}` : X14,
@@ -845,7 +926,7 @@ async function insertSlicers(
 				? 'xmlns:sle15="http://schemas.microsoft.com/office/drawing/2012/slicer" Requires="sle15"'
 				: 'xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" Requires="a14"'
 
-		for (const [k, { view }] of caches.entries()) {
+		for (const [k, { view }] of slicers.entries()) {
 			const from = {
 				...command.from,
 				row: Math.min(command.from.row + k, SHEET_MAX_ROWS - 1),

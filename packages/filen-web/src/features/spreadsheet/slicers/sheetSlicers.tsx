@@ -276,7 +276,7 @@ export function SheetSlicerView(props: SheetControlProps) {
 		</Header>
 	)
 
-	if (slicer === undefined || slicer === null || slicer.items.length === 0) {
+	if (slicer === undefined || slicer === null || (slicer.items.length === 0 && slicer.unlisted === undefined)) {
 		return (
 			<Frame
 				width={width}
@@ -348,7 +348,8 @@ export function SheetSlicerView(props: SheetControlProps) {
 								slicer.items,
 								item.key,
 								{ toggle: multi || event.ctrlKey || event.metaKey, range: event.shiftKey },
-								anchor.current
+								anchor.current,
+								slicer.unlisted
 							)
 
 							if (!event.shiftKey) anchor.current = item.key

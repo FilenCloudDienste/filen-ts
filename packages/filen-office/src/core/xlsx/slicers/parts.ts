@@ -45,7 +45,7 @@ export interface SlicerPivotTable {
 }
 
 export type SlicerSortOrder = "ascending" | "descending"
-// Items no record holds (under the other filters): listed last, listed in place, or not listed.
+// Items no record holds (under the other filters): dimmed and listed last, dimmed in place, or listed as the others.
 export type SlicerCrossFilter = "showItemsWithDataAtTop" | "showItemsWithNoData" | "none"
 
 export interface SlicerCacheItem {
@@ -61,6 +61,8 @@ export interface SlicerCacheRecord {
 	readonly sourceName: string
 	readonly sortOrder: SlicerSortOrder
 	readonly crossFilter: SlicerCrossFilter
+	// Items no record holds are to be hidden (x15:slicerCacheHideItemsWithNoData), whatever `crossFilter` says.
+	readonly hidesNoData: boolean
 	// A table slicer: the table's id and its column's id.
 	readonly table: { readonly id: number; readonly column: number } | null
 	// A pivot slicer: the tables it filters and its items.
@@ -216,8 +218,11 @@ export function readSlicerCache(part: string, bytes: Uint8Array): SlicerCacheRec
 	const tabular = childByLocal(document, childByLocal(document, root, "data"), "tabular")
 	let table: SlicerCacheRecord["table"] = null
 	let tableSettings = -1
+	let hidesNoData = false
 
 	for (const ext of named(document, childByLocal(document, root, "extLst"), "ext")) {
+		if (childByLocal(document, ext, "slicerCacheHideItemsWithNoData") >= 0) hidesNoData = true
+
 		const found = childByLocal(document, ext, "tableSlicerCache")
 
 		if (found < 0) continue
@@ -241,6 +246,7 @@ export function readSlicerCache(part: string, bytes: Uint8Array): SlicerCacheRec
 		sourceName,
 		sortOrder: sortOrder(attribute(document, settings, "sortOrder")),
 		crossFilter: crossFilter(attribute(document, settings, "crossFilter")),
+		hidesNoData,
 		table,
 		pivot:
 			table !== null
