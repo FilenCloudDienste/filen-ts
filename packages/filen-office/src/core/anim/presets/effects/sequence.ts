@@ -44,6 +44,7 @@ export interface SlideSequences {
 	readonly builds: TimingTree["builds"]
 	readonly src?: TimingTree["src"]
 	readonly alternate?: TimingTree["alternate"]
+	readonly alternateRaw?: TimingTree["alternateRaw"]
 }
 
 // Why a tree cannot be authored: a sequence whose children are not click pars of group pars of effects.
@@ -149,7 +150,8 @@ export function readSequences(tree: TimingTree | undefined): SlideSequences | Se
 		interactive,
 		builds: tree?.builds ?? [],
 		...(tree?.src === undefined ? {} : { src: tree.src }),
-		...(tree?.alternate === undefined ? {} : { alternate: tree.alternate })
+		...(tree?.alternate === undefined ? {} : { alternate: tree.alternate }),
+		...(tree?.alternateRaw === undefined ? {} : { alternateRaw: tree.alternateRaw })
 	}
 }
 
@@ -438,6 +440,7 @@ export function writeSequences(sequences: SlideSequences, ids: IdAllocator, auto
 		root,
 		builds: [...sequences.builds],
 		...(sequences.src === undefined ? {} : { src: sequences.src }),
-		...(sequences.alternate === undefined ? {} : { alternate: sequences.alternate })
+		...(sequences.alternate === undefined ? {} : { alternate: sequences.alternate }),
+		...(sequences.alternateRaw === undefined ? {} : { alternateRaw: sequences.alternateRaw })
 	}
 }

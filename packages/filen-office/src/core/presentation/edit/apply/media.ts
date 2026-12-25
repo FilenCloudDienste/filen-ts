@@ -5,11 +5,11 @@ import { mediaPlayEffect } from "../../../anim/presets/effects/index"
 import type { ByteChunks } from "../../../opc/index"
 import { refused, type Deck, type MediaRef, type Refused, type ShapeNode, type SlideNode } from "../../model"
 import type { ApplyContext, ApplyFamily, ApplyResult, Inverse, Touch } from "../apply"
-import { cloneModel, findShape, type ShapeAt } from "../changes"
+import { findShape, type ShapeAt } from "../changes"
 import type { DeckOp, InsertedImage, MediaOp, MediaPlayback, OpOf } from "../ops"
 import { fillInverse, insertedImage, pictureFillOf, registerInsertedImage, type PictureFill, type PictureReading } from "./picture"
 import { applyShape } from "./shape"
-import { applyTiming } from "./timing"
+import { applyTiming, replaceTiming } from "./timing"
 import { isRefused } from "../../refusal"
 
 // The media ops on the model, in place. An inserted medium is a p:pic (ECMA-376 §19.3.1.37) holding the medium
@@ -274,18 +274,15 @@ export function mediaPlayback(timing: TimingTree | undefined, id: number): Media
 // `narration`), made (as PowerPoint writes one for every medium) when the tree has none: a child of the root par,
 // hold-filled, started by an event.
 function withPlayback(timing: TimingTree | undefined, found: Found, playback: MediaPlayback, narration?: boolean): TimingTree {
-	const tree: TimingTree =
-		timing === undefined
-			? {
-					root: {
-						kind: "par",
-						ctn: { id: 1, nodeType: "tmRoot", dur: "indefinite", restart: "never", stCondLst: [], endCondLst: [], children: [] }
-					},
-					builds: []
-				}
-			: cloneModel(timing)
+	const tree: TimingTree = timing ?? {
+		root: {
+			kind: "par",
+			ctn: { id: 1, nodeType: "tmRoot", dur: "indefinite", restart: "never", stCondLst: [], endCondLst: [], children: [] }
+		},
+		builds: []
+	}
 	const shape = found.shape.id
-	const children = tree.root.ctn.children
+	const children = [...tree.root.ctn.children]
 	const at = children.findIndex(child => isMediaNode(child, shape))
 	const node: Extract<TimeNode, { kind: "behavior" }> =
 		at >= 0
@@ -314,7 +311,7 @@ function withPlayback(timing: TimingTree | undefined, found: Found, playback: Me
 	if (at >= 0) children[at] = next
 	else children.push(next)
 
-	return tree
+	return { ...tree, root: { ...tree.root, ctn: { ...tree.root.ctn, children } } as TimeNode }
 }
 
 function setPlayback(deck: Deck, op: OpOf<"media"> & { kind: "setPlayback" }, context: ApplyContext): ApplyResult<typeof op> {
@@ -335,13 +332,7 @@ function setPlayback(deck: Deck, op: OpOf<"media"> & { kind: "setPlayback" }, co
 	if (deck.format === "odp" && found.shape.src !== undefined)
 		return refused("notImplemented", "the playback of a medium the ODP file holds")
 
-	const result = applyTiming.apply(
-		deck,
-		{ family: "timing", kind: "setTiming", slide: op.target.slide, timing: withPlayback(found.node.timing, found, op.playback) },
-		context
-	)
-
-	return result.kind === "refused" ? result : { kind: "applied", inverse: result.inverse, op }
+	return { kind: "applied", inverse: replaceTiming(found.node, withPlayback(found.node.timing, found, op.playback), context), op }
 }
 
 // Puts back what the steps of a refused composite op applied, the last step's first: shape and timing ops, all those
@@ -401,24 +392,7 @@ function insertNarration(deck: Deck, op: OpOf<"media"> & { kind: "insertNarratio
 		return found
 	}
 
-	const played = applyTiming.apply(
-		deck,
-		{
-			family: "timing",
-			kind: "setTiming",
-			slide: op.slide,
-			timing: withPlayback(found.node.timing, found, { hideWhenStopped: true }, true)
-		},
-		context
-	)
-
-	if (played.kind === "refused") {
-		rollBack(deck, steps, context)
-
-		return played
-	}
-
-	steps.push(played.inverse)
+	steps.push(replaceTiming(found.node, withPlayback(found.node.timing, found, { hideWhenStopped: true }, true), context))
 
 	// First in the main sequence, after the slide's entrance: the effects that wait for a click follow it. It spans the
 	// narration, so the slide's timed advance waits for it, and an After Previous effect that began the slide now

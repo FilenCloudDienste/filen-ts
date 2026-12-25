@@ -370,6 +370,21 @@ function inverseOf(ops: readonly DeckOp[]): Inverse {
 	return { ops, bytes }
 }
 
+// A body put in, each paragraph rebind left without a source naming the one the op's paragraph named, stale or not: what
+// tells it from the others.
+function withNamedSources(body: TextBody | undefined, named: TextBody): TextBody | undefined {
+	if (body === undefined) return undefined
+
+	return {
+		...body,
+		paragraphs: body.paragraphs.map((paragraph, k) => {
+			const src = named.paragraphs[k]?.src
+
+			return paragraph.src !== undefined || src === undefined ? paragraph : { ...paragraph, src }
+		})
+	}
+}
+
 // An empty body with nothing of its own is no body (an a:txBody PowerPoint would not write).
 function putBody(node: SlideNode, shape: ShapeNode, body: TextBody): void {
 	if (body.paragraphs.length === 0 && Object.keys(body.bodyPr).length === 0 && body.lstStyle === undefined) delete shape.text
@@ -428,8 +443,12 @@ function setText(deck: Deck, op: SetText, context: ApplyContext): ApplyResult<Se
 			op.asIs === true || !passesOn(deck, found.node, found.shape) ? put : withLevelStyles(put, before?.lstStyle)
 		)
 
-	// By-paragraph effects move with their paragraphs (apply/timing.ts); the inverse puts the timing back after the body.
-	const timing = remapParagraphs(deck.format, found.node, op.target.id, before, found.shape.text, context)
+	// By-paragraph effects move with their paragraphs (apply/timing.ts); the inverse puts the timing back after the body. A
+	// body put back as it was moves none: without a timing op beside it, the step it takes back moved none either.
+	const timing =
+		op.asIs === true
+			? undefined
+			: remapParagraphs(deck.format, found.node, op.target.id, before, withNamedSources(found.shape.text, op.body), context)
 
 	if (timing === undefined) return { kind: "applied", inverse: inverseOf([back]), op }
 

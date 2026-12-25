@@ -9,9 +9,12 @@ import {
 	diagramFrameWritten,
 	holdRewrittenDiagrams,
 	inSnapshot,
+	latestSnapshot,
 	namedInSnapshot,
+	noteDiagramFrameBound,
 	noteDiagramWritten,
-	notePackageDrawingRel
+	notePackageDrawingRel,
+	type DeckSnapshot
 } from "../../../core/presentation/edit/apply/smartart"
 import { heldOdpMedia, heldOdpObject, odpSpliceWriter } from "../../../core/odp/write/save"
 import type { OdpSaveSource } from "../../../core/odp/write/splice"
@@ -20,11 +23,13 @@ import type { PptxSpliceSource } from "../../../core/pptx/write/splice"
 import { DIAGRAM_CONTENT_TYPES } from "../../../core/smartart/edit"
 import { decodeUtf8, parseXml, type XmlDocument } from "../../../core/xml/index"
 import { bindWrittenTiming } from "../../../core/anim/prune"
+import { sameModel } from "../../../core/pptx/write/emit/shape"
 import type { TimingBudgets } from "../../../core/anim/model"
 import { readTiming } from "../../../core/pptx/read/timing"
 import { partReader } from "../../../core/pptx/read/xml"
 import type { PptxParts } from "../../../core/pptx/package"
 import { visitSources } from "../../../core/pptx/sourcePath"
+import { bindWrittenBodies, putsBack } from "./writtenBodies"
 import { packageSealer, type PackageSealer } from "../../encryption/seal"
 import type { EngineSession, OpenedPackage, SaveCapability } from "../engine"
 import {
@@ -50,7 +55,11 @@ import { holdChosen, holdOdpSeal, pptxSealer, setDeckPassword } from "./password
 // A pptx session onto its saved file: the package re-opened over it with the limits it opened with, the documents of
 // the parts the save rewrote read again and the model's refs rebound into them, every other parsed document kept
 // (same bytes, same nodes), and the next epoch for everything parsed from now on.
-export async function rebasePptx(session: EngineSession, source: ByteSource, saved: Pick<SavedPackage, "written">): Promise<OpenedPackage> {
+export async function rebasePptx(
+	session: EngineSession,
+	source: ByteSource,
+	saved: Pick<SavedPackage, "written" | "seen">
+): Promise<OpenedPackage> {
 	const parts = pptxParts(session.deck)
 
 	if (parts === undefined) throw new PresentationError("notImplemented", "rebase without the deck's parts")
@@ -58,6 +67,7 @@ export async function rebasePptx(session: EngineSession, source: ByteSource, sav
 	const opc = await OpcPackage.open(source, { limits: { ...PRESENTATION_ZIP_LIMITS, maxEntries: parts.budgets.zipEntries } })
 	const contentTypes = await opc.contentTypes()
 	const epoch = parts.epoch + 1
+	const seen = saved.seen ?? latestSnapshot(session.deck)
 	const rewritten = new Map<string, { readonly from: XmlDocument; readonly to: XmlDocument }>()
 	const documents = new Map<string, XmlDocument | undefined>()
 	// Parts the save left out: a source naming one (a deleted slide's, held by the history) names nothing of the file
@@ -117,6 +127,7 @@ export async function rebasePptx(session: EngineSession, source: ByteSource, sav
 	// The edit session lets go of the held parts the bound frames named.
 	const diagrams = await insertedDiagrams(
 		session.deck,
+		seen,
 		opc,
 		rewritten,
 		new Set([...saved.written].map(name => partKey(`/${name}`))),
@@ -130,24 +141,30 @@ export async function rebasePptx(session: EngineSession, source: ByteSource, sav
 
 	const resolved: MovedNodes = new Map()
 
-	holdUnwritten(session.deck, parts, epoch, rewritten, new Map(plan.added.map(part => [part.ref, part.document])), resolved)
+	holdUnwritten(session.deck, seen, parts, epoch, rewritten, new Map(plan.added.map(part => [part.ref, part.document])), resolved)
+	bindWrittenBodies(session.deck, seen, parts, epoch, rewritten, new Map(plan.added.map(part => [part.ref, part])), resolved)
 	rebindSources(session.deck, epoch, rewritten, gone, resolved)
 	rebindTimings(session.deck, epoch, rewritten, parts.budgets.timing)
 
 	const shapes = diagramShapes(session)
+	const onAdded = addedDiagrams(
+		session.deck,
+		plan.added.map(({ ref }) => ref)
+	)
 
 	// Before the binds, whose frames name the parts as written.
 	holdRewrittenDiagrams(
 		session.deck,
+		seen,
 		shapes.keys(),
 		(name, shape) => {
 			const key = partKey(name)
 			const written = rewritten.get(key)?.to.bytes ?? added.get(key)
 			const document = diagramDocument(parts.document(name), shapes.get(shape)?.(key))
 
-			return document === undefined || (opc.has(name) && (written === undefined || sameBytes(document.bytes, written)))
-				? undefined
-				: { document, rewritten: written !== undefined }
+			if (document === undefined || (opc.has(name) && (written === undefined || sameBytes(document.bytes, written)))) return undefined
+
+			return { document, rewritten: written !== undefined || (!opc.has(name) && onAdded.has(shape)) }
 		},
 		{ holdDiagram: document => sessionEdits(session).holdDiagram(document) }
 	)
@@ -165,6 +182,7 @@ export async function rebasePptx(session: EngineSession, source: ByteSource, sav
 // from (a copied slide's original), whose charts and diagrams stay the original's: none it has is held there.
 function holdUnwritten(
 	deck: Deck,
+	seen: DeckSnapshot | undefined,
 	parts: PptxParts,
 	epoch: number,
 	rewritten: ReadonlyMap<string, { readonly from: XmlDocument; readonly to: XmlDocument }>,
@@ -174,7 +192,10 @@ function holdUnwritten(
 	const holds = (written: { readonly from: XmlDocument; readonly to: XmlDocument }, shape: ShapeNode, node: number): boolean => {
 		const at = movedNode(resolved, written, node)
 
-		return at !== undefined && (inSnapshot(deck, shape) || sameButJumps(written.from.raw(node), written.to.raw(at)))
+		return (
+			at !== undefined &&
+			((inSnapshot(seen, shape) && !putsBack(seen, shape)) || sameButJumps(written.from.raw(node), written.to.raw(at)))
+		)
 	}
 	const absent = (written: { readonly from: XmlDocument; readonly to: XmlDocument }, node: number): boolean =>
 		movedNode(resolved, written, node) === undefined
@@ -266,7 +287,7 @@ function rebindTimings(
 
 		const read = readTiming({ reader: partReader(written.to), part: src.part, epoch, budgets }, written.to.documentElement())
 
-		if (read !== undefined) bindWrittenTiming(timing, read)
+		if (read !== undefined) bindWrittenTiming(timing, read, sameModel)
 	}
 }
 
@@ -276,6 +297,7 @@ function rebindTimings(
 // the file had, instead of adding them again. Answers the binds, run in the rebase's synchronous step.
 async function insertedDiagrams(
 	deck: Deck,
+	seen: DeckSnapshot | undefined,
 	opc: OpcPackage,
 	rewritten: ReadonlyMap<string, { readonly from: XmlDocument; readonly to: XmlDocument }>,
 	writtenParts: ReadonlySet<string>,
@@ -301,8 +323,8 @@ async function insertedDiagrams(
 				if (
 					frame?.kind === "smartart" &&
 					(shape.src !== undefined && heldFrame(frame)
-						? diagramFrameWritten(frame)
-						: (inSnapshot(deck, frame) || (shape.src !== undefined && namedInSnapshot(deck, node.ref, shape.id, frame))) &&
+						? diagramFrameWritten(frame) && inSnapshot(seen, frame)
+						: (inSnapshot(seen, frame) || (shape.src !== undefined && namedInSnapshot(seen, node.ref, shape.id, frame))) &&
 							(shape.src === undefined || slideWritten))
 				)
 					inserted.push({ shape, before: frame })
@@ -362,7 +384,10 @@ async function insertedDiagrams(
 
 				if (relId !== undefined && frame.drawing !== undefined) notePackageDrawingRel(deck, data, relId)
 
-				if (before?.kind === "smartart") held.push(...heldNames(before))
+				if (before?.kind === "smartart") {
+					held.push(...heldNames(before))
+					noteDiagramFrameBound(deck, node.ref, shape.id, before, frame)
+				}
 
 				if (!isNew) return
 
@@ -462,6 +487,26 @@ function diagramShapes(session: EngineSession): Map<ShapeNode, HeldDiagramPart |
 		for (const op of step.inverse.ops) visit(op, key => before.get(key))
 
 		later = before
+	}
+
+	return out
+}
+
+// The diagrams on the slides a save added that read from the file from its landing on: one written with an edit undone
+// since (its data in a part of another name) names a part no save wrote and nothing else holds.
+function addedDiagrams(deck: Deck, added: readonly SlideRef[]): Set<ShapeNode> {
+	const out = new Set<ShapeNode>()
+	const visit = (shapes: readonly ShapeNode[], from: string, depth: number): void => {
+		for (const shape of shapes) {
+			if (shape.frame?.kind === "smartart" && shape.src?.part === from) out.add(shape)
+			if (shape.children !== undefined && depth < 256) visit(shape.children, from, depth + 1)
+		}
+	}
+
+	for (const ref of added) {
+		const node = deck.nodes.get(ref)
+
+		if (node?.src !== undefined) visit(node.shapes, node.src.part, 0)
 	}
 
 	return out

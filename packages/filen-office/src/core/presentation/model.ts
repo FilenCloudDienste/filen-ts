@@ -39,10 +39,12 @@ export type DeckVariant = "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" | 
 // a whole-part document). `epoch` is the base source's generation: 0 at open, +1 per save rebase, which rebinds the
 // model's refs; a ref of another epoch is refused as stale wherever it is read. A ppt deck is read as the pptx it
 // converts to. Inverses never hold a SourceRef (they hold bytes); an op built on the page holds one only inside a
-// TextBody copied from a TextSeed, checked against the epoch.
-export type SourceRef =
+// TextBody copied from a TextSeed, checked against the epoch. `changed`, on a time node's: an edit changed the node since
+// that element was read, so the element's bytes are not the node's.
+export type SourceRef = (
 	| { readonly format: "pptx"; readonly part: string; readonly node: number; readonly epoch: number }
 	| { readonly format: "odp"; readonly part: string; readonly fragment: number; readonly node: number; readonly epoch: number }
+) & { readonly changed?: true }
 
 // Why a deck opens view-only (non-empty → view-only).
 export type GateReason = "signed" | "strict" | "writeProtected" | "malformed"

@@ -13,6 +13,18 @@ export function holdMarkup(ctn: CommonTimeNode, raw: Uint8Array): void {
 	ctn.raw = raw
 }
 
+// The source of a changed copy of a node: the element it came from, whose bytes it no longer is.
+export function changedSource(ctn: CommonTimeNode): Pick<CommonTimeNode, "src"> {
+	return ctn.src === undefined || ctn.src.changed === true ? {} : { src: { ...ctn.src, changed: true } }
+}
+
+// A changed copy's time node: its source marked as changed, the markup held for what it was let go.
+function changedNode(ctn: CommonTimeNode): CommonTimeNode {
+	const { raw: _held, ...rest } = ctn
+
+	return { ...rest, ...changedSource(ctn) }
+}
+
 // Every node of a timing tree, each before its children, and those before its after-effects.
 export function timeNodes(root: TimeNode | undefined): TimeNode[] {
 	const out: TimeNode[] = []
@@ -182,7 +194,7 @@ export function withoutTargets(tree: TimingTree, gone: (target: AnimTarget) => b
 		const subsSame =
 			subs === undefined || (subs.length === ctn.subTnLst?.length && subs.every((child, k) => child === ctn.subTnLst?.[k]))
 
-		if (ctn.children.length === 0) return subsSame ? node : ({ ...node, ctn: { ...ctn, subTnLst: subs } } as TimeNode)
+		if (ctn.children.length === 0) return subsSame ? node : ({ ...node, ctn: { ...changedNode(ctn), subTnLst: subs } } as TimeNode)
 
 		const children = ctn.children.map(keep).filter((child): child is TimeNode => child !== undefined)
 
@@ -194,7 +206,10 @@ export function withoutTargets(tree: TimingTree, gone: (target: AnimTarget) => b
 
 		return subsSame && children.length === ctn.children.length && children.every((child, k) => child === ctn.children[k])
 			? node
-			: ({ ...node, ctn: { ...ctn, children, ...(subs === undefined ? {} : { subTnLst: subs }) } } as TimeNode)
+			: ({
+					...node,
+					ctn: { ...changedNode(ctn), children, ...(subs === undefined ? {} : { subTnLst: subs }) }
+				} as TimeNode)
 	}
 	const root = keep(tree.root)
 
@@ -245,7 +260,7 @@ function withoutReferences(node: TimeNode, removed: ReadonlySet<number>): TimeNo
 	return {
 		...node,
 		ctn: {
-			...ctn,
+			...changedNode(ctn),
 			stCondLst: keep(ctn.stCondLst),
 			endCondLst: keep(ctn.endCondLst),
 			...(ctn.prevCondLst === undefined ? {} : { prevCondLst: keep(ctn.prevCondLst) }),
@@ -258,8 +273,9 @@ function withoutReferences(node: TimeNode, removed: ReadonlySet<number>): TimeNo
 
 // The session's timing bound node for node onto the timing a save wrote from it and read back (the same tree, in the
 // same order): each node and build entry takes the source element the file now holds for it, so a moved node keeps
-// naming itself (a path from the part's root would name whatever took its place). False when the trees differ.
-export function bindWrittenTiming(mine: TimingTree, theirs: TimingTree): boolean {
+// naming itself (a path from the part's root would name whatever took its place). A node an edit changed while the save
+// ran (it or one under it, by `sameModel` of the two, sources aside) stays marked as changed. False when the trees differ.
+export function bindWrittenTiming(mine: TimingTree, theirs: TimingTree, sameModel: (a: unknown, b: unknown) => boolean): boolean {
 	const pairs: [TimeNode, TimeNode][] = []
 	const same = (a: TimeNode, b: TimeNode): boolean => {
 		const subs = a.ctn.subTnLst ?? []
@@ -278,9 +294,21 @@ export function bindWrittenTiming(mine: TimingTree, theirs: TimingTree): boolean
 	if (!same(mine.root, theirs.root) || mine.builds.length !== theirs.builds.length) return false
 	if (mine.builds.some((build, k) => build.kind !== theirs.builds[k]?.kind || build.shape !== theirs.builds[k]?.shape)) return false
 
-	for (const [a, b] of pairs) {
+	const own = (node: TimeNode): unknown => ({
+		...node,
+		ctn: { ...node.ctn, children: undefined, subTnLst: undefined, raw: undefined }
+	})
+
+	const changed = (node: TimeNode): boolean => node.ctn.src?.changed === true
+
+	// The last first: an element holds the ones under it, so a node is changed where one of its own is.
+	for (const [a, b] of pairs.reverse()) {
 		if (b.ctn.src === undefined) delete a.ctn.src
-		else a.ctn.src = b.ctn.src
+		else
+			a.ctn.src =
+				sameModel(own(a), own(b)) && !a.ctn.children.some(changed) && a.ctn.subTnLst?.some(changed) !== true
+					? b.ctn.src
+					: { ...b.ctn.src, changed: true }
 
 		delete a.ctn.raw
 	}

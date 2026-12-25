@@ -6,9 +6,11 @@ import { afterAll, describe, expect, it } from "vitest"
 import { EFFECT_PRESETS } from "../core/anim/presets/effects/index"
 import { convertPresentation } from "../core/convert/presentation/index"
 import { memorySink } from "../core/opc/index"
+import { inheritedDeclarations } from "../core/presentation/edit/canonical"
 import { addEffectsOp, slideEffects } from "../core/presentation/edit/commands/timing"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import type { SlideNode } from "../core/presentation/model"
+import { NodeKind, parseXml } from "../core/xml/index"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
 import { modelVsFile } from "./modelVsFile"
 import { driveSession } from "./odpWriteDrive"
@@ -464,4 +466,100 @@ describe("an effect edit on a slide whose timing is in mc:AlternateContent", () 
 			}
 		}
 	})
+})
+
+describe("bounce ends (p14 attributes) in mc:AlternateContent", () => {
+	// Fly In with a bounce end on shape `shape`, as PowerPoint writes it: the p14 prefix is the Choice's.
+	const flyIn = (id: number, shape: number, bounce: boolean): string =>
+		`<p:par><p:cTn id="${String(id)}" fill="hold"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="${String(id + 1)}" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>` +
+		`<p:par><p:cTn id="${String(id + 2)}" presetID="2" presetClass="entr" presetSubtype="4" fill="hold" nodeType="clickEffect"${bounce ? ' p14:presetBounceEnd="40000"' : ""}><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>` +
+		`<p:set><p:cBhvr><p:cTn id="${String(id + 3)}" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="${String(shape)}"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set>` +
+		`<p:anim calcmode="lin" valueType="num"${bounce ? ' p14:bounceEnd="40000"' : ""}><p:cBhvr additive="base"><p:cTn id="${String(id + 4)}" dur="500" fill="hold"/><p:tgtEl><p:spTgt spid="${String(shape)}"/></p:tgtEl><p:attrNameLst><p:attrName>ppt_y</p:attrName></p:attrNameLst></p:cBhvr><p:tavLst><p:tav tm="0"><p:val><p:strVal val="1+#ppt_h/2"/></p:val></p:tav><p:tav tm="100000"><p:val><p:strVal val="#ppt_y"/></p:val></p:tav></p:tavLst></p:anim>` +
+		"</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>"
+	const main = (bounce: boolean): string =>
+		'<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>' +
+		flyIn(3, 4, bounce) +
+		flyIn(8, 5, bounce) +
+		'</p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>'
+	const AC_BOUNCE = `<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice xmlns:p14="${P14}" Requires="p14">${main(true)}</mc:Choice><mc:Fallback>${main(false)}</mc:Fallback></mc:AlternateContent>`
+
+	// The prefixes a part uses where nothing declares them.
+	const undeclared = (xml: string): string[] => {
+		const document = parseXml(new TextEncoder().encode(xml))
+		const out = new Set<string>()
+
+		for (let node = 1; node < document.count; node++) {
+			if (document.kind(node) !== NodeKind.Element) continue
+
+			const attributes = document.attributes(node)
+			const own = new Set(attributes.filter(a => a.name.startsWith("xmlns:")).map(a => a.name.slice(6)))
+			const scope = new Map(inheritedDeclarations(document, node))
+
+			for (const name of [document.name(node), ...attributes.map(a => a.name)]) {
+				const prefix = name.includes(":") ? (name.split(":")[0] ?? "") : ""
+
+				if (prefix !== "" && prefix !== "xmlns" && prefix !== "xml" && !own.has(prefix) && !scope.has(prefix)) out.add(name)
+			}
+		}
+
+		return [...out]
+	}
+
+	const remove = (shapes: readonly number[]) => async (d: Drive) =>
+		run(d, { family: "shape", kind: "delete", slide: d.session.deck.slides[0] as never, shapes })
+	const delay = (row: number, delayMs: number) => async (d: Drive) => {
+		const effects = slideEffects((await slideOf(d)).timing)
+		const node = effects.kind === "effects" ? effects.rows[row]?.id : undefined
+
+		if (node === undefined) throw new Error("no effect")
+
+		await run(d, { family: "timing", kind: "setEffectTiming", slide: d.session.deck.slides[0] as never, node, timing: { delayMs } })
+	}
+	const save = async (d: Drive): Promise<void> => void (await saved(d))
+	const undo = async (d: Drive): Promise<void> => void expect((await d.undo()).ok).toBe(true)
+	const cases: readonly (readonly [string, number, readonly ((d: Drive) => Promise<void>)[]])[] = [
+		["a delete, a save, an undo", 4, [remove([5]), save, undo]],
+		["a delete, an undo, an effect edit", 4, [remove([5]), undo, delay(0, 500)]],
+		["a delete, an undo, a delete of a shape without effects", 4, [remove([5]), undo, remove([2])]],
+		["an effect edit, a save, an undo, another effect's edit", 4, [delay(1, 500), save, undo, delay(0, 700)]],
+		// An edited effect's own bounce end goes with the edit; what is under it keeps its own.
+		["an effect edit, its shape deleted, a save, an undo", 3, [delay(1, 500), remove([5]), save, undo]],
+		["an effect edit, every animated shape deleted, a save, an undo", 3, [delay(1, 500), remove([4, 5]), save, undo]],
+		["every animated shape deleted, a save, an undo", 4, [remove([4, 5]), save, undo]]
+	]
+
+	for (const [label, bounces, steps] of cases)
+		it(`stay in one AlternateContent that declares p14, with its Fallback, after ${label}`, { timeout: 60_000 }, async () => {
+			const d = await driveSession(deck(AC_BOUNCE), "pptx")
+
+			for (const step of steps) await step(d)
+
+			const bytes = await saved(d)
+			const xml = slidePart(bytes)
+			const ac = alternate(xml)
+
+			expect(undeclared(xml)).toEqual([])
+			expect(count(xml, "<mc:AlternateContent")).toBe(1)
+			expect(count(xml, "<p:timing>")).toBe(2)
+			expect(count(ac?.choice ?? "", "ounceEnd=")).toBe(bounces)
+			expect(ac?.fallback).toContain("<p:timing>")
+			expect(ac?.fallback).not.toContain("p14")
+			expect(await modelVsFile(d, bytes, "pptx")).toBe("")
+		})
+
+	it(
+		"name no undeclared prefix once every animated shape is deleted and put back and an effect edited",
+		{ timeout: 60_000 },
+		async () => {
+			const d = await driveSession(deck(AC_BOUNCE), "pptx")
+
+			for (const step of [remove([4, 5]), save, undo, delay(0, 500)]) await step(d)
+
+			const bytes = await saved(d)
+			const xml = slidePart(bytes)
+
+			expect(undeclared(xml)).toEqual([])
+			expect(await modelVsFile(d, bytes, "pptx")).toBe("")
+		}
+	)
 })

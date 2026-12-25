@@ -10,10 +10,10 @@ import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { rng } from "./mulberry32"
 
-// Random text edits on a body animated by paragraph, with saves, undos and redos between them (both formats): every
-// paragraph that is left keeps its effect, none gets two, every saved file names only paragraphs it has, the reopened
-// file animates the paragraphs the session does, and undoing everything brings the first effects back. Inserted
-// paragraphs sometimes carry another paragraph's source ref (a body built off the editor's path).
+// Random text edits (deletes, inserts, moves, changes) on a body animated by paragraph, with saves, undos and redos
+// between them and the body itself deleted and put back (both formats): every paragraph that is left keeps its effect and
+// that effect's own duration, none gets two, every saved file names only paragraphs it has, the reopened file animates the
+// paragraphs the session does, and every undo brings back each paragraph's effect as it was before the step. Inserted paragraphs sometimes carry another paragraph's source ref (a body built off the editor's path).
 
 const COUNT = 5
 const LABELS = Array.from({ length: COUNT }, (_, index) => `P${String(index)}`)
@@ -97,6 +97,17 @@ function animated(session: Session): { readonly labels: string[]; readonly past:
 	return { labels, past }
 }
 
+// The body's effects as [paragraph's label, duration], in play order.
+function settings(session: Session): [label: string, durationMs: number | undefined][] {
+	const shape = bodyOf(session)
+	const rows = slideEffects(slideOf(session).timing)
+	const paragraphs = shape.text?.paragraphs ?? []
+
+	if (rows.kind !== "effects") return []
+
+	return rows.rows.map(row => [labelOf(paragraphs[row.paragraph ?? -1] ?? { pPr: {}, runs: [] }), row.durationMs])
+}
+
 // Targets a saved file names that it does not have.
 function dangling(format: "odp" | "pptx", bytes: Uint8Array): string[] {
 	const files = unzipSync(bytes)
@@ -152,6 +163,23 @@ async function run(format: "odp" | "pptx", seed: number, copiedSources: boolean)
 
 	expect(await session.command(op)).toMatchObject({ ok: true })
 
+	// Every paragraph's effect lasts a time of its own.
+	const first = slideEffects(slideOf(session).timing)
+
+	for (const [k, row] of (first.kind === "effects" ? first.rows : []).entries())
+		expect(
+			await session.command({
+				family: "timing",
+				kind: "setEffectTiming",
+				slide: slide.ref,
+				node: row.id,
+				timing: { durationMs: 1000 * (k + 1) }
+			})
+		).toMatchObject({ ok: true })
+
+	const durations = new Map<string, number | undefined>(LABELS.map((label, k) => [label, 1000 * (k + 1)]))
+	// What the slide plays before each text edit.
+	const states: string[] = []
 	const alive = new Set(LABELS)
 	const log: string[] = []
 	let fresh = 0
@@ -172,12 +200,21 @@ async function run(format: "odp" | "pptx", seed: number, copiedSources: boolean)
 
 			edited.paragraphs.splice(at, 0, withText(near, label, copiedSources && next() < 0.5))
 			log.push(`ins ${String(at)}`)
+		} else if (roll < 0.68 && count > 1 && at < count && near !== undefined) {
+			const to = Math.floor(next() * count)
+
+			edited.paragraphs.splice(at, 1)
+			edited.paragraphs.splice(to, 0, near)
+			log.push(`move ${String(at)} ${String(to)}`)
 		} else if (roll < 0.75 && near !== undefined && at < count) {
 			const old = labelOf(near)
 
 			edited.paragraphs[at] = withText(near, `${old}x`, true)
 
-			if (alive.delete(old)) alive.add(`${old}x`)
+			if (alive.delete(old)) {
+				alive.add(`${old}x`)
+				durations.set(`${old}x`, durations.get(old))
+			}
 
 			log.push(`mod ${String(at)}`)
 		} else if (roll < 0.85) {
@@ -189,17 +226,36 @@ async function run(format: "odp" | "pptx", seed: number, copiedSources: boolean)
 			if (saved.result.kind === "written") expect(dangling(format, current(session)), log.join(" | ")).toEqual([])
 
 			continue
+		} else if (roll < 0.9) {
+			// The body deleted, saved without and put back: its paragraphs name a file that is gone.
+			const before = JSON.stringify(settings(session))
+
+			expect(await session.command({ family: "shape", kind: "delete", slide: slide.ref, shapes: [shape.id] })).toMatchObject({
+				ok: true
+			})
+			expect((await session.save()).result.kind, log.join(" | ")).not.toBe("refused")
+			expect(await session.undo()).toMatchObject({ ok: true })
+			log.push("del body/save/undo")
+			expect(JSON.stringify(settings(session)), log.join(" | ")).toBe(before)
+
+			continue
 		} else {
-			const before = JSON.stringify(animated(session))
+			const before = JSON.stringify(settings(session))
+			const last = states.at(-1)
+
+			log.push("undo/redo")
+
+			if (last === undefined) continue
 
 			await session.undo()
+			expect(JSON.stringify(settings(session)), log.join(" | ")).toBe(last)
 			await session.redo()
-			log.push("undo/redo")
-			expect(JSON.stringify(animated(session)), log.join(" | ")).toBe(before)
+			expect(JSON.stringify(settings(session)), log.join(" | ")).toBe(before)
 
 			continue
 		}
 
+		states.push(JSON.stringify(settings(session)))
 		expect(
 			await session.command({ family: "text", kind: "setText", target: { slide: slide.ref, id: shape.id }, body: edited }),
 			log.join(" | ")
@@ -212,6 +268,10 @@ async function run(format: "odp" | "pptx", seed: number, copiedSources: boolean)
 		for (const label of alive) expect(now.labels, `${label}: ${log.join(" | ")}`).toContain(label)
 
 		expect(new Set(now.labels).size, log.join(" | ")).toBe(now.labels.length)
+
+		// Of two paragraphs naming one source, either is the one that was animated.
+		for (const [label, durationMs] of copiedSources ? [] : settings(session))
+			if (alive.has(label)) expect(durationMs, `${label}: ${log.join(" | ")}`).toBe(durations.get(label))
 	}
 
 	const saved = await session.save()
@@ -223,10 +283,12 @@ async function run(format: "odp" | "pptx", seed: number, copiedSources: boolean)
 
 	expect(animated(reopened).labels.sort(), log.join(" | ")).toEqual(animated(session).labels.sort())
 
-	for (let k = 0; k < 400; k++) if (!(await session.undo()).ok) break
+	for (const state of states.reverse()) {
+		expect(await session.undo(), log.join(" | ")).toMatchObject({ ok: true })
+		expect(JSON.stringify(settings(session)), log.join(" | ")).toBe(state)
+	}
 
-	await session.redo()
-	expect(animated(session).labels.sort(), log.join(" | ")).toEqual([...LABELS].sort())
+	expect(animated(session).labels, log.join(" | ")).toEqual(LABELS)
 
 	const last = await session.save()
 
