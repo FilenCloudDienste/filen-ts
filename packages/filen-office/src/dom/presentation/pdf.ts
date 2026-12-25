@@ -37,7 +37,7 @@ import {
 	type RandomBytes
 } from "../../core/pdfwrite/index"
 import type { Action, SlideRef } from "../../core/presentation/model"
-import type { SlideLayer, TextPage } from "../../core/presentation/output"
+import { clickLayers, type SlideLayer, type TextPage } from "../../core/presentation/output"
 import {
 	fitBox,
 	type Box,
@@ -497,6 +497,7 @@ export class PresentationPdf {
 
 			if (layer.table !== undefined) {
 				await this.effects(page, layer, placement, render.background)
+				this.action(page, layer, placement, render.ref)
 				await this.table(
 					page,
 					layer,
@@ -548,6 +549,9 @@ export class PresentationPdf {
 			page.endArtifact()
 		}
 
+		// The last annotation is the topmost: the links of its text lie over the shape's own.
+		this.action(page, layer, placement, slide.render.ref)
+
 		if (text !== undefined && text.page.lineCount > 0)
 			await this.text(
 				page,
@@ -557,8 +561,6 @@ export class PresentationPdf {
 				slide.render.ref,
 				layer.textClip
 			)
-
-		this.action(page, layer, matrix, slide.render.ref)
 	}
 
 	// A layer's shape effects under it: the outer ones (its drawing's shadow, glow, reflection, further shadows, and its
@@ -815,28 +817,29 @@ export class PresentationPdf {
 
 	// A shape's click action as a link over its box: a URL of an allowed scheme, or a jump to a slide of the export.
 	// Its description: the shape's alt text, else its text, else the URL or the slide's number.
-	private action(page: PdfPage, layer: SlideLayer, matrix: Matrix, from: SlideRef): void {
-		const click = layer.actions?.click
+	private action(page: PdfPage, layer: SlideLayer, placement: Matrix, from: SlideRef): void {
+		if (layer.cell !== undefined) return
 
-		if (click === undefined || layer.cell !== undefined) return
+		for (const { shape, alt, actions, drawing, matrix } of clickLayers(layer)) {
+			const target = actions?.click === undefined ? undefined : this.actionTarget(actions.click, from)
 
-		const target = this.actionTarget(click, from)
+			if (target === undefined) continue
 
-		if (target === undefined) return
+			const box = mapBox(multiply(placement, matrix), 0, 0, drawing.width, drawing.height)
 
-		const box = mapBox(matrix, 0, 0, layer.drawing.width, layer.drawing.height)
+			if (!(box[2] > 0 && box[3] > 0)) continue
 
-		if (!(box[2] > 0 && box[3] > 0)) return
+			const text = shape.id === layer.shape.id ? layer.text?.page.sourceTexts.join(" ") : undefined
+			const own = (alt ?? text ?? "").trim()
+			const contents =
+				own.length > 0
+					? own
+					: target.kind === "external"
+						? target.href
+						: String((this.targets.index.get(Number(target.anchor.slice(6)) as SlideRef) ?? 0) + 1)
 
-		const own = (layer.alt ?? layer.text?.page.sourceTexts.join(" ") ?? "").trim()
-		const contents =
-			own.length > 0
-				? own
-				: target.kind === "external"
-					? target.href
-					: String((this.targets.index.get(Number(target.anchor.slice(6)) as SlideRef) ?? 0) + 1)
-
-		page.link(box, target.kind === "external" ? { uri: target.href } : { dest: target.anchor }, { contents })
+			page.link(box, target.kind === "external" ? { uri: target.href } : { dest: target.anchor }, { contents })
+		}
 	}
 
 	private actionTarget(action: Action, from: SlideRef): DocxPdfLinkTarget | undefined {

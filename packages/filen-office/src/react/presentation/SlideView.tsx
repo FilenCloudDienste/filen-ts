@@ -2,6 +2,7 @@ import { isMacPlatform } from "@filen/shared/keymap"
 import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react"
 import { EMU_PER_PX } from "../../core/drawingml/index"
 import type { Action } from "../../core/presentation/model"
+import { clickLayers } from "../../core/presentation/output"
 import type { PresentationSessionApi, SlideLayer, SlideRender } from "../../dom/presentation/protocol"
 import type { ActionTrigger, PresentationActionActivator } from "./links"
 
@@ -9,7 +10,8 @@ import type { ActionTrigger, PresentationActionActivator } from "./links"
 // both themes, painted by the compositor it is given. Click actions get a focusable hotspot over their shape; hover
 // actions are never wired. Text links (paintPage's data-fo-link inside a layer's data-fo-layer) go through the
 // same action policy, judged on click. In the editor the selection layer lies over the slide, so a Mod+click is
-// matched to the link or hotspot under its point; hotspots there take no focus.
+// matched to the link or hotspot under its point; hotspots there take no focus. The hotspots lie over every layer's
+// text, so a press on one is matched to its point too: a text link drawn over the shape wins, as in the show.
 
 export interface SlidePaintContext {
 	readonly document: Document
@@ -53,6 +55,14 @@ export interface SlideViewProps {
 // Mod: Cmd on Apple platforms, Ctrl elsewhere.
 function modifierOf(event: { readonly metaKey: boolean; readonly ctrlKey: boolean }): boolean {
 	return isMacPlatform() ? event.metaKey : event.ctrlKey
+}
+
+// Whether an element of a painted layer shows paint where it is hit: a shape of a drawing or text, not the boxes around
+// them.
+function paints(element: Element): boolean {
+	return element instanceof SVGElement
+		? element.localName !== "svg"
+		: [...element.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.nodeValue !== "")
 }
 
 // The layer box on the slide: the drawing's extent under the layer matrix (CSS matrix()).
@@ -145,14 +155,54 @@ function releaseShown(shown: Shown, host: HTMLElement): void {
 	host.replaceChildren()
 }
 
+// The arrays of the shown render compared so far, each with the one it was last compared with: layers cut from one
+// drawing share its path data, which is walked once for all of them.
+type Compared = WeakMap<object, { readonly other: object; readonly same: boolean }>
+
+function isList(value: object): value is ArrayBufferView | readonly unknown[] {
+	return ArrayBuffer.isView(value) || Array.isArray(value)
+}
+
 // Two values alike to the painter (typed arrays by their elements, NaN alike).
-function sameValue(a: unknown, b: unknown): boolean {
+function sameValue(a: unknown, b: unknown, compared: Compared): boolean {
 	if (a === b) return true
 	if (typeof a === "number" && typeof b === "number") return Number.isNaN(a) && Number.isNaN(b)
 	if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false
 
+	if (isList(a) || isList(b)) {
+		if (!isList(a) || !isList(b)) return false
+
+		const last = compared.get(a)
+
+		if (last?.other === b) return last.same
+
+		const same = sameList(a, b, compared)
+
+		compared.set(a, { other: b, same })
+
+		return same
+	}
+
+	if (a instanceof Map || b instanceof Map) {
+		if (!(a instanceof Map) || !(b instanceof Map) || a.size !== b.size) return false
+
+		for (const [key, value] of a) if (!b.has(key) || !sameValue(value, b.get(key), compared)) return false
+
+		return true
+	}
+
+	const left = a as Record<string, unknown>
+	const right = b as Record<string, unknown>
+	const keys = Object.keys(left)
+
+	if (keys.length !== Object.keys(right).length) return false
+
+	return keys.every(key => Object.hasOwn(right, key) && sameValue(left[key], right[key], compared))
+}
+
+function sameList(a: ArrayBufferView | readonly unknown[], b: ArrayBufferView | readonly unknown[], compared: Compared): boolean {
 	if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
-		if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b) || a.constructor !== b.constructor) return false
+		if (a.constructor !== b.constructor) return false
 
 		const left = a as unknown as ArrayLike<number>
 		const right = b as unknown as ArrayLike<number>
@@ -164,27 +214,7 @@ function sameValue(a: unknown, b: unknown): boolean {
 		return true
 	}
 
-	if (Array.isArray(a) || Array.isArray(b)) {
-		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
-
-		return a.every((item: unknown, k) => sameValue(item, b[k]))
-	}
-
-	if (a instanceof Map || b instanceof Map) {
-		if (!(a instanceof Map) || !(b instanceof Map) || a.size !== b.size) return false
-
-		for (const [key, value] of a) if (!b.has(key) || !sameValue(value, b.get(key))) return false
-
-		return true
-	}
-
-	const left = a as Record<string, unknown>
-	const right = b as Record<string, unknown>
-	const keys = Object.keys(left)
-
-	if (keys.length !== Object.keys(right).length) return false
-
-	return keys.every(key => Object.hasOwn(right, key) && sameValue(left[key], right[key]))
+	return a.length === b.length && a.every((item, k) => sameValue(item, b[k], compared))
 }
 
 // The text matrix relative to the layer's (where the painter places the text inside the layer box), or undefined when
@@ -209,21 +239,25 @@ function sameRelative(a: readonly number[] | undefined, b: readonly number[] | u
 }
 
 // Whether a layer paints as another, its place on the slide aside.
-function paintsAlike(a: SlideLayer, b: SlideLayer): boolean {
+function paintsAlike(a: SlideLayer, b: SlideLayer, compared: Compared): boolean {
 	return (
-		sameValue(a.drawing, b.drawing) &&
-		sameValue(a.text, b.text) &&
-		sameValue(a.prompt, b.prompt) &&
-		sameValue(a.textClip, b.textClip) &&
-		sameValue(a.effects, b.effects) &&
+		sameValue(a.drawing, b.drawing, compared) &&
+		sameValue(a.text, b.text, compared) &&
+		sameValue(a.prompt, b.prompt, compared) &&
+		sameValue(a.textClip, b.textClip, compared) &&
+		sameValue(a.effects, b.effects, compared) &&
 		a.effectsOnly === b.effectsOnly &&
 		a.alt === b.alt &&
 		sameRelative(relativeText(a), relativeText(b))
 	)
 }
 
+// What a layer may take the paint of: the same shape's, and of a table's cells the same cell's (one that moved in its
+// table paints anew anyway).
 function layerKey(layer: SlideLayer): string {
-	return `${String(layer.shape.slide)}:${String(layer.shape.id)}:${layer.role}`
+	const cell = layer.cell === undefined ? "" : `:${String(layer.cell[0])}:${String(layer.cell[1])}`
+
+	return `${String(layer.shape.slide)}:${String(layer.shape.id)}:${layer.role}${cell}`
 }
 
 function cssMatrixOf(matrix: readonly number[]): string {
@@ -232,7 +266,9 @@ function cssMatrixOf(matrix: readonly number[]): string {
 
 // `render` shown by updating `shown` in place; false when it cannot be (another slide, another background).
 function updateShown(shown: Shown, render: SlideRender): boolean {
-	if (render.ref !== shown.render.ref || !sameValue(render.background, shown.render.background)) return false
+	const compared: Compared = new WeakMap()
+
+	if (render.ref !== shown.render.ref || !sameValue(shown.render.background, render.background, compared)) return false
 
 	const pool = new Map<string, ShownLayer[]>()
 
@@ -249,9 +285,9 @@ function updateShown(shown: Shown, render: SlideRender): boolean {
 
 	for (const layer of render.layers) {
 		const list = pool.get(layerKey(layer))
-		const at = list?.findIndex(entry => paintsAlike(entry.layer, layer)) ?? -1
+		const at = list?.findIndex(entry => paintsAlike(entry.layer, layer, compared)) ?? -1
 		const entry = at >= 0 ? list?.splice(at, 1)[0] : undefined
-		const moved = entry !== undefined && !sameValue(entry.layer.matrix, layer.matrix)
+		const moved = entry !== undefined && !sameValue(entry.layer.matrix, layer.matrix, compared)
 
 		// A layer someone else transformed (a drag's preview) is painted again rather than moved under it.
 		if (entry === undefined || (moved && entry.element.style.transform !== entry.transform)) {
@@ -437,40 +473,63 @@ export function SlideView({
 		layer
 	})
 
+	// What a click acts as, back to front, each with the index of the layer it lies on.
+	const targets =
+		render === undefined || actions === undefined
+			? []
+			: render.layers.flatMap((layer, index) =>
+					clickLayers(layer).flatMap(target => {
+						const action = target.actions?.click
+
+						return action === undefined ? [] : [{ action, layer: target, index }]
+					})
+				)
+
 	// A text link inside a painted layer.
 	const linkAt = (target: EventTarget | null) => {
 		if (render === undefined || !(target instanceof Element)) return undefined
 
 		const linkElement = target.closest<HTMLElement | SVGElement>("[data-fo-link]")
 		const layerElement = linkElement?.closest<HTMLElement | SVGElement>("[data-fo-layer]")
-		const layer = render.layers[Number(layerElement?.dataset["foLayer"] ?? Number.NaN)]
+		const index = Number(layerElement?.dataset["foLayer"] ?? Number.NaN)
+		const layer = render.layers[index]
 		const link = layer?.text?.links[Number(linkElement?.dataset["foLink"] ?? Number.NaN)]
 
-		return layer === undefined || link === undefined ? undefined : { layer, link }
+		return layer === undefined || link === undefined ? undefined : { layer, link, index }
 	}
 
-	// What lies under a Mod+click in the editor, whose selection layer covers the slide: a text link, else a shape's
-	// action hotspot (the topmost one).
-	const underPoint = (
-		event: MouseEvent<HTMLDivElement>
-	):
-		| { readonly kind: "link"; readonly found: NonNullable<ReturnType<typeof linkAt>> }
-		| { readonly kind: "action"; readonly layer: SlideLayer }
-		| undefined => {
+	// What a pointer's click at a point of the slide follows: the topmost shape's action there, or the text link drawn over
+	// that shape, on a layer of its own or above, which no other layer paints over.
+	const underPoint = (event: MouseEvent<HTMLElement>) => {
 		const elements = event.currentTarget.ownerDocument.elementsFromPoint?.(event.clientX, event.clientY) ?? []
+		let action: (typeof targets)[number] | undefined
+		// The topmost layer painted there.
+		let top: Element | undefined
 
 		for (const element of elements) {
+			const hotspot = element.closest<HTMLElement>("[data-fo-hotspot]")
+
+			if (hotspot !== null) {
+				action ??= targets[Number(hotspot.dataset["foTarget"] ?? Number.NaN)]
+
+				continue
+			}
+
+			const layer = element.closest("[data-fo-layer]")
+
+			if (layer === null || (top !== undefined && top !== layer)) continue
+
 			const found = linkAt(element)
 
-			if (found !== undefined) return { kind: "link", found }
+			if (found !== undefined)
+				return action === undefined || found.index >= action.index
+					? ({ kind: "link", ...found } as const)
+					: ({ kind: "action", ...action } as const)
 
-			const hotspot = element.closest<HTMLElement>("[data-fo-hotspot]")
-			const layer = render?.layers[Number(hotspot?.dataset["foHotspot"] ?? Number.NaN)]
-
-			if (layer?.actions?.click !== undefined) return { kind: "action", layer }
+			if (paints(element)) top = layer
 		}
 
-		return undefined
+		return action === undefined ? undefined : ({ kind: "action", ...action } as const)
 	}
 
 	const onClick = (event: MouseEvent<HTMLDivElement>): void => {
@@ -490,17 +549,24 @@ export function SlideView({
 			return
 		}
 
-		if (mode !== "edit" || !modifierOf(event)) return
+		// Outside the editor a press on the slide's own content may have hit the empty box of a layer over the link's.
+		const follows =
+			mode === "edit"
+				? modifierOf(event)
+				: event.detail > 0 && event.target instanceof Node && hostRef.current?.contains(event.target) === true
+
+		if (!follows) return
 
 		const under = underPoint(event)
 
-		if (under?.kind === "link" && actions.link(under.found.link, trigger(under.found.layer, event)) !== "ignored")
-			event.preventDefault()
+		if (under === undefined) return
 
-		const click = under?.kind === "action" ? under.layer.actions?.click : undefined
+		const outcome =
+			under.kind === "link"
+				? actions.link(under.link, trigger(under.layer, event))
+				: actions.action(under.action, trigger(under.layer, event))
 
-		if (under?.kind === "action" && click !== undefined && actions.action(click, trigger(under.layer, event)) !== "ignored")
-			event.preventDefault()
+		if (outcome !== "ignored") event.preventDefault()
 	}
 
 	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
@@ -513,37 +579,38 @@ export function SlideView({
 		if (actions.link(found.link, trigger(found.layer, event)) !== "ignored") event.preventDefault()
 	}
 
-	const hotspots: ReactNode[] = []
+	const hotspots =
+		actions === undefined
+			? []
+			: targets.map(({ action, layer, index }, at) => (
+					<button
+						key={at}
+						type="button"
+						className="fo-slide-hotspot"
+						data-fo-action={action.kind}
+						data-fo-hotspot={index}
+						data-fo-target={at}
+						// In the editor only a Mod+click follows it, found by its point: a key press there would do nothing.
+						tabIndex={mode === "edit" ? -1 : undefined}
+						aria-hidden={mode === "edit" ? true : undefined}
+						aria-label={
+							actionLabel?.(action, layer) ?? layer.alt ?? (action.kind === "url" ? action.href : layer.shape.id.toString())
+						}
+						style={hotspotStyle(layer)}
+						onClick={event => {
+							event.stopPropagation()
 
-	if (render !== undefined && actions !== undefined) {
-		render.layers.forEach((layer, index) => {
-			const action = layer.actions?.click
+							// A key press (no pointer: detail 0) is the shape's own.
+							const under = event.detail > 0 ? underPoint(event) : undefined
+							const outcome =
+								under?.kind === "link"
+									? actions.link(under.link, trigger(under.layer, event))
+									: actions.action(action, trigger(layer, event))
 
-			if (action === undefined) return
-
-			hotspots.push(
-				<button
-					key={index}
-					type="button"
-					className="fo-slide-hotspot"
-					data-fo-action={action.kind}
-					data-fo-hotspot={index}
-					// In the editor only a Mod+click follows it, found by its point: a key press there would do nothing.
-					tabIndex={mode === "edit" ? -1 : undefined}
-					aria-hidden={mode === "edit" ? true : undefined}
-					aria-label={
-						actionLabel?.(action, layer) ?? layer.alt ?? (action.kind === "url" ? action.href : layer.shape.id.toString())
-					}
-					style={hotspotStyle(layer)}
-					onClick={event => {
-						event.stopPropagation()
-
-						if (actions.action(action, trigger(layer, event)) !== "ignored") event.preventDefault()
-					}}
-				/>
-			)
-		})
-	}
+							if (outcome !== "ignored") event.preventDefault()
+						}}
+					/>
+				))
 
 	return (
 		<div

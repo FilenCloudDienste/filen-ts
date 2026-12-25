@@ -708,6 +708,20 @@ describe("a deck trigger's shape as drawn", () => {
 		)
 	})
 
+	it("judges a group by all its layers draw, within the group's own box", () => {
+		const box = { x: 100, y: 100, width: 400, height: 40 }
+		const clear = layer(box, [{ fill: solid(0) }])
+		const shown = layer(FULL, [{ fill: solid(1) }])
+		const labelled = layer(FULL, [], [{ text: "Next" }])
+
+		expect(hidden(clear)).toBe(true)
+		expect(hidden({ ...clear, parts: [clear, shown] })).toBe(false)
+		expect(hidden({ ...clear, parts: [clear, labelled] })).toBe(false)
+		expect(hidden({ ...clear, parts: [clear, clear] })).toBe(true)
+		expect(deckTriggerShape({ ...clear, parts: [clear, shown] }, SIZE)).toMatchObject(box)
+		expect(macroTriggerHidden(deckTriggerShape({ ...clear, parts: [clear, labelled] }, SIZE, 0.05))).toBe(true)
+	})
+
 	it("judges a shape in the slide show at the opacity it shows at", () => {
 		const opaque = layer(FULL, [{ fill: solid(1) }, { line: solid(1), width: 2 }, { picture: 1 }], [{ text: "Go" }])
 

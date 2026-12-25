@@ -1,7 +1,7 @@
 import type { LayerState } from "../../../core/anim/model"
 import type { DocxLinkTarget } from "../../../core/docx/layout/pageData"
 import type { Action } from "../../../core/presentation/model"
-import type { SlideLayer, SlideRender } from "../../../core/presentation/output"
+import { clickLayers, type SlideLayer, type SlideRender } from "../../../core/presentation/output"
 import type { PresentationSessionApi, ShowLayer } from "../../../dom/presentation/protocol"
 import { EMPTY_DRAWING, layerCss, type LayerCss, type LayerNode } from "./layers"
 import type { PaintedSlide, SlidePainter } from "../SlideView"
@@ -472,42 +472,63 @@ export function buildStageSlide(
 		targets(render, owner, triggers, targets) {
 			removeTargets()
 
+			const hostOf = (layer: SlideLayer): HTMLElement => byLayer[owner(layer)]?.[0] ?? element
+			const hotspots: HTMLElement[] = []
+			// The hotspots placed so far lie under what `host` takes next: one of an element around it that comes after it
+			// moves before it. Media boxes stay where they are.
+			const lower = (host: HTMLElement): void => {
+				for (let at = host; at !== element && at.parentElement !== null; at = at.parentElement)
+					for (const under of hotspots)
+						if (
+							under.parentElement === at.parentElement &&
+							(at.compareDocumentPosition(under) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+						)
+							at.before(under)
+			}
+			const place = (host: HTMLElement, target: HTMLElement): void => {
+				lower(host)
+				host.appendChild(target)
+				hotspots.push(target)
+				placed.push(target)
+			}
+
 			for (const layer of render.layers) {
-				const index = owner(layer)
-				const host = (index < 0 ? undefined : byLayer[index]?.[0]) ?? element
-				const action = layer.actions?.click
+				const host = hostOf(layer)
 				const shape = layer.box?.id ?? layer.shape.id
 				const own = layer.shape.slide === render.ref
 
 				const medium = own && "media" in layer && layer.media !== undefined
 
-				if (!medium && (action !== undefined || (own && (triggers.has(layer.shape.id) || triggers.has(shape))))) {
+				for (const target of medium ? [] : clickLayers(layer)) {
+					const action = target.actions?.click
+
+					if (action === undefined && !(own && (triggers.has(target.shape.id) || triggers.has(shape)))) continue
+
 					const button = hotspot(document)
 
-					button.style.width = `${String(layer.drawing.width)}px`
-					button.style.height = `${String(layer.drawing.height)}px`
-					button.style.transform = matrixCss(layer.matrix)
+					button.style.width = `${String(target.drawing.width)}px`
+					button.style.height = `${String(target.drawing.height)}px`
+					button.style.transform = matrixCss(target.matrix)
 
 					if (action !== undefined) {
 						button.dataset["foAction"] = action.kind
-						button.setAttribute("aria-label", targets.labels.action(action, layer))
+						button.setAttribute("aria-label", targets.labels.action(action, target))
 						button.addEventListener("click", event => {
 							event.stopPropagation()
-							targets.action(action, layer, event, shownOpacity(button, element))
+							targets.action(action, target, event, shownOpacity(button, element))
 						})
 					} else {
-						const id = triggers.has(layer.shape.id) ? layer.shape.id : shape
+						const id = triggers.has(target.shape.id) ? target.shape.id : shape
 
 						button.dataset["foTrigger"] = String(id)
-						button.setAttribute("aria-label", targets.labels.trigger(layer))
+						button.setAttribute("aria-label", targets.labels.trigger(target))
 						button.addEventListener("click", event => {
 							event.stopPropagation()
 							targets.trigger(id)
 						})
 					}
 
-					host.appendChild(button)
-					placed.push(button)
+					place(hostOf(target), button)
 				}
 
 				const links = linkBoxes(layer)
@@ -542,8 +563,7 @@ export function buildStageSlide(
 						frame.appendChild(button)
 					}
 
-					host.appendChild(frame)
-					placed.push(frame)
+					place(host, frame)
 				}
 
 				if (medium && targets.media !== undefined && !media.has(layer.shape.id)) {
@@ -552,6 +572,7 @@ export function buildStageSlide(
 
 					box.className = "fo-show-media"
 					box.style.cssText = `${LAYER_STYLE};width:${String(layer.drawing.width)}px;height:${String(layer.drawing.height)}px;transform:${matrixCss(layer.matrix)}`
+					lower(host)
 					// Placed before the mount, which may style it and find its poster beside it.
 					host.appendChild(box)
 

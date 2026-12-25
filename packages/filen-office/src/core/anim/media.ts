@@ -289,6 +289,20 @@ export function bookmarkTriggers(tree: TimingTree | undefined): { readonly shape
 	return out
 }
 
+// The shapes a click on starts something of a slide's timing.
+export function clickTriggers(tree: TimingTree | undefined): Set<number> {
+	const out = new Set<number>()
+
+	if (tree === undefined) return out
+
+	visit(tree.root, node => {
+		for (const { evt, tgtEl } of node.ctn.stCondLst)
+			if (evt === "onClick" && tgtEl !== undefined && tgtEl.kind !== "slide" && tgtEl.kind !== "sound") out.add(tgtEl.shape)
+	})
+
+	return out
+}
+
 // Whether a slide's timing names a media bookmark (p14: it is written in mc:AlternateContent, MS-PPTX §2.2.2).
 export function hasBookmarkTriggers(tree: TimingTree | undefined): boolean {
 	return bookmarkTriggers(tree).length > 0 || (tree !== undefined && someCondition(tree.root, isBookmarkCondition))

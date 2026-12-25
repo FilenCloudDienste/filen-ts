@@ -734,6 +734,164 @@ describe("presentation viewer components", () => {
 		expect(confirm.mock.calls[0]?.[0]).toBe("example.com")
 	})
 
+	// Layer 0 holds a text link; the layers of `actions` a click action; the page's hit test answers `hits`.
+	function pressed(linked: readonly number[], hits: (host: HTMLElement) => (Element | null)[], mode: "view" | "edit" = "view") {
+		const base = linkedRender()
+		const render: SlideRender = {
+			...base,
+			layers: base.layers.map((layer, index) => {
+				const { actions: _actions, ...plain } = layer
+
+				return linked.includes(index) ? { ...plain, actions: { click: { kind: "slide", slide: slideRef(12) } } } : plain
+			})
+		}
+		const actions = { link: vi.fn(() => "opened" as const), action: vi.fn(() => "navigated" as const) }
+
+		act(() =>
+			root.render(
+				<SlideView
+					render={render}
+					size={SIZE}
+					painter={painter}
+					label="s"
+					actions={actions}
+					mode={mode}
+				/>
+			)
+		)
+
+		const modifier = mode === "edit"
+		const click = (target: Element | null, detail: number): void => {
+			actions.link.mockClear()
+			actions.action.mockClear()
+			act(() => {
+				target?.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0, detail, ctrlKey: modifier, metaKey: modifier }))
+			})
+		}
+
+		Reflect.set(document, "elementsFromPoint", () => hits(host))
+
+		return { actions, click }
+	}
+
+	const hotspotOf = (view: HTMLElement, layer: number): HTMLElement | null => view.querySelector(`[data-fo-hotspot="${String(layer)}"]`)
+	const linkOf = (view: HTMLElement): Element | null => view.querySelector("[data-fo-layer='0'] [data-fo-link]")
+
+	describe("a press on a hotspot over a text link", () => {
+		afterEach(() => {
+			Reflect.deleteProperty(document, "elementsFromPoint")
+		})
+
+		it("follows the link of the action's own shape, and by keyboard the action", () => {
+			const { actions, click } = pressed([0], view => [hotspotOf(view, 0), linkOf(view)])
+
+			click(hotspotOf(host, 0), 1)
+			expect(actions.link).toHaveBeenCalledTimes(1)
+			expect(actions.link).toHaveBeenCalledWith(
+				expect.objectContaining({ href: "https://example.com" }),
+				expect.objectContaining({ mode: "view", via: "click" })
+			)
+			expect(actions.action).not.toHaveBeenCalled()
+
+			click(hotspotOf(host, 0), 0)
+			expect(actions.action).toHaveBeenCalledTimes(1)
+			expect(actions.link).not.toHaveBeenCalled()
+		})
+
+		it("follows the action of a shape over the link's, and of one where nothing is hit", () => {
+			const { actions, click } = pressed([1], view => [hotspotOf(view, 1), linkOf(view)])
+
+			click(hotspotOf(host, 1), 1)
+			expect(actions.action).toHaveBeenCalledTimes(1)
+			expect(actions.link).not.toHaveBeenCalled()
+
+			Reflect.set(document, "elementsFromPoint", undefined)
+			click(hotspotOf(host, 1), 1)
+			expect(actions.action).toHaveBeenCalledTimes(1)
+		})
+
+		it("follows no link another shape paints over, and one only an unpainted box covers", () => {
+			const cover = document.createElementNS("http://www.w3.org/2000/svg", "path")
+			const box = document.createElement("div")
+			const { actions, click } = pressed([0], view => {
+				view.querySelector("[data-fo-layer='1']")?.append(box, cover)
+
+				return [hotspotOf(view, 0), cover, box, linkOf(view)]
+			})
+
+			click(hotspotOf(host, 0), 1)
+			expect(actions.action).toHaveBeenCalledTimes(1)
+			expect(actions.link).not.toHaveBeenCalled()
+
+			Reflect.set(document, "elementsFromPoint", () => [hotspotOf(host, 0), box, linkOf(host)])
+			click(hotspotOf(host, 0), 1)
+			expect(actions.link).toHaveBeenCalledTimes(1)
+			expect(actions.action).not.toHaveBeenCalled()
+		})
+
+		it("chooses alike for a Mod+click in the editor", () => {
+			const own = pressed([0], view => [hotspotOf(view, 0), linkOf(view)], "edit")
+			const frame = (): Element | null => host.querySelector(".fo-slide-frame")
+
+			own.click(frame(), 1)
+			expect(own.actions.link).toHaveBeenCalledTimes(1)
+			expect(own.actions.action).not.toHaveBeenCalled()
+
+			const over = pressed([1], view => [hotspotOf(view, 1), linkOf(view)], "edit")
+
+			over.click(frame(), 1)
+			expect(over.actions.action).toHaveBeenCalledTimes(1)
+			expect(over.actions.link).not.toHaveBeenCalled()
+		})
+	})
+
+	describe("a press on a layer's box over a text link", () => {
+		afterEach(() => {
+			Reflect.deleteProperty(document, "elementsFromPoint")
+		})
+
+		const boxOf = (view: HTMLElement, layer: number): Element | null => view.querySelector(`[data-fo-layer="${String(layer)}"]`)
+
+		it("follows the link where the box shows no paint", () => {
+			const { actions, click } = pressed([], view => [boxOf(view, 1), linkOf(view)])
+
+			click(boxOf(host, 1), 1)
+			expect(actions.link).toHaveBeenCalledTimes(1)
+			expect(actions.link).toHaveBeenCalledWith(
+				expect.objectContaining({ href: "https://example.com" }),
+				expect.objectContaining({ mode: "view", via: "click" })
+			)
+			expect(actions.action).not.toHaveBeenCalled()
+		})
+
+		it("follows no link under paint, under what lies over the slide, or in the editor without the modifier", () => {
+			const cover = document.createElementNS("http://www.w3.org/2000/svg", "path")
+			const { actions, click } = pressed([], view => {
+				boxOf(view, 1)?.append(cover)
+
+				return [cover, boxOf(view, 1), linkOf(view)]
+			})
+
+			click(cover, 1)
+			expect(actions.link).not.toHaveBeenCalled()
+
+			// An overlay's control lies in the frame, over the slide's content.
+			const control = host.querySelector(".fo-slide-frame")?.appendChild(document.createElement("div")) ?? null
+
+			Reflect.set(document, "elementsFromPoint", () => [control, boxOf(host, 1), linkOf(host)])
+			click(control, 1)
+			control?.remove()
+			expect(actions.link).not.toHaveBeenCalled()
+
+			const editing = pressed([], view => [boxOf(view, 1), linkOf(view)], "edit")
+
+			act(() => {
+				boxOf(host, 1)?.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0, detail: 1 }))
+			})
+			expect(editing.actions.link).not.toHaveBeenCalled()
+		})
+	})
+
 	it("needs Mod+click to follow an action in the editor", () => {
 		const navigate = vi.fn()
 		const actions = presentationActions({ link: { allow: () => true, open: vi.fn() }, navigate })

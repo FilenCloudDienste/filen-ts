@@ -187,4 +187,118 @@ describe("a painted slide across renders", () => {
 		expect(paints.map(paint => paint.released)).toEqual([true, true, true])
 		expect(layerElements()).toHaveLength(0)
 	})
+
+	// A render whose layers are cut from one drawing: all share its path data, as structured clones keep it.
+	function cut(count: number, coords: Float32Array): SlideRender {
+		const first = base()
+		const piece = first.layers[0]
+
+		if (piece === undefined) throw new Error("fixture")
+
+		const drawing = { ...piece.drawing, coords }
+
+		return {
+			...first,
+			layers: Array.from({ length: count }, (_, k) => ({
+				...piece,
+				shape: { slide: REF, id: 100 + k },
+				drawing: { ...drawing, itemInts: piece.drawing.itemInts.slice() }
+			}))
+		}
+	}
+
+	it("compares data the layers of a group share once, alike or not", () => {
+		let reads = 0
+
+		// Read once per element walked.
+		class Counted extends Float32Array {
+			override get length(): number {
+				reads++
+
+				return super.length
+			}
+		}
+
+		const size = 1000
+		const count = 50
+		const data = (last: number): Float32Array => {
+			const out = new Counted(size)
+
+			out[size - 1] = last
+
+			return out
+		}
+
+		show(cut(count, data(1)))
+
+		const before = layerElements()
+
+		reads = 0
+		show({ ...cut(count, data(1)), revision: 1 })
+		expect(reads).toBeGreaterThanOrEqual(size)
+		expect(reads).toBeLessThan(2 * size)
+		expect(paints).toHaveLength(1)
+		expect(layerElements()).toEqual(before)
+
+		// A change in it paints every layer that draws from it.
+		reads = 0
+		show({ ...cut(count, data(2)), revision: 2 })
+		expect(reads).toBeLessThan(2 * size)
+		expect(paints.map(paint => paint.layers)).toEqual([count, count])
+	})
+
+	describe("of a table", () => {
+		let compared: number
+
+		// A layer per cell, each at `x` in the table and each compared counted.
+		function table(rows: number, columns: number, x: number): SlideRender {
+			const first = base()
+			const layer = first.layers.find(each => each.text !== undefined)
+
+			if (layer === undefined) throw new Error("fixture")
+
+			const cells = Array.from({ length: rows * columns }, (_, k): SlideLayer => {
+				const { drawing, ...cell } = layer
+
+				return Object.defineProperty(
+					{ ...cell, cell: [Math.floor(k / columns), k % columns], textMatrix: [1, 0, 0, 1, x + (k % columns) * 50, k * 20] },
+					"drawing",
+					{
+						enumerable: true,
+						get: () => {
+							compared++
+
+							return drawing
+						}
+					}
+				) as unknown as SlideLayer
+			})
+
+			return { ...first, layers: cells }
+		}
+
+		beforeEach(() => {
+			compared = 0
+		})
+
+		it("compares a cell with its own last paint only, when every cell changed", () => {
+			show(table(10, 10, 0))
+			compared = 0
+			show({ ...table(10, 10, 5), revision: 1 })
+
+			expect(paints.map(paint => paint.layers)).toEqual([100, 100])
+			// The cell and what it was, each read once.
+			expect(compared).toBeLessThanOrEqual(200)
+		})
+
+		it("keeps the cells painted when a row is added at the end", () => {
+			show(table(3, 4, 0))
+
+			const before = layerElements()
+
+			show({ ...table(4, 4, 0), revision: 1 })
+			expect(layerElements().slice(0, 12)).toEqual(before)
+			expect(paints.map(paint => paint.layers)).toEqual([12, 4])
+		})
+	})
 })

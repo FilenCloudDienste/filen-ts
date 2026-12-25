@@ -271,6 +271,34 @@ describe("presentation PDF export", () => {
 		expect(JSON.stringify(links)).not.toContain("javascript")
 	})
 
+	it("writes a shape's own link under the links of its text", { timeout: 60_000 }, async () => {
+		const shape = bodyShape(LINKED).replace(/(<p:cNvPr [^>]*)\/>/u, '$1><a:hlinkClick r:id="rId9"/></p:cNvPr>')
+		const context = await openDeck(
+			buildPptx({
+				slides: [
+					{
+						shapes: shape,
+						rels: [
+							["rId9", "hyperlink", "https://example.com/shape", "External"],
+							["rId10", "hyperlink", "https://example.com/report", "External"],
+							["rId11", "hyperlink", "https://example.com/run", "External"],
+							["rId12", "slide", "slide1.xml"]
+						]
+					}
+				]
+			})
+		)
+		const links = await annotations(await openPdf((await deckPdf(context)).bytes), 1)
+
+		// The last annotation is the topmost.
+		expect(links.map(link => link.url)).toEqual([
+			"https://example.com/shape",
+			"https://example.com/report",
+			"https://example.com/run",
+			undefined
+		])
+	})
+
 	it("drops a slide jump to a slide the export leaves out", { timeout: 60_000 }, async () => {
 		const context = await openDeck(deck())
 		const refs = context.session.deck.slides.slice(0, 2)

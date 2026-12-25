@@ -24,11 +24,11 @@ import { emitPaths, evaluateGuides, presetProgram } from "../../drawingml/geomet
 import { LINE_PRESETS } from "../../drawingml/geometry/linePresets"
 import { convertShapeTree, shapeGeometry, shows3D, type ShapeContext } from "../../drawingml/shape"
 import { fitTextWarp, listedStyles, readTextWarp } from "../../drawingml/warp"
-import { UNCLIPPED } from "../../drawingml/paintShared"
+import { UNCLIPPED, invert, matrixOf } from "../../drawingml/paintShared"
 import { NodeKind, parseXml, sliceClock, type SliceClock, type XmlDocument } from "../../xml/index"
 import { runSliced, type Slicing } from "../../slicing"
 import { DEFAULT_PRESENTATION_BUDGETS, type PresentationBudgets } from "../budget"
-import { bookmarkTriggers } from "../../anim/media"
+import { bookmarkTriggers, clickTriggers } from "../../anim/media"
 import { mediaPlayback } from "../edit/apply/media"
 import { notesParagraphs, notesText } from "../notes"
 import {
@@ -49,7 +49,9 @@ import { presetSites } from "../connectionSites"
 import { odfGlueAt } from "../connectors"
 import {
 	cellTextCode,
+	type ClickArea,
 	type GroupMember,
+	type LayerPart,
 	type LayerRole,
 	type ShapeBodyKind,
 	type SlideLayer,
@@ -984,6 +986,7 @@ async function renderOnce(
 
 	const layers: SlideLayer[] = []
 	const tally = new DrawingTally(budgetsOf(services))
+	const triggers = clickTriggers(node.timing)
 
 	tally.add(background.itemCount, background.commandCount)
 
@@ -1016,7 +1019,8 @@ async function renderOnce(
 					layers,
 					// Prompts are a slide's own, and a layout's or master's on their own render (the Slide Master view).
 					node.kind === "slide" || node.kind === "layout" || node.kind === "master" ? options.prompts : undefined,
-					options.pageNumber
+					options.pageNumber,
+					entry.owner === node ? triggers : NO_TRIGGERS
 				)
 
 				if (stale()) return undefined
@@ -1142,19 +1146,121 @@ function layerBase(
 	// A group drawn in parts: each part's layer carries what the whole group holds, so a group shown only through its
 	// children's layers still says what flipping it would mirror.
 	const holds = entryHeldRoles(entry)
-	const alt = shape.alt?.decorative === true ? undefined : (shape.alt?.descr ?? shape.alt?.title)
+	const alt = altOf(shape)
 	const actions = shape.actions ?? entry.shape.actions
 	const lock = shape.lock ?? entry.shape.lock
 
 	return {
 		shape: { slide: entry.owner.ref, id },
 		role: child === undefined ? entry.role : roleOf(entry.owner, child, entry.own),
-		...(alt === undefined || alt === "" ? {} : { alt }),
+		...(alt === undefined ? {} : { alt }),
 		...(actions === undefined ? {} : { actions }),
 		...(lock === undefined ? {} : { lock }),
 		...(shape.media === undefined ? {} : { media: mediaInfo(shape.media, entry.owner, shape.id) }),
 		...(holds.length === 0 ? {} : { holds })
 	}
+}
+
+function altOf(shape: ShapeNode): string | undefined {
+	const alt = shape.alt?.decorative === true ? undefined : (shape.alt?.descr ?? shape.alt?.title)
+
+	return alt === "" ? undefined : alt
+}
+
+const NO_TRIGGERS: ReadonlySet<number> = new Set()
+
+// The click areas of a drawn group (SlideLayer.clicks): its own under everything it holds, then in z order those of its
+// members however deep, each on the layer that draws its shape, else the next one up, so what is drawn over a shape
+// lies over its area too. `triggers`: the shapes a click starts animations on. `turn`: what places the group past its
+// box (its 3D camera). The group's layers are layers[from..].
+function placeClicks(
+	entry: Entry,
+	layers: SlideLayer[],
+	from: number,
+	triggers: ReadonlySet<number>,
+	turn: readonly number[] | undefined
+): void {
+	const drawn: number[] = []
+	// The first layer of each shape, by its place in `drawn`.
+	const layerOf = new Map<number, number>()
+
+	for (let index = from; index < layers.length; index++) {
+		const layer = layers[index]
+
+		if (layer === undefined || layer.effectsOnly === true) continue
+		if (!layerOf.has(layer.shape.id)) layerOf.set(layer.shape.id, drawn.length)
+
+		drawn.push(index)
+	}
+
+	const areaOf = (shape: ShapeNode, chain: readonly Xfrm[], own: Xfrm, shown: boolean): ClickArea | undefined => {
+		// A medium in a group is drawn, never played.
+		const click = shape.actions?.click?.kind === "media" ? undefined : shape.actions?.click
+
+		if (click === undefined && !triggers.has(shape.id)) return undefined
+
+		const { x, y, cx, cy, rot } = shownThrough(chain, own)
+		const width = cx / EMU_PER_PX
+		const height = cy / EMU_PER_PX
+		const matrix = boxMatrix(x / EMU_PER_PX, y / EMU_PER_PX, width, height, rot / 60000, false, false)
+		const alt = altOf(shape)
+
+		return {
+			id: shape.id,
+			...(alt === undefined ? {} : { alt }),
+			...(click === undefined ? {} : { click }),
+			width,
+			height,
+			matrix: turn === undefined ? matrix : multiply(turn, matrix),
+			...(shown ? { drawn: true as const } : {})
+		}
+	}
+	const whole = areaOf(entry.shape, [], entry.xfrm, true)
+	const areas: ClickArea[][] = drawn.map(() => [])
+
+	if (whole !== undefined) {
+		const parts = drawn.map((index): LayerPart => {
+			const { drawing, text } = layers[index] as SlideLayer
+
+			return { drawing, ...(text === undefined ? {} : { text }) }
+		})
+
+		areas[0]?.push(parts.length > 1 ? { ...whole, parts } : whole)
+	}
+
+	let waiting: ClickArea[] = []
+	let at = 0
+	const walk = (shapes: readonly ShapeNode[], chain: readonly Xfrm[]): void => {
+		if (chain.length > 128) return
+
+		for (const shape of shapes) {
+			const own = shape.xfrm
+
+			if (shape.hidden || own === undefined) continue
+
+			const layer = layerOf.get(shape.id) ?? -1
+			const area = areaOf(shape, chain, own, layer >= at)
+
+			if (area !== undefined) waiting.push(area)
+
+			if (layer >= at) {
+				areas[layer]?.push(...waiting)
+				waiting = []
+				at = layer
+			}
+
+			if (shape.children !== undefined) walk(shape.children, [...chain, own])
+		}
+	}
+
+	walk(entry.shape.children ?? [], [entry.xfrm])
+	areas.at(-1)?.push(...waiting)
+
+	if (areas.every(clicks => clicks.length === 0)) return
+
+	drawn.forEach((index, k) => {
+		layers[index] = { ...(layers[index] as SlideLayer), clicks: areas[k] ?? [] }
+	})
 }
 
 const FRAME_ROLES: ReadonlySet<LayerRole> = new Set(["table", "chart", "smartart", "ole", "media"])
@@ -1463,9 +1569,12 @@ async function renderEntry(
 	layers: SlideLayer[],
 	prompts: PlaceholderPrompts | undefined,
 	// A handout page's number, for the master's slide-number fields.
-	pageNumber: number | undefined
+	pageNumber: number | undefined,
+	// The shapes a click starts animations on.
+	triggers: ReadonlySet<number>
 ): Promise<void> {
 	const xfrm = entry.xfrm
+	const first = layers.length
 	const w = xfrm.cx / EMU_PER_PX
 	const h = xfrm.cy / EMU_PER_PX
 	const matrix = entryMatrix(entry)
@@ -1680,6 +1789,9 @@ async function renderEntry(
 		prompts,
 		overlay: overlay => renderOverlay(deck, slide, entry, overlay, placed, theme, services, images, slicing, report, layers, pageNumber)
 	})
+
+	if (entry.shape.children !== undefined)
+		placeClicks(entry, layers, first, triggers, placed === matrix ? undefined : multiply(placed, invert(matrixOf(matrix)) ?? IDENTITY))
 }
 
 interface Overlay {

@@ -660,71 +660,75 @@ function drawingTextAlpha(text: DrawingText | undefined, paints: readonly Paint[
 // A layer as macroTriggerHidden judges it, from what its drawn items and text fragments show (each item's own fill,
 // line, picture or text, at its clips' group opacity; hidden items and whitespace drawn in any colour show nothing),
 // each at the opacity the layer shows at (the slide show's animated state; 1 as drawn), in slide px. A layer is drawn
-// only for a shown shape, so `hidden` is false; its box is its drawing's frame through its matrix.
+// only for a shown shape, so `hidden` is false; its box is its drawing's frame through its matrix. A group drawn on
+// several layers (`parts`) shows what any of them shows.
 export function deckTriggerShape(
 	layer: SlideLayer,
 	slide: { readonly cx: number; readonly cy: number },
 	shownOpacity = 1
 ): MacroTriggerShape {
 	const [a = Number.NaN, b = Number.NaN, c = Number.NaN, d = Number.NaN, e = Number.NaN, f = Number.NaN] = layer.matrix
-	const data = layer.drawing
-	const { width, height } = data
+	const { width, height } = layer.drawing
 	const xs = [e, a * width + e, c * height + e, a * width + c * height + e]
 	const ys = [f, b * width + f, d * height + f, b * width + d * height + f]
 	const x = Math.min(...xs)
 	const y = Math.min(...ys)
-	const items = Math.min(data.itemCount, Math.floor(data.itemInts.length / ITEM_INTS))
 	const shown = opacity(shownOpacity)
 	let fill: number | undefined
 	let line: number | undefined
 	let picture = 0
-	let drawnText = 0
+	let glyphs = 0
 
-	for (let item = 0; item < items; item++) {
-		const i = item * ITEM_INTS
+	for (const { drawing, text } of layer.parts ?? [layer]) {
+		const items = Math.min(drawing.itemCount, Math.floor(drawing.itemInts.length / ITEM_INTS))
 
-		if (((data.itemInts[i + ItemInt.FLAGS] ?? 0) & ItemFlag.HIDDEN) !== 0) continue
+		if (text !== undefined) glyphs = Math.max(glyphs, pageTextAlpha(text))
 
-		// The item's clips draw it at their group opacity (an expanded metafile picture keeps its alpha there); a clip
-		// that hides it draws nothing.
-		const clipped = clipOpacity(data, item)
+		for (let item = 0; item < items; item++) {
+			const i = item * ITEM_INTS
 
-		if (clipped <= 0) continue
+			if (((drawing.itemInts[i + ItemInt.FLAGS] ?? 0) & ItemFlag.HIDDEN) !== 0) continue
 
-		switch (data.itemInts[i + ItemInt.KIND]) {
-			case ItemKind.PATH: {
-				if ((data.itemInts[i + ItemInt.COMMAND_COUNT] ?? 0) <= 0) break
+			// The item's clips draw it at their group opacity (an expanded metafile picture keeps its alpha there); a clip
+			// that hides it draws nothing.
+			const clipped = clipOpacity(drawing, item)
 
-				const fillIndex = data.itemInts[i + ItemInt.FILL] ?? -1
+			if (clipped <= 0) continue
 
-				if (fillIndex >= 0) {
-					const alpha = paintAt(data.paints, fillIndex, data.images) * clipped
+			switch (drawing.itemInts[i + ItemInt.KIND]) {
+				case ItemKind.PATH: {
+					if ((drawing.itemInts[i + ItemInt.COMMAND_COUNT] ?? 0) <= 0) break
 
-					if (data.paints[fillIndex]?.kind === "image") picture = Math.max(picture, alpha)
-					else fill = Math.max(fill ?? 0, alpha)
+					const fillIndex = drawing.itemInts[i + ItemInt.FILL] ?? -1
+
+					if (fillIndex >= 0) {
+						const alpha = paintAt(drawing.paints, fillIndex, drawing.images) * clipped
+
+						if (drawing.paints[fillIndex]?.kind === "image") picture = Math.max(picture, alpha)
+						else fill = Math.max(fill ?? 0, alpha)
+					}
+
+					const strokeIndex = drawing.itemInts[i + ItemInt.STROKE] ?? -1
+
+					if (strokeIndex >= 0)
+						line = Math.max(line ?? 0, strokeAlpha(drawing.strokes, drawing.paints, strokeIndex, drawing.images) * clipped)
+
+					break
 				}
-
-				const strokeIndex = data.itemInts[i + ItemInt.STROKE] ?? -1
-
-				if (strokeIndex >= 0) line = Math.max(line ?? 0, strokeAlpha(data.strokes, data.paints, strokeIndex, data.images) * clipped)
-
-				break
+				case ItemKind.IMAGE:
+					picture = Math.max(picture, imageAlpha(drawing.images, drawing.itemInts[i + ItemInt.REF] ?? -1) * clipped)
+					break
+				case ItemKind.TEXT:
+					glyphs = Math.max(
+						glyphs,
+						drawingTextAlpha(drawing.texts[drawing.itemInts[i + ItemInt.REF] ?? -1], drawing.paints, drawing.images) * clipped
+					)
+					break
+				default:
+					break
 			}
-			case ItemKind.IMAGE:
-				picture = Math.max(picture, imageAlpha(data.images, data.itemInts[i + ItemInt.REF] ?? -1) * clipped)
-				break
-			case ItemKind.TEXT:
-				drawnText = Math.max(
-					drawnText,
-					drawingTextAlpha(data.texts[data.itemInts[i + ItemInt.REF] ?? -1], data.paints, data.images) * clipped
-				)
-				break
-			default:
-				break
 		}
 	}
-
-	const text = Math.max(drawnText, layer.text === undefined ? 0 : pageTextAlpha(layer.text)) * shown
 
 	return {
 		hidden: false,
@@ -735,7 +739,7 @@ export function deckTriggerShape(
 		area: { x: 0, y: 0, width: slide.cx / EMU_PER_PX, height: slide.cy / EMU_PER_PX },
 		fillAlpha: fill === undefined ? undefined : fill * shown,
 		lineAlpha: line === undefined ? undefined : line * shown,
-		visibleText: text >= MACRO_TRIGGER_MIN_ALPHA,
+		visibleText: glyphs * shown >= MACRO_TRIGGER_MIN_ALPHA,
 		picture: picture * shown >= MACRO_TRIGGER_MIN_ALPHA
 	}
 }
