@@ -78,9 +78,12 @@ function withoutRootDeclarations(omml: string, part: StoryPart): string {
 	return start + omml.slice(end)
 }
 
-// Each tracked change of the editor's equation XML numbered anew (w:id: each save's own, unique in the package).
+// Each tracked change of the editor's equation XML numbered anew (w:id: each save's own, unique in the package; a
+// run an edit split repeats its formatting change on each piece).
 function renumbered(omml: string, next: () => number): string {
-	return omml.replace(/<w:(ins|del|moveFrom|moveTo)(\s[^>]*)?>/g, tag => tag.replace(/ w:id="[^"]*"/, ` w:id="${String(next())}"`))
+	return omml.replace(/<w:(ins|del|moveFrom|moveTo|rPrChange)(\s(?:"[^"]*"|[^>"])*)?>/g, tag =>
+		tag.replace(/ w:id="[^"]*"/, ` w:id="${String(next())}"`)
+	)
 }
 
 export const mathAtoms: readonly AtomWriter[] = [

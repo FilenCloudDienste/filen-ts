@@ -242,6 +242,107 @@ describe("equation.edit", () => {
 		expect(await documentXml(await saveOf(editor, opened))).toBe(await documentXml(bytes))
 	})
 
+	it("keeps another author's formatting change on the runs it was made on, each save's copies under ids of their own", async () => {
+		const rFonts = '<w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/>'
+		const change = `<w:rPrChange w:id="50" w:author="Ada" w:date="2026-01-01T10:00:00Z"><w:rPr>${rFonts}</w:rPr></w:rPrChange>`
+		const source = (text: string): string => `<m:r><w:rPr>${rFonts}<w:b/>${change}</w:rPr><m:t>${text}</m:t></m:r>`
+		const fresh = (text: string): string => `<m:r><w:rPr>${rFonts}<w:b/></w:rPr><m:t>${text}</m:t></m:r>`
+		const inserted = (content: string): string => `<w:ins w:id="" w:author="Bob" w:date="">${content}</w:ins>`
+		const deleted = (content: string): string => `<w:del w:id="" w:author="Bob" w:date="">${content}</w:del>`
+		const cases: { readonly from: string; readonly to: string; readonly tracked: boolean; readonly written: string }[] = [
+			{
+				from: "a",
+				to: "a+\\frac{b}{c}",
+				tracked: false,
+				written:
+					source("a") +
+					fresh("+") +
+					`<m:f><m:fPr><m:ctrlPr><w:rPr>${rFonts}<w:b/></w:rPr></m:ctrlPr></m:fPr><m:num>${fresh("b")}</m:num><m:den>${fresh("c")}</m:den></m:f>`
+			},
+			{ from: "abc", to: "axc", tracked: true, written: source("a") + deleted(source("b")) + inserted(fresh("x")) + source("c") },
+			{ from: "abc", to: "ac", tracked: true, written: source("a") + deleted(source("b")) + source("c") }
+		]
+		// Bob's ids and dates, and every id of Ada's change, are the save's own.
+		const plain = (xml: string): string =>
+			xml.replace(/ w:id="[^"]*"/g, ' w:id=""').replace(/( w:author="Bob") w:date="[^"]*"/g, '$1 w:date=""')
+
+		for (const { from, to, tracked, written } of cases) {
+			const opened = await pagedEditor(docx(`<w:p><m:oMath>${source(from)}</m:oMath></w:p>`))
+			const editor = opened.editor
+
+			editor.session.context.review.tracking = tracked
+			editor.session.context.identity.author = "Bob"
+			expect(selectEquation(editor.session, maths(editor.session.state.doc)[0]?.pos ?? -1), to).toBe(true)
+			expect(await run(editor, { type: "equation.edit", latex: to }), to).toBe(true)
+
+			const saved = await saveOf(editor, opened)
+			const xml = await documentXml(saved)
+			const ids = [...xml.matchAll(/<w:(?:ins|del|rPrChange)\s[^>]*?w:id="([^"]*)"/g)].map(match => match[1])
+
+			expect(plain(xml), to).toContain(`<m:oMath>${plain(written)}</m:oMath>`)
+			expect(new Set(ids).size, to).toBe(ids.length)
+			await sameLayout(editor, saved)
+			expect(await savedLatex(saved)).toEqual([to])
+
+			// Formatted alike but for the change: nothing for a further edit to lose.
+			for (const { session } of [editor, (await pagedEditor(saved)).editor])
+				expect(equationLatex(session, maths(session.state.doc)[0]?.pos ?? -1), to).toMatchObject({ latex: to, lossy: false })
+		}
+	})
+
+	it("numbers every copy of a change whose author holds markup characters", async () => {
+		const change = '<w:rPrChange w:author="Ada &lt;a@x>" w:id="50" w:date="2026-01-01T10:00:00Z"><w:rPr/></w:rPrChange>'
+
+		for (const tracked of [false, true]) {
+			const opened = await pagedEditor(docx(`<w:p><m:oMath><m:r><w:rPr><w:b/>${change}</w:rPr><m:t>abc</m:t></m:r></m:oMath></w:p>`))
+			const editor = opened.editor
+
+			editor.session.context.review.tracking = tracked
+			editor.session.context.identity.author = "Bob"
+			expect(selectEquation(editor.session, maths(editor.session.state.doc)[0]?.pos ?? -1)).toBe(true)
+			expect(await run(editor, { type: "equation.edit", latex: "axc" })).toBe(true)
+
+			const xml = await documentXml(await saveOf(editor, opened))
+			const ids = [...xml.matchAll(/<w:(?:ins|del|rPrChange)\s(?:"[^"]*"|[^>"])*?w:id="([^"]*)"/g)].map(match => match[1])
+
+			expect(ids).toHaveLength(tracked ? 5 : 2)
+			expect(new Set(ids).size).toBe(ids.length)
+		}
+	})
+
+	it("numbers an edited equation's formatting changes above those of the document's other equations", async () => {
+		const equation = (id: number): string =>
+			`<w:p><m:oMath><m:r><w:rPr><w:b/><w:rPrChange w:id="${String(id)}" w:author="Ada" w:date="2026-01-01T10:00:00Z"><w:rPr/></w:rPrChange></w:rPr><m:t>abc</m:t></m:r></m:oMath></w:p>`
+		const cases: { readonly edited: number; readonly to: string; readonly tracked: boolean; readonly changes: number }[] = [
+			{ edited: 1, to: "ac", tracked: false, changes: 2 },
+			{ edited: 1, to: "abcd", tracked: false, changes: 2 },
+			{ edited: 1, to: "axc", tracked: true, changes: 6 },
+			{ edited: 0, to: "a+\\frac{b}{c}", tracked: false, changes: 4 },
+			{ edited: 0, to: "axc", tracked: true, changes: 6 }
+		]
+
+		for (const { edited, to, tracked, changes } of cases) {
+			const opened = await pagedEditor(docx(equation(0) + equation(1)))
+			const editor = opened.editor
+			const name = `${String(edited)} ${to}`
+
+			editor.session.context.review.tracking = tracked
+			editor.session.context.identity.author = "Bob"
+			expect(selectEquation(editor.session, maths(editor.session.state.doc)[edited]?.pos ?? -1), name).toBe(true)
+			expect(await run(editor, { type: "equation.edit", latex: to }), name).toBe(true)
+
+			const saved = await saveOf(editor, opened)
+			const xml = await documentXml(saved)
+			const ids = [...xml.matchAll(/<w:(?:ins|del|rPrChange)\s[^>]*?w:id="([^"]*)"/g)].map(match => match[1])
+
+			expect(ids, name).toHaveLength(changes)
+			expect(new Set(ids).size, name).toBe(ids.length)
+			// The other equation is the file's own.
+			expect(xml, name).toContain(equation(1 - edited))
+			expect(await savedLatex(saved), name).toEqual(edited === 0 ? [to, "abc"] : ["abc", to])
+		}
+	})
+
 	it("needs the equation selected", async () => {
 		const opened = await pagedEditor(docx(p("Text") + SOURCE_EQUATION))
 

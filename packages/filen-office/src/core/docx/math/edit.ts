@@ -588,6 +588,15 @@ export function trackedInsertion(omml: string, id: number, stamp: OmmlStamp): st
 	return newEquation(omml, equationRunProperties(undefined), { id, stamp })
 }
 
+// Run properties without their tracked change: it belongs to the runs it was made on, not to new ones formatted alike.
+function withoutFormattingChange(rPr: XElement): XElement {
+	return {
+		name: rPr.name,
+		attrs: rPr.attrs,
+		children: rPr.children.filter(child => typeof child === "string" || child.name !== "w:rPrChange")
+	}
+}
+
 // New XML for an edited equation: `omml` (the new equation) applied to it, what is new formatted as its first run
 // is. Tracked (`ids`), the change is recorded as Word records it; untracked, the changes it had stay as they are.
 // Undefined when it cannot be read.
@@ -603,7 +612,7 @@ export function editedEquation(
 
 	if (before === null || after === undefined) return undefined
 
-	const formatted = withRunProperties(after, firstRunProperties(before) ?? equationRunProperties(undefined))
+	const formatted = withRunProperties(after, withoutFormattingChange(firstRunProperties(before) ?? equationRunProperties(undefined)))
 	const changed = diffTrees(before, formatted, stamp, String(ids?.insertion ?? -1), String(ids?.deletion ?? -1), ids !== undefined)
 
 	return treeXml(normalizedTree(changed))
