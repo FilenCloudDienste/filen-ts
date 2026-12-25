@@ -172,6 +172,50 @@ describe("grid frames over hidden rows", () => {
 		expect(rows.calls()).toBeLessThan(5000)
 	})
 
+	it("paints nothing for a merge lying wholly in hidden rows or columns", async () => {
+		const row = (index: number, hidden = ""): string =>
+			`<row r="${String(index)}"${hidden}>${["A", "B", "C", "D"].map(col => inline(`${col}${String(index)}`, `${col}${String(index)}`)).join("")}</row>`
+		const body =
+			'<cols><col min="3" max="3" width="9" hidden="1" customWidth="1"/></cols>' +
+			`<sheetData>${row(1)}${row(2, ' hidden="1"')}${row(3)}${row(4)}</sheetData>` +
+			'<mergeCells count="2"><mergeCell ref="A2:B2"/><mergeCell ref="C3:C4"/></mergeCells>'
+		const { session, info } = await openFixture({ sheets: [{ name: "S", body }] })
+		const sheet = info.activeSheet
+		const model = new SheetGridModel({ source: session, edit: session, info })
+
+		model.need(sheet, [0, 0])
+
+		for (let k = 0; k < 6; k++) await new Promise(resolve => setTimeout(resolve, 0))
+
+		const layout = model.layout(sheet)
+		const axes = model.axes(sheet)
+
+		if (layout === null || axes === null) throw new Error("no layout")
+
+		expect(axes.rows.size(1)).toBe(0)
+		expect(axes.cols.size(2)).toBe(0)
+
+		const canvas = new RecordingCanvas()
+
+		paintCells(
+			{ canvas, measurer: new TextMeasurer(canvas), borders: new BorderPainter(canvas), patterns: new PatternCache(() => null) },
+			{
+				model,
+				sheet,
+				layout,
+				view: gridView(axes, layout, { top: 0, left: 0 }, 900, 400),
+				theme: DEFAULT_THEME,
+				scale: 1,
+				pixelRatio: 1
+			}
+		)
+
+		const rects = canvas.calls.filter(call => call.op === "fillRect").map(call => call.args as number[])
+
+		expect(rects.filter(([, , width, height]) => (width ?? 0) < 0 || (height ?? 0) < 0)).toEqual([])
+		expect(canvas.texts().sort()).toEqual(["A1", "A3", "A4", "B1", "B3", "B4", "D1", "D3", "D4"])
+	})
+
 	it("decorates a partly shown merge anchored in a tile with no shown row once", async () => {
 		const { model, sheet, layout } = await opened()
 		const axes = model.axes(sheet)

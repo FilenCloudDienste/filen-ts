@@ -99,6 +99,41 @@ describe("sheet text layout of a word longer than the line", () => {
 	})
 })
 
+describe("sheet text wrapped at spaces", () => {
+	const CHAR = 14.67 * 0.55
+	const bold: SheetRenderStyle = { bold: true }
+
+	it("ends a line at its last word: the spaces it broke at hang past its width", () => {
+		const lines = layoutText(new TextMeasurer(new RecordingCanvas()), "alpha be   gamma", null, STYLE, options(6 * CHAR))
+
+		expect(texts(lines)).toEqual(["alpha ", "be   ", "gamma"])
+		expect(lines.map(line => line.width / CHAR)).toEqual([5, 2, 5].map(chars => expect.closeTo(chars, 6)))
+		expect(lines.map(line => (line.fragments[0]?.width ?? 0) / CHAR)).toEqual([5, 2, 5].map(chars => expect.closeTo(chars, 6)))
+	})
+
+	it("hangs spaces that rich runs of their own hold", () => {
+		const runs = [
+			{ start: 0, style: STYLE },
+			{ start: 2, style: bold },
+			{ start: 5, style: STYLE },
+			{ start: 6, style: bold }
+		]
+		const lines = layoutText(new TextMeasurer(new RecordingCanvas()), "a bc  gamma", runs, STYLE, options(6 * CHAR))
+
+		expect(texts(lines)).toEqual(["a bc  ", "gamma"])
+		expect(lines[0]?.fragments.map(fragment => fragment.width / CHAR)).toEqual([2, 2, 0].map(chars => expect.closeTo(chars, 6)))
+		expect((lines[0]?.width ?? 0) / CHAR).toBeCloseTo(4, 6)
+	})
+
+	it("keeps the spaces before a line break of the text and at its end, and the height of a line of spaces", () => {
+		const lines = layoutText(new TextMeasurer(new RecordingCanvas()), "ab \n   gamma ", null, STYLE, options(5 * CHAR))
+
+		expect(texts(lines)).toEqual(["ab ", "   ", "gamma "])
+		expect(lines.map(line => line.width / CHAR)).toEqual([3, 0, 6].map(chars => expect.closeTo(chars, 6)))
+		expect(lines.map(line => line.px)).toEqual([14.67, 14.67, 14.67])
+	})
+})
+
 describe("sheet text measurer", () => {
 	it("keeps a bounded number of font tables, the least recently used dropped first", () => {
 		const canvas = new UnevenCanvas()

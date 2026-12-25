@@ -16,7 +16,7 @@ import { segments, type GridSegment } from "../layers"
 import type { SheetGridModel } from "../model"
 import type { SheetGridTheme } from "../theme"
 import { entryInput, entryRepeat, entryRuns, entryText } from "../tiles"
-import { CARRY_COLUMNS, paneScreen, type GridView } from "../view"
+import { CARRY_COLUMNS, paneScreen, placed, type GridView } from "../view"
 import { BorderPainter, strongerLine } from "./borders"
 import { rgb, type GridCanvas } from "./canvas"
 import type { PatternCache } from "./patterns"
@@ -47,6 +47,8 @@ import {
 
 // Text inset from the cell's edges at 100 %, as Excel draws it.
 export const TEXT_PADDING = 3
+// The smallest "shrink to fit" makes text, as a share of its size.
+const MIN_SHRINK = 0.25
 const DESCENT = 0.22
 // Text drawn on a fill the file chose: dark unless the cell says otherwise (the file drew it for paper).
 const PAPER_TEXT = "#000000"
@@ -237,10 +239,12 @@ export function paintCells(painters: CellPainters, scene: CellScene, under?: (ro
 	for (const rows of segments(view.rows)) for (const cols of segments(view.cols)) paintPane(painters, scene, rows, cols, under)
 }
 
-// restore() puts back the font saved with the state, which the measurer cannot see.
+// restore() puts back the font and the line style saved with the state, which the measurer and the border painter
+// cannot see.
 function restore(painters: CellPainters): void {
 	painters.canvas.restore()
 	painters.measurer.reset()
+	painters.borders.reset()
 }
 
 // The transform cells are laid out in: mirrored for a right-to-left sheet.
@@ -364,6 +368,8 @@ function paintPane(
 			merge => merge.startRow <= rows.last && merge.endRow >= rows.first && merge.startCol <= cols.last && merge.endCol >= cols.first
 		)
 		.map(merge => ({ merge, box: mergeBox(view, merge, rows, cols) }))
+		// One lying wholly in hidden rows or columns shows nothing.
+		.filter(({ box }) => box.width > 0 && box.height > 0)
 
 	for (const { merge, box } of blocks) {
 		const style = model.style(lookup.styleIndex(merge.startRow, merge.startCol))
@@ -386,7 +392,7 @@ function paintPane(
 	paintBorders(painters, scene, lookup, { rowList, colList, beforeRow, afterRow }, rowY, colX, blocks)
 
 	// Text: merged blocks, then single cells (with text running on into empty neighbours).
-	for (const { merge, box } of blocks) paintText(painters, scene, lookup, merge.startRow, merge.startCol, box, box.x, box.x + box.width)
+	for (const { merge, box } of blocks) paintMerged(painters, scene, lookup, merge, box)
 
 	rowList.forEach((row, i) => {
 		const y = rowY[i] ?? 0
@@ -767,7 +773,7 @@ interface RunOn {
 // the answer never depends on what the tile cache happens to hold, and print draws the same.
 function runOn(scene: CellScene, lookup: Lookup, row: number, col: number, cols: GridSegment, knownX?: number): RunOn | null {
 	const colAxis = scene.view.cols.axis
-	const x = knownX ?? paneScreen(scene.view.cols, col, cols.lead)
+	const x = knownX ?? placed(scene.view.cols, col, cols.lead)
 	const width = colAxis.size(col)
 	const content = cellText(scene, lookup, row, col)
 
@@ -891,23 +897,15 @@ function runOnCover(
 	return covered
 }
 
-function paintText(
-	painters: CellPainters,
-	scene: CellScene,
-	lookup: Lookup,
-	row: number,
-	col: number,
-	box: Box,
-	left: number,
-	right: number
-): void {
-	const content = cellText(scene, lookup, row, col)
+function paintMerged(painters: CellPainters, scene: CellScene, lookup: Lookup, merge: SheetRange, box: Box): void {
+	const content = cellText(scene, lookup, merge.startRow, merge.startCol)
 
-	if (content !== null) drawText(painters, scene, content, box, left, right)
+	if (content !== null) drawText(painters, scene, content, box, box.x, box.x + box.width, undefined, merge)
 }
 
 // Draws a cell's text in `box`, clipped to left..right (its run-on) and the box's height.
 // `laid`: the text's one line as the gridline pass laid it out (it runs on, so it neither wraps nor rotates).
+// `merge`: the merged block `box` is.
 function drawText(
 	painters: CellPainters,
 	scene: CellScene,
@@ -915,10 +913,11 @@ function drawText(
 	cellBox: Box,
 	cellLeft: number,
 	right: number,
-	laid?: TextLine
+	laid?: TextLine,
+	merge?: SheetRange
 ): void {
 	painters.textCell?.(content.row, content.col)
-	drawCellText(painters, scene, content, cellBox, cellLeft, right, laid)
+	drawCellText(painters, scene, content, cellBox, cellLeft, right, laid, merge)
 	painters.textCell?.(-1, -1)
 }
 
@@ -929,7 +928,8 @@ function drawCellText(
 	cellBox: Box,
 	cellLeft: number,
 	right: number,
-	laid?: TextLine
+	laid?: TextLine,
+	merge?: SheetRange
 ): void {
 	const { canvas, measurer } = painters
 	const leading = scene.inset === undefined || content.pending ? 0 : Math.min(cellBox.width, scene.inset(content.flags) * scene.scale)
@@ -960,7 +960,15 @@ function drawCellText(
 	}
 
 	const rotation = style.rotation ?? 0
-	const options = { wrap: content.wrap && rotation === 0, width: avail, base, fallback: theme.font, scale }
+	const number = (content.flags & CellFlag.NUMBER) !== 0 && !content.pending
+	// A number breaks only where its format does, never to fit the width.
+	const options = {
+		wrap: content.wrap && rotation === 0,
+		width: number ? Number.POSITIVE_INFINITY : avail,
+		base,
+		fallback: theme.font,
+		scale
+	}
 	let lines: TextLine[]
 
 	if (laid !== undefined && rotation === 0 && !options.wrap && content.repeat === null) {
@@ -972,6 +980,18 @@ function drawCellText(
 	}
 
 	const widest = lines.reduce((most, line) => Math.max(most, line.width), 0)
+	// The room a number has: other than at 100 %, without what rounding the padding, the gridline and the width of each
+	// column (half a pixel at most) takes beyond their scaled size, so one that fits at 100 % fits at any zoom.
+	let roomy = avail
+
+	if (number && scale !== 1 && widest > avail) {
+		const columns = merge === undefined ? 1 : shownIndices(scene.view.cols.axis, merge.startCol, merge.endCol).length
+
+		roomy += Math.max(0, 2 * padding + 1 - (2 * TEXT_PADDING + 1) * scale) + 0.5 * columns
+	}
+
+	// Such a number runs over the padding of one side at most: past it the cell's clip would cut a digit.
+	const whole = (width: number): number => (width > avail + padding ? (avail + padding) / width : 1)
 	let shrink = 1
 
 	if (content.align === "fill" && lines.length === 1 && widest > 0 && widest < avail) {
@@ -979,14 +999,12 @@ function drawCellText(
 		const copies = Math.max(1, Math.floor(avail / widest))
 
 		lines = layoutText(measurer, text.repeat(Math.min(copies, 1024)), null, style, { ...options, wrap: false })
-	} else if ((content.flags & CellFlag.NUMBER) !== 0 && !content.wrap && rotation === 0 && widest > avail && !content.pending) {
+	} else if (number && rotation === 0 && widest > roomy) {
 		// A number too wide for its cell: General rounds it to fit, as Excel does; anything else, or a General number
-		// nothing fits, shows as "#" across the cell (Excel never cuts a number).
+		// nothing fits, is shrunk where the cell says so, else shows as "#" across the cell (Excel never cuts a number).
 		const general = generalValue(content.tile, content.entry)
 		const fitted =
-			general === null ? null : fitGeneral(general.value, general.decimal, candidate => measurer.width(font.css, candidate) <= avail)
-		const hashWidth = measurer.width(font.css, "#")
-		const count = hashWidth > 0 ? Math.max(1, Math.floor(avail / hashWidth)) : 1
+			general === null ? null : fitGeneral(general.value, general.decimal, candidate => measurer.width(font.css, candidate) <= roomy)
 
 		if (fitted !== null) {
 			let rounded = roundedTexts.get(scene.model)
@@ -997,11 +1015,20 @@ function drawCellText(
 			}
 
 			rounded.set(`${String(scene.sheet)}:${String(content.row)}:${String(content.col)}`, fitted)
-		}
+			lines = layoutText(measurer, fitted, null, style, { ...options, wrap: false })
+			shrink = whole(lines[0]?.width ?? 0)
+		} else if (style.shrink === true && !content.wrap && content.align !== "fill" && avail > 0 && roomy / widest >= MIN_SHRINK) {
+			shrink = avail / widest
+		} else {
+			const hashWidth = measurer.width(font.css, "#")
+			const count = hashWidth > 0 ? Math.max(1, Math.floor(avail / hashWidth)) : 1
 
-		lines = layoutText(measurer, fitted ?? "#".repeat(Math.min(count, 4096)), null, style, { ...options, wrap: false })
+			lines = layoutText(measurer, "#".repeat(Math.min(count, 4096)), null, style, { ...options, wrap: false })
+		}
 	} else if (style.shrink === true && !content.wrap && rotation === 0 && widest > avail && widest > 0) {
-		shrink = Math.max(0.25, avail / widest)
+		shrink = Math.max(MIN_SHRINK, avail / widest)
+	} else if (number && rotation === 0) {
+		shrink = whole(widest)
 	}
 
 	const heights = lines.map(line => lineHeight(line.px * shrink))
@@ -1074,7 +1101,10 @@ function drawLine(
 
 	for (const fragment of line.fragments) {
 		const px = fragment.font.px * shrink
-		const css = shrink === 1 ? fragment.font.css : fragment.font.css.replace(`${String(fragment.font.px)}px`, `${String(px)}px`)
+		const css =
+			shrink === 1
+				? fragment.font.css
+				: fragment.font.css.replace(`${String(fragment.font.size)}px`, `${String(fragment.font.size * shrink)}px`)
 		const shift = fragment.style.script === "superscript" ? -px * 0.55 : fragment.style.script === "subscript" ? px * 0.25 : 0
 		const fill = color(fragment.style.color)
 		const width = fragment.width * shrink

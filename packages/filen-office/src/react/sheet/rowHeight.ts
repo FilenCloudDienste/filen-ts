@@ -1,4 +1,4 @@
-import type { SheetRenderStyle } from "../../core/sheet/protocol"
+import { CellFlag, type SheetRenderStyle } from "../../core/sheet/protocol"
 import type { SheetGridModel } from "./model"
 import { CF_ICON_DECORATOR } from "./overlays/cf"
 import { TEXT_PADDING, textRuns } from "./paint/cells"
@@ -17,7 +17,7 @@ export function iconInset(tile: GridTile, entry: number): number {
 }
 
 // The height at 100 % of a held tile's wrapped entry in a column `colWidth` px wide at 100 %: its rich runs, its
-// indent and its icon included, each line as tall as its largest run.
+// indent and its icon included, each line as tall as its largest run. A number breaks only where its format does.
 export function wrappedCellHeight(
 	model: SheetGridModel,
 	tile: GridTile,
@@ -29,7 +29,8 @@ export function wrappedCellHeight(
 	fallback: string
 ): number {
 	const indent = indentWidth(measurer, style, textFont(style, base, fallback, 1, measurer.faces).css)
-	const width = Math.max(1, colWidth - iconInset(tile, entry) - 2 * TEXT_PADDING - 1 - indent)
+	const number = ((tile.flags[entry] ?? 0) & CellFlag.NUMBER) !== 0
+	const width = number ? Number.POSITIVE_INFINITY : Math.max(1, colWidth - iconInset(tile, entry) - 2 * TEXT_PADDING - 1 - indent)
 	const lines = layoutText(measurer, entryText(tile, entry), textRuns(model, tile, entry), style, {
 		wrap: true,
 		width,

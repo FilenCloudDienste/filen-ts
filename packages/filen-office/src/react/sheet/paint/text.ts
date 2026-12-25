@@ -20,6 +20,8 @@ export interface TextFont {
 	readonly css: string
 	// Pixels on screen.
 	readonly px: number
+	// The size css holds: px times the face's size factor.
+	readonly size: number
 }
 
 // `faces`: the faces families are drawn in on screen (faces.ts); a face loaded for the family comes first, drawn at
@@ -42,12 +44,12 @@ export function textFont(
 	const family = fontFamily(name, fallback)
 	const slant = italic ? "italic " : ""
 
-	if (face === null) return { css: `${slant}${bold ? "bold " : ""}${String(px)}px ${family}`, px }
+	if (face === null) return { css: `${slant}${bold ? "bold " : ""}${String(px)}px ${family}`, px, size: px }
 
 	const weight = face.weight === 400 ? "" : face.weight === 700 ? "bold " : `${String(face.weight)} `
 	const size = face.scale === 1 ? px : Math.round(px * face.scale * 100) / 100
 
-	return { css: `${slant}${weight}${String(size)}px ${face.family}, ${family}`, px }
+	return { css: `${slant}${weight}${String(size)}px ${face.family}, ${family}`, px, size }
 }
 
 // A line of text, as a multiple of its font's size.
@@ -354,6 +356,23 @@ export function layoutText(
 		px = textFont(cell, options.base, options.fallback, options.scale).px
 	}
 
+	// At a line's soft break: the spaces it broke at hang past its width, so the line aligns by its last word.
+	const hang = (): void => {
+		for (let i = fragments.length - 1; i >= 0; i--) {
+			const fragment = fragments[i] as TextFragment
+			const kept = fragment.text.trimEnd().length
+
+			if (kept < fragment.text.length) {
+				const spaces = kept === 0 ? fragment.width : measurer.width(fragment.font.css, fragment.text.slice(kept))
+
+				fragments[i] = { ...fragment, width: fragment.width - spaces }
+				width -= spaces
+			}
+
+			if (kept > 0) break
+		}
+	}
+
 	const place = (piece: string, style: SheetRenderStyle, font: TextFont, known?: number): void => {
 		if (piece === "") return
 
@@ -387,7 +406,10 @@ export function layoutText(
 			for (const word of paragraph.match(/\S+\s*|\s+/gu) ?? []) {
 				const wordWidth = measurer.width(font.css, word.trimEnd())
 
-				if (width > 0 && width + wordWidth > options.width) flush()
+				if (width > 0 && width + wordWidth > options.width) {
+					hang()
+					flush()
+				}
 
 				if (wordWidth <= options.width || width > 0) {
 					place(word, style, font)

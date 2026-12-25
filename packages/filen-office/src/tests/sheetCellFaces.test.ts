@@ -1,9 +1,17 @@
 import { describe, expect, it } from "vitest"
 import type { FontFaceDescriptor, FontHost } from "../core/fonts/index"
 import type { SheetRenderStyle } from "../core/sheet/protocol"
-import { SheetFaces } from "../react/sheet/paint/faces"
-import { TextMeasurer, textFont } from "../react/sheet/paint/text"
+import { SheetGridModel } from "../react/sheet/model"
+import { BorderPainter } from "../react/sheet/paint/borders"
 import type { GridCanvas } from "../react/sheet/paint/canvas"
+import { paintCells } from "../react/sheet/paint/cells"
+import { SheetFaces } from "../react/sheet/paint/faces"
+import { PatternCache } from "../react/sheet/paint/patterns"
+import { TextMeasurer, textFont } from "../react/sheet/paint/text"
+import { DEFAULT_THEME } from "../react/sheet/theme"
+import { gridView } from "../react/sheet/view"
+import { RecordingCanvas, fontPx } from "./sheetGridCanvas"
+import { buildFixture, openFixture } from "./sheetSessionFixtures"
 
 // Cell text on screen draws in the faces the document engines resolve a family to: Calibri in the bundled Carlito
 // where Calibri is not installed, loaded on first use, then drawn again.
@@ -138,6 +146,66 @@ describe("cell faces", () => {
 		expect(textFont({ font: "Inter" }, BASE, THEME, 1, faces).css).toMatch(/^14\.67px "[^"]+", "Inter", Calibri/)
 		expect(textFont({ font: "Poppins" }, BASE, THEME, 1, faces).css).toBe(`14.67px "Poppins", ${THEME}`)
 		expect(files).toEqual([])
+	})
+
+	it("shrink text to fit in a face drawn at a size factor", async () => {
+		const { host: fontHost } = host()
+		const faces = new SheetFaces(fontHost, { read: () => Promise.resolve(new Uint8Array(4)) })
+
+		textFont({ font: "Tahoma" }, BASE, THEME, 1, faces)
+		await loaded(faces)
+
+		// Drawn larger than its nominal size.
+		expect(textFont({ font: "Tahoma" }, BASE, THEME, 1, faces).css).toMatch(/^14\.82px /)
+
+		const styles =
+			'<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><sz val="11"/><name val="Tahoma"/></font></fonts>' +
+			'<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+			'<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+			'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+			'<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+			'<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment shrinkToFit="1"/></xf></cellXfs>' +
+			'<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+		const text = "a text longer than its cell"
+		const body = `<sheetData><row r="1"><c r="A1" s="1" t="inlineStr"><is><t>${text}</t></is></c></row></sheetData>`
+		const { session, info } = await openFixture(buildFixture({ sheets: [{ name: "S", body }], styles }))
+		const model = new SheetGridModel({ source: session, edit: session, info })
+		const sheet = info.activeSheet
+
+		model.need(sheet, [0, 0])
+		await settled()
+		await settled()
+
+		const layout = model.layout(sheet)
+		const axes = model.axes(sheet)
+
+		if (layout === null || axes === null) throw new Error("no layout")
+
+		const canvas = new RecordingCanvas()
+
+		paintCells(
+			{
+				canvas,
+				measurer: new TextMeasurer(canvas, faces),
+				borders: new BorderPainter(canvas),
+				patterns: new PatternCache(() => null)
+			},
+			{
+				model,
+				sheet,
+				layout,
+				view: gridView(axes, layout, { top: 0, left: 0 }, 900, 400),
+				theme: DEFAULT_THEME,
+				scale: 1,
+				pixelRatio: 1
+			}
+		)
+
+		const call = canvas.calls.find(entry => entry.op === "fillText")
+
+		expect(call?.args[0]).toBe(text)
+		// The cell's 64 px less its padding and gridline.
+		expect(text.length * fontPx(call?.font ?? "") * 0.55).toBeCloseTo(57, 5)
 	})
 
 	it("probe installed fonts on a budget per workbook, not per page", async () => {

@@ -74,6 +74,31 @@ const BODY =
 	'<row r="7"><c r="A7" t="s"><v>7</v></c><c r="C7" t="s"><v>8</v></c></row>' +
 	'</sheetData><mergeCells count="1"><mergeCell ref="A5:C5"/></mergeCells>'
 
+// Restores what a real context's save() keeps of the lines' look.
+class StatefulCanvas extends RecordingCanvas {
+	private readonly states: { readonly stroke: string | object; readonly width: number; readonly dash: readonly number[] }[] = []
+	private lineDash: readonly number[] = []
+
+	override setLineDash(dash: number[]): void {
+		this.lineDash = dash
+		super.setLineDash(dash)
+	}
+
+	override save(): void {
+		this.states.push({ stroke: this.strokeStyle, width: this.lineWidth, dash: this.lineDash })
+	}
+
+	override restore(): void {
+		const state = this.states.pop()
+
+		if (state === undefined) return
+
+		this.strokeStyle = state.stroke
+		this.lineWidth = state.width
+		this.setLineDash([...state.dash])
+	}
+}
+
 async function painted(
 	theme: SheetGridTheme = DEFAULT_THEME
 ): Promise<{ canvas: RecordingCanvas; view: GridView; model: SheetGridModel; layout: SheetLayout }> {
@@ -287,6 +312,61 @@ describe("grid painting", () => {
 		expect(textCall(canvas, "22")?.args[2]).toBeLessThan(view.rows.header + 40)
 		expect(textCall(canvas, "5")).toBeUndefined()
 		expect(screenOf(view.rows, 21)).toBe(view.rows.header + 20)
+	})
+
+	it("draws borders of one look alike in every pane", async () => {
+		const side = (name: string): string => `<${name} style="mediumDashed"><color rgb="FFBFBFBF"/></${name}>`
+		const styles =
+			'<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>' +
+			'<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+			'<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border>' +
+			`<border>${["left", "right", "top", "bottom"].map(side).join("")}<diagonal/></border></borders>` +
+			'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+			'<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+			'<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/></cellXfs>' +
+			'<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+		const rows = [1, 2, 3, 4].map(
+			row => `<row r="${String(row)}">${["A", "B"].map(col => `<c r="${col}${String(row)}" s="1"><v>1</v></c>`).join("")}</row>`
+		)
+		const body =
+			'<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+			`<sheetData>${rows.join("")}</sheetData>`
+		const { session, info } = await openFixture(buildFixture({ sheets: [{ name: "S", body }], styles }))
+		const model = new SheetGridModel({ source: session, edit: session, info })
+		const sheet = info.activeSheet
+
+		model.need(sheet, [0, 0])
+
+		for (let k = 0; k < 6; k++) await new Promise(resolve => setTimeout(resolve, 0))
+
+		const layout = model.layout(sheet) as SheetLayout
+		const axes = model.axes(sheet)
+
+		if (axes === null) throw new Error("no axes")
+
+		expect(layout.pane).toMatchObject({ rows: 1 })
+
+		const canvas = new StatefulCanvas()
+
+		paintCells(
+			{ canvas, measurer: new TextMeasurer(canvas), borders: new BorderPainter(canvas), patterns: new PatternCache(() => null) },
+			{
+				model,
+				sheet,
+				layout,
+				view: gridView(axes, layout, { top: 0, left: 0 }, 900, 400),
+				theme: DEFAULT_THEME,
+				scale: 1,
+				pixelRatio: 1
+			}
+		)
+
+		const strokes = canvas.calls.filter(call => call.op === "stroke")
+
+		expect(strokes.length).toBeGreaterThan(20)
+		expect(new Set(strokes.map(call => `${String(call.stroke)} ${String(call.lineWidth)} ${String(call.dash.length > 0)}`))).toEqual(
+			new Set(["#bfbfbf 2 true"])
+		)
 	})
 
 	it("draws unformatted cells in the theme's colours and keeps the file's fills, colours and text on fills", async () => {
