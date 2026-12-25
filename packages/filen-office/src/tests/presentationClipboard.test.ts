@@ -4,7 +4,7 @@ import { emitPptx } from "../core/pptx/write/emit"
 import { importedSlideParts } from "../core/pptx/write/importSlide"
 import { clipPartNames, pasteShapesOp, pasteSlidesOps, PASTE_STEP, type ShapeClip, type SlideClip } from "../core/presentation/edit/clip"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import type { ShapeNode, SlideNode, SlideRef, Xfrm } from "../core/presentation/model"
+import type { ShapeNode, SlideNode, SlideRef, TextBody, Xfrm } from "../core/presentation/model"
 import { clip, clipParts } from "../dom/presentation/engine/clip"
 import type { ClipPart } from "../dom/presentation/protocol"
 import { buildPptx, body, para, sp, xfrm } from "./pptxFixtures"
@@ -171,6 +171,132 @@ describe("presentation clipboard", () => {
 		expect(pictures[0]?.xfrm).toMatchObject({ x: 10000, y: 10000 })
 		expect(await danglingReferences(await saveEdits(h, 2))).toEqual([])
 	})
+
+	// Two linked cells, the first one's link removed since the last save.
+	for (const how of ["copy", "cut"] as const)
+		it(`a link removed from a table's cell stays removed in a ${how} of the table, the other cell's stays`, async () => {
+			const cell = (id: string): string =>
+				`<a:tc><a:txBody>${body(`<a:p><a:r><a:rPr lang="en-GB"><a:hlinkClick r:id="${id}"/></a:rPr><a:t>Linked</a:t></a:r><a:endParaRPr lang="en-GB"/></a:p>`)}</a:txBody><a:tcPr/></a:tc>`
+			const table =
+				'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="3" name="Table 2"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>' +
+				'<p:xfrm><a:off x="100" y="200"/><a:ext cx="1000000" cy="400000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">' +
+				`<a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="500000"/><a:gridCol w="500000"/></a:tblGrid><a:tr h="400000">${cell("rId7")}${cell("rId8")}</a:tr></a:tbl>` +
+				"</a:graphicData></a:graphic></p:graphicFrame>"
+			const h = await editHarness(
+				buildPptx({
+					slides: [
+						{
+							shapes: table,
+							rels: [
+								["rId7", "hyperlink", "https://old.example/", "External"],
+								["rId8", "hyperlink", "https://kept.example/", "External"]
+							]
+						},
+						{ shapes: sp(2, "Title 1", 'type="title"', "", body(para("Two"))) }
+					]
+				}),
+				EDIT
+			)
+			const first = await h.slide(0)
+			const second = await h.slide(1)
+			const frame = first.shapes[0]?.frame
+			const seed = (frame?.kind === "table" ? frame.table.rows[0]?.cells[0]?.text : undefined) as TextBody
+			const unlinked = seed.paragraphs.map(paragraph => ({
+				...paragraph,
+				runs: paragraph.runs.map(run => (run.kind === "r" ? { ...run, rPr: { lang: "en-GB" } } : run))
+			}))
+
+			expect(
+				await h.command({
+					family: "text",
+					kind: "setText",
+					target: { slide: first.ref, id: 3, cell: { row: 0, col: 0 } },
+					body: { ...seed, paragraphs: unlinked }
+				})
+			).toMatchObject({ ok: true })
+
+			const made = await shapes(h, first.ref, [3])
+
+			expect(made.relationships.map(relationship => relationship.id)).toEqual(["rId8"])
+			expect(text(made.shapes[0]?.raw)).not.toContain("rId7")
+			// The untouched cell is its source as written.
+			expect(text(made.shapes[0]?.raw)).toContain(cell("rId8"))
+
+			if (how === "cut")
+				expect(await h.command({ family: "shape", kind: "delete", slide: first.ref, shapes: [3] })).toMatchObject({ ok: true })
+
+			expect(await h.command(pasteOp(h, made, second.ref))).toMatchObject({ ok: true })
+
+			const bytes = await saveEdits(h, 2)
+			const rels = relsOf(await partsOf(bytes), second.part)
+
+			expect(await danglingReferences(bytes)).toEqual([])
+			expect(rels).toContain("https://kept.example/")
+			expect(rels).not.toContain("https://old.example/")
+		})
+
+	// The jump's target not parsed yet, or deleted since the last save (its jumps then lead to the next slide).
+	for (const place of ["box", "cell"] as const)
+		for (const target of ["unparsed", "deleted"] as const)
+			for (const words of ["Agenda", "Agenda!"])
+				it(`a jump to a slide removed from its words stays removed in a copy (${place}, ${target}, ${words})`, async () => {
+					const linked = body(
+						'<a:p><a:r><a:rPr lang="en-GB"><a:hlinkClick r:id="rId7" action="ppaction://hlinksldjump"/></a:rPr><a:t>Agenda</a:t></a:r></a:p>'
+					)
+					const shape =
+						place === "box"
+							? sp(3, "Box 2", undefined, xfrm(100, 200, 1_000_000, 400_000), linked)
+							: '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="3" name="Table 2"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>' +
+								'<p:xfrm><a:off x="100" y="200"/><a:ext cx="1000000" cy="400000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">' +
+								`<a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="1000000"/></a:tblGrid><a:tr h="400000"><a:tc><a:txBody>${linked}</a:txBody><a:tcPr/></a:tc></a:tr></a:tbl>` +
+								"</a:graphicData></a:graphic></p:graphicFrame>"
+					const h = await editHarness(
+						buildPptx({
+							slides: [
+								{ shapes: shape, rels: [["rId7", "slide", "slide2.xml"]] },
+								{ shapes: sp(2, "Title 1", 'type="title"', "", body(para("Two"))) }
+							]
+						}),
+						EDIT
+					)
+					const first = await h.slide(0)
+					const second = h.session.deck.slides[1] as SlideRef
+					const bodyOf = (): TextBody => {
+						const held = (h.session.deck.nodes.get(first.ref) as SlideNode).shapes[0]
+
+						return (held?.frame?.kind === "table" ? held.frame.table.rows[0]?.cells[0]?.text : held?.text) as TextBody
+					}
+
+					expect(h.session.deck.nodes.has(second)).toBe(false)
+					expect(text((await shapes(h, first.ref, [3])).shapes[0]?.raw)).toContain("hlinkClick")
+
+					if (target === "deleted")
+						expect(await h.command({ family: "slide", kind: "delete", slides: [second] })).toMatchObject({ ok: true })
+
+					const seed = bodyOf()
+
+					expect(seed.paragraphs[0]?.runs[0]).toMatchObject({ rPr: { hlinkClick: {} } })
+					expect(
+						await h.command({
+							family: "text",
+							kind: "setText",
+							target: { slide: first.ref, id: 3, ...(place === "cell" ? { cell: { row: 0, col: 0 } } : {}) },
+							body: {
+								...seed,
+								paragraphs: seed.paragraphs.map(paragraph => ({
+									...paragraph,
+									runs: [{ kind: "r", text: words, rPr: { lang: "en-GB" } }]
+								}))
+							}
+						})
+					).toMatchObject({ ok: true })
+
+					const made = await shapes(h, first.ref, [3])
+
+					expect(text(made.shapes[0]?.raw)).toContain(`<a:t>${words}</a:t>`)
+					expect(text(made.shapes[0]?.raw)).not.toContain("hlinkClick")
+					expect(made.relationships).toEqual([])
+				})
 
 	it("redoes a paste with the ids and relationships it took", async () => {
 		const h = await editHarness(deck(), EDIT)

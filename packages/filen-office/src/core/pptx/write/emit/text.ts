@@ -1,5 +1,5 @@
 import { EMU_PER_PX, type TextBodyProps } from "../../../drawingml/index"
-import { colorXml, fontRefXml, runPropsMarkup } from "../../../presentation/render/markup"
+import { colorXml, fontRefXml, runPropsMarkup, type RunPaint } from "../../../presentation/render/markup"
 import {
 	refused,
 	type Action,
@@ -14,6 +14,7 @@ import {
 	type ShapeNode,
 	type SlideRef,
 	type Spacing,
+	type TableModel,
 	type TextBody
 } from "../../../presentation/model"
 import { partKey, Relationships } from "../../../opc/index"
@@ -21,8 +22,8 @@ import { classifyHyperlink } from "../../../presentation/actions"
 import { DeckTally, DEFAULT_PRESENTATION_BUDGETS } from "../../../presentation/budget"
 import { A14_NAMESPACE, canonicalOmml, declaredOmml } from "../../../presentation/math"
 import { MC_NAMESPACE, NodeKind, escapeText } from "../../../xml/index"
-import { readTextBody } from "../../read/drawing"
-import { G } from "../../read/xml"
+import { fillChild, fillOf, readEffects, readFill, readLine, readTextBody, type ReadContext } from "../../read/drawing"
+import { G, type PartReader } from "../../read/xml"
 import type { EmitPiece, EmitResult, PptxEmitFamily } from "../types"
 import {
 	IMAGE_RELATIONSHIP,
@@ -40,15 +41,17 @@ import {
 	sourceNode,
 	splicing,
 	unmodeledAttributes,
-	type EmitContext
+	type EmitContext,
+	type Pristine
 } from "./shape"
 import { isRefused } from "../../../presentation/refusal"
 
 // The text family's PresentationML: p:txBody of a shape (ECMA-376 Part 1 §21.1.2: a:bodyPr, a:lstStyle, a:p with
 // a:r, a:br, a:fld and a:endParaRPr). Paragraphs, runs and their properties are written from the model; whatever the
 // model does not hold of a property element (an attribute or child it does not read: dirty flags, a:rtl, extension
-// lists) is kept from the source element in the same place. In splice mode a paragraph, its pPr or a run that reads
-// back as the model holds it is its source span.
+// lists) is kept from the source element in the same place. In splice mode a paragraph, its pPr, a run or its a:rPr
+// that reads back as the model holds it is its source span. A run's paints the model holds in part and its links are
+// kept from the source run that has them, wherever an edit put the run.
 
 // Characters XML 1.0 cannot hold (§2.2): a body holding one is refused, never written broken.
 function invalidXml(text: string): boolean {
@@ -106,11 +109,22 @@ const RUN_CHILDREN: ReadonlySet<string> = new Set([
 ])
 
 // a:rPr / a:defRPr / a:endParaRPr (CT_TextCharacterProperties, §21.1.2.3.2) from the model; `source` is the element
-// it replaces (its unmodeled attributes and children stay).
-export function runPropsXml(context: EmitContext, tag: string, props: RunProps, source: number): readonly EmitPiece[] | Refused {
-	const modelled = runPropsMarkup(props, {
+// it replaces (its unmodeled attributes and children stay), `place` where the run they are of stood in the source.
+export function runPropsXml(
+	context: TextContext,
+	tag: string,
+	props: RunProps,
+	source: number,
+	place?: RunPlace
+): readonly EmitPiece[] | Refused {
+	const modelled = runPropsMarkup<EmitPiece>(props, {
 		fill: fill => fillMarkup(context, fill),
-		line: (line, lineTag) => lineMarkup(context, line, lineTag)
+		line: (line, lineTag) => lineMarkup(context, line, lineTag),
+		kept: paint => {
+			const kept = paintSource(context, paint, props[paint], source, place)
+
+			return kept < 0 ? undefined : { hole: kept }
+		}
 	})
 
 	if (isRefused(modelled)) return modelled
@@ -118,7 +132,7 @@ export function runPropsXml(context: EmitContext, tag: string, props: RunProps, 
 	const out = new Pieces().text(`<${tag}${modelled.attributes}${unmodeledAttributes(context, source, RUN_ATTRIBUTES)}`)
 	const children = new Pieces()
 
-	children.text(modelled.children)
+	children.append(modelled.children)
 
 	for (const [name, action] of [
 		["hlinkClick", props.hlinkClick],
@@ -126,15 +140,11 @@ export function runPropsXml(context: EmitContext, tag: string, props: RunProps, 
 	] as const) {
 		if (action === undefined) continue
 
-		const r = readerOf(context)
-		const kept = r === undefined || source < 0 ? -1 : r.child(source, G.A, name)
+		const kept = actionSource(context, name, action, source, place)
 		const markup = actionPieces(context, `a:${name}`, action, kept, true)
-		// A refused action is written only as the source wrote it: a run made from one (part of it formatted
-		// otherwise) carries the element of a source run with that action, as PowerPoint copies it onto both.
-		const donor = markup !== undefined || kept >= 0 ? kept : actionDonor(context, name, action)
 
 		if (markup !== undefined) children.append(markup)
-		else if (donor >= 0) children.hole(donor)
+		else if (kept >= 0) children.hole(kept)
 		else return refused("unsupported", `A ${action.kind} text action cannot be written from the model`)
 	}
 
@@ -359,51 +369,378 @@ function sourceRuns(context: EmitContext, paragraph: number): number[] {
 	return out
 }
 
-// The a:hlinkClick or a:hlinkMouseOver (`name`) of a source run of the slide that reads as `action`; -1 when none.
-function actionDonor(context: EmitContext, name: "hlinkClick" | "hlinkMouseOver", action: Action): number {
+// Where the run being written stood in the source: its source paragraph as it reads (undefined: not known), whether
+// that read holds its actions, and its index there.
+interface RunPlace {
+	readonly paragraph: Paragraph | undefined
+	readonly actions: boolean
+	readonly index: number
+}
+
+type ActionName = "hlinkClick" | "hlinkMouseOver"
+
+// The properties the source run at a place reads with; undefined for none, or for content without its own a:rPr.
+function placeProps(place: RunPlace): RunProps | undefined {
+	const run = place.paragraph?.runs[place.index]
+
+	return run === undefined || run.kind === "opaque" || run.kind === "math" ? undefined : run.rPr
+}
+
+function* tableParagraphs(table: TableModel): Generator<Paragraph> {
+	for (const row of table.rows) for (const cell of row.cells) yield* cell.text.paragraphs
+}
+
+// The slide as its source reads; without that read (a copy), the table a cell is written for.
+function heldSource(context: TextContext): Pristine | TableModel | undefined {
+	return context.pristine ?? (context.relationships === undefined ? undefined : context.table)
+}
+
+// The paragraphs of a held source, those of its tables' cells too.
+function* heldParagraphs(held: Pristine | TableModel): Generator<Paragraph> {
+	if (!("shapes" in held)) {
+		yield* tableParagraphs(held)
+
+		return
+	}
+
+	for (const shape of held.shapes.values()) {
+		yield* shape.text?.paragraphs ?? []
+
+		if (shape.frame?.kind === "table") yield* tableParagraphs(shape.frame.table)
+	}
+}
+
+const HELD_PARAGRAPHS = new WeakMap<object, ReadonlyMap<number, Paragraph>>()
+
+// The source paragraph a paragraph was, as it reads: in its body, else where an edit took it from on the slide.
+function originOf(context: TextContext, node: number): Paragraph | undefined {
+	const held = heldSource(context)
+	const own = node < 0 ? undefined : context.basis?.paragraphs.get(node)
+
+	if (own !== undefined || node < 0 || held === undefined) return own
+
+	let paragraphs = HELD_PARAGRAPHS.get(held)
+
+	if (paragraphs === undefined) {
+		const found = new Map<number, Paragraph>()
+
+		for (const paragraph of heldParagraphs(held)) if (paragraph.src?.format === "pptx") found.set(paragraph.src.node, paragraph)
+
+		HELD_PARAGRAPHS.set(held, (paragraphs = found))
+	}
+
+	return paragraphs.get(node)
+}
+
+// A model value as a string, equal for two values sameModel calls equal.
+function modelKey(value: unknown): string {
+	return JSON.stringify(value, (name, item: unknown) => {
+		if (name === "src") return undefined
+		if (typeof item === "number" && Number.isNaN(item)) return "NaN"
+		if (item === null || typeof item !== "object" || Array.isArray(item)) return item
+
+		return Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : 1)))
+	})
+}
+
+// What a run looks for a source element of: a paint or an action, an action in any colour of its link or in its own.
+interface Wanted {
+	readonly name: RunPaint | ActionName
+	readonly value: RunProps[RunPaint | ActionName]
+	readonly anyColour?: boolean
+}
+
+function uncoloured(action: Action): Action {
+	const { color: _color, ...target } = action
+
+	return target
+}
+
+// Whether two actions do the same, whatever colour their link is drawn in.
+function sameAction(a: Action | undefined, b: Action): boolean {
+	return a !== undefined && sameModel(uncoloured(a), uncoloured(b))
+}
+
+// What run properties have of what is wanted, comparable with its value; undefined for a paint the model holds whole.
+function wantedOf(props: RunProps, { name, anyColour }: Wanted): Wanted["value"] {
+	if (name !== "hlinkClick" && name !== "hlinkMouseOver") return heldInPart(props[name]) ? props[name] : undefined
+
+	const action = props[name]
+
+	return action === undefined || anyColour !== true ? action : uncoloured(action)
+}
+
+function wantedElement(r: PartReader, rPr: number, name: Wanted["name"]): number {
+	return name === "fill" ? fillChild(r, rPr) : r.child(rPr, G.A, name === "effects" ? "effectLst" : name)
+}
+
+// Whether the prefixes an element of the source uses mean at `context.into` what they mean where it stands.
+function bindsHere(context: TextContext, r: PartReader, element: number): boolean {
+	const { document, namespaces } = r
+	const into = context.into
+
+	// A copier writes its own prefixes.
+	if (into === undefined || context.copier !== undefined) return true
+
+	const scope = namespaces.inScope(into)
+
+	if (namespaces.inScope(element) === scope) return true
+
+	const declares = (node: number, prefix: string): boolean => {
+		for (let at = node; at >= element; at = document.parent(at))
+			if (namespaces.declarations().get(at)?.has(prefix) === true) return true
+
+		return false
+	}
+
+	for (let node = element; node < document.count && document.start(node) < document.end(element); node++) {
+		if (document.kinds[node] !== NodeKind.Element) continue
+
+		const prefixes = [document.prefix(node)]
+
+		for (const { name } of document.attributes(node)) {
+			const colon = name.indexOf(":")
+
+			if (colon > 0 && !name.startsWith("xmlns:") && !name.startsWith("xml:")) prefixes.push(name.slice(0, colon))
+		}
+
+		for (const prefix of prefixes) {
+			if ((namespaces.inScope(node).get(prefix) ?? "") !== (scope.get(prefix) ?? "") && !declares(node, prefix)) return false
+		}
+	}
+
+	return true
+}
+
+const DONORS = new WeakMap<object, Map<string, ReadonlyMap<string, number>>>()
+
+// The first a:rPr of each value (modelKey) the runs of a held source have of what is wanted, collected once per
+// source: a style put on every run looks for its paints from each of them.
+function donorsOf(
+	context: TextContext,
+	r: PartReader,
+	held: object,
+	paragraphs: Iterable<Paragraph>,
+	wanted: Wanted
+): ReadonlyMap<string, number> {
+	const groups = DONORS.get(held) ?? new Map<string, ReadonlyMap<string, number>>()
+	const group = `${wanted.name}${wanted.anyColour === true ? " in any colour" : ""}`
+	const known = groups.get(group)
+
+	if (known !== undefined) return known
+
+	const found = new Map<string, number>()
+	const add = (props: RunProps | undefined, rPr: () => number): void => {
+		const value = props === undefined ? undefined : wantedOf(props, wanted)
+		const key = value === undefined ? undefined : modelKey(value)
+
+		if (key !== undefined && !found.has(key)) found.set(key, rPr())
+	}
+
+	for (const paragraph of paragraphs) {
+		if (paragraph.src?.format !== "pptx") continue
+
+		const node = paragraph.src.node
+		let runs: readonly number[] | undefined
+
+		paragraph.runs.forEach((run, index) => {
+			if (run.kind === "opaque" || run.kind === "math") return
+
+			add(run.rPr, () => r.child((runs ??= sourceRuns(context, node))[index] ?? -1, G.A, "rPr"))
+		})
+		add(paragraph.endRPr, () => r.child(node, G.A, "endParaRPr"))
+	}
+
+	DONORS.set(held, groups.set(group, found))
+
+	return found
+}
+
+// The element of a source run that has what is wanted: of the run's own paragraph the nearest its place (else its
+// a:endParaRPr, whose properties words typed there take), else the first of its body, else (`wide`) of its slide; -1
+// when none. A run split, moved or shifted by an edit no longer stands where its source run does.
+function donorElement(context: TextContext, place: RunPlace | undefined, wanted: Wanted, wide: boolean): number {
 	const r = readerOf(context)
 
 	if (r === undefined) return -1
 
-	for (const [node, paragraph] of context.pristine?.paragraphs ?? []) {
-		const runs = sourceRuns(context, node)
+	const element = (rPr: number): number => {
+		const found = rPr < 0 ? -1 : wantedElement(r, rPr, wanted.name)
 
-		for (let at = 0; at < paragraph.runs.length; at++) {
-			const run = paragraph.runs[at]
-			const source = runs[at] ?? -1
+		return found >= 0 && bindsHere(context, r, found) ? found : -1
+	}
+	const own = place?.paragraph
 
-			if (source < 0 || run === undefined || run.kind === "opaque" || !sameModel(run.rPr[name], action)) continue
+	if (own?.src?.format === "pptx" && place !== undefined) {
+		const matches = (props: RunProps): boolean => sameModel(wantedOf(props, wanted), wanted.value)
+		let best = -1
+		let found = -1
 
-			const rPr = r.child(source, G.A, "rPr")
-			const element = rPr < 0 ? -1 : r.child(rPr, G.A, name)
+		own.runs.forEach((run, at) => {
+			if (run.kind === "opaque" || run.kind === "math" || !matches(run.rPr)) return
+			if (best < 0 || Math.abs(at - place.index) < Math.abs(best - place.index)) best = at
+		})
 
-			if (element >= 0) return element
-		}
+		if (best >= 0) found = element(r.child(sourceRuns(context, own.src.node)[best] ?? -1, G.A, "rPr"))
+		else if (own.endRPr !== undefined && matches(own.endRPr)) found = element(r.child(own.src.node, G.A, "endParaRPr"))
+
+		if (found >= 0) return found
 	}
 
-	return -1
+	const key = modelKey(wanted.value)
+	const body = context.basis?.body
+	const slide = wide ? heldSource(context) : undefined
+	const found = body === undefined ? -1 : element(donorsOf(context, r, body, body.paragraphs, wanted).get(key) ?? -1)
+
+	if (found >= 0 || slide === undefined) return found
+
+	return element(donorsOf(context, r, slide, heldParagraphs(slide), wanted).get(key) ?? -1)
 }
 
-function runXml(context: EmitContext, run: Run, source: number): readonly EmitPiece[] | Refused {
+// The links of a body's runs that their own source runs did not have: those an edit moved there (linkKey).
+function movedLinks(context: TextContext, paragraphs: readonly Paragraph[]): ReadonlySet<string> {
+	const moved = new Set<string>()
+
+	for (const paragraph of paragraphs) {
+		const origin = originOf(context, sourceNode(context, paragraph.src))
+
+		paragraph.runs.forEach((run, index) => {
+			if (run.kind === "opaque") return
+
+			const before = placeProps({ paragraph: origin, actions: true, index })
+
+			for (const name of ["hlinkClick", "hlinkMouseOver"] as const) {
+				const action = run.rPr[name]
+
+				if (action !== undefined && !sameAction(before?.[name], action)) moved.add(linkKey(name, action))
+			}
+		})
+	}
+
+	return moved
+}
+
+function linkKey(name: ActionName, action: Action): string {
+	return `${name} ${modelKey(uncoloured(action))}`
+}
+
+// The source element (`name`) a run's action is written over: that of the source run at its place when it does the
+// same, else of one that does, as PowerPoint copies a link onto every piece of its run. A link given another target
+// keeps the element at its place, unless its old link now stands in a run that did not have it in the source. An
+// action only its source can write (a refused one) is looked for on the whole slide, first in the colour it has.
+function actionSource(context: TextContext, name: ActionName, action: Action, source: number, place: RunPlace | undefined): number {
 	const r = readerOf(context)
-	const rPrOf = (): number => (r === undefined || source < 0 ? -1 : r.child(source, G.A, "rPr"))
-	// An empty a:rPr is written only where the source has one (it is optional, §21.1.2.3.8).
-	const rPrPieces = (props: RunProps): readonly EmitPiece[] | Refused =>
-		Object.keys(props).length === 0 && rPrOf() < 0 ? [] : runPropsXml(context, "a:rPr", props, rPrOf())
+
+	if (r === undefined) return -1
+
+	const kept = source < 0 ? -1 : r.child(source, G.A, name)
+
+	if (kept >= 0 && (place === undefined || !place.actions)) return kept
+
+	const before = place === undefined ? undefined : placeProps(place)?.[name]
+	const same = kept >= 0 && sameAction(before, action)
+	const sourceOnly = action.kind === "refused" || (action.kind === "slide" && context.slidePart?.(action.slide) === undefined)
+
+	if (same && (!sourceOnly || before?.color === action.color)) return kept
+	if (place === undefined && !sourceOnly) return kept
+
+	if (sourceOnly) {
+		const exact = donorElement(context, place, { name, value: action }, true)
+
+		if (exact >= 0) return exact
+	}
+
+	if (same) return kept
+
+	const donor = donorElement(context, place, { name, value: uncoloured(action), anyColour: true }, sourceOnly)
+
+	if (donor >= 0) return donor
+	// Another target written for an action only its source can write: a save's check refuses it and reverts that edit,
+	// nothing checks a copy.
+	if (sourceOnly) return context.pristine === undefined ? -1 : kept
+
+	return before !== undefined && context.linkMoved?.(name, before) === true ? -1 : kept
+}
+
+// Whether the model may hold less of a paint than its source element says (a gradient's tile rectangle, a picture's
+// adjustments, a line's miter limit, a reflection's alignment); a plain colour it holds whole.
+function heldInPart(paint: RunProps[RunPaint]): boolean {
+	if (paint === undefined || typeof paint === "string") return false
+
+	return !("kind" in paint) || paint.kind === "gradient" || paint.kind === "picture"
+}
+
+function readPaint(context: EmitContext, r: PartReader, paint: RunPaint, node: number): RunProps[RunPaint] {
+	const read: ReadContext = {
+		reader: r,
+		part: context.parts.owner,
+		epoch: 0,
+		relationships: context.relationships ?? internalRelationships(context, r, node),
+		tally: new DeckTally(DEFAULT_PRESENTATION_BUDGETS),
+		action: () => undefined
+	}
+
+	switch (paint) {
+		case "ln":
+		case "uLn":
+			return readLine(read, node)
+		case "fill":
+			return readFill(read, node)
+		case "uFill":
+			return fillOf(read, node)
+		case "effects":
+			return readEffects(read, node)
+	}
+}
+
+// The source element a paint of a:rPr stays as: that of the element replaced when it reads as the model holds it,
+// else of a source run with that paint; -1 to write the paint from the model.
+function paintSource(
+	context: TextContext,
+	paint: RunPaint,
+	value: RunProps[RunPaint],
+	source: number,
+	place: RunPlace | undefined
+): number {
+	const r = readerOf(context)
+
+	if (r === undefined || !heldInPart(value)) return -1
+
+	const own = source < 0 ? -1 : wantedElement(r, source, paint)
+
+	if (own >= 0 && sameModel(readPaint(context, r, paint, own), value) && bindsHere(context, r, own)) return own
+
+	return place === undefined ? -1 : donorElement(context, place, { name: paint, value }, true)
+}
+
+function runXml(context: TextContext, run: Run, source: number, place: RunPlace): readonly EmitPiece[] | Refused {
+	const r = readerOf(context)
+	const rPr = r === undefined || source < 0 ? -1 : r.child(source, G.A, "rPr")
+	const before = placeProps(place)
+	// Actions the source's read does not hold cannot be told unchanged.
+	const comparable = place.actions || r === undefined || (r.child(rPr, G.A, "hlinkClick") < 0 && r.child(rPr, G.A, "hlinkMouseOver") < 0)
+	const rPrPieces = (props: RunProps): readonly EmitPiece[] | Refused => {
+		// An empty a:rPr is written only where the source has one (it is optional, §21.1.2.3.8).
+		if (rPr < 0 && Object.keys(props).length === 0) return []
+		if (r !== undefined && rPr >= 0 && comparable && before !== undefined && sameModel(props, before) && bindsHere(context, r, rPr))
+			return [{ hole: rPr }]
+
+		return runPropsXml(context, "a:rPr", props, rPr, place)
+	}
 
 	switch (run.kind) {
 		case "math": {
 			if (invalidXml(run.text) || canonicalOmml(run.omml) !== run.omml)
 				return refused("malformed", "An equation that does not read back")
 
-			const rPr = rPrPieces(run.rPr)
+			const props = rPrPieces(run.rPr)
 
-			if (isRefused(rPr)) return rPr
+			if (isRefused(props)) return props
 
 			// The equation's characters as a plain run: what a consumer without Office Math shows.
 			const plain = new Pieces()
 				.text("<a:r>")
-				.append(rPr)
+				.append(props)
 				.text(`<a:t>${escapeText(run.text)}</a:t></a:r>`).out
 
 			if (context.mathAsText === true) return plain
@@ -427,17 +764,17 @@ function runXml(context: EmitContext, run: Run, source: number): readonly EmitPi
 			return node < 0 ? refused("unsupported", "Run content kept as its source, without its source") : [{ hole: node }]
 		}
 		case "br": {
-			const rPr = rPrPieces(run.rPr)
+			const props = rPrPieces(run.rPr)
 
-			return isRefused(rPr) ? rPr : new Pieces().text("<a:br>").append(rPr).text("</a:br>").out
+			return isRefused(props) ? props : new Pieces().text("<a:br>").append(props).text("</a:br>").out
 		}
 		case "r":
 		case "fld": {
 			if (invalidXml(run.text)) return refused("malformed", "Text holding characters XML cannot hold")
 
-			const rPr = rPrPieces(run.rPr)
+			const props = rPrPieces(run.rPr)
 
-			if (isRefused(rPr)) return rPr
+			if (isRefused(props)) return props
 
 			const out = new Pieces()
 
@@ -447,7 +784,7 @@ function runXml(context: EmitContext, run: Run, source: number): readonly EmitPi
 				out.text(`<a:fld${attr("id", run.id)}${attr("type", run.type === "" ? undefined : run.type)}>`)
 			}
 
-			out.append(rPr)
+			out.append(props)
 
 			if (run.kind === "fld" && r !== undefined && source >= 0) {
 				const pPr = r.child(source, G.A, "pPr")
@@ -461,19 +798,21 @@ function runXml(context: EmitContext, run: Run, source: number): readonly EmitPi
 }
 
 // One a:p: the source span when it reads back as the model holds it (splice), else written from the model, its pPr
-// and runs matched with the source paragraph's by position.
-function paragraphXml(context: EmitContext, paragraph: Paragraph, basis: Basis | undefined): readonly EmitPiece[] | Refused {
-	const node = sourceNode(context, paragraph.src)
+// and runs matched with the source paragraph's by position (a run's paints and links by what they are, RunPlace).
+function paragraphXml(body: TextContext, paragraph: Paragraph, basis: Basis | undefined): readonly EmitPiece[] | Refused {
+	const node = sourceNode(body, paragraph.src)
 	const pristine = node < 0 ? undefined : basis?.paragraphs.get(node)
 	const same = basis?.same ?? sameModel
 
 	// A Fallback (mathAsText) writes an equation's characters, never its source.
-	const asText = context.mathAsText === true
+	const asText = body.mathAsText === true
 
 	if (pristine !== undefined && same(paragraph, pristine) && !(asText && paragraph.runs.some(run => run.kind === "math")))
 		return [{ hole: node }]
 
-	const r = readerOf(context)
+	const r = readerOf(body)
+	// Its own declarations hold in it, those around it only where it stays in its body.
+	const context = r !== undefined && node >= 0 && r.document.parent(node) === body.into ? { ...body, into: node } : body
 	const out = new Pieces().text(node >= 0 ? `<a:p${unmodeledAttributes(context, node, new Set())}>` : "<a:p>")
 	const pPrNode = r === undefined || node < 0 ? -1 : r.child(node, G.A, "pPr")
 
@@ -488,6 +827,9 @@ function paragraphXml(context: EmitContext, paragraph: Paragraph, basis: Basis |
 	}
 
 	const runs = sourceRuns(context, node)
+	// A paragraph moved here from another body of the slide (between a table's cells) reads as it did there.
+	const origin = originOf(context, node)
+	const actions = pristine === undefined ? origin !== undefined : basis?.actions === true
 
 	for (let index = 0; index < paragraph.runs.length; index++) {
 		const run = paragraph.runs[index]
@@ -500,7 +842,7 @@ function paragraphXml(context: EmitContext, paragraph: Paragraph, basis: Basis |
 			continue
 		}
 
-		const written = runXml(context, run, source)
+		const written = runXml(context, run, source, { paragraph: origin, actions, index })
 
 		if (isRefused(written)) return written
 
@@ -536,8 +878,28 @@ function paragraphXml(context: EmitContext, paragraph: Paragraph, basis: Basis |
 interface Basis {
 	readonly body: TextBody
 	readonly paragraphs: ReadonlyMap<number, Paragraph>
+	// Whether its hyperlinks are read (else a run reads as if it had none).
+	readonly actions: boolean
 	readonly same: (a: unknown, b: unknown) => boolean
 }
+
+// The source's hyperlinks as the deck's reader classifies them, given by a write into the deck's own package: a slide
+// not parsed yet, or deleted since, is known only there.
+export interface SourceActions {
+	readonly sourceAction?: (reader: PartReader, relationships: Relationships, node: number) => Action | undefined
+}
+
+// The context a body's text is written in.
+export type TextContext = EmitContext &
+	SourceActions & {
+		// Where an edited run may come from: the body's basis and, for a cell's, its table as the source reads.
+		readonly basis?: Basis | undefined
+		readonly table?: TableModel | undefined
+		// The source element around what is written: its namespaces are those in scope there.
+		readonly into?: number
+		// Whether a run of the body has this link and its own source run did not.
+		readonly linkMoved?: (name: ActionName, action: Action) => boolean
+	}
 
 const ACTION_KEYS: ReadonlySet<string> = new Set(["hlinkClick", "hlinkMouseOver"])
 
@@ -558,7 +920,7 @@ function basisOf(context: EmitContext, shape: ShapeNode, source: number): Basis 
 
 		return body === undefined || context.pristine === undefined
 			? undefined
-			: { body, paragraphs: context.pristine.paragraphs, same: sameModel }
+			: { body, paragraphs: context.pristine.paragraphs, actions: true, same: sameModel }
 	}
 
 	const r = readerOf(context)
@@ -584,6 +946,7 @@ function basisOf(context: EmitContext, shape: ShapeNode, source: number): Basis 
 	return {
 		body: read,
 		paragraphs,
+		actions: relationships !== undefined,
 		same: relationships === undefined ? (a, b) => sameModel(withoutActions(a), withoutActions(b)) : sameModel
 	}
 }
@@ -594,7 +957,7 @@ function heldBasis(body: TextBody): Basis {
 
 	for (const paragraph of body.paragraphs) if (paragraph.src?.format === "pptx") paragraphs.set(paragraph.src.node, paragraph)
 
-	return { body, paragraphs, same: sameModel }
+	return { body, paragraphs, actions: true, same: sameModel }
 }
 
 // The internal relationships a source subtree names, from the emit's PartsApi (picture fills and bullets resolve to
@@ -659,21 +1022,23 @@ function slidesByPart(context: EmitContext, relationships: Relationships): Reado
 	return slides
 }
 
-// A hyperlink element classified as the reader classifies it: a slide jump by part key (case and percent-encoding
-// folded), against the source part names of the deck's slides.
-function classifyNode(
-	context: EmitContext,
-	r: ReturnType<typeof readerOf> & object,
+// A hyperlink element classified as the reader classifies it: by the context's reader when it has one, else a slide
+// jump by part key (case and percent-encoding folded), against the source part names of the deck's parsed slides.
+export function classifyNode(
+	context: EmitContext & SourceActions,
+	r: PartReader,
 	relationships: Relationships,
 	node: number
 ): Action | undefined {
+	if (context.sourceAction !== undefined) return context.sourceAction(r, relationships, node)
+
 	return classifyHyperlink(r, relationships, node, part => slidesByPart(context, relationships).get(partKey(part)))
 }
 
 // p:txBody of `shape` (or the element `tag` names: a:txBody in tables). `held`: the body as its source reads, when the
 // caller holds it (else the pristine read in splice mode, or the source read again).
 export function textBodyXml(
-	context: EmitContext,
+	context: TextContext,
 	shape: ShapeNode,
 	body: TextBody,
 	source: number,
@@ -705,8 +1070,16 @@ export function textBodyXml(
 		out.append(list)
 	}
 
+	let moved: ReadonlySet<string> | undefined
+	const inner: TextContext = {
+		...context,
+		basis,
+		...(r === undefined ? {} : { into: source >= 0 ? source : r.document.documentElement() }),
+		linkMoved: (name, action) => (moved ??= movedLinks(inner, body.paragraphs)).has(linkKey(name, action))
+	}
+
 	for (const paragraph of body.paragraphs) {
-		const written = paragraphXml(context, paragraph, basis)
+		const written = paragraphXml(inner, paragraph, basis)
 
 		if (isRefused(written)) {
 			failure = written

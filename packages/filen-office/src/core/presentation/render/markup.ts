@@ -367,11 +367,14 @@ export function effectsXml(effects: EffectList): string {
 
 const EFFECT_ORDER: readonly Effect["kind"][] = ["blur", "glow", "innerShdw", "outerShdw", "prstShdw", "reflection", "softEdge"]
 
-// a:effectLst in schema order (CT_EffectList is a sequence).
-export function effectListXml(effects: EffectList): string {
-	const sorted = [...effects.effects].sort((a, b) => EFFECT_ORDER.indexOf(a.kind) - EFFECT_ORDER.indexOf(b.kind))
+// Effects in schema order (CT_EffectList is a sequence).
+export function effectsInSchemaOrder(effects: readonly Effect[]): Effect[] {
+	return [...effects].sort((a, b) => EFFECT_ORDER.indexOf(a.kind) - EFFECT_ORDER.indexOf(b.kind))
+}
 
-	return effectsXml({ effects: sorted })
+// a:effectLst in schema order.
+export function effectListXml(effects: EffectList): string {
+	return effectsXml({ effects: effectsInSchemaOrder(effects.effects) })
 }
 
 // A run attribute: a number that is not finite is left out.
@@ -386,36 +389,42 @@ export function fontRefXml(tag: string, font: FontRef | undefined): string {
 }
 
 // How a writer of a:rPr writes a fill and a line (a picture names its image as the part it is written into relates it).
-export interface RunPaintWriters {
+// `kept`: what stands for a paint group instead of its markup (its source element), when the writer has it.
+export interface RunPaintWriters<Kept = never> {
 	readonly fill: (fill: FillProps | "none") => string | Refused
 	readonly line: (line: LineProps | "none", tag: string) => string | Refused
+	readonly kept?: (paint: RunPaint) => Kept | undefined
 }
+
+// The paint groups of a:rPr: its outline, fill, effects, and an underline's outline and fill.
+export type RunPaint = "ln" | "fill" | "effects" | "uLn" | "uFill"
 
 // The modelled attributes of a:rPr (CT_TextCharacterProperties, ECMA-376 §21.1.2.3.9) and its children before its
 // actions (a:hlinkClick, a:hlinkMouseOver), in schema order.
-export function runPropsMarkup(
+export function runPropsMarkup<Kept = never>(
 	props: RunProps,
-	writers: RunPaintWriters
-): { readonly attributes: string; readonly children: string } | Refused {
+	writers: RunPaintWriters<Kept>
+): { readonly attributes: string; readonly children: readonly (string | Kept)[] } | Refused {
 	const attributes =
 		`${runAttribute("lang", props.lang)}${runAttribute("altLang", props.altLang)}${runAttribute("sz", props.sz)}${runAttribute("b", props.b)}${runAttribute("i", props.i)}` +
 		`${runAttribute("u", props.u)}${runAttribute("strike", props.strike)}${runAttribute("kern", props.kern)}${runAttribute("cap", props.cap)}${runAttribute("spc", props.spc)}` +
 		`${runAttribute("baseline", props.baseline)}${runAttribute("noProof", props.noProof)}`
-	const parts: (string | Refused)[] = [
-		props.ln === undefined ? "" : writers.line(props.ln, "a:ln"),
-		props.fill === undefined ? "" : writers.fill(props.fill),
-		props.effects === undefined ? "" : effectListXml(props.effects),
+	const paint = <V>(group: RunPaint, value: V | undefined, write: (value: V) => string | Refused): string | Kept | Refused =>
+		value === undefined ? "" : (writers.kept?.(group) ?? write(value))
+	const parts: readonly (string | Kept | Refused)[] = [
+		paint("ln", props.ln, ln => writers.line(ln, "a:ln")),
+		paint("fill", props.fill, fill => writers.fill(fill)),
+		paint("effects", props.effects, effectListXml),
 		props.highlight === undefined ? "" : `<a:highlight>${colorXml(props.highlight)}</a:highlight>`,
-		props.uLn === "text" ? "<a:uLnTx/>" : props.uLn === undefined ? "" : writers.line(props.uLn, "a:uLn"),
-		props.uFill === "text" ? "<a:uFillTx/>" : props.uFill === undefined ? "" : wrapped("a:uFill", writers.fill(props.uFill)),
+		paint("uLn", props.uLn, uLn => (uLn === "text" ? "<a:uLnTx/>" : writers.line(uLn, "a:uLn"))),
+		paint("uFill", props.uFill, uFill => (uFill === "text" ? "<a:uFillTx/>" : wrapped("a:uFill", writers.fill(uFill)))),
 		fontRefXml("latin", props.latin) + fontRefXml("ea", props.ea) + fontRefXml("cs", props.cs) + fontRefXml("sym", props.sym)
 	]
-	let children = ""
+	const children: (string | Kept)[] = []
 
 	for (const part of parts) {
 		if (isRefused(part)) return part
-
-		children += part
+		if (part !== "") children.push(part)
 	}
 
 	return { attributes, children }
@@ -453,7 +462,7 @@ export function standaloneRunPropsXml(props: RunProps): string {
 	})
 	const open = `<a:rPr xmlns:a="${TRANSITIONAL.get(D.A)?.[1] ?? ""}"${isRefused(markup) ? "" : markup.attributes}`
 
-	return isRefused(markup) || markup.children === "" ? `${open}/>` : `${open}>${markup.children}</a:rPr>`
+	return isRefused(markup) || markup.children.length === 0 ? `${open}/>` : `${open}>${markup.children.join("")}</a:rPr>`
 }
 
 function point(coords: Float64Array, at: number): string {

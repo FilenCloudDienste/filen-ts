@@ -33,7 +33,7 @@ import {
 	xfrmXml,
 	type EmitContext
 } from "./shape"
-import { textBodyXml } from "./text"
+import { classifyNode, textBodyXml, type SourceActions } from "./text"
 
 // The table family's PresentationML: p:graphicFrame holding a:tbl (ECMA-376 Part 1 §19.3.1.21, §21.1.3). The frame's
 // non-visual properties and box are the shape family's; the table is written from the model, every part of it that
@@ -64,7 +64,7 @@ interface Basis {
 	readonly cells: ReadonlyMap<number, TableCell>
 }
 
-function basisOf(context: EmitContext, shape: ShapeNode, r: PartReader, tbl: number): Basis | undefined {
+function basisOf(context: EmitContext & SourceActions, shape: ShapeNode, r: PartReader, tbl: number): Basis | undefined {
 	let table: TableModel | undefined
 
 	if (splicing(context)) {
@@ -72,13 +72,14 @@ function basisOf(context: EmitContext, shape: ShapeNode, r: PartReader, tbl: num
 
 		table = frame?.kind === "table" ? frame.table : undefined
 	} else {
+		const relationships = context.relationships
 		const read: ReadContext = {
 			reader: r,
 			part: shape.src?.part ?? context.parts.owner,
 			epoch: shape.src?.epoch ?? 0,
-			relationships: context.relationships ?? new Relationships([]),
+			relationships: relationships ?? new Relationships([]),
 			tally: new DeckTally(DEFAULT_PRESENTATION_BUDGETS),
-			action: () => undefined
+			action: node => (relationships === undefined ? undefined : classifyNode(context, r, relationships, node))
 		}
 
 		try {
@@ -159,7 +160,7 @@ function cellXml(
 		out.append(
 			take(
 				textBodyXml(
-					{ ...context, mode: "model" },
+					{ ...context, mode: "model", table: basis?.table },
 					shape,
 					cell.text,
 					txBody,
