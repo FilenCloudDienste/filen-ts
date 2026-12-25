@@ -389,6 +389,14 @@
 	background: #fff;
 }
 
+/* The slide's ink goes with the slide on a blank screen; the laser dot sets its own visibility. */
+.fo-show-stage:not([data-fo-screen="slide"]) .fo-ink-layer,
+.fo-show-stage:not([data-fo-screen="slide"]) .fo-ink-layer *,
+[data-fo-show-mirror]:not([data-fo-screen="slide"]) .fo-ink-layer,
+[data-fo-show-mirror]:not([data-fo-screen="slide"]) .fo-ink-layer * {
+	visibility: hidden !important;
+}
+
 /* Browsed by an individual: the slide over the page's status bar. */
 .fo-show-stage[data-fo-browse] {
 	flex-direction: column;

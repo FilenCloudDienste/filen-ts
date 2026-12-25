@@ -57,6 +57,19 @@ describe("ink store", () => {
 		expect(ink.getSnapshot().color).toBe("0070C0")
 	})
 
+	it.each(["none", "eraser", "laser"] as const)("keeps the pen's colour across the highlighter and %s", between => {
+		const ink = createInkStore()
+
+		ink.setTool("pen")
+		ink.setColor("0070C0")
+		ink.setTool("highlighter")
+		ink.setTool(between)
+		ink.setTool("pen")
+		expect(ink.getSnapshot().color).toBe("0070C0")
+		ink.begin(one, 1, 2)
+		expect(ink.strokes(one)[0]?.color).toBe("0070C0")
+	})
+
 	it("starts the pen in the show's pen colour and resets to it, the highlighter staying yellow", () => {
 		const ink = createInkStore()
 
@@ -102,6 +115,41 @@ describe("ink store", () => {
 		expect(ink.strokes(one)).toHaveLength(0)
 		expect(ink.getSnapshot().inked).toBe(false)
 		expect(redraws).toHaveLength(2)
+	})
+
+	it("erases every stroke the eraser crosses between two points, with one redraw", () => {
+		const ink = createInkStore()
+		let redraws = 0
+		const line = (...xy: number[]): void => {
+			ink.begin(one, xy[0] ?? 0, xy[1] ?? 0)
+			ink.extend(xy.slice(2))
+			ink.end()
+		}
+
+		ink.listen(change => {
+			if (change.kind === "redraw") redraws++
+		})
+		ink.setTool("pen")
+		// Two crossed lines, a dot beside the path, a line that ends short of it and one past its end.
+		line(0, 200_000, 1_000_000, 200_000)
+		line(0, 600_000, 1_000_000, 600_000)
+		line(510_000, 400_000)
+		line(0, 400_000, 400_000, 400_000)
+		line(0, 1_100_000, 1_000_000, 1_100_000)
+		expect(ink.eraseAlong(one, 500_000, 0, 500_000, 1_000_000, 1000)).toBe(true)
+		expect(ink.strokes(one).map(stroke => [...stroke.points.subarray(0, stroke.length)])).toEqual([
+			[0, 400_000, 400_000, 400_000],
+			[0, 1_100_000, 1_000_000, 1_100_000]
+		])
+		expect(redraws).toBe(1)
+		expect(ink.getSnapshot().inked).toBe(true)
+		expect(ink.eraseAlong(one, 500_000, 0, 500_000, 1_000_000, 1000)).toBe(false)
+		expect(ink.eraseAlong(two, 500_000, 0, 500_000, 1_000_000, 1000)).toBe(false)
+		// A pointer that stays in place (a pen's changed pressure) takes nothing its press left.
+		expect(ink.eraseAlong(one, 200_000, 400_000, 200_000, 400_000, 1000)).toBe(false)
+		expect(redraws).toBe(1)
+		expect(ink.eraseAlong(one, 200_000, 0, 200_000, 2_000_000, 1000)).toBe(true)
+		expect(ink.getSnapshot().inked).toBe(false)
 	})
 
 	it("hands the ink over as one op per slide with its own copy of the points", () => {

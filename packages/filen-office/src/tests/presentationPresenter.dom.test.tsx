@@ -181,6 +181,162 @@ describe("ink layers", () => {
 		expect(clicks).toHaveBeenCalledTimes(1)
 	})
 
+	it("draws ink again at the shown size once the slide's box took the stage's new scale", () => {
+		const ink = createInkStore()
+		const slide = slideRef(2)
+		const observed = new Map<Element, () => void>()
+		const View = document.defaultView as Window & typeof globalThis
+		const NativeResizeObserver = View.ResizeObserver
+		const shown = { width: 480, height: 270 }
+		const rect = vi
+			.spyOn(HTMLElement.prototype, "getBoundingClientRect")
+			.mockImplementation(() => new DOMRect(0, 0, shown.width, shown.height))
+
+		Reflect.set(
+			View,
+			"ResizeObserver",
+			class {
+				readonly callback: () => void
+
+				constructor(callback: () => void) {
+					this.callback = callback
+				}
+				observe(element: Element): void {
+					observed.set(element, this.callback)
+				}
+				disconnect(): void {}
+			}
+		)
+
+		try {
+			act(() =>
+				root.render(
+					<div data-fo-show-stage="">
+						<div className="fo-show-viewport">
+							<InkLayer
+								store={ink}
+								slide={slide}
+								size={{ cx: 9_144_000, cy: 5_143_500 }}
+							/>
+						</div>
+					</div>
+				)
+			)
+			act(() => ink.setTool("pen"))
+			ink.begin(slide, 100, 100)
+
+			const pen = host.querySelectorAll("canvas")[1]
+			const viewport = host.querySelector(".fo-show-viewport")
+
+			expect([pen?.width, pen?.height]).toEqual([480, 270])
+			// The stage itself reports its size before the slide's box is scaled to it.
+			expect([...observed.keys()]).toEqual([host.querySelector(".fo-ink-layer"), viewport])
+			shown.width = 1920
+			shown.height = 1080
+			if (viewport !== null) observed.get(viewport)?.()
+			expect([pen?.width, pen?.height]).toEqual([1920, 1080])
+		} finally {
+			Reflect.set(View, "ResizeObserver", NativeResizeObserver)
+			rect.mockRestore()
+		}
+	})
+
+	describe("eraser", () => {
+		const slide = slideRef(2)
+		// 960 by 960 px, 9525 EMU each.
+		const size = { cx: 9_144_000, cy: 9_144_000 }
+
+		// Lines across the slide at `heights` px, the eraser picked, and a pointer on the layer.
+		const erasing = (...heights: number[]) => {
+			const ink = createInkStore()
+			const render = (shown = slide) =>
+				act(() =>
+					root.render(
+						<InkLayer
+							store={ink}
+							slide={shown}
+							size={size}
+						/>
+					)
+				)
+
+			vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 960, 960))
+			render()
+			act(() => ink.setTool("pen"))
+
+			for (const y of heights) {
+				ink.begin(slide, 0, y * 9525)
+				ink.extend([size.cx, y * 9525])
+				ink.end()
+			}
+
+			act(() => ink.setTool("eraser"))
+
+			const layer = host.querySelector<HTMLDivElement>(".fo-ink-layer")
+			const send = (type: string, y: number) =>
+				act(() => {
+					layer?.dispatchEvent(
+						new PointerEvent(type, { bubbles: true, pointerId: 1, pointerType: "mouse", clientX: 500, clientY: y })
+					)
+				})
+
+			if (layer !== null) layer.setPointerCapture = () => undefined
+
+			return { ink, render, send, left: () => ink.strokes(slide).map(stroke => (stroke.points[1] ?? 0) / 9525) }
+		}
+
+		afterEach(() => {
+			vi.restoreAllMocks()
+		})
+
+		it("takes every line a quick swipe crosses between two events", () => {
+			const { send, left } = erasing(300, 400, 800)
+
+			send("pointerdown", 280)
+			expect(left()).toEqual([300, 400, 800])
+			send("pointermove", 420)
+			expect(left()).toEqual([800])
+		})
+
+		it("takes only the topmost line on a press", () => {
+			const { send, left } = erasing(300, 301)
+
+			send("pointerdown", 300)
+			send("pointermove", 300)
+			send("pointerup", 300)
+			expect(left()).toEqual([300])
+		})
+
+		it.each(["pointerup", "pointercancel"])("starts anew after %s", type => {
+			const { send, left } = erasing(300, 700)
+
+			send("pointerdown", 100)
+			send(type, 100)
+			send("pointerdown", 500)
+			expect(left()).toEqual([300, 700])
+			send("pointermove", 720)
+			expect(left()).toEqual([300])
+		})
+
+		it("starts anew when the tool or the slide changes under a held pointer", () => {
+			const { ink, render, send, left } = erasing(300)
+
+			send("pointerdown", 100)
+			act(() => ink.setTool("laser"))
+			send("pointermove", 500)
+			act(() => ink.setTool("eraser"))
+			send("pointermove", 510)
+			expect(left()).toEqual([300])
+			render(slideRef(3))
+			send("pointermove", 100)
+			render()
+			send("pointermove", 110)
+			expect(left()).toEqual([300])
+			send("pointermove", 500)
+			expect(left()).toEqual([])
+		})
+	})
+
 	it("draws a pointer event's segment for two windows in under 2 ms of main-thread time", () => {
 		const ink = createInkStore()
 		const slide = slideRef(2)

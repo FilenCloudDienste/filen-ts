@@ -1,19 +1,20 @@
 import { useSyncExternalStore } from "react"
 
-export function pixelRatio(): number {
-	return typeof window === "undefined" ? 1 : window.devicePixelRatio || 1
+export function pixelRatio(view: Window | undefined = typeof window === "undefined" ? undefined : window): number {
+	return view?.devicePixelRatio || 1
 }
 
-// Calls `changed` when the device pixel ratio may have changed (a zoom, another screen). Returns the unsubscribe.
-export function followPixelRatio(changed: () => void): () => void {
+// Calls `changed` when the device pixel ratio of `view` (the page's window, or a popup's own) may have changed (a
+// zoom, another screen). Returns the unsubscribe.
+export function followPixelRatio(changed: () => void, view: Window = window): () => void {
 	let query: MediaQueryList | null = null
 	// A query for the ratio there is now, asked again at each change; a resize (the browser's zoom resizes the view
 	// in CSS pixels) is looked at too, where a platform tells only that.
 	const ask = (): void => {
-		if (typeof matchMedia !== "function") return
+		if (typeof view.matchMedia !== "function") return
 
 		query?.removeEventListener("change", follow)
-		query = matchMedia(`(resolution: ${String(pixelRatio())}dppx)`)
+		query = view.matchMedia(`(resolution: ${String(pixelRatio(view))}dppx)`)
 		query.addEventListener("change", follow)
 	}
 	const follow = (): void => {
@@ -22,11 +23,11 @@ export function followPixelRatio(changed: () => void): () => void {
 	}
 
 	ask()
-	window.addEventListener("resize", changed)
+	view.addEventListener("resize", changed)
 
 	return () => {
 		query?.removeEventListener("change", follow)
-		window.removeEventListener("resize", changed)
+		view.removeEventListener("resize", changed)
 	}
 }
 

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore, type PointerEvent } from "react"
 import type { SlideRef } from "../../../core/presentation/model"
+import { followPixelRatio, pixelRatio } from "../../shared/pixelRatio"
 import type { InkChange, InkStore, InkStrokeBuffer, InkTool } from "./store"
 
 // The ink over one slide: drawn on two canvases (highlighter strokes under a translucent one so a stroke never
@@ -76,8 +77,10 @@ export function InkLayer({ store, slide, size, interactive = true, label }: InkL
 	// The frame's box while a pointer is down (one layout read per stroke).
 	const box = useRef<{ left: number; top: number; scaleX: number; scaleY: number } | undefined>(undefined)
 	const drawing = useRef<number | undefined>(undefined)
-	// The layer's size in device px, from the last redraw.
-	const pixels = useRef({ width: 1, height: 1 })
+	// Where the held eraser erased last.
+	const erased = useRef<{ x: number; y: number } | undefined>(undefined)
+	// The layer's size in device px and the density it is at, from the last redraw.
+	const pixels = useRef({ width: 1, height: 1, ratio: 1 })
 
 	// A canvas holds full-size pixels only while its slide has strokes of its kind (1 x 1 otherwise).
 	const prepare = (canvas: HTMLCanvasElement | null, needed: boolean): void => {
@@ -103,11 +106,15 @@ export function InkLayer({ store, slide, size, interactive = true, label }: InkL
 		if (root === null) return
 
 		// Canvas pixels at the size the layer shows at (inside a scaled stage box that is not its layout size).
-		const ratio = root.ownerDocument.defaultView?.devicePixelRatio ?? 1
+		const ratio = pixelRatio(root.ownerDocument.defaultView ?? undefined)
 		const rect = root.getBoundingClientRect()
 		const strokes = slide === undefined ? [] : store.strokes(slide)
 
-		pixels.current = { width: Math.max(1, Math.round(rect.width * ratio)), height: Math.max(1, Math.round(rect.height * ratio)) }
+		pixels.current = {
+			width: Math.max(1, Math.round(rect.width * ratio)),
+			height: Math.max(1, Math.round(rect.height * ratio)),
+			ratio
+		}
 		prepare(
 			penRef.current,
 			strokes.some(stroke => !stroke.highlighter)
@@ -127,7 +134,7 @@ export function InkLayer({ store, slide, size, interactive = true, label }: InkL
 		}
 	}
 
-	// Sized to the frame and drawn again when it resizes or the slide changes.
+	// Sized to the frame and drawn again when it resizes, its window's density changes or the slide does.
 	useLayoutEffect(() => {
 		const root = rootRef.current
 
@@ -140,12 +147,23 @@ export function InkLayer({ store, slide, size, interactive = true, label }: InkL
 
 		observer?.observe(root)
 
-		// The stage scales its slide box with a transform, which a resize of the box itself never reports.
-		const stage = root.closest("[data-fo-show-stage]")
+		// The stage scales the layer with a transform, which a resize of the layer itself never reports. The slide's box
+		// around it is laid out at the scaled size, in the same commit as the transform (the stage resizes before it).
+		const viewport = root.closest(".fo-show-viewport")
 
-		if (stage !== null) observer?.observe(stage)
+		if (viewport !== null) observer?.observe(viewport)
 
-		return () => observer?.disconnect()
+		const unfollow =
+			View === null
+				? undefined
+				: followPixelRatio(() => {
+						if (pixelRatio(View) !== pixels.current.ratio) redraw()
+					}, View)
+
+		return () => {
+			observer?.disconnect()
+			unfollow?.()
+		}
 	}, [store, slide, size.cx, size.cy])
 
 	useEffect(
@@ -199,6 +217,11 @@ export function InkLayer({ store, slide, size, interactive = true, label }: InkL
 		if (state.tool !== "laser" && slide !== undefined) store.laser(slide, 0, 0, false)
 	}, [state.tool, slide, store])
 
+	// A tool or slide changed under a held eraser: the way it erases starts anew.
+	useLayoutEffect(() => {
+		erased.current = undefined
+	}, [state.tool, slide])
+
 	const active = interactive && state.tool !== "none" && slide !== undefined
 
 	const measure = (element: HTMLDivElement): void => {
@@ -218,6 +241,17 @@ export function InkLayer({ store, slide, size, interactive = true, label }: InkL
 		return at === undefined ? [0, 0] : [(event.clientX - at.left) * at.scaleX, (event.clientY - at.top) * at.scaleY]
 	}
 
+	// The whole way since the last event: a quick swipe moves further between two than the eraser reaches.
+	const erase = (on: SlideRef, x: number, y: number): void => {
+		const from = erased.current
+		const tolerance = ERASER_PX * (box.current?.scaleX ?? 0)
+
+		erased.current = { x, y }
+
+		if (from === undefined) store.eraseAt(on, x, y, tolerance)
+		else store.eraseAlong(on, from.x, from.y, x, y, tolerance)
+	}
+
 	const onPointerDown = (event: PointerEvent<HTMLDivElement>): void => {
 		if (!active || slide === undefined || (event.pointerType === "mouse" && event.button !== 0)) return
 
@@ -235,7 +269,8 @@ export function InkLayer({ store, slide, size, interactive = true, label }: InkL
 				store.begin(slide, x, y)
 				return
 			case "eraser":
-				store.eraseAt(slide, x, y, ERASER_PX * (box.current?.scaleX ?? 0))
+				erased.current = undefined
+				erase(slide, x, y)
 				return
 			case "laser":
 				store.laser(slide, x, y, true)
@@ -263,7 +298,7 @@ export function InkLayer({ store, slide, size, interactive = true, label }: InkL
 		if (state.tool === "eraser") {
 			const [x, y] = toSlide(event)
 
-			store.eraseAt(slide, x, y, ERASER_PX * (box.current?.scaleX ?? 0))
+			erase(slide, x, y)
 
 			return
 		}
@@ -286,6 +321,7 @@ export function InkLayer({ store, slide, size, interactive = true, label }: InkL
 		if (drawing.current !== event.pointerId) return
 
 		drawing.current = undefined
+		erased.current = undefined
 		store.end()
 
 		if (state.tool === "laser" && event.pointerType === "touch" && slide !== undefined) store.laser(slide, 0, 0, false)

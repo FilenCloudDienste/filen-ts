@@ -55,6 +55,9 @@ export interface InkStore {
 	end(): void
 	// Removes the topmost stroke within `tolerance` EMU of the point; whether one was.
 	eraseAt(slide: SlideRef, x: number, y: number, tolerance: number): boolean
+	// Removes every stroke within `tolerance` EMU of the way from one point to another; whether one was. A pointer that
+	// did not move erases nothing.
+	eraseAlong(slide: SlideRef, fromX: number, fromY: number, x: number, y: number, tolerance: number): boolean
 	clear(slide: SlideRef): void
 	laser(slide: SlideRef, x: number, y: number, visible: boolean): void
 	// The ink as ops, one per slide with strokes, its group named `name`.
@@ -84,16 +87,41 @@ function segmentDistance2(x: number, y: number, ax: number, ay: number, bx: numb
 	return px * px + py * py
 }
 
-export function strokeHit(stroke: InkStrokeBuffer, x: number, y: number, tolerance: number): boolean {
+// Which side of the line through (ax, ay) and (bx, by) the point (x, y) is on, by its sign.
+function side(x: number, y: number, ax: number, ay: number, bx: number, by: number): number {
+	return (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+}
+
+// Whether `stroke` comes within `tolerance` of the point (x, y), or of the way to it from (fromX, fromY).
+export function strokeHit(stroke: InkStrokeBuffer, x: number, y: number, tolerance: number, fromX = x, fromY = y): boolean {
 	const reach = tolerance + stroke.width / 2
 	const reach2 = reach * reach
 	const points = stroke.points
+	const moved = fromX !== x || fromY !== y
+	let ax = points[0] ?? 0
+	let ay = points[1] ?? 0
 
-	if (stroke.length === 2) return segmentDistance2(x, y, points[0] ?? 0, points[1] ?? 0, points[0] ?? 0, points[1] ?? 0) <= reach2
+	// A lone point, and the first point's distance to the way.
+	if (segmentDistance2(ax, ay, fromX, fromY, x, y) <= reach2) return true
 
 	for (let index = 2; index < stroke.length; index += 2) {
-		if (segmentDistance2(x, y, points[index - 2] ?? 0, points[index - 1] ?? 0, points[index] ?? 0, points[index + 1] ?? 0) <= reach2)
+		const bx = points[index] ?? 0
+		const by = points[index + 1] ?? 0
+
+		if (segmentDistance2(x, y, ax, ay, bx, by) <= reach2) return true
+
+		// Two segments that do not cross are closest at an end of one of them.
+		if (
+			moved &&
+			(segmentDistance2(fromX, fromY, ax, ay, bx, by) <= reach2 ||
+				segmentDistance2(bx, by, fromX, fromY, x, y) <= reach2 ||
+				(side(ax, ay, fromX, fromY, x, y) * side(bx, by, fromX, fromY, x, y) < 0 &&
+					side(fromX, fromY, ax, ay, bx, by) * side(x, y, ax, ay, bx, by) < 0))
+		)
 			return true
+
+		ax = bx
+		ay = by
 	}
 
 	return false
@@ -161,7 +189,7 @@ export function createInkStore(): InkStore {
 			current = undefined
 
 			if (tool === "highlighter" && state.tool !== "highlighter") set({ tool, color: INK_HIGHLIGHTER_COLOR })
-			else if (tool === "pen" && state.tool === "highlighter") set({ tool, color: penColor })
+			else if (tool === "pen") set({ tool, color: penColor })
 			else set({ tool })
 		},
 		setColor: color => {
@@ -232,6 +260,21 @@ export function createInkStore(): InkStore {
 			}
 
 			return false
+		},
+		eraseAlong: (slide, fromX, fromY, x, y, tolerance) => {
+			const list = slides.get(slide)
+
+			if (list === undefined || (fromX === x && fromY === y)) return false
+
+			const left = list.filter(stroke => !strokeHit(stroke, x, y, tolerance, fromX, fromY))
+
+			if (left.length === list.length) return false
+
+			slides.set(slide, left)
+			emit({ kind: "redraw", slide })
+			set({ inked: anyInk() })
+
+			return true
 		},
 		clear: slide => {
 			const list = slides.get(slide)

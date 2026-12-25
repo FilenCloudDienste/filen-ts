@@ -1,12 +1,14 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { EMU_PER_PX } from "../../../core/drawingml/index"
+import { followPixelRatio, pixelRatio } from "../../shared/pixelRatio"
 import type { ShowScreen } from "./controller"
 import type { ShowMirrorLink } from "./mirror"
 
 // The presenter view's current slide: the running show's stage copied live (show/mirror.ts) and letterboxed in its box,
 // so it shows what the audience sees at each moment (the builds played so far, a transition under way, a video at its
 // playing position, a black or white screen). The box is measured with its own window's ResizeObserver: an observer
-// from the page's realm never sees layout in the presenter's popup.
+// from the page's realm never sees layout in the presenter's popup. Its density is followed there too: the popup moved to
+// another screen keeps its CSS size.
 
 export interface ShowMirrorViewProps {
 	readonly link: ShowMirrorLink
@@ -42,7 +44,7 @@ export function ShowMirrorView({ link, size, label, screen, endLabel, overlay, c
 		const read = (): void => {
 			const width = element.clientWidth
 			const height = element.clientHeight
-			const dpr = View?.devicePixelRatio ?? 1
+			const dpr = View === null ? 1 : pixelRatio(View)
 
 			setBox(previous =>
 				previous.width === width && previous.height === height && previous.dpr === dpr ? previous : { width, height, dpr }
@@ -53,7 +55,12 @@ export function ShowMirrorView({ link, size, label, screen, endLabel, overlay, c
 		read()
 		observer?.observe(element)
 
-		return () => observer?.disconnect()
+		const unfollow = View === null ? undefined : followPixelRatio(read, View)
+
+		return () => {
+			observer?.disconnect()
+			unfollow?.()
+		}
 	}, [])
 
 	useLayoutEffect(() => {
