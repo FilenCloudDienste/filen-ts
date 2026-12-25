@@ -19,7 +19,7 @@ import {
 	type DocxEditorInteractions,
 	type DocxObjectPress
 } from "@filen/office/react/docx/editor"
-import { equationTree } from "@filen/office/core/docx/edit"
+import { equationTree, type DocxEditorCommand } from "@filen/office/core/docx/edit"
 import type { MathElement } from "@filen/office/core/math"
 import { modelAuthors } from "../core/docx/layout/styles"
 import { docxSchema } from "../core/docx/edit/index"
@@ -33,6 +33,7 @@ import { BlockHeights, estimateHeight } from "../react/docx/reflow/heights"
 import { ReflowView, type ReflowViewOptions } from "../react/docx/reflow/view"
 import { LiveStarts } from "../react/docx/edit/window"
 import { emptyDocxDocument } from "./docxDocumentStubs.dom"
+import { NUMBERING_PART } from "./docxEditFixtures"
 import { NAMESPACES, buildDocx, p } from "./docxSynthetic"
 import { GRADIENT, SHADOW } from "./docxTextEffectsFixtures"
 import { pagedEditor } from "./pagedDomFixtures"
@@ -165,6 +166,18 @@ describe("reflow CSS", () => {
 
 		expect(up).toContain("vertical-align: super")
 		expect(up).toContain("background-color: #FFFF00")
+	})
+
+	it("starts lines at least as high as asked and as the text on them needs, whatever its paragraph's size", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({ body: '<w:p><w:pPr><w:spacing w:line="240" w:lineRule="atLeast"/></w:pPr><w:r><w:t>Text</w:t></w:r></w:p>' })
+		)
+		const session = editor.body.session
+
+		// The stylesheet gives the runs the property's value, where the em is their own.
+		expect(paragraphCss(session.formats.paragraph(session.state.doc.child(0)))).toContain(
+			"--fo-reflow-line: max(1.15em, 16px); line-height: var(--fo-reflow-line)"
+		)
 	})
 })
 
@@ -742,6 +755,9 @@ describe("ReflowView", () => {
 
 		expect(sheet).toContain('.fo-docx-reflow-comment[data-fo-comment="7"]')
 		expect(sheet).toContain('.fo-docx-reflow-comment-ref[data-fo-comment="7"]')
+		// Its highlight alone: a search result on the same element keeps its own.
+		expect(sheet).toContain("--fo-reflow-comment: transparent")
+		expect(sheet).not.toMatch(/box-shadow|background/)
 		press()
 		expect(presses).toHaveLength(0)
 
@@ -926,7 +942,7 @@ describe("ReflowView, as the pages resolve it", () => {
 			{
 				name: "word/styles.xml",
 				contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
-				data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${inner}</w:styles>`
+				data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles ${NAMESPACES}>${inner}</w:styles>`
 			}
 		],
 		relationships: [{ id: "rIdS", type: "styles", target: "styles.xml" }]
@@ -1197,6 +1213,40 @@ describe("ReflowView, as the pages resolve it", () => {
 
 		expect(paragraphs.map(paragraph => paragraph.dataset["foContextual"] ?? "")).toEqual(["bottom", "top", "", ""])
 		expect(paragraphs[0]?.getAttribute("style")).toContain("padding-bottom: 13.33px")
+	})
+
+	it("draws unmarked text as its style is now: changed while the view was closed, and changed back while it is open", async () => {
+		const style = (id: string, rPr: string): string =>
+			`<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${id}"/><w:rPr>${rPr}</w:rPr></w:style>`
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: p("Title", '<w:pStyle w:val="Head"/>') + p("Lined", '<w:pStyle w:val="Under"/>'),
+				...styles(style("Head", "<w:b/>") + style("Under", '<w:u w:val="single"/>'))
+			})
+		)
+		const modify = async (styleId: string, definition: Record<string, unknown>): Promise<void> => {
+			await act(async () => {
+				expect(await editor.execute({ type: "style.modify", styleId, definition } as DocxEditorCommand)).toBe(true)
+			})
+		}
+		const lines = (index: number): string | undefined =>
+			/text-decoration-line: ([^;"]*)/.exec(scroller.querySelectorAll(".fo-docx-reflow-p")[index]?.outerHTML ?? "")?.[1]
+
+		open(editor).destroy()
+		views = []
+		await modify("Head", { underline: true })
+		await modify("Under", { underline: false })
+		open(editor)
+		expect([lines(0), lines(1)]).toEqual(["underline", undefined])
+
+		await modify("Head", { strike: true, bold: false })
+		expect(lines(0)).toBe("underline line-through")
+		await act(async () => {
+			expect(await editor.execute({ type: "history.undo" })).toBe(true)
+		})
+		await vi.waitFor(() => {
+			expect(lines(0)).toBe("underline")
+		})
 	})
 
 	it("draws a filtered shadow of the glyphs only: a run's highlight and border outside it, a style's on its runs", async () => {
@@ -1536,6 +1586,359 @@ describe("ReflowView, as the pages resolve it", () => {
 		} finally {
 			sheet.remove()
 		}
+	})
+
+	// The elements around the text `text` within its paragraph, innermost first, and their declarations joined.
+	const around = (text: string): string => {
+		const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT)
+		const out: string[] = []
+
+		while (walker.nextNode() !== null) {
+			if (walker.currentNode.textContent !== text) continue
+
+			for (let at = walker.currentNode.parentElement; at !== null && at.tagName !== "P"; at = at.parentElement)
+				out.push(at.getAttribute("style") ?? "")
+
+			return out.join("; ")
+		}
+
+		throw new Error(`no ${text}`)
+	}
+	const styleOf = (index: number): string => [...scroller.querySelectorAll(".fo-docx-reflow-p")][index]?.getAttribute("style") ?? ""
+	const paragraphStyleOf = (id: string, rPr: string, pPr = ""): string =>
+		`<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${id}"/><w:pPr>${pPr}</w:pPr><w:rPr>${rPr}</w:rPr></w:style>`
+	const styledParagraph = (id: string, runs: string, pPr = ""): string =>
+		`<w:p><w:pPr><w:pStyle w:val="${id}"/>${pPr}</w:pPr>${runs}</w:p>`
+	const textRun = (text: string, rPr = ""): string => `<w:r><w:rPr>${rPr}</w:rPr><w:t xml:space="preserve">${text}</w:t></w:r>`
+	const AUTOMATIC = "color: var(--fo-reflow-change, var(--fo-reflow-over, var(--fo-reflow-text, var(--fo-auto-text, #000))))"
+
+	it("turns off on a run what its paragraph's style turns on and it does not", async () => {
+		const loud = paragraphStyleOf(
+			"Loud",
+			'<w:b/><w:i/><w:caps/><w:outline/><w:shadow/><w:color w:val="2F5496"/><w:spacing w:val="40"/><w:em w:val="dot"/>'
+		)
+		const off =
+			'<w:b w:val="0"/><w:i w:val="0"/><w:caps w:val="0"/><w:outline w:val="0"/><w:shadow w:val="0"/><w:color w:val="auto"/><w:spacing w:val="0"/><w:em w:val="none"/>'
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					styledParagraph(
+						"Loud",
+						textRun("styled") + textRun("plain", off) + textRun("small", '<w:caps w:val="0"/><w:smallCaps/>')
+					) +
+					styledParagraph("Small", textRun("capitals", "<w:caps/>")) +
+					styledParagraph("Normal", textRun("other", "<w:i/>")),
+				...styles(loud + paragraphStyleOf("Small", "<w:smallCaps/>"))
+			})
+		)
+
+		open(editor)
+
+		expect(styleOf(0)).toContain("font-weight: 700")
+		expect(around("styled")).toBe("")
+
+		const plain = around("plain")
+
+		for (const declaration of ["font-weight: 400", "font-style: normal", "text-transform: none", "text-shadow: none", AUTOMATIC])
+			expect(plain).toContain(declaration)
+
+		// Only what the paragraph set and the run does not.
+		expect(plain).not.toContain("font-variant-caps")
+		expect(around("small")).toContain("font-variant-caps: small-caps")
+		expect(around("small")).toContain("text-transform: none")
+		expect(around("small")).not.toContain("font-weight: 400")
+		expect(around("small")).not.toContain("var(--fo-auto-text")
+		expect(around("capitals")).toContain("text-transform: uppercase")
+		expect(around("capitals")).toContain("font-variant-caps: normal")
+		expect(around("other")).not.toMatch(/normal|none|400|auto-text/)
+	})
+
+	it("shows Bold turned off on a word of a bold heading", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({ body: styledParagraph("Head", textRun("Bold word")), ...styles(paragraphStyleOf("Head", "<w:b/>")) })
+		)
+		const reflow = open(editor)
+		const view = reflow.main.view
+
+		act(() => {
+			view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 6, 10)))
+			void editor.execute({ type: "format.bold" })
+		})
+
+		expect(around("word")).toContain("font-weight: 400")
+		expect(around("Bold ")).toBe("")
+	})
+
+	it("draws on the runs what a run in the paragraph could not undo: lines, fills, borders and hiding", async () => {
+		const marked = paragraphStyleOf(
+			"Marked",
+			'<w:u w:val="double"/><w:strike/><w:color w:val="2F5496"/><w:bdr w:val="single" w:sz="4" w:space="0" w:color="FF0000"/><w:shd w:val="clear" w:fill="000000"/>',
+			'<w:shd w:val="clear" w:fill="FFFF00"/>'
+		)
+		const off =
+			'<w:u w:val="none"/><w:strike w:val="0"/><w:bdr w:val="nil"/><w:shd w:val="clear" w:color="auto" w:fill="auto"/><w:color w:val="auto"/>'
+		const gradient = paragraphStyleOf("Art", GRADIENT)
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: styledParagraph("Marked", textRun("styled") + textRun("plain", off)) + styledParagraph("Art", textRun("art")),
+				...styles(marked + gradient)
+			})
+		)
+
+		open(editor)
+
+		// The paragraph's own shading stays its own.
+		expect(styleOf(0)).toContain("background-color: #FFFF00; --fo-reflow-over: initial")
+		expect(styleOf(0)).not.toContain("#000000")
+		expect(styleOf(0)).not.toContain("text-decoration")
+		expect(styleOf(0)).not.toContain("border")
+		expect(styleOf(0)).toContain("color: #2F5496")
+		expect(styleOf(1)).not.toContain("background")
+
+		const styled = around("styled")
+
+		expect(styled).toContain("text-decoration-line: underline line-through")
+		expect(styled).toContain("border: ")
+		expect(styled).toContain("background-color: #000000; --fo-reflow-over: #fff")
+		// The style's colour over the fill's automatic one, and a tracked change's around the run over both.
+		expect(styled).toContain("color: inherit")
+		expect(styled).not.toContain("#2F5496")
+		expect(around("plain")).not.toMatch(/text-decoration|border|background/)
+		expect(around("plain")).toContain(AUTOMATIC)
+		expect(around("art")).toContain("background-clip: text")
+	})
+
+	// The elements around the text `text` within its paragraph, innermost first.
+	const elementsAround = (text: string): HTMLElement[] => {
+		const inner = [...scroller.querySelectorAll<HTMLElement>("span")].findLast(at => at.textContent === text)
+		const out: HTMLElement[] = []
+
+		for (let at: HTMLElement | null = inner ?? null; at !== null && at.tagName !== "P"; at = at.parentElement) out.push(at)
+
+		return out
+	}
+
+	it("draws found, commented and misspelt text over what its style draws on the runs", async () => {
+		const fill = '<w:shd w:val="clear" w:color="auto" w:fill="EEEEEE"/>'
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					styledParagraph("Shaded", textRun("found mispelt tail")) +
+					styledParagraph(
+						"Shaded",
+						`<w:commentRangeStart w:id="7"/>${textRun("Commented")}<w:commentRangeEnd w:id="7"/><w:r><w:commentReference w:id="7"/></w:r>`
+					) +
+					styledParagraph("Struck", textRun("a wrng word again") + textRun("x")),
+				comments: '<w:comment w:id="7" w:author="Ann"><w:p><w:r><w:t>Look</w:t></w:r></w:p></w:comment>',
+				...styles(paragraphStyleOf("Shaded", `<w:u w:val="single"/>${fill}`) + paragraphStyleOf("Struck", "<w:strike/>"))
+			})
+		)
+		const view = open(editor)
+		const struck = editor.body.session.state.doc.child(0).nodeSize + editor.body.session.state.doc.child(1).nodeSize + 1
+
+		view.update(
+			optionsOf({
+				marks: [
+					{ from: 1, to: 6, kind: "find" },
+					{ from: 7, to: 14, kind: "spelling" },
+					{ from: struck + 2, to: struck + 6, kind: "spelling" },
+					{ from: struck + 7, to: struck + 11, kind: "spelling" },
+					{ from: struck + 12, to: struck + 17, kind: "repeated" }
+				]
+			})
+		)
+
+		// A mark is within its run's fill or on the fill's element (over which the stylesheet draws it), and never on the
+		// element of the run's lines, whose style and colour would be the mark's.
+		for (const [text, selector, shaded] of [
+			["found", '[data-fo-mark="find"]', true],
+			["mispelt", '[data-fo-mark="spelling"]', true],
+			["Commented", ".fo-docx-reflow-comment", true],
+			["wrng", '[data-fo-mark="spelling"]', false],
+			["word", '[data-fo-mark="spelling"]', false],
+			["again", '[data-fo-mark="repeated"]', false]
+		] as const) {
+			const elements = elementsAround(text)
+			const mark = elements.findIndex(element => element.matches(selector))
+			const filled = elements.findIndex(element => element.style.backgroundColor !== "")
+			const lined = elements.filter(element => element.style.getPropertyValue("text-decoration-line") !== "")
+
+			expect(mark, text).toBeGreaterThanOrEqual(0)
+			expect(lined, text).toHaveLength(1)
+			expect(lined[0]?.matches(selector), text).toBe(false)
+			expect(filled >= mark, text).toBe(shaded)
+		}
+
+		const css = readFileSync(join(import.meta.dirname, "..", "css", "docx-reflow.css"), "utf8")
+
+		for (const selector of [
+			".fo-docx-reflow-comment",
+			'.fo-docx-reflow-mark[data-fo-mark="find"]',
+			'.fo-docx-reflow-mark[data-fo-mark="find-active"]'
+		]) {
+			const rule = css.slice(css.indexOf(`\n${selector} {`)).split("}")[0]
+
+			expect(rule).toContain("box-shadow: inset")
+			expect(rule).not.toContain("background")
+		}
+	})
+
+	it("draws no fill or border of the style on a break, a comment's mark, a bookmark or a text box", async () => {
+		const box =
+			'<w:r><w:drawing><wp:inline><wp:extent cx="1905000" cy="952500"/><wp:docPr id="3" name="t"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:solidFill><a:srgbClr val="FFFF00"/></a:solidFill></wps:spPr>' +
+			"<wps:txbx><w:txbxContent><w:p><w:r><w:t>box</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+		const look = '<w:bdr w:val="single" w:sz="4" w:space="0" w:color="FF0000"/><w:shd w:val="clear" w:color="auto" w:fill="1F3864"/>'
+		const reference = (rPr: string): string => `<w:r><w:rPr>${rPr}</w:rPr><w:commentReference w:id="7"/></w:r>`
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					styledParagraph(
+						"Boxed",
+						`<w:bookmarkStart w:id="1" w:name="a"/><w:bookmarkEnd w:id="1"/>${textRun("text")}<w:r><w:br w:type="page"/></w:r>${box}${reference("")}${reference("<w:b/>")}`
+					) + styledParagraph("Hidden", '<w:r><w:br w:type="page"/></w:r>'),
+				comments: '<w:comment w:id="7" w:author="Ann"><w:p><w:r><w:t>Look</w:t></w:r></w:p></w:comment>',
+				...styles(paragraphStyleOf("Boxed", look) + paragraphStyleOf("Hidden", `<w:vanish/>${look}`))
+			})
+		)
+
+		open(editor)
+
+		expect(around("text")).toContain("border: ")
+		expect(around("text")).toContain("background-color: #1F3864")
+
+		const [breakRule, hiddenBreak] = scroller.querySelectorAll(".fo-docx-reflow-break")
+
+		expect(breakRule?.getAttribute("style") ?? "").toBe("")
+		expect(hiddenBreak?.getAttribute("style")).toContain("display: var(--fo-reflow-hidden, none)")
+		expect(hiddenBreak?.getAttribute("style")).not.toMatch(/border|background/)
+
+		const references = [...scroller.querySelectorAll(".fo-docx-reflow-comment-ref")]
+
+		expect(references).toHaveLength(2)
+		for (const mark of references) expect(mark.getAttribute("style") ?? "").not.toMatch(/border|background|--fo-reflow-over/)
+
+		const shape = scroller.querySelector<HTMLElement>(".fo-docx-reflow-textbox")
+
+		expect(shape?.style.getPropertyValue("background-color")).toBe("#FFFF00")
+		expect(shape?.style.getPropertyValue("--fo-reflow-over")).toBe("initial")
+		expect(shape?.getAttribute("style")).not.toContain("border")
+
+		// A bookmark has the run's look but shows nothing: the stylesheet takes its border away.
+		expect(scroller.querySelectorAll(".fo-docx-reflow-empty")).not.toHaveLength(0)
+		expect(readFileSync(join(import.meta.dirname, "..", "css", "docx-reflow.css"), "utf8")).toMatch(
+			/\.fo-docx-reflow-empty,\s*\.fo-docx-reflow-field-char:not\(\[data-fo-code\]\) \{\s*border: none !important;/
+		)
+	})
+
+	it("keeps a tracked change's colour on its automatic text in a coloured style", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: styledParagraph(
+					"Lined",
+					textRun("kept") +
+						`<w:ins w:id="1" w:author="A">${textRun("styled")}${textRun("automatic", '<w:color w:val="auto"/>')}</w:ins>`
+				),
+				...styles(paragraphStyleOf("Lined", '<w:u w:val="single"/><w:color w:val="2F5496"/>'))
+			})
+		)
+		const sheet = document.createElement("style")
+
+		sheet.textContent = readFileSync(join(import.meta.dirname, "..", "css", "docx-reflow.css"), "utf8")
+		document.head.append(sheet)
+
+		try {
+			open(editor)
+			act(() => {
+				editor.setView(RevisionView.Markup)
+			})
+
+			const colorOf = (text: string): string => {
+				const element = [...scroller.querySelectorAll<HTMLElement>("span")].findLast(at => at.textContent === text)
+
+				return element === undefined ? "" : getComputedStyle(element).color
+			}
+
+			expect(["kept", "styled", "automatic"].map(colorOf)).toEqual(["#2F5496", "#b91c1c", "#b91c1c"])
+		} finally {
+			sheet.remove()
+		}
+	})
+
+	it("shows a run its hidden style does not hide, and nothing of a paragraph that shows none", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					styledParagraph("Hidden", textRun("hidden") + textRun("shown", '<w:vanish w:val="0"/>')) +
+					styledParagraph("Hidden", textRun("all hidden")) +
+					styledParagraph("Hidden", ""),
+				...styles(paragraphStyleOf("Hidden", "<w:vanish/>"))
+			})
+		)
+
+		open(editor)
+
+		expect(styleOf(0)).not.toContain("display")
+		expect(around("hidden")).toContain("display: var(--fo-reflow-hidden, none)")
+		expect(around("shown")).not.toContain("display")
+		expect([...scroller.querySelectorAll<HTMLElement>(".fo-docx-reflow-p")].map(element => "foHidden" in element.dataset)).toEqual([
+			false,
+			true,
+			true
+		])
+	})
+
+	it("draws a list marker without what its paragraph's style turns on and it does not", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: styledParagraph("Head", textRun("Item"), '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr>'),
+				parts: [
+					...styles(paragraphStyleOf("Head", '<w:b/><w:caps/><w:color w:val="2F5496"/>')).parts,
+					NUMBERING_PART(
+						'<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:rPr><w:b w:val="0"/><w:caps w:val="0"/><w:color w:val="auto"/></w:rPr></w:lvl></w:abstractNum>' +
+							'<w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>'
+					)
+				],
+				relationships: [
+					{ id: "rIdS", type: "styles", target: "styles.xml" },
+					{ id: "rIdN", type: "numbering", target: "numbering.xml" }
+				]
+			})
+		)
+
+		open(editor)
+
+		const marker = scroller.querySelector(".fo-docx-reflow-marker")?.getAttribute("style") ?? ""
+
+		expect(marker).toContain("font-weight: 400")
+		expect(marker).toContain("text-transform: none")
+		expect(marker).toContain(AUTOMATIC)
+	})
+
+	it("draws automatic borders in the view's text colour, not in white over a dark fill", async () => {
+		const border = (side: string): string => `<w:${side} w:val="single" w:sz="4" w:space="0" w:color="auto"/>`
+		const dark = '<w:shd w:val="clear" w:color="auto" w:fill="1F3864"/>'
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					`<w:p><w:pPr><w:pBdr>${border("top")}</w:pBdr>${dark}</w:pPr>${textRun("framed", border("bdr") + dark)}</w:p>` +
+					`<w:tbl><w:tblPr><w:tblBorders>${border("top")}${border("left")}</w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tcPr>${dark}</w:tcPr>` +
+					`<w:p><w:pPr><w:shd w:val="clear" w:fill="FFFFFF"/></w:pPr>${textRun("light")}</w:p></w:tc></w:tr></w:tbl>`
+			})
+		)
+
+		open(editor)
+
+		const line = "1px solid var(--fo-reflow-text, var(--fo-auto-text, #000))"
+		const cell = scroller.querySelector("td")?.getAttribute("style") ?? ""
+
+		expect(styleOf(0)).toContain(`border-top: ${line}`)
+		expect(around("framed")).toContain("border: 1px solid")
+		expect(around("framed")).toContain("var(--fo-auto-text, #000)")
+		expect(around("framed")).not.toMatch(/currentcolor/i)
+		expect(cell).toContain(`border-inline-start: ${line}`)
+		expect(cell).toContain("--fo-reflow-over: #fff")
+		// A light fill in the dark cell: automatic text in the view's colour again.
+		expect(styleOf(1)).toContain("--fo-reflow-over: initial")
 	})
 })
 

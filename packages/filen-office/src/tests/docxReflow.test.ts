@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { RevisionView } from "../core/docx/model/kinds"
 import { StoryCounters, markerCopy } from "../core/docx/reflow/counters"
-import { runCss } from "../core/docx/reflow/css"
+import { runCss, runResets, styleCss, styleRunLook } from "../core/docx/reflow/css"
 import { NUMBERING_PART, sessionOf } from "./docxEditFixtures"
 import { buildDocx } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
@@ -347,6 +347,22 @@ describe("reflow stylesheet", () => {
 		}
 	})
 
+	it("gives paragraphs, tables and runs the defaults their own CSS leaves out", () => {
+		const css = readFileSync(join(import.meta.dirname, "..", "css", "docx-reflow.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "")
+		const rule = (selector: string): readonly string[] =>
+			(new RegExp(`(?:^|\\n)\\.${selector} \\{([^}]*)\\}`).exec(css)?.[1] ?? "").split(";").map(declaration => declaration.trim())
+
+		// A right-to-left paragraph aligned left names no alignment, a left-to-right one in a right-to-left table no
+		// direction, nor does a left-to-right table in one.
+		expect(rule("fo-docx-reflow-p")).toEqual(
+			expect.arrayContaining(["direction: ltr", "text-align: left", "--fo-reflow-line: initial"])
+		)
+		expect(rule("fo-docx-reflow-table")).toContain("direction: ltr")
+		expect(rule("fo-docx-reflow-p span")).toContain("line-height: var(--fo-reflow-line, inherit)")
+		// Registered, its em would be the paragraph's.
+		expect(css).not.toContain("@property")
+	})
+
 	it("keeps what a block holds inside its measured height", () => {
 		const css = readFileSync(join(import.meta.dirname, "..", "css", "docx-reflow.css"), "utf8")
 		const rule = (selector: string): string => new RegExp(`${selector.replace(/[.]/g, "\\.")} \\{([^}]*)\\}`).exec(css)?.[1] ?? ""
@@ -369,6 +385,42 @@ describe("reflow stylesheet", () => {
 })
 
 describe("reflow run CSS", () => {
+	it("splits a style's run into what runs inherit and what they draw, and resets the former where a run lacks it", async () => {
+		const session = await sessionOf({
+			body:
+				'<w:p><w:r><w:rPr><w:b/><w:i/><w:smallCaps/><w:outline/><w:shadow/><w:color w:val="2F5496"/><w:spacing w:val="40"/><w:em w:val="dot"/><w:u w:val="single"/><w:highlight w:val="yellow"/><w:position w:val="6"/></w:rPr><w:t>style</w:t></w:r>' +
+				"<w:r><w:t>plain</w:t></w:r><w:r><w:rPr><w:b/><w:caps/></w:rPr><w:t>caps</w:t></w:r></w:p>"
+		})
+		const paragraph = session.state.doc.child(0)
+		const format = session.formats.paragraph(paragraph)
+		const [style, plain, caps] = [0, 1, 2].map(k => session.formats.resolvedRun(format, paragraph.child(k).marks))
+
+		if (style === undefined || plain === undefined || caps === undefined) throw new Error("no runs")
+
+		expect(styleRunLook(style).css).toBe(
+			"vertical-align: 3pt; text-decoration-line: underline; background-color: #FFFF00; --fo-reflow-over: initial; color: inherit"
+		)
+		expect(styleCss(style)).not.toMatch(/vertical-align|text-decoration|background/)
+		expect(styleCss(style)).toContain("font-weight: 700")
+		expect(runResets(style, plain).split("; ")).toEqual([
+			"font-weight: 400",
+			"font-style: normal",
+			"font-variant-caps: normal",
+			"letter-spacing: normal",
+			"color: var(--fo-reflow-change, var(--fo-reflow-over, var(--fo-reflow-text, var(--fo-auto-text, #000))))",
+			"text-shadow: none",
+			"text-emphasis: none",
+			"-webkit-text-fill-color: currentcolor",
+			"-webkit-text-stroke: 0 currentcolor"
+		])
+		expect(runResets(style, caps)).not.toContain("font-weight")
+		expect(runResets(style, caps)).toContain("font-variant-caps: normal")
+		// Nothing to undo: the run's CSS and the style's stay the ones they were.
+		expect(runResets(plain, style)).toBe("")
+		expect(styleRunLook(plain).css).toBe("")
+		expect(styleCss(plain)).toBe(runCss(plain))
+	})
+
 	it("names a face the document learned after the run's CSS was first made", async () => {
 		const session = await sessionOf({
 			body: '<w:p><w:r><w:rPr><w:rFonts w:ascii="Foo" w:hAnsi="Foo"/><w:b/></w:rPr><w:t>text</w:t></w:r></w:p>'

@@ -38,6 +38,21 @@
 	   height. */
 	display: flow-root;
 	margin: 0;
+	/* What its own CSS leaves out as the default, whatever a table around it sets. */
+	direction: ltr;
+	text-align: left;
+	--fo-reflow-line: initial;
+}
+
+/* Lines at least so high: the em in the minimum is each run's own, as an unregistered property is substituted where it
+   is used. */
+.fo-docx-reflow-p span {
+	line-height: var(--fo-reflow-line, inherit);
+}
+
+/* A paragraph all of whose text is hidden by its style (formatting marks show it). */
+.fo-docx-reflow:not([data-fo-marks]) .fo-docx-reflow-p[data-fo-hidden] {
+	display: none;
 }
 
 /* Contextual spacing between paragraphs of one style (the space their own properties give is dropped). */
@@ -73,6 +88,8 @@
 	display: block;
 	max-width: 100%;
 	overflow-x: auto;
+	/* A right-to-left one says so itself: one inside it does not take its column order. */
+	direction: ltr;
 	/* Padding, not margins: a block's measured height (its border box) is all the room it takes. */
 	padding: 0.25em 0;
 }
@@ -223,6 +240,12 @@
 	text-indent: 0;
 }
 
+/* What shows nothing (a bookmark, a field character) draws no empty box of its run's border. */
+.fo-docx-reflow-empty,
+.fo-docx-reflow-field-char:not([data-fo-code]) {
+	border: none !important;
+}
+
 /* Fields shown as their codes (as on the pages): the code in braces, the result hidden. */
 .fo-docx-reflow-field[data-fo-code] > .fo-docx-reflow-result,
 .fo-docx-reflow-code-result {
@@ -271,9 +294,10 @@
 	display: none;
 }
 
-/* Commented text, and a comment's reference (a press on either opens the thread). */
+/* Commented text, and a comment's reference (a press on either opens the thread). Here and on found text the colour is
+   an inset shadow: it lies over the run's own fill, which is on the same element. */
 .fo-docx-reflow-comment {
-	background: var(--fo-reflow-comment, rgb(250 204 21 / 0.35));
+	box-shadow: inset 0 0 0 100em var(--fo-reflow-comment, rgb(250 204 21 / 0.35));
 	cursor: pointer;
 }
 
@@ -300,12 +324,18 @@
 	text-underline-offset: 2px;
 }
 
+/* The run's own lines, inside the mark's element, stay where its other text has them. */
+.fo-docx-reflow-mark > span {
+	text-decoration-skip-ink: auto;
+	text-underline-offset: auto;
+}
+
 .fo-docx-reflow-mark[data-fo-mark="find"] {
-	background: var(--fo-find-bg, rgb(250 204 21 / 0.45));
+	box-shadow: inset 0 0 0 100em var(--fo-find-bg, rgb(250 204 21 / 0.45));
 }
 
 .fo-docx-reflow-mark[data-fo-mark="find-active"] {
-	background: var(--fo-find-active-bg, rgb(249 115 22 / 0.6));
+	box-shadow: inset 0 0 0 100em var(--fo-find-active-bg, rgb(249 115 22 / 0.6));
 }
 
 .fo-docx-reflow ::selection {
@@ -325,6 +355,7 @@
 .fo-docx-reflow[data-fo-marks] .fo-docx-reflow-table tr > td:last-child::after {
 	position: absolute;
 	color: var(--fo-docx-marks, #7f7f7f);
+	-webkit-text-fill-color: currentcolor;
 	font-style: normal;
 	font-weight: normal;
 	text-decoration: none;

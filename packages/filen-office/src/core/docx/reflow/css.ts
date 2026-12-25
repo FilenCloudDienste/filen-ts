@@ -21,19 +21,60 @@ const MAX_INDENT = "30%"
 // Space before and after a paragraph with auto spacing (HTML's 14 pt).
 const AUTO_SPACING_PX = (14 * 4) / 3
 const FALLBACK = "var(--fo-reflow-font, sans-serif)"
+// The view's own text colour, and automatic text's (docx-reflow.css: in the colour of the tracked change nearest around
+// it, else in that over the fill behind it).
+const VIEW_TEXT = "var(--fo-reflow-text, var(--fo-auto-text, #000))"
+const AUTO_TEXT = `var(--fo-reflow-change, var(--fo-reflow-over, ${VIEW_TEXT}))`
+
+// The declarations of a run's CSS that its text can undo no part of when an element around it has them (lines and boxes
+// are not inherited but drawn around it), or that do nothing on a block.
+const ON_RUNS = /^(?:text-decoration|background|-webkit-background|border|display|vertical-align)/
+const LINES = /^text-decoration/
+const BOX = /^(?:background|-webkit-background|--fo-reflow-over|border)/
+// The inherited others, and what gives their default back.
+const RESETS: readonly (readonly [string, string])[] = [
+	["font-weight", "400"],
+	["font-style", "normal"],
+	["text-transform", "none"],
+	["font-variant-caps", "normal"],
+	["letter-spacing", "normal"],
+	["color", AUTO_TEXT],
+	["text-shadow", "none"],
+	["text-emphasis", "none"],
+	["-webkit-text-fill-color", "currentcolor"],
+	["-webkit-text-stroke", "0 currentcolor"]
+]
+
+// A run's CSS whole, and divided for the elements that draw it.
+export interface RunLook {
+	readonly css: string
+	// Its lines (underline, strike), and the rest. An element has one line style and colour: with the lines on one of
+	// their own, what marks the text draws its line beside them.
+	readonly lines: string
+	readonly glyphs: string
+	// Without its fill and border, for what does not draw them as text does.
+	readonly plain: string
+}
 
 const paragraphs = new WeakMap<ParagraphFormat, string>()
 // Per run: its font families, the declarations after them (which no faces change) and its last CSS with the faces
 // answers it was made with, so a faces function that answers otherwise later (its document learned a face) is heard.
+// The declarations are divided before the families join them: a family's name comes from the document and may read as
+// declarations, so CSS that has one in it is never taken apart.
 interface RunEntry {
 	readonly families: readonly string[]
-	readonly rest: string
+	readonly parts: RunLook
 	readonly answers: (string | undefined)[]
-	css: string | undefined
+	look: RunLook | undefined
 	// A filtered run's filter, and its backdrop's declarations after its font families (runFilter).
 	readonly filter: string | undefined
 	readonly backdrop: string | undefined
 	filtered: RunFilter | undefined
+	// The run as its paragraph's style gives it (styleCss, styleRunLook).
+	readonly inherited: string
+	readonly own: RunLook
+	// The names of RESETS it declares, once asked for (runResets).
+	names: ReadonlySet<string> | undefined
 }
 
 const runs = new WeakMap<ResolvedRunProps, RunEntry>()
@@ -70,7 +111,7 @@ const BORDER_STYLES: Readonly<Record<string, string>> = {
 export function borderCss(value: ResolvedBorder | undefined): string | undefined {
 	if (value === undefined || value.style === "none" || value.style === "nil") return undefined
 
-	return `${px(Math.max(1, borderWidth(value)))} ${BORDER_STYLES[value.style] ?? "solid"} ${color(value.color) ?? "currentColor"}`
+	return `${px(Math.max(1, borderWidth(value)))} ${BORDER_STYLES[value.style] ?? "solid"} ${color(value.color) ?? VIEW_TEXT}`
 }
 
 // The flat colour a shading paints, or undefined for none.
@@ -126,7 +167,8 @@ export function paragraphCss(format: ParagraphFormat): string {
 	if (after > 0) out.push(`padding-bottom: ${px(after)}`)
 
 	if (spacing.lineRule === "exact") out.push(`line-height: ${px(twips(spacing.line))}`)
-	else if (spacing.lineRule === "atLeast") out.push(`line-height: max(${String(SINGLE_LINE)}em, ${px(twips(spacing.line))})`)
+	else if (spacing.lineRule === "atLeast")
+		out.push(`--fo-reflow-line: max(${String(SINGLE_LINE)}em, ${px(twips(spacing.line))})`, "line-height: var(--fo-reflow-line)")
 	else if (spacing.line > 0) out.push(`line-height: ${String(Math.round((spacing.line / 240) * SINGLE_LINE * 1000) / 1000)}`)
 
 	const fill = shadingCss(props.shading)
@@ -227,12 +269,78 @@ export function runFilter(run: ResolvedRunProps, faces?: CssFaces): RunFilter | 
 // A run's declarations within its paragraph, without its filter (runFilter); `faces` names the faces the document
 // registered for its fonts.
 export function runCss(run: ResolvedRunProps, faces?: CssFaces): string {
+	return runLook(run, faces).css
+}
+
+// As runCss, with its parts.
+export function runLook(run: ResolvedRunProps, faces?: CssFaces): RunLook {
 	return refresh(entryOf(run), faces)
 }
 
-function refresh(entry: RunEntry, faces: CssFaces | undefined): string {
-	const { families, answers } = entry
-	let same = entry.css !== undefined
+// The run a paragraph's style gives, as the paragraph's element carries it: without what a run in it could not undo.
+export function styleCss(run: ResolvedRunProps, faces?: CssFaces): string {
+	const entry = entryOf(run)
+	const { css } = refresh(entry, faces)
+
+	return entry.inherited === entry.parts.css ? css : withFont(fontCss(entry), entry.inherited)
+}
+
+// What styleCss left out, for the runs that have the style's own look ("" for nothing).
+export function styleRunLook(run: ResolvedRunProps): RunLook {
+	return entryOf(run).own
+}
+
+// What the CSS of `run` lacks, in a paragraph whose element carries `style` (styleCss), to undo what only the style sets.
+export function runResets(style: ResolvedRunProps, run: ResolvedRunProps): string {
+	const base = declared(entryOf(style))
+
+	if (base.size === 0) return ""
+
+	const own = declared(entryOf(run))
+	const out: string[] = []
+
+	for (const [name, value] of RESETS) if (base.has(name) && !own.has(name)) out.push(`${name}: ${value}`)
+
+	return out.join("; ")
+}
+
+function declared(entry: RunEntry): ReadonlySet<string> {
+	if (entry.names === undefined) {
+		const names = entry.inherited.split(";").map(declaration => declaration.slice(0, declaration.indexOf(":")).trim())
+
+		entry.names = new Set(names.filter(name => RESETS.some(reset => reset[0] === name)))
+	}
+
+	return entry.names
+}
+
+function divided(declarations: readonly string[]): RunLook {
+	const without = (part: RegExp): string => declarations.filter(declaration => !part.test(declaration)).join("; ")
+
+	return {
+		css: declarations.join("; "),
+		lines: declarations.filter(declaration => LINES.test(declaration)).join("; "),
+		glyphs: without(LINES),
+		plain: without(BOX)
+	}
+}
+
+// Whether a run is hidden text, which only formatting marks show.
+export function hidesText(run: ResolvedRunProps): boolean {
+	return run.vanish && !run.specVanish
+}
+
+function fontCss({ families, answers }: RunEntry): string {
+	return families.length > 0 ? `font-family: ${families.map((name, k) => family(name, answers[k])).join(", ")}, ${FALLBACK}` : ""
+}
+
+function withFont(font: string, rest: string): string {
+	return font.length === 0 ? rest : rest.length === 0 ? font : `${font}; ${rest}`
+}
+
+function refresh(entry: RunEntry, faces: CssFaces | undefined): RunLook {
+	const { families, answers, parts } = entry
+	let same = entry.look !== undefined
 
 	for (let k = 0; k < families.length; k++) {
 		const known = faces?.(families[k] ?? "")
@@ -243,23 +351,29 @@ function refresh(entry: RunEntry, faces: CssFaces | undefined): string {
 		}
 	}
 
-	if (same && entry.css !== undefined) return entry.css
+	if (same && entry.look !== undefined) return entry.look
 
-	const font = families.length > 0 ? `font-family: ${families.map((name, k) => family(name, answers[k])).join(", ")}, ${FALLBACK}` : ""
-	const css = font.length === 0 ? entry.rest : entry.rest.length === 0 ? font : `${font}; ${entry.rest}`
+	const font = fontCss(entry)
+	const css = withFont(font, parts.css)
+	const look = {
+		css,
+		lines: parts.lines,
+		glyphs: parts.glyphs === parts.css ? css : withFont(font, parts.glyphs),
+		plain: parts.plain === parts.css ? css : withFont(font, parts.plain)
+	}
 
-	entry.css = css
+	entry.look = look
 
 	if (entry.filter !== undefined) {
 		const backdrop = entry.backdrop
 
 		entry.filtered = {
 			filter: entry.filter,
-			backdrop: backdrop === undefined ? undefined : font.length === 0 ? backdrop : `${font}; ${backdrop}`
+			backdrop: backdrop === undefined ? undefined : withFont(font, backdrop)
 		}
 	}
 
-	return css
+	return look
 }
 
 // 0xRRGGBBAA as a CSS colour.
@@ -409,7 +523,7 @@ function runEntry(run: ResolvedRunProps): RunEntry {
 
 	// Hidden text (w:vanish) is not shown, as Word shows it without formatting marks; with them (the view sets
 	// --fo-reflow-hidden) it shows dotted underlined.
-	const hidden = run.vanish && !run.specVanish
+	const hidden = hidesText(run)
 	const display = "display: var(--fo-reflow-hidden, none)"
 
 	if (hidden) out.push(display, "text-decoration: var(--fo-reflow-hidden-line, none)")
@@ -432,13 +546,26 @@ function runEntry(run: ResolvedRunProps): RunEntry {
 		backdrop = own.join("; ")
 	}
 
+	const own = out.filter(declaration => ON_RUNS.test(declaration))
+	const inherited = own.length === 0 ? out : out.filter(declaration => !ON_RUNS.test(declaration))
+
+	// Over a fill of its own a run is in automatic text's colour (docx-reflow.css): the style's is around it.
+	if (
+		own.some(declaration => declaration.includes("--fo-reflow-over")) &&
+		inherited.some(declaration => declaration.startsWith("color:"))
+	)
+		own.push("color: inherit")
+
 	return {
 		families,
-		rest: out.join("; "),
+		parts: divided(out),
 		answers: families.map(() => undefined),
-		css: undefined,
+		look: undefined,
 		filter,
 		backdrop,
-		filtered: undefined
+		filtered: undefined,
+		inherited: inherited.join("; "),
+		own: divided(own),
+		names: undefined
 	}
 }

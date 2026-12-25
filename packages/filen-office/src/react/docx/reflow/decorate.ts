@@ -3,12 +3,25 @@ import { Decoration, DecorationSet } from "prosemirror-view"
 import { DocxEditorSession, docxSchema } from "../../../core/docx/edit/index"
 import type { RevisionView } from "../../../core/docx/model/kinds"
 import { markerText, type StoryCounters } from "../../../core/docx/reflow/counters"
-import { casesText, paragraphCss, runCss, runFilter, type CssFaces, type RunFilter } from "../../../core/docx/reflow/css"
+import {
+	casesText,
+	hidesText,
+	paragraphCss,
+	runCss,
+	runFilter,
+	runLook,
+	runResets,
+	styleCss,
+	styleRunLook,
+	type CssFaces,
+	type RunFilter
+} from "../../../core/docx/reflow/css"
 import { cellTables, tableLook, type LaidTable } from "../../../core/docx/reflow/tables"
 import { ReviewKind, reviewIndexKept } from "../../../core/docx/review/index"
 import { SECTION_SHIFT, sectionBreakFlags } from "../../../core/docx/layout/output"
 import { halfPoints } from "../../../core/docx/layout/units"
 import type { PictureBullet } from "../../../core/docx/numbering/index"
+import { sourceDrawing } from "../../../core/docx/objects/edit"
 import { bodySections, endsSection, sectionProps } from "../../../core/docx/stories/sections"
 import type { DocxEditorMark } from "../edit/surface"
 import { gapRowCount, type StoryStarts } from "../edit/window"
@@ -25,6 +38,8 @@ interface Local {
 	readonly to: number
 	readonly node: boolean
 	readonly attrs: Readonly<Record<string, string>>
+	// One of several elements around a run, innermost first (layers).
+	readonly layer?: boolean
 }
 
 // A field atom or field character of a block, relative to its start.
@@ -33,8 +48,14 @@ interface FieldPlace {
 	readonly node: Node
 }
 
-interface BlockLooks {
+// What looks were resolved with: the font faces, and the style and list definitions as they stood.
+interface LooksOf {
 	readonly faces: number
+	readonly formats: ReflowSource["formats"]
+	readonly generation: number
+}
+
+interface BlockLooks extends LooksOf {
 	// The revision view its tables were drawn for (-1: it has none).
 	readonly view: number
 	readonly locals: readonly Local[]
@@ -47,6 +68,10 @@ export type TableSource = (table: Node, index: number) => LaidTable | undefined
 export type ReflowSource = Pick<DocxEditorSession, "formats" | "context" | "story" | "state">
 
 const looks = new WeakMap<Node, BlockLooks>()
+
+function looksStand(kept: LooksOf, session: ReflowSource, facesVersion: number): boolean {
+	return kept.faces === facesVersion && kept.formats === session.formats && kept.generation === session.formats.generation
+}
 const nodes = docxSchema.nodes
 
 // A table of shared values by key, emptied when it reaches `max` entries (a value made again is equal, only not
@@ -88,13 +113,19 @@ function styleAttrs(css: string, cases = false): Readonly<Record<string, string>
 	return cases ? interned(`cased:${css}`, () => ({ style: css, lang: "" })) : interned(`style:${css}`, () => ({ style: css }))
 }
 
-// An element of its own around a run's filtered glyphs (runFilter).
-function backdropAttrs(css: string): Readonly<Record<string, string>> {
-	return interned(`backdrop:${css}`, () => ({ nodeName: "span", style: css }))
+// As styleAttrs, on an element of its own: other decorations of the same text share one unless they name theirs.
+function elementAttrs(css: string, cases = false): Readonly<Record<string, string>> {
+	return cases
+		? interned(`cased element:${css}`, () => ({ nodeName: "span", style: css, lang: "" }))
+		: interned(`element:${css}`, () => ({ nodeName: "span", style: css }))
+}
+
+function joined(css: string, more: string): string {
+	return css.length === 0 ? more : more.length === 0 ? css : `${css}; ${more}`
 }
 
 // The look of a paragraph's element: the CSS of its own look and its runs' common one (what the paragraph style
-// gives), and whether that common one cases its text (casesText).
+// gives, less what its runs could not undo), and whether that common one cases its text (casesText).
 export interface ParagraphStyle {
 	readonly css: string
 	readonly cases: boolean
@@ -104,10 +135,8 @@ export function paragraphStyle(session: ReflowSource, node: Node, faces: CssFace
 	const formats = session.formats
 	const format = formats.paragraph(node)
 	const run = formats.styleRun(format, [])
-	const base = runCss(run, faces)
-	const own = paragraphCss(format)
 
-	return { css: own.length === 0 ? base : base.length === 0 ? own : `${own}; ${base}`, cases: casesText(run) }
+	return { css: joined(paragraphCss(format), styleCss(run, faces)), cases: casesText(run) }
 }
 
 // Contextual spacing (w:contextualSpacing) as the pages lay it out: between two paragraphs of the same style, the
@@ -131,50 +160,84 @@ function contextualAttrs(top: boolean, bottom: boolean): Readonly<Record<string,
 	return interned(`contextual:${value}`, () => ({ "data-fo-contextual": value }))
 }
 
+const HIDDEN_PARAGRAPH: Readonly<Record<string, string>> = { "data-fo-hidden": "" }
+
 // A paragraph's runs whose look differs from the paragraph's, relative to the paragraph: kept per paragraph node,
 // so an edit looks at the paragraph it changed only.
-const paragraphLooks = new WeakMap<Node, { readonly faces: number; readonly locals: readonly Local[] }>()
+const paragraphLooks = new WeakMap<Node, LooksOf & { readonly locals: readonly Local[] }>()
+
+// Whether an inline node has a look of its own in place of a run's fill and border: a break's rule, a comment's mark,
+// a text box's fill, and what floats off the line. (A picture in the line has them, as on the pages.)
+function drawsNoBox(session: ReflowSource, node: Node): boolean {
+	if (node.type === nodes.break || node.type === nodes.comment_ref) return true
+
+	return (
+		node.type === nodes.drawing &&
+		(node.attrs["anchored"] === true || node.attrs["kind"] !== "drawing" || (sourceDrawing(session.context, node)?.textboxes ?? 0) > 0)
+	)
+}
 
 function runLooks(session: ReflowSource, paragraph: Node, faces: CssFaces, facesVersion: number): readonly Local[] {
 	const cached = paragraphLooks.get(paragraph)
 
-	if (cached !== undefined && cached.faces === facesVersion) return cached.locals
+	if (cached !== undefined && looksStand(cached, session, facesVersion)) return cached.locals
 
 	const formats = session.formats
 	const format = formats.paragraph(paragraph)
 	const styled = formats.styleRun(format, [])
 	const base = runCss(styled, faces)
-	// The paragraph's element never draws a filter (runFilter): its runs do.
+	// The paragraph's element never draws a filter (runFilter) nor what its runs could not undo: its runs do.
+	const own = styleRunLook(styled)
 	const filtered = runFilter(styled, faces) !== undefined
 	const locals: Local[] = []
+	let shows = !hidesText(styled)
 
 	paragraph.forEach((child, at) => {
-		if (child.marks.length === 0 && child.isText && !filtered) return
+		if (child.marks.length === 0 && child.isText && !filtered && own.css.length === 0) return
 
 		const run = formats.resolvedRun(format, child.marks)
-		const css = runCss(run, faces)
+		const look = runLook(run, faces)
+		const resets = look.css === base ? "" : runResets(styled, run)
 		const filter = runFilter(run, faces)
-		const from = 1 + at
-		const to = from + child.nodeSize
+		const drawn = filter === undefined && look.css === base ? own : look
+		const cases = casesText(run)
+		const add = (attrs: Readonly<Record<string, string>>, layer = false): void => {
+			locals.push({ from: 1 + at, to: 1 + at + child.nodeSize, node: false, attrs, layer })
+		}
 
-		if (filter === undefined) {
-			if (css !== base) locals.push({ from, to, node: false, attrs: styleAttrs(css, casesText(run)) })
+		if (!hidesText(run)) shows = true
+
+		if (drawsNoBox(session, child)) {
+			const plain = joined(drawn.plain, resets)
+
+			if (plain.length > 0) add(styleAttrs(plain, cases))
 
 			return
 		}
 
-		// The glyphs' element first: a later decoration over the same range wraps it.
-		locals.push({
-			from,
-			to,
-			node: false,
-			attrs: styleAttrs(css.length === 0 ? filter.filter : `${css}; ${filter.filter}`, casesText(run))
-		})
+		// Comments and the app's marks share the outer element or are inside the lines': never on the lines' own.
+		const lines = child.isText ? drawn.lines : ""
+		const rest = joined(child.isText ? drawn.glyphs : drawn.css, resets)
+		const glyphs = filter === undefined ? rest : joined(rest, filter.filter)
+		const backdrop = filter?.backdrop
 
-		if (filter.backdrop !== undefined) locals.push({ from, to, node: false, attrs: backdropAttrs(filter.backdrop) })
+		if (lines.length === 0 && backdrop === undefined) {
+			if (glyphs.length > 0) add(styleAttrs(glyphs, cases))
+
+			return
+		}
+
+		if (lines.length > 0) add(elementAttrs(lines), true)
+
+		add(elementAttrs(glyphs, cases), true)
+
+		if (backdrop !== undefined) add(elementAttrs(backdrop), true)
 	})
 
-	paragraphLooks.set(paragraph, { faces: facesVersion, locals })
+	// A paragraph its style hides takes no room when nothing in it shows.
+	if (!shows) locals.push({ from: 0, to: paragraph.nodeSize, node: true, attrs: HIDDEN_PARAGRAPH })
+
+	paragraphLooks.set(paragraph, { faces: facesVersion, formats, generation: formats.generation, locals })
 
 	return locals
 }
@@ -192,7 +255,7 @@ function blockLooks(
 ): BlockLooks {
 	const cached = looks.get(block)
 
-	if (cached !== undefined && cached.faces === facesVersion && (cached.view < 0 || cached.view === view)) return cached
+	if (cached !== undefined && looksStand(cached, session, facesVersion) && (cached.view < 0 || cached.view === view)) return cached
 
 	const resolver = session.context.resolver
 	const store = session.context.store
@@ -200,7 +263,7 @@ function blockLooks(
 	let tabled = false
 	const paragraph = (node: Node, pos: number): void => {
 		for (const local of runLooks(session, node, faces, facesVersion))
-			locals.push({ from: pos + local.from, to: pos + local.to, node: false, attrs: local.attrs })
+			locals.push({ ...local, from: pos + local.from, to: pos + local.to })
 	}
 	// Blocks inside a container (a cell, a content control), and contextual spacing between them.
 	const children = (parent: Node, pos: number, tablesOf: (k: number) => LaidTable | undefined): void => {
@@ -265,7 +328,8 @@ function blockLooks(
 
 	visit(block, 0, source)
 
-	const made = { faces: facesVersion, view: tabled ? view : -1, locals }
+	const { formats } = session
+	const made = { faces: facesVersion, formats, generation: formats.generation, view: tabled ? view : -1, locals }
 
 	looks.set(block, made)
 
@@ -604,13 +668,44 @@ function markerElement(text: string, css: string, cases: boolean, filter: RunFil
 		const glyphs = document.createElement("span")
 
 		glyphs.textContent = text
-		glyphs.setAttribute("style", css.length === 0 ? filter.filter : `${css}; ${filter.filter}`)
+		glyphs.setAttribute("style", joined(css, filter.filter))
 		element.append(glyphs)
 
 		if (filter.backdrop !== undefined) element.setAttribute("style", filter.backdrop)
 
 		return element
 	}
+}
+
+// The elements around runs with several (`runs`, ascending), first: a later decoration of the same range wraps an earlier
+// one. DecorationSet splits those another decoration begins or ends in, which turns their order around: they are cut
+// there beforehand.
+function layers(runs: readonly Local[], decorations: readonly Decoration[]): Decoration[] {
+	const cuts = new Float64Array(decorations.length * 2)
+	const out: Decoration[] = []
+	let next = 0
+
+	decorations.forEach(({ from, to }, k) => {
+		cuts[2 * k] = from
+		cuts[2 * k + 1] = to
+	})
+	cuts.sort()
+
+	for (const { from, to, attrs } of runs) {
+		while (next < cuts.length && (cuts[next] ?? 0) <= from) next++
+
+		let start = from
+
+		for (let k = next; start < to; k++) {
+			const end = Math.min(to, cuts[k] ?? to)
+
+			if (end > start) out.push(Decoration.inline(start, end, attrs, { inclusiveEnd: true }))
+
+			start = end
+		}
+	}
+
+	return out
 }
 
 // Everything the view draws over the blocks it holds of `doc`.
@@ -620,6 +715,7 @@ export function storyDecorations(input: StoryDecorations): DecorationSet {
 	const windows = input.windows ?? [0, count]
 	const positionOf = blockPositions(doc, starts)
 	const decorations: Decoration[] = []
+	const layered: Local[] = []
 	// The positions the view holds ([from, to), ascending): its blocks, of a long table the rows it holds.
 	const ranges: [number, number][] = []
 	const hold = (from: number, to: number): void => {
@@ -677,12 +773,18 @@ export function storyDecorations(input: StoryDecorations): DecorationSet {
 
 			const source = block.type === nodes.table ? input.tables(block, index) : undefined
 
-			for (const local of blockLooks(session, shown, source, faces, input.facesVersion, input.view).locals)
-				decorations.push(
-					local.node
-						? Decoration.node(start + local.from, start + local.to, local.attrs)
-						: Decoration.inline(start + local.from, start + local.to, local.attrs, { inclusiveEnd: true })
-				)
+			for (const local of blockLooks(session, shown, source, faces, input.facesVersion, input.view).locals) {
+				const from = start + local.from
+				const to = start + local.to
+
+				if (local.layer === true) layered.push({ ...local, from, to })
+				else
+					decorations.push(
+						local.node
+							? Decoration.node(from, to, local.attrs)
+							: Decoration.inline(from, to, local.attrs, { inclusiveEnd: true })
+					)
+			}
 
 			// Contextual spacing with the blocks beside it (inside a block, its looks have it).
 			const top = index > 0 && contextual(session, doc.child(index - 1), block)[1]
@@ -708,8 +810,9 @@ export function storyDecorations(input: StoryDecorations): DecorationSet {
 			(pos, text, paragraph, _suffix, _value, picture) => {
 				if (!held(pos)) return
 
-				const run = session.context.resolver.listMarker(session.formats.paragraph(paragraph))
-				const css = run === undefined ? "" : runCss(run, faces)
+				const format = session.formats.paragraph(paragraph)
+				const run = session.context.resolver.listMarker(format)
+				const css = run === undefined ? "" : joined(runCss(run, faces), runResets(session.formats.styleRun(format, []), run))
 
 				// A picture bullet as tall as the marker's font size, as the pages draw it.
 				if (picture !== undefined && input.pictureBullet !== undefined) {
@@ -810,7 +913,9 @@ export function storyDecorations(input: StoryDecorations): DecorationSet {
 		}
 	}
 
-	return decorations.length === 0 ? DecorationSet.empty : DecorationSet.create(input.shown ?? doc, decorations)
+	const all = layered.length === 0 ? decorations : layers(layered, decorations).concat(decorations)
+
+	return all.length === 0 ? DecorationSet.empty : DecorationSet.create(input.shown ?? doc, all)
 }
 
 // [from, to) within the ranges held, in pieces.
