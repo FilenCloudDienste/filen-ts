@@ -7,6 +7,9 @@ import { macroButtonText } from "./macroButton"
 import { Ns } from "./namespaces"
 import type { PartReader } from "./reader"
 
+const EDGE_WHITESPACE = /^[ \t\r\n]|[ \t\r\n]$/
+const EDGE_TRIM = /^[ \t\r\n]+|[ \t\r\n]+$/g
+
 // Per-kind tables. Row r of a table describes one item; the item's aux slot holds r. Property columns are
 // node indices into the part's XmlDocument (-1 when absent): parsing and resolving them is the styles
 // layer's job. Style columns index the model's string table.
@@ -274,6 +277,29 @@ export class StoryPart implements PartItems, PartTables {
 		return textOf(this.reader, this.node(item))
 	}
 
+	// A Text or DeletedText item's text as Word reads it: without xml:space="preserve" (on the element or
+	// inherited), whitespace at the edges is dropped (ECMA-376 §17.3.3.31 by way of XML 1.0 §2.10; XML whitespace
+	// only).
+	trimmedText(item: number): string {
+		const text = this.text(item)
+
+		if (!EDGE_WHITESPACE.test(text) || this.preservesSpace(item) || this.inheritsPreserve(this.node(item))) return text
+
+		return text.replace(EDGE_TRIM, "")
+	}
+
+	private inheritsPreserve(node: number): boolean {
+		const document = this.document
+
+		for (let at = document.parent(node); at > 0; at = document.parent(at)) {
+			const space = this.reader.attr(at, Ns.Xml, "space")
+
+			if (space !== undefined) return space === "preserve"
+		}
+
+		return false
+	}
+
 	// Byte span of a text item's character data, written to `out`; returns its byte length.
 	textSpan(item: number, out: Int32Array): number {
 		const document = this.document
@@ -517,8 +543,10 @@ export class StoryPart implements PartItems, PartTables {
 	// document holds them); field codes, nested text boxes and the annotation of a ruby left out, field results
 	// kept, a MACROBUTTON without a result as its display text. `offsets`, when given (length end(item) - item + 1),
 	// receives the text's length before each item (index item - `item`; a field's display text counts before the
-	// item after the field) and its whole length last.
-	paragraphText(item: number, view: RevisionView = RevisionView.Final, offsets?: Int32Array): string {
+	// item after the field) and its whole length last. `trimmed`: whitespace at the edges of a text read as
+	// trimmedText reads it, except in what the editing document keeps as one object with its text as written (a field
+	// ending in the paragraph, a ruby, an AlternateContent).
+	paragraphText(item: number, view: RevisionView = RevisionView.Final, offsets?: Int32Array, trimmed = false): string {
 		let out = ""
 		const end = this.end(item)
 		let filled = 1
@@ -534,6 +562,8 @@ export class StoryPart implements PartItems, PartTables {
 		let simpleEnd = -1
 		let simpleDisplay = ""
 		let simpleStart = 0
+		// The end of the object kept with its text as written.
+		let written = trimmed ? 0 : end
 
 		for (let i = item + 1; i < end;) {
 			const kind = this.kinds[i] ?? 0
@@ -559,6 +589,12 @@ export class StoryPart implements PartItems, PartTables {
 					if (type === FieldCharType.Begin) {
 						const field = fieldDepth === 0 ? this.fieldOf(i) : -1
 
+						if (i >= written) {
+							const last = this.fields.end[this.fieldOf(i)] ?? -1
+
+							if (last < end) written = Math.max(written, last)
+						}
+
 						// Inside another field a MACROBUTTON shows nothing.
 						displays.push(field < 0 ? undefined : this.macroButtonDisplay(field, view))
 						resultStarts.push(-1)
@@ -582,7 +618,7 @@ export class StoryPart implements PartItems, PartTables {
 				}
 				case Item.Text:
 				case Item.DeletedText:
-					if (codeDepth === 0) out += this.text(i)
+					if (codeDepth === 0) out += i < written ? this.text(i) : this.trimmedText(i)
 
 					break
 				case Item.Tab:
@@ -613,7 +649,14 @@ export class StoryPart implements PartItems, PartTables {
 
 					break
 				}
+				case Item.AlternateContent:
+				case Item.Ruby:
+					written = Math.max(written, this.end(i))
+
+					break
 				case Item.FieldSimple: {
+					written = Math.max(written, this.end(i))
+
 					const display =
 						fieldDepth === 0 && simpleEnd < 0 ? macroButtonText(this.fieldInstruction(this.aux[i] ?? -1, view)) : undefined
 

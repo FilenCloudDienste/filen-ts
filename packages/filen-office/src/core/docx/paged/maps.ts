@@ -2,7 +2,6 @@ import type { Node } from "prosemirror-model"
 import { docxSchema } from "../edit/index"
 import { SOURCE_MAP_INTS } from "../layout/index"
 import { Item, type StoryPart } from "../model/index"
-import { Ns } from "../model/namespaces"
 
 // Exact maps between a paragraph of the editing document and the text its source laid out: every inline
 // node of the paragraph comes from items of the part the layout read (the paragraph's own source part, or
@@ -27,9 +26,7 @@ export interface OffsetMap {
 const nodes = docxSchema.nodes
 // Zero-width nodes a writer may leave out next to edited text (Word regenerates them).
 const DROPPABLE = new Set([nodes.proof_err, nodes.rendered_break])
-const EDGE_WHITESPACE = /^[ \t\r\n]|[ \t\r\n]$/
 const LEADING_WHITESPACE = /^[ \t\r\n]+/
-const EDGE_TRIM = /^[ \t\r\n]+|[ \t\r\n]+$/g
 
 // Where the content of each item of the paragraph `item` of `part` landed in the source's text: the
 // source map entries belonging to it.
@@ -118,27 +115,15 @@ function runTexts(part: StoryPart, run: number): { items: number[]; lengths: num
 		if (kind !== Item.Text && kind !== Item.DeletedText) continue
 
 		const text = part.text(child)
-		const trimmed = EDGE_WHITESPACE.test(text) && !part.preservesSpace(child) && !inheritsPreserve(part, part.node(child))
-		const lead = trimmed ? (LEADING_WHITESPACE.exec(text)?.[0].length ?? 0) : 0
+		const length = part.trimmedText(child).length
+		const lead = length < text.length ? (LEADING_WHITESPACE.exec(text)?.[0].length ?? 0) : 0
 
 		items.push(child)
-		lengths.push(trimmed ? text.replace(EDGE_TRIM, "").length : text.length)
+		lengths.push(length)
 		leads.push(lead)
 	}
 
 	return { items, lengths, leads }
-}
-
-function inheritsPreserve(part: StoryPart, node: number): boolean {
-	const document = part.document
-
-	for (let at = document.parent(node); at > 0; at = document.parent(at)) {
-		const space = part.reader.attr(at, Ns.Xml, "space")
-
-		if (space !== undefined) return space === "preserve"
-	}
-
-	return false
 }
 
 // Text offsets of the gaps of `paragraph` (built from `part`, so its sources are items of `part`).

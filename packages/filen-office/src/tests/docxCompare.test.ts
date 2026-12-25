@@ -9,6 +9,7 @@ import { RevisionView, revisionHidden } from "@filen/office/core/docx"
 import { alignSequences, compareTransaction } from "../core/docx/review/compare"
 import { isDeleted } from "../core/docx/review/track"
 import { docxConvertServer } from "../dom/docx/convert"
+import { NUMBERING_PART, STYLES_PART } from "./docxEditFixtures"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { rng } from "./mulberry32"
 import { pagedEditor, settleAll } from "./pagedFixtures"
@@ -51,6 +52,47 @@ function finalText(doc: ProseMirrorNode): string[] {
 	})
 
 	return out
+}
+
+// The body's blocks: paragraphs as <text> (deleted text left out), a locked block as [text], containers by name.
+function structure(node: ProseMirrorNode): string {
+	if (node.type === nodes.locked_block) return `[${(node.attrs["text"] as string).replaceAll("\n", "/")}]`
+
+	const children: string[] = []
+
+	node.forEach(child => {
+		if (node.type !== nodes.paragraph) children.push(structure(child))
+		else if (!isDeleted(child)) children.push(child.text ?? "")
+	})
+
+	return node.type === nodes.paragraph ? `<${children.join("")}>` : `${node.type.name}(${children.join("")})`
+}
+
+// Compared, then with every change accepted, then rejected instead: the structure after each.
+async function resolved(
+	spec: SyntheticDocx,
+	revised: readonly string[]
+): Promise<{ accepted: string; rejected: string; original: string }> {
+	const { editor } = await open(spec)
+	const session = editor.body.session
+	const original = structure(session.state.doc)
+
+	expect(await run(editor, revised)).toBe(true)
+	expect(await editor.execute({ type: "review.acceptAll" })).toBe(true)
+
+	const accepted = structure(session.state.doc)
+
+	expect(await editor.execute({ type: "history.undo" })).toBe(true)
+	expect(await editor.execute({ type: "review.rejectAll" })).toBe(true)
+
+	return { accepted, rejected: structure(session.state.doc), original }
+}
+
+// What comparing a document with its own bytes does.
+async function selfOutcome(spec: SyntheticDocx) {
+	const { editor } = await open(spec)
+
+	return compareOutcome(editor.body.session, (await compareParagraphs(buildDocx(spec))) ?? [])
 }
 
 function hasMark(doc: ProseMirrorNode, name: "insertion" | "deletion"): boolean {
@@ -191,6 +233,195 @@ describe("review.compare", () => {
 		await roundTrip({ body: `<w:tbl><w:tr>${cell("A")}${cell("B")}</w:tr></w:tbl>${p("Z")}` }, ["A", "B", "N1", "N2", "Z"])
 	})
 
+	it("keeps a deleted paragraph mark with its paragraph when a new paragraph goes before it", async () => {
+		for (const [original, revised] of [
+			[
+				["two", "delta"],
+				["blue", "two"]
+			],
+			[
+				["Alpha", "Beta", "Gamma"],
+				["Alpha", "New", "Beta"]
+			]
+		] as const) {
+			const opened = await roundTrip({ body: original.map(text => p(text)).join("") }, revised)
+
+			// The state the round trip leaves is the comparison itself, undone back to.
+			const saved = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: opened.editor.sessions })
+
+			expect(await compareParagraphs(saved.bytes as Uint8Array)).toEqual(revised)
+		}
+	})
+
+	it("keeps each paragraph's mark when a second comparison takes paragraphs the first one added", async () => {
+		const deleted = (text: string): string =>
+			`<w:p><w:pPr><w:rPr><w:del w:id="1" w:author="B" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`
+
+		for (const [body, first, second] of [
+			[p("A") + p("Beta two") + p("Z"), ["A", "New para", "Beta two", "Z"], ["A", "Beta two", "Z"]],
+			[p("A") + p("Beta two") + p("Z"), ["A", "N1", "N2", "Beta two", "Z"], ["A", "Beta two", "Z"]],
+			[p("A") + p("Beta two") + p("Z"), ["A", "New para", "Beta two", "Z"], ["Beta two", "Z"]],
+			// The paragraph after has a deleted mark of its own, someone else's.
+			[p("A") + deleted("Beta ") + p("two") + p("Z"), ["A", "New para", "Beta two", "Z"], ["A", "Beta two", "Z"]]
+		] as const) {
+			const { editor } = await open({ body })
+			const session = editor.body.session
+			const original = session.state.doc
+
+			expect(await run(editor, first)).toBe(true)
+
+			const tr = compareTransaction(session, second)
+
+			// Built in one step as any comparison is.
+			expect(tr === null || tr === "tooLarge" ? tr : tr.steps.length).toBe(1)
+			expect(await run(editor, second)).toBe(true)
+			expect(finalText(session.state.doc), JSON.stringify({ body, first, second })).toEqual(second)
+
+			if (second[0] === "A") {
+				// Nothing of either comparison is left.
+				expect(structure(session.state.doc)).toBe(structure(original))
+				expect(finalText(session.state.doc)).toEqual(finalText(original))
+			} else {
+				expect(await editor.execute({ type: "review.rejectAll" })).toBe(true)
+				expect(structure(session.state.doc)).toBe(structure(original))
+			}
+
+			while (undoDepth(session.state) > 0) expect(await editor.execute({ type: "history.undo" })).toBe(true)
+
+			expect(session.state.doc.eq(original)).toBe(true)
+		}
+	})
+
+	it("puts a paragraph added before a table or content control before it, not inside", async () => {
+		const row = (...texts: string[]): string => `<w:tr>${texts.map(cell).join("")}</w:tr>`
+		const table = `<w:tbl>${row("C1", "C2")}</w:tbl>`
+		const nested = `<w:tbl><w:tr><w:tc><w:tbl>${row("C1")}</w:tbl>${p("C2")}</w:tc></w:tr></w:tbl>`
+		const control = `<w:sdt><w:sdtContent>${p("S1")}${p("S2")}</w:sdtContent></w:sdt>`
+		const cells = (text: string): string => `table(table_row(table_cell(${text})table_cell(<C2>)))`
+
+		for (const [body, revised, accepted] of [
+			[p("Intro") + table + p("Z"), ["Intro", "New", "C1", "C2", "Z"], `doc(<Intro><New>${cells("<C1>")}<Z>)`],
+			[p("Intro") + table + p("Z"), ["Intro", "N1", "N2", "C1", "C2", "Z"], `doc(<Intro><N1><N2>${cells("<C1>")}<Z>)`],
+			[p("Intro") + table + p("Z"), ["Intro more", "New", "C1", "C2", "Z"], `doc(<Intro more><New>${cells("<C1>")}<Z>)`],
+			[table + p("Z"), ["New", "C1", "C2", "Z"], `doc(<New>${cells("<C1>")}<Z>)`],
+			[
+				p("Intro") + nested + p("Z"),
+				["Intro", "New", "C1", "C2", "Z"],
+				"doc(<Intro><New>table(table_row(table_cell(table(table_row(table_cell(<C1>)))<C2>)))<Z>)"
+			],
+			[p("Title") + control + p("Z"), ["Title", "New", "S1", "S2", "Z"], "doc(<Title><New>sdt(<S1><S2>)<Z>)"],
+			// The first cell's text is changed too, or replaced.
+			[p("Intro") + table + p("Z"), ["Intro", "New", "C1 more", "C2", "Z"], `doc(<Intro><New>${cells("<C1 more>")}<Z>)`],
+			[p("Intro") + table + p("Z"), ["Intro", "New", "Other", "C2", "Z"], `doc(<Intro><New>${cells("<Other>")}<Z>)`],
+			// Text of the first cell's own paragraph, and paragraphs between two cells, stay inside.
+			[p("Intro") + table + p("Z"), ["Intro", "New C1", "C2", "Z"], `doc(<Intro>${cells("<New C1>")}<Z>)`],
+			[
+				p("Intro") + table + p("Z"),
+				["Intro", "C1", "New", "C2", "Z"],
+				"doc(<Intro>table(table_row(table_cell(<C1>)table_cell(<New><C2>)))<Z>)"
+			]
+		] as const) {
+			const result = await resolved({ body }, revised)
+
+			expect(result.accepted, JSON.stringify(revised)).toBe(accepted)
+			expect(result.rejected, JSON.stringify(revised)).toBe(result.original)
+		}
+	})
+
+	it("rejects a paragraph added between a section break or a table and a table without a trace", async () => {
+		const table = (text: string): string => `<w:tbl><w:tr>${cell(text)}</w:tr></w:tbl>`
+		const section = '<w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t>End</w:t></w:r></w:p>'
+		const broken = await resolved({ body: p("A") + section + table("C1") + p("Z") }, ["A", "End", "New", "C1", "Z"])
+
+		expect(broken.accepted).toBe("doc(<A><End><New>table(table_row(table_cell(<C1>)))<Z>)")
+		expect(broken.rejected).toBe(broken.original)
+
+		// Before a locked block the break is not copied either.
+		const locked = `<w:sdt><w:sdtPr><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent>${p("C1")}</w:sdtContent></w:sdt>`
+		const { editor } = await open({ body: p("A") + section + locked + p("Z") })
+
+		expect(await run(editor, ["A", "End", "New", "C1", "Z"])).toBe(true)
+
+		const doc = editor.body.session.state.doc
+
+		expect(structure(doc)).toBe("doc(<A><End><New>[C1]<Z>)")
+		expect(doc.child(2).attrs["sectPr"]).toBe(doc.child(0).attrs["sectPr"])
+		expect(await editor.execute({ type: "review.rejectAll" })).toBe(true)
+		expect(structure(editor.body.session.state.doc)).toBe("doc(<A><End>[C1]<Z>)")
+
+		for (const second of [table("C2"), `<w:sdt><w:sdtContent>${table("C2")}${p("S")}</w:sdtContent></w:sdt>`]) {
+			const revised = ["A", "C1", "New", "C2", ...(second === table("C2") ? [] : ["S"]), "Z"]
+			const touching = await resolved({ body: p("A") + table("C1") + second + p("Z") }, revised)
+
+			expect(touching.accepted).toContain("<New>")
+			expect(touching.rejected).toBe(touching.original)
+		}
+	})
+
+	it("gives a paragraph added between a heading, a title or a list item and a table or locked block no part in it", async () => {
+		const style = (id: string, name: string, content: string): string =>
+			`<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${name}"/>${content}</w:style>`
+		const styles =
+			'<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
+			style("Heading1", "heading 1", '<w:next w:val="Normal"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr>') +
+			style("Title", "Title", '<w:next w:val="Normal"/>') +
+			style("BodyText", "Body Text", "") +
+			style("Caption", "caption", '<w:next w:val="BodyText"/>') +
+			style("Quote", "Quote", "")
+		const table = `<w:tbl><w:tr>${cell("C1")}</w:tr></w:tbl>`
+		const locked = `<w:sdt><w:sdtPr><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent>${table}</w:sdtContent></w:sdt>`
+		const numbering =
+			'<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'
+
+		for (const [properties, styleId] of [
+			['<w:pStyle w:val="Heading1"/>', null],
+			['<w:outlineLvl w:val="1"/>', null],
+			['<w:pStyle w:val="Title"/>', null],
+			// Followed by another style than the default one.
+			['<w:pStyle w:val="Caption"/>', null],
+			['<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>', null],
+			// Others pass on their properties.
+			['<w:pStyle w:val="Quote"/>', "Quote"]
+		] as const) {
+			for (const block of [table, locked]) {
+				const spec = {
+					body: `<w:p><w:pPr>${properties}</w:pPr><w:r><w:t>Prices</w:t></w:r></w:p>${block}${p("Z")}`,
+					parts: [STYLES_PART(styles), NUMBERING_PART(numbering)],
+					relationships: [
+						{ id: "rIdS", type: "styles", target: "styles.xml" },
+						{ id: "rIdN", type: "numbering", target: "numbering.xml" }
+					]
+				}
+				const { editor } = await roundTrip(spec, ["Prices", "New sentence.", "C1", "Z"], block === table)
+				const added = editor.body.session.state.doc.child(1)
+
+				expect(added.textContent).toBe("New sentence.")
+				expect(
+					["styleId", "outlineLevel", "numId"].map(name => added.attrs[name] as unknown),
+					properties
+				).toEqual([styleId, null, null])
+			}
+		}
+	})
+
+	it("puts no paragraph into a joined one deleted before a table", async () => {
+		const words = (pair: string, count: number): string => `${pair} `.repeat(count).trim()
+		const unended = `<w:p><w:pPr><w:rPr><w:del w:id="1" w:author="B" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t xml:space="preserve">${words("c d", 700)} </w:t></w:r></w:p>`
+		const body = `${unended}${p(words("e f", 700))}<w:tbl><w:tr>${cell(words("i j", 20))}${cell("same cell")}</w:tr></w:tbl>${p("Z")}`
+		const revised = [words("n m", 700), words("o q", 700), words("r s", 300), "same cell", "Z"]
+		const { editor } = await open({ body })
+		const session = editor.body.session
+
+		expect(await run(editor, revised)).toBe(true)
+		expect(compareOutcome(session, revised)).toBe("same")
+		expect(await editor.execute({ type: "review.acceptAll" })).toBe(true)
+		expect(session.state.doc.childCount).toBe(4)
+		expect(finalText(session.state.doc)).toEqual(revised)
+		expect(await editor.execute({ type: "history.undo" })).toBe(true)
+		expect(await editor.execute({ type: "review.rejectAll" })).toBe(true)
+		expect(finalText(session.state.doc)).toEqual([`${words("c d", 700)} `, words("e f", 700), words("i j", 20), "same cell", "Z"])
+	})
+
 	it("adds what follows a table ending the body after the table, not in its last cell", async () => {
 		const { editor } = await roundTrip({ body: `<w:tbl><w:tr>${cell("A")}${cell("B")}</w:tr></w:tbl>` }, ["A", "B", "N1", "N2"])
 		const doc = editor.body.session.state.doc
@@ -205,6 +436,13 @@ describe("review.compare", () => {
 		await roundTrip({ body: p("Before") + table + p("After") }, ["Before", "C", "D", "After"])
 		await roundTrip({ body: p("Before") + table + p("After") }, ["Before", "After"])
 		await roundTrip({ body: p("Before") + table + p("After") }, ["Before", "A x", "B", "After"])
+	})
+
+	it("keeps the paragraph mark before paragraphs deleted with the table after them", async () => {
+		const table = `<w:tbl><w:tr>${cell("C1")}</w:tr></w:tbl>`
+
+		await roundTrip({ body: p("One") + p("Two") + p("Three") + table + p("Z") }, ["One more", "Z"])
+		await roundTrip({ body: p("One") + p("Two") + table + p("Z") }, ["One", "Z"])
 	})
 
 	it("deletes a row of empty cells when it is the only difference", async () => {
@@ -266,11 +504,182 @@ describe("review.compare", () => {
 	}, 120_000)
 
 	it("keeps what follows a locked block ending the body", async () => {
-		const { editor } = await roundTrip({ body: p("A") + '<w:altChunk r:id="rId99"/>' }, ["A", "", "N1", "N2"], false)
+		const { editor } = await roundTrip({ body: p("A") + '<w:altChunk r:id="rId99"/>' }, ["A", "N1", "N2"], false)
 		const doc = editor.body.session.state.doc
 
 		expect(doc.child(1).type).toBe(nodes.locked_block)
 		expect(finalText(doc)).toEqual(["A", "N1", "N2"])
+	})
+
+	it("reads a locked block as the paragraphs of the file", async () => {
+		const locked = (content: string): string =>
+			`<w:sdt><w:sdtPr><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent>${content}</w:sdtContent></w:sdt>`
+		const typed =
+			"<w:tbl><w:tr><w:sdt><w:sdtPr><w:date/></w:sdtPr><w:sdtContent><w:tc><w:p><w:r><w:t>Name</w:t></w:r></w:p></w:tc></w:sdtContent></w:sdt><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+		const spanning = '<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:t>Half a field</w:t></w:r></w:p>'
+
+		for (const block of [
+			locked(p("Clause one.") + p("Clause two.")),
+			locked(p("word ".repeat(600))),
+			locked(p("Clause one.") + `<w:tbl><w:tr>${cell("C1")}${cell("C2")}</w:tr></w:tbl>` + p("")),
+			typed,
+			`<w:customXml w:element="x">${p("One")}${p("Two")}</w:customXml>`,
+			'<w:altChunk r:id="rId99"/>',
+			spanning
+		]) {
+			const spec = { body: p("Fee is 10.") + block + p("End.") }
+			const { editor } = await open(spec)
+			const session = editor.body.session
+			const paragraphs = (await compareParagraphs(buildDocx(spec))) ?? []
+
+			expect(session.state.doc.child(1).type).toBe(nodes.locked_block)
+			expect(compareOutcome(session, paragraphs), block).toBe("same")
+			expect(await run(editor, ["Fee is 12.", ...paragraphs.slice(1)])).toBe(true)
+			expect(session.state.doc.childCount).toBe(3)
+			expect(finalText(session.state.doc)).toEqual(["Fee is 12.", "End."])
+		}
+	})
+
+	it("puts what a locked block gains after it", async () => {
+		const body =
+			p("A") +
+			`<w:sdt><w:sdtPr><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent>${p("Clause one.")}${p("Clause two.")}</w:sdtContent></w:sdt>`
+		const lock = "[Clause one./Clause two.]"
+
+		for (const [after, revised, accepted] of [
+			[p("Z"), ["A", "New", "Clause one.", "Clause two.", "Z"], `doc(<A><New>${lock}<Z>)`],
+			[p("Z"), ["A", "Clause one.", "New", "Clause two.", "Z"], `doc(<A>${lock}<New><Z>)`],
+			[p("Z"), ["A", "Clause one.", "Clause two.", "New", "Z"], `doc(<A>${lock}<New><Z>)`],
+			["", ["A", "Clause one.", "Clause two.", "New"], `doc(<A>${lock}<New>)`]
+		] as const) {
+			const result = await resolved({ body: body + after }, revised)
+
+			expect(result.accepted, JSON.stringify(revised)).toBe(accepted)
+			expect(result.rejected, JSON.stringify(revised)).toBe(result.original)
+		}
+	})
+
+	describe("paragraph marks deleted next to a container's edge", () => {
+		const change = 'w:author="B" w:date="2026-01-01T00:00:00Z"'
+		// A paragraph whose mark is deleted, its text kept or deleted too.
+		const unended = (text: string): string =>
+			`<w:p><w:pPr><w:rPr><w:del w:id="1" ${change}/></w:rPr></w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`
+		const gone = `<w:p><w:pPr><w:rPr><w:del w:id="2" ${change}/></w:rPr></w:pPr><w:del w:id="3" ${change}><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>`
+		const table = `<w:tbl><w:tr>${cell("C1")}${cell("C2")}</w:tr></w:tbl>`
+		const deletedTable = `<w:tbl><w:tr><w:trPr><w:del w:id="4" ${change}/></w:trPr>${cell("D1")}</w:tr></w:tbl>`
+		const control = (content: string): string => `<w:sdt><w:sdtContent>${content}</w:sdtContent></w:sdt>`
+
+		it("read alike in the file and in the open document", async () => {
+			for (const [body, read] of [
+				[p("A") + unended("Heading") + table + p("Z"), ["A", "Heading", "C1", "C2", "Z"]],
+				[p("A") + gone + table + p("Z"), ["A", "C1", "C2", "Z"]],
+				[p("A") + gone + gone + table + p("Z"), ["A", "C1", "C2", "Z"]],
+				[`<w:tbl><w:tr><w:tc>${p("X")}${unended("C1")}</w:tc>${cell("C2")}</w:tr></w:tbl>${p("Z")}`, ["X", "C1", "C2", "Z"]],
+				[`<w:tbl><w:tr><w:tc>${p("X")}${gone}</w:tc>${cell("C2")}</w:tr></w:tbl>${p("Z")}`, ["X", "", "C2", "Z"]],
+				[p("A") + control(p("S") + gone) + p("Z"), ["A", "S", "", "Z"]],
+				[p("A") + gone + control(p("S")) + p("Z"), ["A", "S", "Z"]],
+				[p("A") + unended("H") + '<w:altChunk r:id="rId99"/>' + p("Z"), ["A", "H", "Z"]],
+				[p("A") + unended("H") + `<w:customXml w:element="x">${p("One")}</w:customXml>` + p("Z"), ["A", "H", "One", "Z"]],
+				// Accepting takes the table out and joins across it.
+				[p("A") + unended("Head") + deletedTable + p("Z"), ["A", "HeadZ"]],
+				[p("A") + gone, ["A"]]
+			] as const) {
+				expect(await compareParagraphs(buildDocx({ body })), body).toEqual(read)
+				expect(await selfOutcome({ body }), body).toBe("same")
+
+				// As accepting the file's changes shows them.
+				const { editor } = await open({ body })
+
+				// False where nothing is accepted: a mark that joins nothing stays deleted.
+				await editor.execute({ type: "review.acceptAll" })
+
+				const kept: string[] = []
+
+				editor.body.session.state.doc.descendants(node => {
+					if (node.type === nodes.locked_block) kept.push(...(node.attrs["text"] === "" ? [] : [node.attrs["text"] as string]))
+					if (node.type === nodes.paragraph) kept.push(node.textContent)
+				})
+				expect(kept, body).toEqual(read)
+			}
+		})
+
+		it("read alike where a field over paragraphs locks them", async () => {
+			const char = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`
+			const begin = `${char("begin")}<w:r><w:instrText> INCLUDETEXT "x" </w:instrText></w:r>${char("separate")}`
+			const mark = `<w:pPr><w:rPr><w:del w:id="5" ${change}/></w:rPr></w:pPr>`
+			const shown = (text: string): string => `<w:r><w:t>${text}</w:t></w:r>`
+			const first = `<w:p>${begin}${shown("one")}</w:p>`
+			const last = `<w:p>${shown("three")}${char("end")}</w:p>`
+
+			for (const [body, read] of [
+				[p("A") + unended("H") + first + last + p("Z"), ["A", "Hone", "three", "Z"]],
+				[p("A") + gone + first + last + p("Z"), ["A", "one", "three", "Z"]],
+				[p("A") + first + `<w:p>${mark}${shown("two")}</w:p>` + last + p("Z"), ["A", "one", "twothree", "Z"]],
+				[p("A") + first + gone + last + p("Z"), ["A", "one", "three", "Z"]],
+				[p("A") + first + `<w:p>${mark}${char("end")}</w:p>` + p("Z"), ["A", "one", "Z"]],
+				[p("A") + first + `<w:p>${mark}${char("end")}</w:p>` + table + p("Z"), ["A", "one", "C1", "C2", "Z"]]
+			] as const) {
+				expect(await compareParagraphs(buildDocx({ body })), body).toEqual(read)
+				expect(await selfOutcome({ body }), body).toBe("same")
+
+				// Text goes before and after what is locked.
+				const result = await resolved({ body }, ["A", "New", ...read.slice(1, -1), "After", "Z"])
+
+				expect(result.accepted, body).toMatch(/^doc\(<A>.*<New>.*\[one\].*<After><Z>\)$/)
+				expect(result.accepted.match(/one|three/gu), body).toEqual(result.original.match(/one|three/gu))
+			}
+
+			// A locked paragraph left empty does not lock what it joins.
+			const { editor } = await open({ body: p("A") + first + `<w:p>${mark}${char("end")}</w:p>` + p("Last one") + p("Z") })
+
+			expect(await run(editor, ["A", "one", "Last two", "Z"])).toBe(true)
+			expect(structure(editor.body.session.state.doc)).toBe("doc(<A>[one][]<Last two><Z>)")
+		})
+
+		it("keeps a heading before a table out of its first cell", async () => {
+			const revised = (await compareParagraphs(buildDocx({ body: p("A") + unended("Heading") + table + p("Z") }))) ?? []
+			const { editor } = await open({ body: p("A") + p("Heading") + table + p("Z") })
+
+			expect(compareOutcome(editor.body.session, revised)).toBe("same")
+		})
+
+		it("reads what a comparison recorded as the revised version", async () => {
+			const { editor } = await open({ body: p("A") + p("gone") + table + p("Z") })
+			const revised = ["A", "C1", "C2", "Z"]
+
+			expect(await run(editor, revised)).toBe(true)
+			expect(compareOutcome(editor.body.session, revised)).toBe("same")
+			// The paragraph before the one deleted goes whole too.
+			expect(await run(editor, ["C1", "C2", "Z"])).toBe(true)
+			expect(await editor.execute({ type: "review.acceptAll" })).toBe(true)
+			expect(structure(editor.body.session.state.doc)).toBe("doc(table(table_row(table_cell(<C1>)table_cell(<C2>)))<Z>)")
+		})
+	})
+
+	it("reads spaces at the edges of a text without xml:space as the editor does", async () => {
+		const bare = (text: string): string => `<w:r><w:t>${text}</w:t></w:r>`
+		const field = (result: string): string =>
+			`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF here </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>${result}<w:r><w:fldChar w:fldCharType="end"/></w:r>`
+		const choice = `<mc:AlternateContent><mc:Choice Requires="wps">${bare("in ")}${bare("side")}</mc:Choice></mc:AlternateContent>`
+
+		for (const [body, read] of [
+			[`<w:p>${bare("foo ")}${bare("bar")}</w:p>`, ["foobar"]],
+			[`<w:p xml:space="preserve">${bare("foo ")}${bare("bar")}</w:p>`, ["foo bar"]],
+			// What the editor keeps as one object holds its text as written.
+			[`<w:p>${bare("See ")}${field(bare("a ") + bare("b"))}${bare(" now")}</w:p>`, ["Seea bnow"]],
+			[
+				`<w:p>${bare("See ")}<w:fldSimple w:instr=" REF here ">${bare("a ")}${bare("b")}</w:fldSimple>${bare(" now")}</w:p>`,
+				["Seea bnow"]
+			],
+			[`<w:p>${bare("foo ")}${choice}${bare(" bar")}</w:p>`, ["fooin sidebar"]],
+			[
+				`<w:sdt><w:sdtPr><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent><w:p>${bare("foo ")}${bare("bar")}</w:p>${p("x")}</w:sdtContent></w:sdt>${p("Z")}`,
+				["foobar", "x", "Z"]
+			]
+		] as const) {
+			expect(await compareParagraphs(buildDocx({ body })), body).toEqual(read)
+			expect(await selfOutcome({ body }), body).toBe("same")
+		}
 	})
 
 	it("compares table cells paragraph by paragraph", async () => {
@@ -352,6 +761,30 @@ describe("review.compare", () => {
 				expect(compareOutcome(editor.body.session, [shown])).toBe("same")
 				expect(await run(editor, [shown])).toBe(true)
 				expect(editor.body.session.state.doc).toBe(before)
+			}
+		})
+
+		it("compares a MACROBUTTON without a result as its display text", async () => {
+			const char = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`
+			const code = (value: string): string => `<w:r><w:instrText xml:space="preserve">${value}</w:instrText></w:r>`
+			const nested = `${char("begin")}${code(" REF name ")}${char("separate")}${text("your name")}${char("end")}`
+
+			for (const [field, shown] of [
+				[`${char("begin")}${code(" MACROBUTTON NoMacro [Click here] ")}${char("end")}`, "[Click here]"],
+				[`${char("begin")}${code(" MACROBUTTON NoMacro [Click here] ")}${char("separate")}${char("end")}`, "[Click here]"],
+				['<w:fldSimple w:instr=" MACROBUTTON NoMacro [Click here] "/>', "[Click here]"],
+				[`${char("begin")}${code(" MACROBUTTON NoMacro ")}${nested}${char("end")}`, "your name"]
+			] as const) {
+				const body = spec(`${text("Dear ")}${field}${text(", hello")}`)
+				const read = `Dear ${shown}, hello`
+				const { editor } = await open(body)
+				const session = editor.body.session
+
+				expect(await compareParagraphs(buildDocx(body)), field).toEqual([read])
+				expect(compareOutcome(session, [read]), field).toBe("same")
+				expect(await run(editor, [`Dear ${shown}, goodbye`])).toBe(true)
+				expect(finalText(session.state.doc), field).toEqual(["Dear , goodbye"])
+				expect(session.state.doc.child(0).children.find(node => node.type === nodes.field)?.attrs["result"]).toBe("")
 			}
 		})
 
@@ -453,7 +886,7 @@ describe("review.compare", () => {
 		expect(finalText(session.state.doc)).toEqual([...revised, "In a cell, changed", "After"])
 		expect(undoDepth(session.state)).toBe(1)
 		expect(await opened.editor.execute({ type: "review.rejectAll" })).toBe(true)
-		// The paragraph a body ending in a table keeps after it.
+		// A table ends the body: rejecting keeps one paragraph after it, empty.
 		expect(finalText(session.state.doc)).toEqual([...original, "In a cell", ""])
 	})
 
@@ -497,6 +930,8 @@ async function roundTrip(spec: SyntheticDocx, revised: readonly string[], exact 
 	expect(await run(editor, revised)).toBe(true)
 
 	const compared = finalText(session.state.doc)
+	// Rejecting what was added after a table ending the body keeps one paragraph after it, empty.
+	const kept = before.lastChild?.type === nodes.table && session.state.doc.lastChild?.type !== nodes.table ? [""] : []
 
 	if (session.state.doc === before) {
 		expect(compared).toEqual(revised)
@@ -510,7 +945,7 @@ async function roundTrip(spec: SyntheticDocx, revised: readonly string[], exact 
 	expect(hasMark(session.state.doc, "insertion")).toBe(false)
 	expect(await editor.execute({ type: "history.undo" })).toBe(true)
 	expect(await editor.execute({ type: "review.rejectAll" })).toBe(true)
-	expect(finalText(session.state.doc), JSON.stringify({ original, revised, body: spec.body })).toEqual(original)
+	expect(finalText(session.state.doc), JSON.stringify({ original, revised, body: spec.body })).toEqual([...original, ...kept])
 	expect(hasMark(session.state.doc, "insertion")).toBe(false)
 	expect(hasMark(session.state.doc, "deletion")).toBe(false)
 	expect(await editor.execute({ type: "history.undo" })).toBe(true)
@@ -525,17 +960,10 @@ function cell(text: string): string {
 describe("review.compare round trips", () => {
 	const WORDS = ["alpha", "beta", "gamma", "delta", "one", "two", "red", "blue"]
 
-	// Weak in its low bits: nearly every paragraph drawn is one word, "alpha". With rng() of ./mulberry32 the round
-	// trips fail: a paragraph inserted before one whose mark is deleted joins its neighbour, and a paragraph may be
-	// split over two table cells. Switch once comparisons get both right.
-	function generator(start: number) {
-		let seed = start
+	function generator(seed: number) {
+		const draw = rng(seed)
 
-		return (n: number): number => {
-			seed = (seed * 1103515245 + 12345) & 0x7fffffff
-
-			return seed % n
-		}
+		return (n: number): number => Math.floor(draw() * n)
 	}
 
 	function sentence(random: (n: number) => number): string {
@@ -576,9 +1004,26 @@ describe("review.compare round trips", () => {
 		}
 	})
 
+	it("rejects two comparisons in turn back to the original", async () => {
+		const random = generator(23)
+
+		for (let round = 0; round < 40; round++) {
+			const original = Array.from({ length: 1 + random(5) }, () => sentence(random))
+			const { editor } = await open({ body: original.map(text => p(text)).join("") })
+			const session = editor.body.session
+			const versions = [revise(original, random), revise(original, random)]
+
+			for (const revised of versions) await run(editor, revised.length === 0 ? [""] : revised)
+
+			// Refused when the second version is the original: nothing is left to reject.
+			await editor.execute({ type: "review.rejectAll" })
+			expect(finalText(session.state.doc), JSON.stringify({ original, versions })).toEqual(original)
+		}
+	})
+
 	// Paragraphs equal to each other inside and outside a table pair either way: these differ. A table keeps its
 	// cells unless whole rows go, so where paragraphs move into or out of one, cells may be left empty: never is
-	// any text lost or added.
+	// any text lost or added. (A paragraph whose words match on both sides of a cell's edge may still be split there.)
 	it("round-trips random paragraphs around a table", async () => {
 		const random = generator(5)
 		let count = 0

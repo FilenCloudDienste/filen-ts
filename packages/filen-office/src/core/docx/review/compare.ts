@@ -4,11 +4,13 @@ import { ReplaceStep, Transform } from "prosemirror-transform"
 import { bytesSource } from "../../opc/index"
 import { openDocxPackage } from "../package"
 import { Item, RevisionView, buildDocxModel, revisionHidden, type StoryPart } from "../model/index"
-import { REVISION_MARKS, docxSchema } from "../edit/schema"
+import { NO_SOURCE, REVISION_MARKS, docxSchema, tableEdge } from "../edit/schema"
+import type { FormatResolver } from "../edit/formats"
 import type { DocxEditorSession } from "../edit/session"
+import { shownFieldText } from "../layout/fields"
 import { MAX_COMPARE_PARAGRAPHS, MAX_COMPARE_TEXT, comparableText } from "../edit/commands/review"
 import { MAX_COPIED_SLOTS, RebuildStep, type Replace } from "../edit/invariants/core"
-import { isDeleted, prebuiltTracking, trackedDeletionOf } from "./track"
+import { MARK_FLAGS, isDeleted, prebuiltTracking, splitParagraphMark, trackedDeletionOf, withParagraphChange } from "./track"
 import type { Slicing } from "../../slicing"
 
 // Compare Documents (Word's Review > Compare, Writer's Edit > Track Changes > Compare Document): the body of the
@@ -18,10 +20,10 @@ import type { Slicing } from "../../slicing"
 // as it is, and inserted text takes the formatting where it goes. The revised version is a list of paragraphs (tabs as
 // "\t", line breaks as "\n", page and column breaks as "\f"), as compareParagraphs reads them from a .docx.
 // Tables keep their cells (a cell ends in a paragraph, and the revised version has no cells to add): a row whose
-// text all goes is deleted whole, paragraphs after a table ending the body go after it, and paragraphs a cell
-// loses otherwise leave it empty. A content control keeps its last paragraph (a tracked deletion cannot take its
-// mark), so one whose text all goes leaves an empty paragraph. Locked blocks stay; what follows one goes in
-// paragraphs of its own.
+// text all goes is deleted whole, paragraphs added before the first one of a table or content control go before it,
+// those after a table ending the body go after it, and paragraphs a cell loses otherwise leave it empty. A content
+// control keeps its last paragraph (a tracked deletion cannot take its mark), so one whose text all goes leaves an
+// empty paragraph. Locked blocks stay; what follows one goes in paragraphs of its own.
 
 const nodes = docxSchema.nodes
 const marks = docxSchema.marks
@@ -64,13 +66,13 @@ export async function compareParagraphs(bytes: Uint8Array, options: { readonly s
 
 	if (body === undefined || part === undefined) return undefined
 
-	const out: string[] = []
-	const state = { pending: "", total: 0 }
+	const reading = newReading()
 
-	if (!collect(part, body.item, out, state)) return undefined
-	if (state.pending !== "") out.push(state.pending)
+	if (!collect(part, body.item, reading)) return undefined
 
-	return out
+	endOpen(reading, true)
+
+	return reading.out
 }
 
 // The paragraphs of plain text (its lines), for compareTransaction; undefined past the limits.
@@ -89,6 +91,29 @@ export function compareTextParagraphs(text: string): string[] | undefined {
 	return lines.length > MAX_COMPARE_PARAGRAPHS || total > MAX_COMPARE_TEXT ? undefined : lines
 }
 
+// Paragraphs as read so far. `open`: the last one's mark is deleted, so it goes on in the next paragraph.
+interface Reading {
+	readonly out: string[]
+	pending: string
+	open: boolean
+	total: number
+}
+
+function newReading(): Reading {
+	return { out: [], pending: "", open: false, total: 0 }
+}
+
+// Ends the open paragraph where no paragraph follows: a deleted mark joins nothing over the edge of a table, cell or
+// content control. Left empty, the paragraph goes (`dropped`) before a block and last in the body, as Accept All
+// takes it out; a cell or content control keeps its last one. (Next to a table Accept All may leave one empty:
+// both sides leave it out.)
+function endOpen(reading: Reading, dropped: boolean): void {
+	if (reading.open && !(dropped && reading.pending === "")) reading.out.push(reading.pending)
+
+	reading.pending = ""
+	reading.open = false
+}
+
 // Block-level wrappers whose children are read in order (an AlternateContent's choices are one block each: none
 // is read).
 const BLOCK_CONTAINERS: ReadonlySet<number> = new Set([
@@ -105,54 +130,79 @@ const BLOCK_CONTAINERS: ReadonlySet<number> = new Set([
 ])
 
 // Appends the paragraphs inside `item`; false past the limits.
-function collect(part: StoryPart, item: number, out: string[], state: { pending: string; total: number }): boolean {
-	for (let child = part.firstChild(item); child >= 0; child = part.nextSibling(child)) {
-		const kind = part.kinds[child] ?? 0
-
-		if (part.hidden(child, RevisionView.Final)) continue
-
-		if (kind === Item.Paragraph) {
-			const text = comparable(part.paragraphText(child, RevisionView.Final))
-
-			state.total += text.length
-
-			// A deleted paragraph mark joins the paragraph to the next one.
-			if (part.paragraphMarkHidden(child, RevisionView.Final)) state.pending += text
-			else {
-				out.push(state.pending + text)
-				state.pending = ""
-			}
-
-			if (out.length > MAX_COMPARE_PARAGRAPHS || state.total > MAX_COMPARE_TEXT) return false
-		} else if (BLOCK_CONTAINERS.has(kind) && !collect(part, child, out, state)) return false
-	}
+function collect(part: StoryPart, item: number, reading: Reading): boolean {
+	for (let child = part.firstChild(item); child >= 0; child = part.nextSibling(child))
+		if (!collectBlock(part, child, reading)) return false
 
 	return true
 }
 
+// Appends the paragraphs of the block `item` (a paragraph's own); false past the limits.
+function collectBlock(part: StoryPart, item: number, reading: Reading): boolean {
+	const kind = part.kinds[item] ?? 0
+
+	if (kind === Item.Paragraph) {
+		const text = comparable(part.paragraphText(item, RevisionView.Final, undefined, true))
+
+		reading.total += text.length
+		reading.pending += text
+		reading.open = true
+
+		// A deleted paragraph mark joins the paragraph to the next one.
+		if (!part.paragraphMarkHidden(item, RevisionView.Final)) endOpen(reading, false)
+
+		return reading.out.length <= MAX_COMPARE_PARAGRAPHS && reading.total <= MAX_COMPARE_TEXT
+	}
+
+	// Range markers and the section's properties stand between paragraphs without parting them.
+	if ((kind >= Item.BookmarkStart && kind <= Item.CustomXmlRangeMarker) || kind === Item.SectionProperties) return true
+	if (kind === Item.Table && !showsRows(part, item)) return true
+
+	endOpen(reading, true)
+
+	if (!BLOCK_CONTAINERS.has(kind) || part.hidden(item, RevisionView.Final)) return true
+	if (!collect(part, item, reading)) return false
+
+	endOpen(reading, false)
+
+	return true
+}
+
+// Whether table `item` (or a wrapper of rows in one) has a row left: Accept All takes out one with none, joining
+// the paragraphs around it.
+function showsRows(part: StoryPart, item: number): boolean {
+	for (let child = part.firstChild(item); child >= 0; child = part.nextSibling(child)) {
+		if (part.hidden(child, RevisionView.Final)) continue
+		if (part.kinds[child] === Item.Row || (BLOCK_CONTAINERS.has(part.kinds[child] ?? 0) && showsRows(part, child))) return true
+	}
+
+	return false
+}
+
 // ---- the open document ----------------------------------------------------------------------------------------
 
-// A paragraph as compared: one or more paragraph nodes (a deleted paragraph mark joins a node to the next), or a
-// locked block (compared by its text, never changed).
+// A paragraph as compared: one or more paragraph nodes (a deleted paragraph mark joins a node to the next), or one
+// of locked content (compared by its text, never changed): of a locked block (the node of each of its paragraphs),
+// or joined of nodes some of which are locked paragraphs.
 interface Group {
 	readonly paragraphs: { readonly node: Node; readonly pos: number }[]
 	readonly locked: boolean
 	readonly text: string
 }
 
-function paragraphShownText(node: Node): string {
+function paragraphShownText(node: Node, part: StoryPart): string {
 	let out = ""
 
 	node.forEach(child => {
-		out += shownText(child)
+		out += shownText(child, part)
 	})
 
 	return out
 }
 
 // What an inline node shows as compared text: text not deleted, tabs, breaks, hyphens, symbols, field results, the
-// text of what is kept as its bytes.
-function shownText(child: Node): string {
+// text of what is kept as its bytes. `part` holds the sources of the document.
+function shownText(child: Node, part: StoryPart): string {
 	if (isDeleted(child)) return ""
 	if (child.isText) return child.text ?? ""
 
@@ -169,7 +219,7 @@ function shownText(child: Node): string {
 			return char > 0 && char <= 0x10ffff && (char < 0xd800 || char > 0xdfff) ? String.fromCodePoint(char) : ""
 		}
 		case nodes.field:
-			return comparable(child.attrs["result"] as string)
+			return comparable(fieldText(child, part))
 		case nodes.run_object:
 		case nodes.opaque_inline:
 			return comparable(child.attrs["text"] as string)
@@ -178,20 +228,75 @@ function shownText(child: Node): string {
 	}
 }
 
+// A field's text as paragraphText reads it: its result, else a MACROBUTTON's display text (read from the source, which
+// may hold other fields in it).
+function fieldText(field: Node, part: StoryPart): string {
+	const result = field.attrs["result"] as string
+	const src = field.attrs["src"] as number
+	const index = result !== "" || src === NO_SOURCE || field.attrs["simple"] === true ? -1 : part.fieldOf(src + 1)
+
+	return (index < 0 ? undefined : part.macroButtonDisplay(index)) ?? shownFieldText(result, field.attrs["instruction"] as string)
+}
+
 function markDeleted(node: Node): boolean {
 	return revisionHidden(node.attrs["revision"] as number, RevisionView.Final)
 }
 
-// The body's paragraphs in order (inside tables and content controls too), rows and cells deleted left out.
-function groupsOf(doc: Node): Group[] {
+// The body's paragraphs in order (inside tables and content controls too), rows and cells deleted left out, as
+// collect reads them from a file: `part` holds the sources of the document.
+function groupsOf(doc: Node, part: StoryPart): Group[] {
 	const out: Group[] = []
 	let open: { node: Node; pos: number }[] = []
 
-	const close = (): void => {
-		if (open.length === 0) return
+	// As endOpen. Locked paragraphs with text lock what is joined to them; ones without leave it as it is.
+	const close = (dropped: boolean): void => {
+		const free = open.filter(({ node }) => node.type !== nodes.locked_block)
+		let text = ""
+		let held = free.length === 0
 
-		out.push({ paragraphs: open, locked: false, text: open.map(part => paragraphShownText(part.node)).join("") })
+		for (const { node } of open) {
+			const own = node.type === nodes.locked_block ? lockedText(node) : paragraphShownText(node, part)
+
+			text += own
+			held ||= own !== "" && node.type === nodes.locked_block
+		}
+
+		if (open.length > 0 && (!dropped || text !== "")) out.push({ paragraphs: held ? open : free, locked: held, text })
+
 		open = []
+	}
+
+	// A locked paragraph's text.
+	const lockedText = (node: Node): string =>
+		comparable(part.paragraphText(node.attrs["src"] as number, RevisionView.Final, undefined, true))
+
+	const locked = (node: Node, pos: number): void => {
+		const src = node.attrs["src"] as number
+
+		if (src !== NO_SOURCE && part.kinds[src] === Item.Paragraph) {
+			open.push({ node, pos })
+
+			if (!part.paragraphMarkHidden(src, RevisionView.Final)) close(false)
+
+			return
+		}
+
+		if (src !== NO_SOURCE && part.kinds[src] === Item.Table && !showsRows(part, src)) return
+
+		close(true)
+
+		if (src === NO_SOURCE) {
+			out.push({ paragraphs: [{ node, pos }], locked: true, text: comparable(node.attrs["text"] as string) })
+
+			return
+		}
+
+		const reading = newReading()
+
+		collectBlock(part, src, reading)
+		endOpen(reading, false)
+
+		for (const text of reading.out) out.push({ paragraphs: [{ node, pos }], locked: true, text })
 	}
 
 	const walk = (parent: Node, start: number): void => {
@@ -201,23 +306,21 @@ function groupsOf(doc: Node): Group[] {
 			if (child.type === nodes.paragraph) {
 				open.push({ node: child, pos })
 
-				if (!markDeleted(child)) close()
-			} else if (child.type === nodes.locked_block) {
-				close()
-				out.push({ paragraphs: [{ node: child, pos }], locked: true, text: comparable(child.attrs["text"] as string) })
-			} else if (!child.isLeaf) {
-				close()
-
+				if (!markDeleted(child)) close(false)
+			} else if (child.type === nodes.locked_block) locked(child, pos)
+			else if (!child.isLeaf) {
 				if ((child.type === nodes.table_row || child.type === nodes.table_cell) && markDeleted(child)) return
+				if (child.type === nodes.table && child.children.every(markDeleted)) return
 
+				close(true)
 				walk(child, pos + 1)
-				close()
+				close(false)
 			}
 		})
 	}
 
 	walk(doc, 0)
-	close()
+	close(true)
 
 	return out
 }
@@ -460,7 +563,7 @@ interface Token {
 	readonly parts?: readonly number[]
 	// A paragraph end: the group it ends.
 	readonly group?: number
-	// A locked block's text (`to` is the block's end): what follows it goes in paragraphs of its own.
+	// Locked text (`to` is the end of its last block): what follows it goes in paragraphs of its own.
 	readonly locked?: boolean
 	// A paragraph end before a table: where its group starts, deleted whole with it when all its text goes.
 	readonly whole?: number
@@ -474,16 +577,24 @@ interface Cursor {
 }
 
 // The open document's tokens of group `index` and its paragraph end.
-function groupTokens(doc: Node, groups: readonly Group[], index: number, interner: Interner, out: Token[]): void {
+function groupTokens(work: Work, index: number, out: Token[]): void {
+	const { doc, part, groups, interner } = work
 	const group = groups[index]
 
 	if (group === undefined) return
 
-	if (group.locked) {
-		const block = group.paragraphs[0]
-		const pos = block?.pos ?? 0
+	const last = group.paragraphs[group.paragraphs.length - 1]
 
-		out.push({ id: interner.unique(), from: pos, to: pos + (block?.node.nodeSize ?? 0), deletable: false, locked: true })
+	if (group.locked) {
+		const pos = group.paragraphs[0]?.pos ?? 0
+
+		out.push({
+			id: interner.unique(),
+			from: pos,
+			to: last === undefined ? pos : last.pos + last.node.nodeSize,
+			deletable: false,
+			locked: true
+		})
 		out.push({ id: PARAGRAPH_END, from: pos, to: pos, deletable: false, group: index })
 
 		return
@@ -497,7 +608,7 @@ function groupTokens(doc: Node, groups: readonly Group[], index: number, interne
 	for (const { node, pos } of group.paragraphs) {
 		node.forEach((child, offset) => {
 			const at = pos + 1 + offset
-			const shown = shownText(child)
+			const shown = shownText(child, part)
 
 			if (shown === "") return
 
@@ -517,7 +628,6 @@ function groupTokens(doc: Node, groups: readonly Group[], index: number, interne
 		pushToken(text, start, end, from, to, editable, interner, out)
 	})
 
-	const last = group.paragraphs[group.paragraphs.length - 1]
 	const end = last === undefined ? 0 : last.pos + last.node.nodeSize - 1
 	const next = groups[index + 1]?.paragraphs[0]
 	const joins =
@@ -527,10 +637,20 @@ function groupTokens(doc: Node, groups: readonly Group[], index: number, interne
 	else {
 		const start = group.paragraphs[0]?.pos ?? end
 
-		if (doc.resolve(end + 1).nodeAfter?.type === nodes.table)
-			out.push({ id: PARAGRAPH_END, from: end, to: end + 1, deletable: true, group: index, whole: start })
+		if (tableFollows(doc, end + 1)) out.push({ id: PARAGRAPH_END, from: end, to: end + 1, deletable: true, group: index, whole: start })
 		else out.push({ id: PARAGRAPH_END, from: end, to: end, deletable: false, group: index })
 	}
+}
+
+// Whether a table follows at `pos`, over paragraphs left empty by deletions (no groups: they go with their marks).
+function tableFollows(doc: Node, pos: number): boolean {
+	const $pos = doc.resolve(pos)
+	let index = $pos.index()
+	let next = $pos.nodeAfter
+
+	while (next?.type === nodes.paragraph && markDeleted(next)) next = $pos.parent.maybeChild(++index)
+
+	return next?.type === nodes.table
 }
 
 // Text [start, end) as tokens: split where its places break (text broken by something without text, a picture,
@@ -595,6 +715,9 @@ interface Edit {
 // What the comparison of the body works with and gathers.
 interface Work {
 	readonly doc: Node
+	// The sources of the document.
+	readonly part: StoryPart
+	readonly formats: FormatResolver
 	readonly groups: readonly Group[]
 	readonly paragraphs: readonly string[]
 	readonly interner: Interner
@@ -628,8 +751,9 @@ function revisedTokens(paragraphs: readonly string[], from: number, to: number, 
 
 // Where text goes once the open document's groups before `index` are passed: the start of group `index` (a
 // paragraph), else the end of the paragraph before it in the same container, else between blocks: before the
-// locked block `index`, or after what ends the body (a table or content control ending it whole).
-function cursorBefore(doc: Node, groups: readonly Group[], index: number): Cursor {
+// locked block `index`, or after what ends the body (a locked block, or a table or content control ending it whole).
+function cursorBefore(work: Work, index: number): Cursor {
+	const { doc, groups } = work
 	const group = groups[index]
 	const first = group?.paragraphs[0]
 
@@ -638,16 +762,76 @@ function cursorBefore(doc: Node, groups: readonly Group[], index: number): Curso
 	const before = groups[index - 1]
 	const last = before?.paragraphs[before.paragraphs.length - 1]
 
-	if (before === undefined || last === undefined) return { pos: first?.pos ?? 0, at: "block" }
+	if (before === undefined || last === undefined) return { pos: first?.pos ?? doc.content.size, at: "block" }
 
 	const $last = doc.resolve(last.pos)
 	const end = last.pos + last.node.nodeSize
+
+	if (first === undefined) {
+		// A locked block nothing is read of has no group.
+		for (let k = doc.childCount - 1, at = doc.content.size; k >= 0 && at > end; at -= doc.child(k).nodeSize, k--)
+			if (doc.child(k).type === nodes.locked_block) return { pos: at, at: "block" }
+	}
 
 	if (first !== undefined ? doc.resolve(first.pos).start() !== $last.start() : $last.depth > 0) {
 		return { pos: first !== undefined ? first.pos : $last.after(1), at: "block" }
 	}
 
-	return before.locked ? { pos: end, at: "block" } : { pos: end - 1, at: "end" }
+	// Right before a locked block the paragraph there may keep its properties to itself.
+	return before.locked || (first !== undefined && ownParagraph(last.node, work.formats))
+		? { pos: end, at: "block" }
+		: { pos: end - 1, at: "end" }
+}
+
+// Whether paragraphs going after paragraph `node` must not take its properties: a section break, a heading's, a list
+// item's, or a style's that another one follows (a title).
+function ownParagraph(node: Node, formats: FormatResolver): boolean {
+	return (
+		node.attrs["sectPr"] !== NO_SOURCE ||
+		formats.paragraph(node).props.outlineLevel !== undefined ||
+		formats.listOf(node) !== undefined ||
+		formats.nextStyle(node) !== undefined
+	)
+}
+
+// Where whole paragraphs going before group `index` go when it starts a table or content control: before the
+// outermost one it starts (at the end of the paragraph there, whose properties they take, or in paragraphs of
+// their own). Undefined when it starts none, and where the paragraphs would not be told apart again: between two
+// tables (a paragraph parts them), after a paragraph whose mark is deleted.
+function cursorOutside(work: Work, index: number): Cursor | undefined {
+	const { doc, groups, edits } = work
+	const first = groups[index]?.paragraphs[0]
+
+	if (first === undefined) return undefined
+
+	const before = groups[index - 1]
+	const last = before?.paragraphs[before.paragraphs.length - 1]
+	const end = last === undefined ? 0 : last.pos + last.node.nodeSize
+
+	// Right after the paragraph before it, in the same container.
+	if (last !== undefined && first.pos <= end) return undefined
+
+	const $first = doc.resolve(first.pos)
+	let depth = 0
+
+	for (let d = $first.depth; d > 0 && $first.before(d) >= end; d--)
+		if ($first.node(d).type === nodes.table || $first.node(d).type === nodes.sdt) depth = d
+
+	if (depth === 0) return undefined
+
+	const pos = $first.before(depth)
+
+	if (tableEdge(doc.resolve(pos).nodeBefore, true) && tableEdge($first.node(depth), false)) return undefined
+	if (last === undefined || end !== pos || before?.locked === true) return { pos, at: "block" }
+	if (markDeleted(last.node)) return undefined
+	if (ownParagraph(last.node, work.formats)) return { pos, at: "block" }
+
+	// Edits must not overlap: nothing goes into a paragraph deleted with its mark.
+	const start = before?.paragraphs[0]?.pos ?? last.pos
+
+	for (let k = edits.length - 1; k >= 0 && (edits[k]?.pos ?? -1) >= start; k--) if (edits[k]?.to === pos) return { pos, at: "block" }
+
+	return { pos: pos - 1, at: "end" }
 }
 
 // Paragraphs of a region differing in both versions are paired with the ones of the other version sharing most of
@@ -749,10 +933,10 @@ function regionEdits(work: Work, g0: number, g1: number, p0: number, p1: number)
 // The edits making groups [g0, g1) of the open document revised paragraphs [p0, p1), compared word by word as one
 // text.
 function textEdits(work: Work, g0: number, g1: number, p0: number, p1: number): void {
-	const { doc, groups, interner, edits, held } = work
+	const { groups, interner, edits, held } = work
 	const tokens: Token[] = []
 
-	for (let g = g0; g < g1; g++) groupTokens(doc, groups, g, interner, tokens)
+	for (let g = g0; g < g1; g++) groupTokens(work, g, tokens)
 
 	const revisedIds: number[] = []
 	const pieces: Piece[] = []
@@ -764,20 +948,36 @@ function textEdits(work: Work, g0: number, g1: number, p0: number, p1: number): 
 		Int32Array.from(revisedIds)
 	)
 	const paired = new Uint8Array(tokens.length)
-	let cursor = cursorBefore(doc, groups, g0)
+	let cursor = cursorBefore(work, g0)
 	let i = 0
 	let j = 0
-	// Whether none of the group read so far is kept.
+	// Whether none of the group read so far is kept, and the group.
 	let clean = true
+	let group = g0
 
 	// Past token `token` (kept or deleted): text goes right after it, or at the start of the next paragraph.
 	const pass = (token: Token): void => {
-		if (token.group !== undefined) clean = true
+		if (token.group !== undefined) {
+			clean = true
+			group = token.group + 1
+		}
 
 		cursor =
 			token.group !== undefined
-				? cursorBefore(doc, groups, token.group + 1)
+				? cursorBefore(work, token.group + 1)
 				: { pos: token.to, at: token.locked === true ? "block" : "inline" }
+	}
+
+	const insert = (at: Cursor, added: Piece[]): void => {
+		// At a paragraph's end the paragraph end comes first.
+		if (at.at === "end") {
+			if (added[added.length - 1] === PARAGRAPH_END) added.pop()
+
+			added.unshift(PARAGRAPH_END)
+		}
+
+		edits.push({ pos: at.pos, to: -1, pieces: added, block: at.at === "block" })
+		held.push(at.pos)
 	}
 
 	const gap = (iEnd: number, jEnd: number): void => {
@@ -805,16 +1005,12 @@ function textEdits(work: Work, g0: number, g1: number, p0: number, p1: number): 
 
 		if (j < jEnd) {
 			const added = pieces.slice(j, jEnd)
+			// Whole paragraphs before anything kept of the group.
+			const whole = clean ? added.lastIndexOf(PARAGRAPH_END) + 1 : 0
+			const outside = whole > 0 ? cursorOutside(work, group) : undefined
 
-			// At a paragraph's end the paragraph end comes first.
-			if (cursor.at === "end") {
-				if (added[added.length - 1] === PARAGRAPH_END) added.pop()
-
-				added.unshift(PARAGRAPH_END)
-			}
-
-			edits.push({ pos: cursor.pos, to: -1, pieces: added, block: cursor.at === "block" })
-			held.push(cursor.pos)
+			if (outside !== undefined) insert(outside, added.splice(0, whole))
+			if (added.length > 0) insert(cursor, added)
 		}
 
 		j = jEnd
@@ -865,7 +1061,8 @@ function endingRuns(groups: readonly Group[], tokens: readonly Token[], paired: 
 
 		const deleted = paired[t] !== 1 && token.deletable && token.to > token.from
 
-		if (!clean || groups[g]?.locked !== false) run = -1
+		// A paragraph before a table goes with its own mark; the first cell is another container.
+		if (!clean || groups[g]?.locked !== false || token.whole !== undefined) run = -1
 		else {
 			if (run < 0) {
 				run = g
@@ -1059,7 +1256,7 @@ function insertPieces(tr: Transform, edit: Edit): void {
 
 // Whether the body of `session` already reads as `paragraphs` (nothing to compare).
 export function documentReadsAs(session: DocxEditorSession, paragraphs: readonly string[]): boolean {
-	const groups = groupsOf(session.state.doc)
+	const groups = groupsOf(session.state.doc, session.story.part)
 
 	return groups.length === paragraphs.length && groups.every((group, k) => group.text === paragraphs[k])
 }
@@ -1124,13 +1321,22 @@ interface Op {
 
 function comparison(session: DocxEditorSession, paragraphs: readonly string[]): Transaction | "tooLarge" | null {
 	const state = session.state
-	const groups = groupsOf(state.doc)
+	const groups = groupsOf(state.doc, session.story.part)
 	const paragraphIds = new Interner()
 	const pairs = alignSequences(
 		Int32Array.from(groups, group => paragraphIds.id(group.text)),
 		Int32Array.from(paragraphs, text => paragraphIds.id(text))
 	)
-	const work: Work = { doc: state.doc, groups, paragraphs, interner: new Interner(), edits: [], held: [] }
+	const work: Work = {
+		doc: state.doc,
+		part: session.story.part,
+		formats: session.formats,
+		groups,
+		paragraphs,
+		interner: new Interner(),
+		edits: [],
+		held: []
+	}
 	let g = 0
 	let p = 0
 
@@ -1392,11 +1598,35 @@ function unitsOf(places: Places, ops: readonly Op[]): Unit[] | undefined {
 interface Recorded {
 	// [from, to] pairs in the open document (marked deleted), in the order recorded.
 	readonly marked: number[]
-	readonly paragraphs: number[]
+	// The ends of the content of the paragraphs whose mark is deleted.
+	readonly paragraphEnds: number[]
 	readonly rows: number[]
 	readonly equations: number[]
 	// The replaces inserting content, in the order recorded.
 	readonly insertions: Replace[]
+}
+
+// Gives the paragraph holding `pos` the paragraph mark of `tail`, joined to it (as the change tracker does): its
+// revisions are the ones of the mark that is left.
+function takeMark(transform: Transform, pos: number, tail: Node, session: DocxEditorSession): void {
+	const $pos = transform.doc.resolve(pos)
+	const paragraph = $pos.parent
+
+	if (paragraph.type !== nodes.paragraph) return
+
+	const own = splitParagraphMark(paragraph, session, undefined).first
+	const { revision, change } = splitParagraphMark(tail, session, undefined).later
+
+	transform.setNodeMarkup(
+		$pos.before(),
+		null,
+		{ ...paragraph.attrs, revision: own.revision | (revision & MARK_FLAGS) },
+		withParagraphChange(paragraph.marks, {
+			...own.change,
+			...(change.inserted === undefined ? {} : { inserted: change.inserted }),
+			...(change.deleted === undefined ? {} : { deleted: change.deleted })
+		})
+	)
 }
 
 // A unit's edits applied as the change tracker records them, on a copy of only the unit, its container's children
@@ -1454,6 +1684,8 @@ function unitReplaces(
 	for (const index of unit.ops) {
 		const op = ops[index] as Op
 		const before = transform.steps.length
+		// The paragraph a real deletion joins to the one it starts in.
+		let joined: Node | undefined
 
 		if (op.edit !== undefined) insertPieces(transform, { ...op.edit, pos: toMini(op.edit.pos) })
 		else {
@@ -1463,10 +1695,15 @@ function unitReplaces(
 
 			if (deletion.refused) return undefined
 
-			if (!deletion.kept) transform.delete(from, to)
-			else {
+			if (!deletion.kept) {
+				const tail = transform.doc.resolve(to).parent
+
+				if (tail.isTextblock && tail !== transform.doc.resolve(from).parent) joined = tail
+
+				transform.delete(from, to)
+			} else {
 				for (const [a, b] of deletion.marked) recorded.marked.push(toDoc(a), toDoc(b))
-				for (const at of deletion.paragraphs) recorded.paragraphs.push(toDoc(at))
+				for (const at of deletion.paragraphs) recorded.paragraphEnds.push(toDoc(at + (transform.doc.nodeAt(at)?.nodeSize ?? 1) - 1))
 				for (const at of deletion.rows) recorded.rows.push(toDoc(at))
 				for (const at of deletion.equations) recorded.equations.push(toDoc(at))
 				for (const [a, b] of [...deletion.real].reverse()) transform.delete(a, b)
@@ -1474,6 +1711,9 @@ function unitReplaces(
 		}
 
 		for (let k = before; k < transform.steps.length; k++) made.push({ step: k, insertion: op.edit !== undefined })
+
+		// After its steps are told: it moves nothing.
+		if (joined !== undefined) takeMark(transform, toMini(op.from), joined, session)
 	}
 
 	// Each step before the one made before it (edits go last first), inside the unit, so each reads the document
@@ -1563,7 +1803,7 @@ function trackedComparison(session: DocxEditorSession, ops: readonly Op[]): Tran
 	if (units === undefined || units.length === 0) return undefined
 
 	// Recorded last first, as the change tracker records the edits.
-	const recorded: Recorded = { marked: [], paragraphs: [], rows: [], equations: [], insertions: [] }
+	const recorded: Recorded = { marked: [], paragraphEnds: [], rows: [], equations: [], insertions: [] }
 	const byUnit: Replace[][] = []
 	const contents: Node[][] = []
 
@@ -1631,8 +1871,14 @@ function trackedComparison(session: DocxEditorSession, ops: readonly Op[]): Tran
 		if (replace.slice.size > 0) inserted.push(from, from + replace.slice.size)
 	}
 
+	const after = new Places(tr.doc)
 	const blocks = {
-		paragraphs: recorded.paragraphs.map(pos => mapping.map(pos, 1)),
+		// A paragraph split by an insertion keeps its mark on its last part.
+		paragraphs: recorded.paragraphEnds.flatMap(pos => {
+			const $end = after.at(mapping.map(pos, 1))
+
+			return after.node($end, $end.depth).isTextblock ? [after.start($end, $end.depth) - 1] : []
+		}),
 		rows: recorded.rows.map(pos => mapping.map(pos, 1)),
 		equations: recorded.equations.map(pos => mapping.map(pos, 1))
 	}
