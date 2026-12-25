@@ -3,6 +3,7 @@ import { D } from "../reader"
 import { plainParagraph } from "../text"
 import {
 	axisPosition,
+	axisSides,
 	categoryBand,
 	categoryPosition,
 	crossingValue,
@@ -13,28 +14,32 @@ import {
 } from "./axes"
 import { estimateHeight, estimateWidth, labelBody, PX_PER_PT, type ChartBuilder, type Rect } from "./builder"
 import { cacheLabels, type CachedValues, type ErrorBarData, type SeriesData } from "./data"
-import { labelText, placeLabel, pointConfig, seriesLabels, type PendingLabel } from "./labels"
+import { formatNumber } from "./format"
+import { placeLabel, pointConfig, pointText, seriesLabels, type PendingLabel } from "./labels"
 import type { Plot } from "./model"
 import { backgroundColor, mutedText } from "./palette"
+import { pieRadius, placeSliceLabel } from "./pieLabels"
 import { scaleFraction, scaleMinorTicks, scaleTicks } from "./scale"
 import { appendMarker, pointFill, pointOverridden, pointStroke, seriesName, type SeriesStyle } from "./series"
 import { trendFit, trendLabel, type TrendFit } from "./trend"
+import { radarPoints, seriesValue, type Blanks } from "./valueRange"
 import { EDGE_SHADE, SIDE_SHADE, pieTilt, type BarDepth } from "./view3d"
 
 // Drawing of each plot kind into the builder's list. Every series becomes one path item (plus one per
 // point painted differently), so a long series costs one paint and one item, not one per point.
-
-export type Blanks = "gap" | "zero" | "span"
 
 export interface PlotFrame {
 	readonly builder: ChartBuilder
 	readonly plot: Plot
 	readonly styles: ReadonlyMap<number, SeriesStyle>
 	readonly inner: Rect
+	// The file gives the size of `inner` itself (a manual layout of the inner plot area).
+	readonly manualInner: boolean
 	// Category (or x) and value (or y) axes; undefined for pies.
 	readonly categoryAxis: AxisState | undefined
 	readonly valueAxis: AxisState | undefined
 	readonly labels: PendingLabel[]
+	// How the plot draws its missing points (plotBlanks).
 	readonly blanks: Blanks
 	// Category names shared by the plot (from the first series with categories).
 	readonly categories: readonly string[]
@@ -108,16 +113,6 @@ function axisClamp(state: AxisState, position: number): number {
 	return clamp(position, Math.min(state.from, state.to), Math.max(state.from, state.to))
 }
 
-function seriesValue(series: SeriesData, index: number, blanks: Blanks): number {
-	const value = series.values.numbers?.[index] ?? Number.NaN
-
-	return Number.isNaN(value) && blanks === "zero" ? 0 : value
-}
-
-function valueFormat(series: SeriesData): string {
-	return series.values.formatCode
-}
-
 // Per-category sums for stacking: positive and negative totals, and the absolute total for percent.
 function categoryTotals(plot: Plot, count: number, blanks: Blanks): Float64Array {
 	const totals = new Float64Array(count)
@@ -164,10 +159,11 @@ function clipSegment(x0: number, y0: number, x1: number, y1: number, box: Rect, 
 		if (t0 > t1) return false
 	}
 
-	out[0] = x0 + t0 * dx
-	out[1] = y0 + t0 * dy
-	out[2] = x0 + t1 * dx
-	out[3] = y0 + t1 * dy
+	// An end inside keeps its exact position, so segments meeting there stay joined.
+	out[0] = t0 === 0 ? x0 : x0 + t0 * dx
+	out[1] = t0 === 0 ? y0 : y0 + t0 * dy
+	out[2] = t1 === 1 ? x1 : x0 + t1 * dx
+	out[3] = t1 === 1 ? y1 : y0 + t1 * dy
 
 	return true
 }
@@ -726,6 +722,9 @@ export function drawBars(frame: PlotFrame): void {
 			if (side ? barDx === 0 : barDy === 0) continue
 
 			for (const paint of [fill, side ? sideShade : edgeShade]) {
+				// Without a fill there is nothing to darken.
+				if (paint !== fill && fill < 0) continue
+
 				builder.begin()
 
 				for (const k of points) {
@@ -891,15 +890,14 @@ export function drawBars(frame: PlotFrame): void {
 			place(k, offset, lows[k] ?? 0, highs[k] ?? 0)
 
 			const share = totals === null ? Number.NaN : raw / ((totals[k] ?? 0) || 1)
-			const text = labelText(
-				config,
-				seriesName(series, order, frame.builder.chartText),
-				frame.categories[k] ?? "",
-				raw,
-				valueFormat(series),
-				share,
-				frame.builder.date1904
-			)
+			const text = pointText(builder, config, {
+				series,
+				index: k,
+				name: seriesName(series, order, builder.chartText),
+				category: frame.categories[k] ?? "",
+				value: raw,
+				share
+			})
 
 			if (text === "") continue
 
@@ -907,10 +905,28 @@ export function drawBars(frame: PlotFrame): void {
 			// Direction the bar grows in, in pixels along the value axis.
 			const grows = position.end - position.origin >= 0 ? 1 : -1
 			const tip = where === "inBase" ? position.origin : where === "ctr" ? (position.origin + position.end) / 2 : position.end
-			const outward = where === "outEnd" || where === "inBase" ? grows : -grows
+			const empty = Math.abs(position.end - position.origin) < NO_LENGTH
+			const outward = empty
+				? emptyBarSide(frame, category, value, base, lows[k] ?? 0, highs[k] ?? 0, where)
+				: where === "outEnd" || where === "inBase"
+					? grows
+					: -grows
 			const side = where === "ctr" ? "ctr" : vertical ? (outward > 0 ? "b" : "t") : outward > 0 ? "r" : "l"
 
-			frame.labels.push(placeLabel(text, config, vertical ? position.along : tip, vertical ? tip : position.along, side, series.node))
+			const label = placeLabel(
+				text,
+				config,
+				vertical ? position.along : tip,
+				vertical ? tip : position.along,
+				side,
+				series.node,
+				inner,
+				// Beside upright bars stands the next label; between lying ones few lines fit.
+				vertical ? Math.abs(band) : inner.w * 0.4
+			)
+
+			// Above an axis at the top of a chart without a title, the label would leave the chart.
+			frame.labels.push(empty && label.box.y < 0 ? { ...label, box: { ...label.box, y: 0 } } : label)
 		}
 	}
 
@@ -950,6 +966,50 @@ export function drawBars(frame: PlotFrame): void {
 		for (const entry of entries) paintSeriesFronts(entry)
 		for (const entry of entries) finish(entry)
 	}
+}
+
+// A bar shorter than this (px) has no length: its two ends differ by rounding at most.
+const NO_LENGTH = 1e-6
+
+// The direction (1 or -1, in pixels along the value axis) the label of a bar without a length goes: there is no inside,
+// so toward higher values, unless the category labels stand there. A negative bar cut off at the axis's end keeps its
+// side (its inner end faces the axis). `base` is the value bars start at, `low` and `high` the bar's own ends.
+function emptyBarSide(
+	frame: PlotFrame,
+	category: AxisState,
+	value: AxisState,
+	base: number,
+	low: number,
+	high: number,
+	where: string
+): number {
+	const up = value.to < value.from ? -1 : 1
+	const end = valuePosition(value, high)
+	const at = axisClamp(value, end)
+
+	if (where !== "inEnd" && high < 0 && high < low && at !== end) return -up
+
+	// On other segments of its stack: away from where their labels go.
+	if (Math.abs(at - valuePosition(value, base)) > NO_LENGTH) return where === "inEnd" ? up : -up
+
+	return categoryLabelsBeyond(frame, category, at, up) ? -up : up
+}
+
+// Whether the category labels stand right beside `at` (px along the value axis), in the direction `toward` (1 or -1).
+function categoryLabelsBeyond(frame: PlotFrame, category: AxisState, at: number, toward: number): boolean {
+	const { inner } = frame
+	const { deleted, labelPosition } = category.axis
+
+	if (category.table === 0 && (deleted || labelPosition === "none")) return false
+
+	const side = axisSides(category).labels
+
+	if (side !== (category.horizontal ? (toward < 0 ? "t" : "b") : toward < 0 ? "l" : "r")) return false
+
+	const atEdge = category.table > 0 || labelPosition === "low" || labelPosition === "high"
+	const edge = side === "t" ? inner.y : side === "b" ? inner.y + inner.h : side === "l" ? inner.x : inner.x + inner.w
+
+	return Math.abs((atEdge ? edge : category.line) - at) < 1
 }
 
 // One series of a bar plot, measured: its bars' offset in a cluster, each point's low and high value (high NaN where
@@ -1074,13 +1134,26 @@ function drawMarkers(builder: ChartBuilder, style: SeriesStyle, xs: Float64Array
 	builder.end(marker.fill, marker.stroke, inner, 0, source)
 }
 
+// The x value of point `k` of a scatter or bubble series as its label shows it; its number (where it is drawn) in a
+// series without x values.
+function xName(frame: PlotFrame, series: SeriesData, k: number): string {
+	const { count, strings, numbers, formatCode } = series.categories
+
+	if (count === 0) return String(k + 1)
+	if (strings !== null) return strings[k] ?? ""
+
+	return formatNumber(numbers?.[k] ?? Number.NaN, frame.categoryAxis?.axis.format ?? formatCode, frame.builder.date1904)
+}
+
+// `ownX`: categories are named by the series' own x values, not the plot's shared category names.
 function pointLabels(
 	frame: PlotFrame,
 	series: SeriesData,
 	order: number,
 	xs: Float64Array,
 	ys: Float64Array,
-	fallback: "r" | "ctr" | "t"
+	fallback: "r" | "ctr" | "t",
+	ownX: boolean = false
 ): void {
 	const labels = seriesLabels(frame.builder, frame.plot.dataLabels, series.node)
 
@@ -1094,19 +1167,18 @@ function pointLabels(
 
 		if (config === undefined || !Number.isFinite(x) || !Number.isFinite(y)) continue
 
-		const text = labelText(
-			config,
-			seriesName(series, order, frame.builder.chartText),
-			frame.categories[k] ?? "",
-			raw,
-			valueFormat(series),
-			Number.NaN,
-			frame.builder.date1904
-		)
+		const text = pointText(frame.builder, config, {
+			series,
+			index: k,
+			name: seriesName(series, order, frame.builder.chartText),
+			category: ownX ? xName(frame, series, k) : (frame.categories[k] ?? ""),
+			value: raw,
+			share: Number.NaN
+		})
 		const where = config.position
 		const side = where === "t" || where === "b" || where === "l" || where === "r" || where === "ctr" ? where : fallback
 
-		if (text !== "") frame.labels.push(placeLabel(text, config, x, y, side, series.node))
+		if (text !== "") frame.labels.push(placeLabel(text, config, x, y, side, series.node, frame.inner))
 	}
 }
 
@@ -1127,8 +1199,7 @@ export function drawLinesOrAreas(frame: PlotFrame): void {
 	const stacked = plot.grouping === "stacked" || plot.grouping === "percentStacked"
 	const percent = plot.grouping === "percentStacked"
 	const area = plot.kind === "area"
-	// Areas treat blanks as zero; lines follow c:dispBlanksAs.
-	const blanks: Blanks = area ? "zero" : frame.blanks
+	const blanks = frame.blanks
 	const totals = percent ? categoryTotals(plot, count, blanks) : null
 	const cumulative = new Float64Array(count)
 	const base = crossingValue(value, category.axis)
@@ -1374,6 +1445,134 @@ function upDownBars(frame: PlotFrame, xs: Float64Array, open: SeriesRow | undefi
 	}
 }
 
+// How far (px) beyond the plot a point still counts as on its edge.
+const PLOT_EDGE = 0.5
+
+function grownRect(rect: Rect, by: number): Rect {
+	return { x: rect.x - by, y: rect.y - by, w: rect.w + by * 2, h: rect.h + by * 2 }
+}
+
+// The least and greatest pixel an axis shows points at. computeScale rounds the bounds the file gives, so a point on one
+// can lie a little beyond the plot.
+function shownSpan(state: AxisState, low: number, high: number): [number, number] {
+	const { axis, scale } = state
+
+	if (scale === undefined) return [low, high]
+
+	const ends = [
+		valuePosition(state, Math.min(scale.min, axis.min ?? scale.min)),
+		valuePosition(state, Math.max(scale.max, axis.max ?? scale.max))
+	]
+
+	return [Math.min(low, ...ends), Math.max(high, ...ends)]
+}
+
+// The plot with the room points on its edge need.
+function shownRect(inner: Rect, xAxis: AxisState, yAxis: AxisState): Rect {
+	const [left, right] = shownSpan(xAxis, inner.x, inner.x + inner.w)
+	const [top, bottom] = shownSpan(yAxis, inner.y, inner.y + inner.h)
+
+	return grownRect({ x: left, y: top, w: right - left, h: bottom - top }, PLOT_EDGE)
+}
+
+interface XyPoints {
+	// Every point's pixel, NaN where it has none.
+	readonly xs: Float64Array
+	readonly ys: Float64Array
+	// The same without the points beyond the plot, which draw no marker, bubble, label or error bar; the same arrays
+	// when there are none.
+	readonly shownXs: Float64Array
+	readonly shownYs: Float64Array
+	// The x values, for error bars and trendlines.
+	readonly xData: Float64Array | null
+}
+
+// The first `count` points of a scatter or bubble series; those in `area` show.
+function xyPoints(xAxis: AxisState, yAxis: AxisState, series: SeriesData, count: number, blanks: Blanks, area: Rect): XyPoints {
+	const xs = new Float64Array(count)
+	const ys = new Float64Array(count)
+	const numbers = series.categories.numbers
+	const xData = series.errorBars.length > 0 || series.trendlines.length > 0 ? new Float64Array(count) : null
+	const { x: left, y: top, w, h } = area
+	let shownXs = xs
+	let shownYs = ys
+
+	for (let k = 0; k < count; k++) {
+		// String x values plot at 1, 2, 3... as Office does.
+		const xValue = numbers === null ? k + 1 : (numbers[k] ?? Number.NaN)
+		const yValue = seriesValue(series, k, blanks)
+		const along = Number.isFinite(xValue) ? axisPosition(xAxis, xAxis.scale === undefined ? xValue - 1 : xValue) : Number.NaN
+		const across = Number.isFinite(yValue) ? valuePosition(yAxis, yValue) : Number.NaN
+
+		xs[k] = along
+		ys[k] = across
+
+		if (xData !== null) xData[k] = xValue
+
+		const beyond = along < left || along > left + w || across < top || across > top + h
+
+		if (beyond && shownXs === xs) {
+			shownXs = xs.slice()
+			shownYs = ys.slice()
+		}
+
+		if (shownXs !== xs) {
+			shownXs[k] = beyond ? Number.NaN : along
+			shownYs[k] = beyond ? Number.NaN : across
+		}
+	}
+
+	return { xs, ys, shownXs, shownYs, xData }
+}
+
+// A clip to `rect`, placed as the chart's items are. Call it outside begin() and end().
+function rectClip(builder: ChartBuilder, rect: Rect): number {
+	const list = builder.list
+	const { commandCount, coordCount } = list
+
+	builder.rect(rect.x, rect.y, rect.w, rect.h)
+
+	return list.clip(builder.matrix, commandCount, coordCount, false, -1)
+}
+
+// The line of a scatter series, cut at the edge of `area` where it runs to a point beyond it.
+function scatterLine(frame: PlotFrame, series: SeriesData, stroke: number, points: XyPoints, area: Rect): void {
+	const { builder, inner } = frame
+	const { xs, ys } = points
+	const smooth = smoothFlag(frame, series)
+	const span = frame.blanks === "span"
+
+	if (stroke < 0) return
+
+	if (points.shownXs === xs || smooth) {
+		// A curve is clipped as drawn, with room for the width of a line along the edge.
+		const room = (builder.list.strokes[stroke]?.width ?? 0) / 2
+		const clip = points.shownXs === xs ? -1 : rectClip(builder, grownRect(area, room))
+		const item = builder.list.itemCount
+
+		builder.begin()
+		polyline(builder, xs, ys, smooth, span, false)
+		builder.end(-1, stroke, inner, 0, series.node)
+
+		if (clip >= 0) builder.list.setItemClip(item, clip)
+
+		return
+	}
+
+	const pairs: number[] = []
+
+	for (let k = 0; k < xs.length; k++) {
+		const x = xs[k] ?? Number.NaN
+		const y = ys[k] ?? Number.NaN
+
+		if (!span || (Number.isFinite(x) && Number.isFinite(y))) pairs.push(x, y)
+	}
+
+	builder.begin()
+	clippedPolyline(builder, pairs, area)
+	builder.end(-1, stroke, inner, 0, series.node)
+}
+
 export function drawScatter(frame: PlotFrame): void {
 	const { builder, plot, inner, styles } = frame
 	const xAxis = frame.categoryAxis
@@ -1381,37 +1580,22 @@ export function drawScatter(frame: PlotFrame): void {
 
 	if (xAxis === undefined || yAxis === undefined) return
 
+	const area = shownRect(inner, xAxis, yAxis)
+
 	plot.series.forEach((series, order) => {
 		const style = styles.get(series.node)
 
 		if (style === undefined) return
 
-		const count = series.values.count
-		const xs = new Float64Array(count)
-		const ys = new Float64Array(count)
-		const xNumbers = series.categories.numbers
-		const overlays = series.errorBars.length > 0 || series.trendlines.length > 0
-		const xData = overlays ? new Float64Array(count) : null
+		const points = xyPoints(xAxis, yAxis, series, series.values.count, frame.blanks, area)
+		const { shownXs, shownYs, xData } = points
 
-		for (let k = 0; k < count; k++) {
-			// String x values plot at 1, 2, 3... as Office does.
-			const x = xNumbers === null ? k + 1 : (xNumbers[k] ?? Number.NaN)
-			const y = seriesValue(series, k, frame.blanks)
+		scatterLine(frame, series, style.stroke, points, area)
+		drawMarkers(builder, style, shownXs, shownYs, inner, series.node)
 
-			xs[k] = Number.isFinite(x) ? axisPosition(xAxis, xAxis.scale === undefined ? x - 1 : x) : Number.NaN
-			ys[k] = Number.isFinite(y) ? valuePosition(yAxis, y) : Number.NaN
+		if (xData !== null) xyOverlays(frame, series, style, xData, shownXs, shownYs)
 
-			if (xData !== null) xData[k] = x
-		}
-
-		builder.begin()
-		polyline(builder, xs, ys, smoothFlag(frame, series), frame.blanks === "span", false)
-		builder.end(-1, style.stroke, inner, 0, series.node)
-		drawMarkers(builder, style, xs, ys, inner, series.node)
-
-		if (xData !== null) xyOverlays(frame, series, style, xData, xs, ys)
-
-		pointLabels(frame, series, order, xs, ys, "r")
+		pointLabels(frame, series, order, shownXs, shownYs, "r", true)
 	})
 }
 
@@ -1438,30 +1622,28 @@ export function drawBubbles(frame: PlotFrame): void {
 	if (!(largest > 0)) return
 
 	const maxRadius = ((Math.min(inner.w, inner.h) / 4) * plot.bubbleScale) / 100 / 2
+	const area = shownRect(inner, xAxis, yAxis)
+	const points = plot.series.map(series =>
+		xyPoints(xAxis, yAxis, series, Math.min(series.values.count, series.sizes?.numbers?.length ?? 0), "gap", area)
+	)
+	// Where the axes leave points out, a bubble reaching past the plot is cut at its edge.
+	const cut = points.some(entry => entry.shownXs !== entry.xs)
+	let clip = -1
 
 	plot.series.forEach((series, order) => {
 		const style = frame.styles.get(series.node)
 		const sizes = series.sizes?.numbers
+		const placedPoints = points[order]
 
-		if (style === undefined || sizes === null || sizes === undefined) return
+		if (style === undefined || sizes === null || sizes === undefined || placedPoints === undefined) return
 
-		const count = Math.min(series.values.count, sizes.length)
-		const xs = new Float64Array(count)
-		const ys = new Float64Array(count)
+		const { shownXs: xs, shownYs: ys, xData } = placedPoints
+		const count = xs.length
 		const radii = new Float64Array(count)
-		const xNumbers = series.categories.numbers
 		const drawn: number[] = []
-		const xData = series.errorBars.length > 0 || series.trendlines.length > 0 ? new Float64Array(count) : null
 
 		for (let k = 0; k < count; k++) {
-			const x = xNumbers === null ? k + 1 : (xNumbers[k] ?? Number.NaN)
-			const y = series.values.numbers?.[k] ?? Number.NaN
 			const size = sizes[k] ?? Number.NaN
-
-			xs[k] = Number.isFinite(x) ? axisPosition(xAxis, xAxis.scale === undefined ? x - 1 : x) : Number.NaN
-			ys[k] = Number.isFinite(y) ? valuePosition(yAxis, y) : Number.NaN
-
-			if (xData !== null) xData[k] = x
 
 			if (!Number.isFinite(xs[k] ?? Number.NaN) || !Number.isFinite(ys[k] ?? Number.NaN) || !Number.isFinite(size)) continue
 			if (size === 0 || (size < 0 && !plot.negativeBubbles)) continue
@@ -1480,6 +1662,11 @@ export function drawBubbles(frame: PlotFrame): void {
 			const r = radii[k] ?? 0
 			// A negative bubble is drawn hollow, as Office does.
 			const negative = (sizes[k] ?? 0) < 0
+			const over = cut && (x - r < area.x || x + r > area.x + area.w || y - r < area.y || y + r > area.y + area.h)
+
+			if (over && clip < 0) clip = rectClip(builder, area)
+
+			const item = builder.list.itemCount
 
 			builder.begin()
 			builder.list.moveTo(x + r, y)
@@ -1494,11 +1681,13 @@ export function drawBubbles(frame: PlotFrame): void {
 				0,
 				series.node
 			)
+
+			if (over) builder.list.setItemClip(item, clip)
 		}
 
 		if (xData !== null) xyOverlays(frame, series, style, xData, xs, ys)
 
-		pointLabels(frame, series, order, xs, ys, "r")
+		pointLabels(frame, series, order, xs, ys, "r", true)
 	})
 }
 
@@ -1706,13 +1895,14 @@ export function drawPie(frame: PlotFrame): void {
 	const squash = tilt?.squash ?? 1
 	const rimShare = tilt?.thickness ?? 0
 	const cx = inner.x + inner.w / 2
-	const outer = Math.max(1, Math.min(inner.w / 2, inner.h / (2 * squash + rimShare)) / (1 + Math.min(400, maxExplosion) / 100))
+	const full = Math.max(1, Math.min(inner.w / 2, inner.h / (2 * squash + rimShare)) / (1 + Math.min(400, maxExplosion) / 100))
+	// A 3D pie's c:view3D rotY turns it in place of c:firstSliceAng.
+	const startAngle = ((plot.firstSliceAngle + (tilt?.turn ?? 0) - 90) * Math.PI) / 180
+	const outer = plot.kind === "pie" ? pieRadius(frame, full, startAngle, squash, rimShare) : full
 	const rim = outer * rimShare
 	const cy = inner.y + (inner.h - rim) / 2
 	const hole = plot.kind === "doughnut" ? (outer * plot.holeSize) / 100 : 0
 	const thickness = (outer - hole) / rings.length
-	// A 3D pie's c:view3D rotY turns it in place of c:firstSliceAng.
-	const startAngle = ((plot.firstSliceAngle + (tilt?.turn ?? 0) - 90) * Math.PI) / 180
 	const slices: TiltedSlice[] = []
 
 	rings.forEach((series, ring) => {
@@ -1790,35 +1980,18 @@ export function drawPie(frame: PlotFrame): void {
 
 			if (config === undefined) continue
 
-			const text = labelText(
-				config,
-				seriesName(series, ring, builder.chartText),
-				frame.categories[k] ?? "",
-				values?.[k] ?? 0,
-				valueFormat(series),
-				v / total,
-				builder.date1904
-			)
+			const text = pointText(builder, config, {
+				series,
+				index: k,
+				name: seriesName(series, ring, builder.chartText),
+				category: frame.categories[k] ?? "",
+				value: values?.[k] ?? 0,
+				share: v / total
+			})
 
 			if (text === "") continue
 
-			const where = config.position || "bestFit"
-			const outside = where === "outEnd" || (where === "bestFit" && sweep < 0.35)
-			const radius = outside ? r1 + 6 : where === "inEnd" ? r1 * 0.8 : where === "ctr" ? (r0 + r1) / 2 : r0 + (r1 - r0) * 0.65
-			const lx = x + radius * Math.cos(middle)
-			// Outside a 3D pie's front, below its rim.
-			const ly = y + radius * Math.sin(middle) * squash + (outside && Math.sin(middle) > 0 ? rim : 0)
-			const side = !outside
-				? "ctr"
-				: Math.abs(Math.cos(middle)) < 0.3
-					? Math.sin(middle) < 0
-						? "t"
-						: "b"
-					: Math.cos(middle) > 0
-						? "r"
-						: "l"
-
-			frame.labels.push(placeLabel(text, config, lx, ly, side, series.node))
+			frame.labels.push(placeSliceLabel({ text, config, middle, sweep, source: series.node }, { x, y, r0, r1, squash, rim }, inner))
 		}
 	})
 
@@ -1856,6 +2029,9 @@ function drawTiltedSlices(
 	// The faces `append` adds, in the slice's fill and again under `shade` (an empty path draws nothing).
 	const twice = (slice: TiltedSlice, shade: number, append: () => void): void => {
 		for (const paint of [slice.fill, shade]) {
+			// Without a fill there is nothing to darken.
+			if (paint !== slice.fill && slice.fill < 0) continue
+
 			builder.begin()
 			append()
 			builder.end(paint, paint === slice.fill ? slice.stroke : -1, box, 0, slice.source)
@@ -2004,16 +2180,19 @@ export function drawRadar(frame: PlotFrame): void {
 		builder.end(-1, spokeStroke, box, 0, category.axis.node)
 	}
 
-	plot.series.forEach((series, order) => {
+	const blanks = frame.blanks
+
+	plot.series.forEach((series, position) => {
 		const style = styles.get(series.node)
 
 		if (style === undefined) return
 
 		const xs = new Float64Array(count).fill(Number.NaN)
 		const ys = new Float64Array(count).fill(Number.NaN)
+		const points = radarPoints(series, count, blanks)
 
-		for (let k = 0; k < Math.min(count, series.values.count); k++) {
-			const v = seriesValue(series, k, plot.filled ? "zero" : frame.blanks)
+		for (let k = 0; k < points; k++) {
+			const v = seriesValue(series, k, blanks)
 
 			if (!Number.isFinite(v)) continue
 
@@ -2021,11 +2200,16 @@ export function drawRadar(frame: PlotFrame): void {
 			ys[k] = cy + reach(v) * Math.sin(angles[k] ?? 0)
 		}
 
+		// Spanned blanks close the ring over missing spokes; else it is open at each gap, walked from the first one so
+		// the run through the first spoke stays whole.
+		const gap = blanks === "span" ? -1 : xs.findIndex(x => Number.isNaN(x))
+		const order = gap < 0 ? null : Uint32Array.from({ length: count }, (_, j) => (gap + 1 + j) % count)
+
 		builder.begin()
-		polyline(builder, xs, ys, false, false, true)
+		polyline(builder, xs, ys, false, gap < 0, gap < 0, order)
 		builder.end(plot.filled ? style.fill : -1, style.stroke, box, ItemFlag.EVEN_ODD, series.node)
 		drawMarkers(builder, style, xs, ys, box, series.node)
-		pointLabels(frame, series, order, xs, ys, "t")
+		pointLabels(frame, series, position, xs, ys, "t")
 	})
 
 	if (!value.axis.deleted && value.axis.labelPosition !== "none") {

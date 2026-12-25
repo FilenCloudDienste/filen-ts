@@ -122,6 +122,28 @@ describe("3D bars", () => {
 		expect(filledWith(list, rgba("000000", 0.35)).length).toBeGreaterThan(0)
 	})
 
+	it("draws no faces for bars without a fill, only the outline of outlined ones", () => {
+		const bare = (spPr: string, extra: string = "") =>
+			`<c:ser><c:idx val="0"/><c:order val="0"/><c:spPr>${spPr}</c:spPr>${extra}<c:cat>${strings(CATS)}</c:cat><c:val>${numbers([2, 2, 2])}</c:val></c:ser>`
+		const outline = '<a:ln w="12700"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln>'
+		const stacked = (base: string) =>
+			convert(bars("bar3DChart", "stacked", base + series(1, "445566", [1, 1, 1]), '<c:overlap val="100"/>')).list
+		const alone = (base: string) => convert(bars("bar3DChart", "clustered", base)).list
+		const shades = (list: DrawingList) => [...filledWith(list, rgba("000000", 0.15)), ...filledWith(list, rgba("000000", 0.35))].length
+
+		// The visible segment's top and side only.
+		expect(shades(stacked(bare("<a:noFill/><a:ln><a:noFill/></a:ln>")))).toBe(2)
+		expect(shades(alone(bare("<a:noFill/>")))).toBe(0)
+		expect(shades(alone(bare(`<a:noFill/>${outline}`)))).toBe(0)
+		expect(strokedWith(alone(bare(`<a:noFill/>${outline}`)), rgba("FF0000"))).toHaveLength(3)
+
+		// A point without a fill of its own.
+		const point = '<c:dPt><c:idx val="1"/><c:spPr><a:noFill/></c:spPr></c:dPt>'
+		const filled = '<a:solidFill><a:srgbClr val="112233"/></a:solidFill>'
+
+		expect(shades(alone(bare(filled, point)))).toBe(2)
+	})
+
 	it("draws bars flat when the view shows them face on", () => {
 		const { list } = convert(
 			bars("bar3DChart", "clustered", series(0, "112233", [1, 2, 3])),
@@ -317,6 +339,18 @@ describe("3D pies", () => {
 		const { list } = pie("", '<c:explosion val="20"/>')
 
 		expect(filledWith(list, rgba("000000", 0.15)).length).toBeGreaterThan(0)
+	})
+
+	it("draws no rim or cut faces for a slice without a fill", () => {
+		const point = (k: number) => `<c:dPt><c:idx val="${k}"/><c:explosion val="20"/><c:spPr><a:noFill/></c:spPr></c:dPt>`
+		const shades = (extra: string) => {
+			const { list } = pie("", extra)
+
+			return filledWith(list, rgba("000000", 0.15)).length + filledWith(list, rgba("000000", 0.35)).length
+		}
+
+		expect(shades(point(2))).toBeGreaterThan(0)
+		expect(shades(point(0) + point(1) + point(2))).toBe(0)
 	})
 
 	it("draws a flat pie as before", () => {
