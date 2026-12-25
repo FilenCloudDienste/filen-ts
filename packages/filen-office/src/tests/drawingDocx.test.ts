@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { DocxDrawings } from "../core/docx/drawing"
 import { Item } from "../core/docx/index"
-import { ItemInt, ItemKind, rgba, rgbaHex } from "../core/drawingml/displayList"
+import { ItemFloat, ItemInt, ItemKind, rgba, rgbaHex } from "../core/drawingml/displayList"
 import { buildDocx, modelOf } from "./docxSynthetic"
 import { editedLayout } from "./pagedFixtures"
 
@@ -368,6 +368,37 @@ describe("docx drawing bridge", () => {
 		const result = await (await DocxDrawings.open(model)).drawing(info)
 
 		expect(result.kind === "drawing" ? result.lostEffects : "placeholder").toBe(1)
+	})
+
+	it("draws a group of lines without height in its frame", async () => {
+		const line = (x: number): string =>
+			`<wps:wsp><wps:cNvCnPr/><wps:spPr><a:xfrm><a:off x="${String(x)}" y="3780000"/><a:ext cx="381000" cy="0"/></a:xfrm><a:prstGeom prst="line"/><a:ln w="9525"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></wps:spPr><wps:bodyPr/></wps:wsp>`
+		const model = await modelOf({
+			body: `<w:p>${inline(
+				"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+				`<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="0"/><a:chOff x="4286250" y="3780000"/><a:chExt cx="952500" cy="0"/></a:xfrm></wpg:grpSpPr>${line(4286250)}${line(4857750)}</wpg:wgp>`,
+				952500,
+				0
+			)}</w:p>`
+		})
+		const info = model.drawings[0]
+
+		if (info === undefined) throw new Error("the group is read")
+
+		const result = await (await DocxDrawings.open(model)).drawing(info)
+
+		if (result.kind !== "drawing") throw new Error("the group converts")
+
+		const { list } = result
+
+		expect(
+			Array.from({ length: list.itemCount }, (_, item) =>
+				[ItemFloat.E, ItemFloat.F].map(field => Math.round(list.itemFloat(item, field)))
+			)
+		).toEqual([
+			[0, 0],
+			[60, 0]
+		])
 	})
 
 	it("reads the effects of the graphic's first element only", async () => {

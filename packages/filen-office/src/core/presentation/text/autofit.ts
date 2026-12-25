@@ -90,15 +90,17 @@ const GROWTH_TOLERANCE = EMU_PER_PX / 2
 // turned text), the edge its text is anchored to kept where it is, or its centre for centred text (as the text reads,
 // turned with the shape's rotation); justified text is anchored at the top. Text never mirrors: a horizontal flip
 // leaves its edges where they are, a vertical one turns it half round.
-// `scale`: the shape's EMU per slide EMU along that axis (a group's child space). Undefined when nothing changes,
-// and for stacked WordArt (its height is the column, not a line count).
+// `scale`: the shape's EMU per slide EMU along that axis (a group's child space). `mirrored`: the enclosing groups'
+// flips mirror that space, which the text undoes across the shape's width. Undefined when nothing changes, and for
+// stacked WordArt (its height is the column, not a line count).
 export function spAutoFitXfrm(
 	xfrm: Xfrm,
 	vertical: string,
 	box: { readonly width: number; readonly height: number },
 	needed: number,
 	scale = 1,
-	anchor: ResolvedBody["bodyPr"]["anchor"] = "t"
+	anchor: ResolvedBody["bodyPr"]["anchor"] = "t",
+	mirrored = false
 ): Xfrm | undefined {
 	if (vertical === "wordArtVert" || vertical === "wordArtVertRtl") return undefined
 
@@ -114,7 +116,7 @@ export function spAutoFitXfrm(
 	// on the left.
 	const away = anchor === "b" ? -1 : anchor === "ctr" ? 0 : 1
 	const half = xfrm.flipV ? -1 : 1
-	const dx = half * (turn === 0 ? 0 : turn === 270 || vertical === "mongolianVert" ? away : -away)
+	const dx = (mirrored ? -half : half) * (turn === 0 ? 0 : turn === 270 || vertical === "mongolianVert" ? away : -away)
 	const dy = half * (turn === 0 ? away : 0)
 	const angle = (xfrm.rot / 60_000) * (Math.PI / 180)
 	const cos = Math.cos(angle)

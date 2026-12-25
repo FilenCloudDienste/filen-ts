@@ -16,9 +16,9 @@ import { editableParagraphs } from "../../../core/presentation/text/editable"
 import type { DeckOp } from "../../../core/presentation/edit/ops"
 import { resolveShape } from "../../../core/presentation/inherit"
 import { refitNormAutofit, spAutoFitXfrm } from "../../../core/presentation/text/autofit"
-import { turnOf } from "../../../core/presentation/text/vertical"
-import { fontRequests, layoutBody, type LayoutOptions, type TextEnvironment } from "../../../core/presentation/text/body"
-import { chainParaProps, resolveBody, type BodyContext } from "../../../core/presentation/text/resolve"
+import { isStacked, turnOf } from "../../../core/presentation/text/vertical"
+import { fillsColumns, fontRequests, layoutBody, type LayoutOptions, type TextEnvironment } from "../../../core/presentation/text/body"
+import { chainParaProps, resolveBody, type BodyContext, type ResolvedBody } from "../../../core/presentation/text/resolve"
 import { transferableLayout } from "../../../core/presentation/text/transfer"
 import type { CallContext, EngineSession, TextCapability } from "../engine"
 import { writeTextMailbox } from "../textMailbox"
@@ -74,7 +74,9 @@ export async function layoutShapeText(
 	await found.prepare(fontRequests(resolved))
 
 	// The body being edited shows the fit its text will commit with (autofit.ts refits the committed body the same way).
-	const options = editLayoutOptions(found.options)
+	const node = session.deck.nodes.get(shape.slide)
+	const held = node === undefined || shape.cell !== undefined ? undefined : findShape(node.shapes, shape.id)?.shape
+	const options = columnOptions(found, resolved, held, editLayoutOptions(found.options))
 	const result =
 		found.refit && resolved.bodyPr.autofit === "normal"
 			? refitNormAutofit(resolved, found.box, found.environment, options).layout
@@ -131,15 +133,22 @@ export async function autofitOp(session: EngineSession, op: DeckOp, slicing: Sli
 	}
 
 	// A shape locked against moving keeps its box (its text is still edited).
-	if (at.shape.lock !== undefined && at.shape.lock !== "alternateContent" && at.shape.lock !== "unknownFrame") return op
+	if (boxLocked(at.shape)) return op
 
 	const xfrm = at.shape.xfrm ?? resolveShape(session.deck, node.ref, at.shape).xfrm
 
 	if (xfrm === undefined) return op
 
-	const needed = layoutBody(resolved, found.box, found.environment, found.options).height
-	const scale = childScale(node.shapes, at.parent, turnOf(bodyPr.vertical) !== 0)
-	const next = spAutoFitXfrm(xfrm, bodyPr.vertical, found.box, needed, scale, bodyPr.anchor)
+	const stacked = isStacked(bodyPr.vertical)
+	// The box is turned as the text the shape holds; stacked text is not.
+	const turned = stacked && turnOf(resolveBody(at.shape.text ?? op.body, found.context).bodyPr.vertical) !== 0
+	const box = turned ? { width: found.box.height, height: found.box.width } : found.box
+	const laid = layoutBody(resolved, box, found.environment, columnOptions(found, resolved, at.shape, found.options))
+	const { scale, mirrored } = childSpace(node.shapes, at.parent, turnOf(bodyPr.vertical) !== 0)
+	// A stacked shape grows down with its columns, which are never shorter than it is high.
+	const next = stacked
+		? spAutoFitXfrm(xfrm, "horz", box, laid.page.page.height, scale)
+		: spAutoFitXfrm(xfrm, bodyPr.vertical, box, laid.height, scale, bodyPr.anchor, mirrored)
 
 	return next === undefined
 		? op
@@ -151,14 +160,31 @@ function editLayoutOptions(options: LayoutOptions): LayoutOptions {
 	return { ...options, ellipsis: false }
 }
 
+function boxLocked(shape: ShapeNode): boolean {
+	return shape.lock !== undefined && shape.lock !== "alternateContent" && shape.lock !== "unknownFrame"
+}
+
+// `options` for a body edited in the shape `held`: a stacked shape as high as its one column grows with it.
+function columnOptions(found: ShapeTextContext, edited: ResolvedBody, held: ShapeNode | undefined, options: LayoutOptions): LayoutOptions {
+	return found.refit &&
+		held?.text !== undefined &&
+		!boxLocked(held) &&
+		isStacked(edited.bodyPr.vertical) &&
+		fillsColumns(resolveBody(held.text, found.context), found.box, found.environment, options)
+		? { ...options, columnsGrow: true }
+		: options
+}
+
 // fontScale and lnSpcReduction as the file writes them (1/100,000).
 function sameFit(a: number, b: number): boolean {
 	return Math.round(a * 100_000) === Math.round(b * 100_000)
 }
 
-// A group child's EMU per slide EMU along x (`horizontal`) or y: each enclosing group's child extent over its extent.
-function childScale(shapes: readonly ShapeNode[], parent: number, horizontal: boolean): number {
+// A group child's EMU per slide EMU along x (`horizontal`) or y: each enclosing group's child extent over its extent;
+// and whether the groups' flips mirror it.
+function childSpace(shapes: readonly ShapeNode[], parent: number, horizontal: boolean): { scale: number; mirrored: boolean } {
 	let scale = 1
+	let mirrored = false
 	let id = parent
 
 	while (id !== 0) {
@@ -171,11 +197,12 @@ function childScale(shapes: readonly ShapeNode[], parent: number, horizontal: bo
 		const child = horizontal ? xfrm?.chCx : xfrm?.chCy
 
 		if (extent !== undefined && child !== undefined && extent > 0 && child > 0) scale *= child / extent
+		if (xfrm !== undefined && xfrm.flipH !== xfrm.flipV) mirrored = !mirrored
 
 		id = group.parent
 	}
 
-	return scale
+	return { scale, mirrored }
 }
 
 // The editor's start on one shape's body. The slide is rendered for the shape's text matrix (the render also reads

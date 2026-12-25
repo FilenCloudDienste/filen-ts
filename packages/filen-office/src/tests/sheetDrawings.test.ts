@@ -3,7 +3,7 @@ import type { SheetChange, SheetCommand, SheetSessionApi } from "../core/sheet/p
 import type { DrawingAnchor } from "../core/xlsx/drawings/anchor"
 import type { SheetDrawingObject, SheetDrawings } from "../core/xlsx/drawings/feature"
 import { anchorBox, axisPositions, type AnchorBox } from "../core/xlsx/drawings/geometry"
-import { ItemKind, ItemInt, ITEM_INTS } from "../core/drawingml/displayList"
+import { ItemFloat, ItemKind, ItemInt, ITEM_FLOATS, ITEM_INTS } from "../core/drawingml/displayList"
 import { XlsxDocument } from "../core/xlsx/edit/document"
 import { buildFixture, cells, savedBytes } from "./sheetSessionFixtures"
 import { changeOf, entries, refusalOf, settle } from "./sheetNotesFixtures"
@@ -671,6 +671,48 @@ describe("sheet drawings", () => {
 
 		expect(object.kind).toBe("group")
 		expect(rendered?.kind === "drawing" && rendered.drawing.itemCount).toBe(2)
+		session.close()
+	})
+
+	it("draws a group of lines without height, and a line, at their anchor", async () => {
+		const line = (id: number, name: string, x: number, y: number, w: number): string =>
+			`<xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="${String(id)}" name="${name}"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>` +
+			`<xdr:spPr><a:xfrm><a:off x="${String(x)}" y="${String(y)}"/><a:ext cx="${String(w)}" cy="0"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:ln></xdr:spPr></xdr:cxnSp>`
+		const anchored = (content: string): string =>
+			`<xdr:absoluteAnchor><xdr:pos x="4286250" y="3780000"/><xdr:ext cx="1905000" cy="0"/>${content}<xdr:clientData/></xdr:absoluteAnchor>`
+		const group =
+			'<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="Group 1"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>' +
+			'<xdr:grpSpPr><a:xfrm><a:off x="4286250" y="3780000"/><a:ext cx="1905000" cy="0"/><a:chOff x="952500" y="190500"/><a:chExt cx="1905000" cy="0"/></a:xfrm></xdr:grpSpPr>' +
+			`${line(3, "A", 952500, 190500, 762000)}${line(4, "B", 2095500, 190500, 762000)}</xdr:grpSp>`
+		const { session, sheets } = await openDrawings(
+			buildFixture({
+				...DRAWINGS,
+				parts: {
+					...DRAWINGS.parts,
+					"xl/drawings/drawing1.xml": {
+						text: wsDr(anchored(group), anchored(line(5, "Line", 4286250, 3780000, 1905000))),
+						type: TYPES.drawing
+					}
+				}
+			})
+		)
+		const sheet = sheets[0] ?? 0
+		const drawings = await drawingsOf(session, sheet)
+		const places = async (name: string): Promise<number[][]> => {
+			const object = objectOf(drawings, name)
+			const rendered = await session.query("drawing.render", { sheet, key: object.key, stamp: object.stamp })
+			const drawing = rendered?.kind === "drawing" ? rendered.drawing : undefined
+
+			return Array.from({ length: drawing?.itemCount ?? 0 }, (_, item) =>
+				[ItemFloat.E, ItemFloat.F, ItemFloat.WIDTH].map(field => Math.round(drawing?.itemFloats[item * ITEM_FLOATS + field] ?? NaN))
+			)
+		}
+
+		expect(await places("Group 1")).toEqual([
+			[0, 0, 80],
+			[120, 0, 80]
+		])
+		expect(await places("Line")).toEqual([[0, 0, 200]])
 		session.close()
 	})
 

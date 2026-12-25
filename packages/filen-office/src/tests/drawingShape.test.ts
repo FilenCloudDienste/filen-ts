@@ -16,6 +16,8 @@ import { paintDrawingCanvas } from "../core/drawingml/canvas"
 import { drawingDataOf } from "../core/drawingml/data"
 import { convertGraphic, type ShapeContext } from "../core/drawingml/shape"
 import { convertSmartArt } from "../core/drawingml/smartart"
+import { childInParent } from "../core/presentation/groupSpace"
+import type { Xfrm } from "../core/presentation/model"
 import { parseXml, type XmlDocument } from "../core/xml/index"
 import { RecordingCanvas } from "./presentationCanvasRecorder"
 
@@ -255,6 +257,81 @@ describe("DrawingML shapes", () => {
 		expect([...first].map(value => Math.round(value))).toEqual([100, 0, 200, 100])
 		// The nested group's fill reaches the child through a:grpFill.
 		expect(paintOf(list, paths[1] ?? 0)).toEqual({ kind: "solid", color: rgba("0000FF") })
+	})
+
+	it("places the members of a group without height or width through its child space", () => {
+		// [x, y] of each member line's start and end on the page.
+		const lines = (list: DrawingList): number[][] =>
+			items(list, ItemKind.PATH).map(item => {
+				const f = (field: number): number => list.itemFloat(item, field)
+				const at = (x: number, y: number): number[] => [
+					f(ItemFloat.A) * x + f(ItemFloat.C) * y + f(ItemFloat.E),
+					f(ItemFloat.B) * x + f(ItemFloat.D) * y + f(ItemFloat.F)
+				]
+
+				return [...at(0, 0), ...at(f(ItemFloat.WIDTH), f(ItemFloat.HEIGHT))].map(value => Math.round(value * 1000) / 1000 + 0)
+			})
+		const box = (name: string, extent: string, x: number, y: number, w: number, h: number): string =>
+			`<a:${name} x="${String(x * EMU)}" y="${String(y * EMU)}"/><a:${extent} cx="${String(w * EMU)}" cy="${String(h * EMU)}"/>`
+		const line = (x: number, y: number, w: number, h: number): string =>
+			wsp(
+				`<a:xfrm>${box("off", "ext", x, y, w, h)}</a:xfrm><a:prstGeom prst="line"/><a:ln w="9525"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln>`
+			)
+		const group = (tag: string, attributes: string, own: string, child: string, members: string): string =>
+			`<wpg:${tag}><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm${attributes}>${own}${child}</a:xfrm></wpg:grpSpPr>${members}</wpg:${tag}>`
+		const top = (own: string, child: string, members: string, width: number, height: number): number[][] =>
+			lines(graphic(group("wgp", "", own, child, members), width * EMU, height * EMU).list)
+		const nested = (attributes: string, own: string, child: string, members: string): number[][] =>
+			top(
+				box("off", "ext", 0, 0, 400, 400),
+				box("chOff", "chExt", 0, 0, 200, 200),
+				group("grpSp", attributes, own, child, members),
+				400,
+				400
+			)
+		const across = line(100, 100, 80, 0) + line(220, 100, 80, 0)
+		const down = line(100, 100, 0, 80) + line(100, 220, 0, 80)
+
+		// The whole graphic, wherever its box lies in the host's space.
+		expect(top(box("off", "ext", 100, 100, 200, 0), box("chOff", "chExt", 100, 100, 200, 0), across, 200, 0)).toEqual([
+			[0, 0, 80, 0],
+			[120, 0, 200, 0]
+		])
+		expect(top(box("off", "ext", 0, 0, 0, 100), box("chOff", "chExt", 100, 100, 0, 200), down, 0, 100)).toEqual([
+			[0, 0, 0, 40],
+			[0, 60, 0, 100]
+		])
+		// In a group that doubles, moved from its child space and scaled along its length: the flat axis keeps the outer
+		// group's scale.
+		expect(nested("", box("off", "ext", 10, 20, 100, 0), box("chOff", "chExt", 100, 100, 200, 0), across)).toEqual([
+			[20, 40, 100, 40],
+			[140, 40, 220, 40]
+		])
+		expect(nested("", box("off", "ext", 10, 20, 0, 100), box("chOff", "chExt", 100, 100, 0, 200), down)).toEqual([
+			[20, 40, 20, 120],
+			[20, 160, 20, 240]
+		])
+		// Its turn and flips count too.
+		expect(nested(' rot="5400000"', box("off", "ext", 50, 50, 100, 0), box("chOff", "chExt", 100, 100, 200, 0), across)).toEqual([
+			[200, 0, 200, 80],
+			[200, 120, 200, 200]
+		])
+		expect(nested(' flipH="1"', box("off", "ext", 10, 20, 100, 0), box("chOff", "chExt", 100, 100, 200, 0), across)).toEqual([
+			[220, 40, 140, 40],
+			[100, 40, 20, 40]
+		])
+		// No box at all: the members lie in the outer group's space.
+		expect(nested("", box("off", "ext", 0, 0, 0, 0), box("chOff", "chExt", 0, 0, 0, 0), across)).toEqual([
+			[200, 200, 360, 200],
+			[440, 200, 600, 200]
+		])
+		expect(top(box("off", "ext", 0, 0, 0, 0), box("chOff", "chExt", 0, 0, 0, 0), across, 200, 0)).toEqual([
+			[100, 100, 180, 100],
+			[220, 100, 300, 100]
+		])
+		// A line of its own.
+		expect(lines(graphic(line(100, 100, 80, 0), 160 * EMU, 0).list)).toEqual([[0, 0, 160, 0]])
+		expect(lines(graphic(line(100, 100, 0, 80), 0, 160 * EMU).list)).toEqual([[0, 0, 0, 160]])
 	})
 
 	it("skips hidden shapes", () => {
@@ -580,6 +657,122 @@ describe("text in flipped shapes", () => {
 		expect(textItem(flipped).turn).toBeCloseTo(180, 3)
 		expect(bounds[0]).toBeCloseTo(100 - plain[2], 3)
 		expect(bounds[1]).toBeCloseTo(50 - plain[3], 3)
+	})
+})
+
+describe("text in flipped groups", () => {
+	const BODY = "<wps:txbx><w:txbxContent><w:p><w:r><w:t>Hi</w:t></w:r></w:p></w:txbxContent></wps:txbx>"
+	const degrees = 60_000
+	const own = (x: number, y: number, w: number, h: number, extra: Partial<Xfrm> = {}): Xfrm => ({
+		x: x * EMU,
+		y: y * EMU,
+		cx: w * EMU,
+		cy: h * EMU,
+		rot: 0,
+		flipH: false,
+		flipV: false,
+		...extra
+	})
+	const flips = (box: Xfrm): string =>
+		`${box.rot === 0 ? "" : ` rot="${String(box.rot)}"`}${box.flipH ? ' flipH="1"' : ""}${box.flipV ? ' flipV="1"' : ""}`
+	const placed = (box: Xfrm): string =>
+		`<a:off x="${String(box.x)}" y="${String(box.y)}"/><a:ext cx="${String(box.cx)}" cy="${String(box.cy)}"/>`
+	const shape = (box: Xfrm, bodyPr: string): string =>
+		wsp(`<a:xfrm${flips(box)}>${placed(box)}</a:xfrm><a:prstGeom prst="rtTriangle"/>`, BODY).replace("<wps:bodyPr/>", bodyPr)
+	const group = (tag: string, box: Xfrm, members: string): string =>
+		`<wpg:${tag}><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm${flips(box)}>${placed(box)}<a:chOff x="${String(box.x)}" y="${String(box.y)}"/><a:chExt cx="${String(box.cx)}" cy="${String(box.cy)}"/></a:xfrm></wpg:grpSpPr>${members}</wpg:${tag}>`
+	const page = own(0, 0, 400, 200)
+	// The text's corners as it reads them (its top left first), in the shape's groups and out of them.
+	const corners = (member: string): number[][] => {
+		const { at, rect } = textItem(graphic(group("wgp", page, member), page.cx, page.cy).list)
+
+		return [at(rect[0], rect[1]), at(rect[2], rect[1]), at(rect[2], rect[3]), at(rect[0], rect[3])]
+	}
+	const expectSame = (groups: readonly Xfrm[], child: Xfrm, bodyPr: string): void => {
+		const inside = corners(groups.reduceRight((member, box) => group("grpSp", box, member), shape(child, bodyPr)))
+		const outside = corners(
+			shape(
+				groups.reduceRight((box, parent) => childInParent(parent, box), child),
+				bodyPr
+			)
+		)
+		const label = JSON.stringify({ groups, child, bodyPr })
+
+		inside.forEach((point, k) => {
+			expect(point[0], label).toBeCloseTo(outside[k]?.[0] ?? NaN, 2)
+			expect(point[1], label).toBeCloseTo(outside[k]?.[1] ?? NaN, 2)
+		})
+
+		const [[ax = 0, ay = 0] = [], [bx = 0, by = 0] = [], , [dx = 0, dy = 0] = []] = inside
+
+		// Never mirrored: its right and its down turn the way the page's do.
+		expect((bx - ax) * (dy - ay) - (by - ay) * (dx - ax), label).toBeGreaterThan(0)
+	}
+	const FLIPS: readonly Partial<Xfrm>[] = [{}, { flipH: true }, { flipV: true }, { flipH: true, flipV: true }]
+	const TURNS = [0, 30, 90, 200]
+
+	it("lays the text as the shape shows it once ungrouped, never mirrored", () => {
+		for (const grouped of FLIPS)
+			for (const turn of [0, 40])
+				for (const member of FLIPS)
+					for (const rot of TURNS)
+						for (const bodyPr of ["<wps:bodyPr/>", '<wps:bodyPr rot="1800000"/>'])
+							expectSame(
+								[own(20, 20, 200, 120, { ...grouped, rot: turn * degrees })],
+								own(40, 30, 100, 50, { ...member, rot: rot * degrees }),
+								bodyPr
+							)
+	})
+
+	it("reads the flips of nested groups together", () => {
+		for (const outer of FLIPS)
+			for (const inner of FLIPS)
+				expectSame(
+					[own(20, 20, 200, 120, outer), own(30, 30, 140, 80, { ...inner, rot: 20 * degrees })],
+					own(40, 40, 100, 50, { rot: 30 * degrees }),
+					"<wps:bodyPr/>"
+				)
+	})
+
+	it("keeps upright text level in a flipped group", () => {
+		for (const grouped of FLIPS)
+			for (const member of FLIPS)
+				for (const rot of TURNS)
+					for (const bodyPr of ['<wps:bodyPr upright="1"/>', '<wps:bodyPr upright="1" rot="1800000"/>'])
+						expectSame([own(20, 20, 200, 120, grouped)], own(40, 30, 100, 50, { ...member, rot: rot * degrees }), bodyPr)
+	})
+
+	it("turns the text of a group flipped vertically half round and leaves that of one flipped horizontally level", () => {
+		const turn = (box: Partial<Xfrm>): number =>
+			textItem(graphic(group("wgp", { ...page, ...box }, shape(own(40, 30, 100, 50), "<wps:bodyPr/>")), page.cx, page.cy).list).turn
+
+		expect(turn({ flipH: true })).toBeCloseTo(0, 3)
+		expect(turn({ flipV: true })).toBeCloseTo(180, 3)
+		expect(turn({ flipH: true, flipV: true })).toBeCloseTo(180, 3)
+	})
+
+	it("keeps the text of a dsp:txXfrm box unmirrored in its place", () => {
+		const diagram = (flip: string): DrawingList =>
+			convertSmartArt(
+				context(),
+				xml(
+					`<dsp:drawing ${NS}><dsp:spTree><dsp:grpSpPr/><dsp:grpSp><dsp:grpSpPr><a:xfrm${flip}><a:off x="0" y="0"/><a:ext cx="1905000" cy="952500"/><a:chOff x="0" y="0"/><a:chExt cx="1905000" cy="952500"/></a:xfrm></dsp:grpSpPr>` +
+						'<dsp:sp modelId="{1}"><dsp:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"/></dsp:spPr>' +
+						"<dsp:txBody><a:bodyPr/><a:p><a:r><a:t>Hi</a:t></a:r></a:p></dsp:txBody>" +
+						'<dsp:txXfrm><a:off x="95250" y="95250"/><a:ext cx="476250" cy="190500"/></dsp:txXfrm></dsp:sp></dsp:grpSp></dsp:spTree></dsp:drawing>'
+				),
+				200 * EMU,
+				100 * EMU
+			)?.list ?? new DrawingList()
+		const corner = (list: DrawingList): number[] => {
+			const { at, rect } = textItem(list)
+
+			return [...at(rect[0], rect[1]), ...at(rect[2], rect[3])].map(value => Math.round(value * 1000) / 1000)
+		}
+
+		expect(corner(diagram(""))).toEqual([10, 10, 60, 30])
+		expect(corner(diagram(' flipH="1"'))).toEqual([140, 10, 190, 30])
+		expect(corner(diagram(' flipV="1"'))).toEqual([60, 90, 10, 70])
 	})
 })
 

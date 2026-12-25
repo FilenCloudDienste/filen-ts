@@ -736,7 +736,7 @@ class ShapeWalker {
 		const xfrm = readXfrm(reader, reader.child(grpSpPr, D.A, "xfrm"))
 		let child: Frame
 
-		if (xfrm === undefined || xfrm.childW === 0 || xfrm.childH === 0) {
+		if (xfrm === undefined) {
 			// No coordinate system of its own: children use the parent's.
 			child = { ...frame }
 		} else {
@@ -755,8 +755,9 @@ class ShapeWalker {
 				)
 			)
 
-			const scaleX = box.w / xfrm.childW
-			const scaleY = box.h / xfrm.childH
+			// Members on one straight line leave their group no extent on an axis, which it does not scale.
+			const scaleX = xfrm.childW === 0 ? frame.scaleX : box.w / xfrm.childW
+			const scaleY = xfrm.childH === 0 ? frame.scaleY : box.h / xfrm.childH
 
 			child = {
 				matrix,
@@ -977,6 +978,8 @@ class ShapeWalker {
 		const textXfrm = readXfrm(reader, txXfrm)
 		const xfrm = readXfrm(reader, reader.child(propertiesOf(reader, node, "spPr"), D.A, "xfrm"))
 		const turn = xfrm?.rotation ?? 0
+		// Flipped groups mirror their members' space, which the text undoes about its box's vertical middle.
+		const mirrored = frame.flipH !== frame.flipV
 
 		if (textXfrm !== undefined) {
 			const textBox = this.box(textXfrm, frame)
@@ -995,24 +998,30 @@ class ShapeWalker {
 				)
 			)
 			rect = [0, 0, textBox.w / EMU_PER_PX, textBox.h / EMU_PER_PX]
+
+			if (mirrored) textMatrix = multiply(textMatrix, [-1, 0, 0, 1, rect[2], 0])
 		} else {
 			// The text rectangle follows the flipped geometry, but the text never mirrors: it turns with the shape, and
 			// a vertical flip turns it half round, which maps y itself, so x is mirrored for exactly one of the flips.
 			const flipH = xfrm?.flipH ?? false
 			const flipV = xfrm?.flipV ?? false
-			const textTurn = flipV ? turn + 180 : turn
 			const w = box.w / EMU_PER_PX
 
 			textMatrix = multiply(
 				frame.matrix,
-				boxMatrix(box.x / EMU_PER_PX, box.y / EMU_PER_PX, w, box.h / EMU_PER_PX, textTurn, false, false)
+				boxMatrix(box.x / EMU_PER_PX, box.y / EMU_PER_PX, w, box.h / EMU_PER_PX, flipV ? turn + 180 : turn, false, false)
 			)
+
+			if (mirrored) textMatrix = multiply(textMatrix, [-1, 0, 0, 1, w, 0])
+
 			rect = textRect(program, evaluateGuides(program, box.w, box.h, adjust), box.w, box.h)
 
-			if (flipH !== flipV) rect = [w - rect[2], rect[1], w - rect[0], rect[3]]
+			if ((flipH !== flipV) !== mirrored) rect = [w - rect[2], rect[1], w - rect[0], rect[3]]
 
-			// bodyPr rot turns the text about the rectangle's centre; upright text first turns back to the page.
-			const extra = body.rotation - (body.upright ? textTurn : 0)
+			// bodyPr rot turns the text about the rectangle's centre; upright text first turns back by the turn the shape
+			// shows through its groups' flips.
+			const shown = (mirrored ? -turn : turn) + (frame.flipV !== flipV ? 180 : 0)
+			const extra = body.rotation - (body.upright ? shown : 0)
 			const half = ((extra % 180) + 180) % 180
 
 			if (extra % 360 !== 0) {
@@ -1188,7 +1197,7 @@ export function convertGraphic(
 		const xfrm = readXfrm(reader, reader.child(properties, D.A, "xfrm"))
 		let frame = rootFrame(width, height)
 
-		if (xfrm !== undefined && (xfrm.w > 0 || xfrm.h > 0)) {
+		if (xfrm !== undefined) {
 			// A straight line has no extent on one axis, which nothing scales.
 			const scaleX = xfrm.w > 0 ? (turned ? height : width) / xfrm.w : 1
 			const scaleY = xfrm.h > 0 ? (turned ? width : height) / xfrm.h : 1

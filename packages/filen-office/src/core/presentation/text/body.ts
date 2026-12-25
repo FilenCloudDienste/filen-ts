@@ -25,6 +25,7 @@ import {
 	TabLeader,
 	TabStops,
 	TextLayout,
+	clusterCount,
 	kinsokuLists,
 	kinsokuOf,
 	type Kinsoku,
@@ -44,7 +45,18 @@ import { ellipsized, linesShown } from "./ellipsis"
 import { assemblePage, MATH_OBJECT, PICTURE_BULLET_OBJECT, type PageObjects } from "./page"
 import type { ResolvedBody, ResolvedParagraph, TextFonts } from "./resolve"
 import { lineSpacing, paragraphSpace, PT_PX } from "./spacing"
-import { mirrorLines, splitUpright, stackUpright, turnOf } from "./vertical"
+import {
+	StackedStyles,
+	columnLength,
+	filled,
+	isStacked,
+	longestWord,
+	mirrorLines,
+	splitUpright,
+	stackUpright,
+	turnOf,
+	type StackedExtent
+} from "./vertical"
 
 // Lays out one DrawingML text body (resolved along its inheritance chain) into a TextPage the docx painters draw:
 // paragraphs through core/text's ParagraphBuilder and ParagraphLayouter, runs as TextStyles (the font of each
@@ -71,6 +83,8 @@ export interface LayoutOptions {
 	// false: a vertOverflow ellipsis body lays every line out uncut (the editor's caret moves through every line; a
 	// WordArt warp fits every line to the shape).
 	readonly ellipsis?: false
+	// The columns of a stacked shape sized to its text take its longest line, not only its longest word (columnLength).
+	readonly columnsGrow?: boolean
 }
 
 // Text runs one body may hold: larger bodies are refused before any layout.
@@ -229,6 +243,9 @@ interface SessionMath extends TextMath {
 // Per layout call: the style table, the page tables and the interning of both.
 class Session {
 	readonly styles: StyleTable
+	// What lines are laid out by, `styles` but for stacked text; the same ids.
+	readonly lines: StyleTable
+	readonly stacked: boolean
 	readonly decorations = new DecorationTable()
 	readonly docxStyles: DocxTextStyle[] = []
 	readonly paints: Paint[] = []
@@ -272,6 +289,8 @@ class Session {
 			env.cache,
 			options.lineMetrics === "face" || body.paragraphs.some(paragraph => fontIndependentOff(paragraph.pPr)) ? "hhea" : "gdi"
 		)
+		this.stacked = isStacked(body.bodyPr.vertical)
+		this.lines = this.stacked ? new StackedStyles(this.styles) : this.styles
 	}
 
 	paint(paint: Paint): number {
@@ -340,6 +359,8 @@ class Session {
 
 		const look = this.build(props, slot, sizeFactor, colorOverride, fontOverride, marker)
 		const id = this.styles.add(look.style)
+
+		if (this.stacked) this.lines.add(look.style)
 
 		this.looks.set(key, id)
 		this.docxStyles[id] = look.text
@@ -644,7 +665,9 @@ function appendBullet(
 	// beyond, the text follows it directly rather than going to the next default tab stop (LibreOffice 7.5, measured;
 	// ECMA and MS-OI29500 are silent).
 	const room = -firstLineIndent(pPr) / EMU_PX
-	const width = session.env.cache.width(session.styles.fontKey[style] ?? 0, text, 0, text.length)
+	const width = session.stacked
+		? clusterCount(text, 0, text.length) * (session.styles.em[style] ?? 0)
+		: session.env.cache.width(session.styles.fontKey[style] ?? 0, text, 0, text.length)
 
 	if (width < room) builder.tab(style)
 
@@ -730,7 +753,8 @@ function appendMath(session: Session, builder: ParagraphBuilder, omml: string, r
 		ascent: box.ascent,
 		descent: box.descent
 	})
-	builder.object(style, box.width, box.ascent, box.descent, id)
+	// Stacked text is laid out along its columns, where an upright equation takes its height.
+	builder.object(style, session.stacked ? box.ascent + box.descent : box.width, box.ascent, box.descent, id)
 
 	return true
 }
@@ -756,7 +780,8 @@ function geometryOf(
 	width: number,
 	spacing: ReturnType<typeof lineSpacing>,
 	wrap: boolean,
-	rtl: boolean
+	rtl: boolean,
+	stacked: boolean
 ): ParagraphGeometry {
 	const pPr: ParaProps = paragraph.pPr
 	let alignment = equationAlignment(paragraph) ?? ALIGNMENT[pPr.algn ?? "l"] ?? Alignment.START
@@ -764,6 +789,8 @@ function geometryOf(
 	// a:pPr@algn names physical sides; core/text's START is the right edge of a right-to-left paragraph.
 	if (rtl && alignment === Alignment.START) alignment = Alignment.END
 	else if (rtl && alignment === Alignment.END) alignment = Alignment.START
+	// Stacked characters keep their pitch: the justify family leaves them at the column's top.
+	else if (stacked && alignment >= Alignment.BOTH) alignment = Alignment.START
 
 	const stops: TabStop[] = (pPr.tabs ?? []).map(tab => ({
 		position: tab.pos / EMU_PX,
@@ -801,6 +828,9 @@ function fontIndependentOff(pPr: ParaProps): boolean {
 	return pPr.fontIndependentLineSpacing === false
 }
 
+// Takes the sum of two 32 bit floats to no less than the lengths they were rounded from.
+const FLOAT_CEIL = 1 + 2 ** -23
+
 // The width an unwrapped paragraph (wrap="none") is laid out in: one line per paragraph and line break.
 const UNWRAPPED = 1e7
 
@@ -808,7 +838,7 @@ export function layoutBody(
 	resolved: ResolvedBody,
 	// The text box (px): the text rectangle minus the insets, turned (width and height swapped) when turnOf(vert)
 	// turns the body, as the renderer places it.
-	box: { readonly width: number; readonly height: number },
+	textBox: { readonly width: number; readonly height: number },
 	env: TextEnvironment,
 	options: LayoutOptions = {}
 ): BodyLayout {
@@ -821,13 +851,14 @@ export function layoutBody(
 	const bodyPr = resolved.bodyPr
 	const normal = bodyPr.autofit === "normal"
 	const reduction = normal ? Math.max(0, bodyPr.lineSpacingReduction) : 0
+	const box = sizedColumns(bodyPr) ? stackedBox(resolved, textBox, env, options) : textBox
 	const given = layoutAt(resolved, box, env, options, normal ? Math.max(0.01, bodyPr.fontScale) : 1, reduction)
 
 	if (!normal || options.shrinkOnLayout !== true || !given.overflow) return given
 
 	// What must fit: the body without its trailing empty paragraphs (LibreOffice 7.5 leaves them out of the fit).
 	const fitted = withoutTrailingEmpty(resolved)
-	const stacked = bodyPr.vertical === "wordArtVert" || bodyPr.vertical === "wordArtVertRtl"
+	const stacked = isStacked(bodyPr.vertical)
 	const room = (stacked ? box.width : box.height) * FIT_ALLOWANCE
 	const fitsAt = (scale: number, spacing: number): boolean =>
 		layoutAt(fitted, box, env, options, scale, reduction, spacing).height <= room
@@ -844,6 +875,57 @@ export function layoutBody(
 	const whole = largestFit(scale => fitsAt(scale, scale), MIN_SCALE, given.scale) ?? MIN_SCALE
 
 	return layoutAt(resolved, box, env, options, whole, reduction)
+}
+
+// Whether a body's text is stacked in columns its shape is sized to.
+function sizedColumns(bodyPr: ResolvedBody["bodyPr"]): boolean {
+	return isStacked(bodyPr.vertical) && bodyPr.wrap && bodyPr.autofit === "shape"
+}
+
+// Whether a stacked shape sized to its text is just as high as its longest line: text typed on makes its columns longer
+// (LayoutOptions.columnsGrow), where a shape given another height wraps it.
+export function fillsColumns(
+	resolved: ResolvedBody,
+	box: { readonly width: number; readonly height: number },
+	env: TextEnvironment,
+	options: LayoutOptions
+): boolean {
+	const bodyPr = resolved.bodyPr
+
+	if (!sizedColumns(bodyPr)) return false
+
+	return filled(stackedExtent(resolved, box, env, options), box.height, columnsOf(bodyPr), Math.max(0, bodyPr.columnSpacing))
+}
+
+function stackedExtent(
+	resolved: ResolvedBody,
+	box: { readonly width: number; readonly height: number },
+	env: TextEnvironment,
+	options: LayoutOptions
+): StackedExtent {
+	const extent: StackedExtent = { word: 0, line: 0, cell: Infinity }
+
+	layoutAt({ ...resolved, bodyPr: { ...resolved.bodyPr, wrap: false, columns: 1 } }, box, env, options, 1, 0, 1, extent)
+
+	return extent
+}
+
+// The text box of a stacked body whose shape is sized to its text, as high as its columns are long (columnLength).
+function stackedBox(
+	resolved: ResolvedBody,
+	box: { readonly width: number; readonly height: number },
+	env: TextEnvironment,
+	options: LayoutOptions
+): { readonly width: number; readonly height: number } {
+	const extent = stackedExtent(resolved, box, env, options)
+	const columns = columnsOf(resolved.bodyPr)
+	const gap = Math.max(0, resolved.bodyPr.columnSpacing)
+
+	return { width: box.width, height: columnLength(extent, box.height, box.width, columns, gap, options.columnsGrow === true) }
+}
+
+function columnsOf(bodyPr: ResolvedBody["bodyPr"]): number {
+	return Math.max(1, Math.min(16, Math.trunc(bodyPr.columns)))
 }
 
 // The largest scale in [from, to] `fits` holds at, to within SHRINK_STEPS halvings; undefined when `from` does not fit.
@@ -899,18 +981,20 @@ function layoutAt(
 	scale: number,
 	reduction: number,
 	// The scale lines and paragraph spacing are laid out at: `scale`, or another where the glyphs alone shrink.
-	spacingScale = scale
+	spacingScale = scale,
+	// Takes what a stacked body's columns are measured by (laid out unwrapped).
+	extent?: StackedExtent
 ): BodyLayout {
 	const bodyPr = resolved.bodyPr
 	const vertical = bodyPr.vertical
 	const turn = turnOf(vertical)
-	const stacked = vertical === "wordArtVert" || vertical === "wordArtVertRtl"
+	const stacked = isStacked(vertical)
 	const sideways = vertical === "eaVert" || vertical === "mongolianVert"
 	// Stacked columns are laid out horizontally across the column's length (the box's height) first.
 	const frameWidth = Math.max(0, stacked ? box.height : box.width)
 	const frameHeight = Math.max(0, stacked ? box.width : box.height)
 	const session = new Session(env, resolved, scale, options, spacingScale / scale)
-	const layouter = new ParagraphLayouter(session.styles)
+	const layouter = new ParagraphLayouter(session.lines)
 	const builder = new ParagraphBuilder()
 	const out = new TextLayout()
 	const cursor = new LayoutCursor()
@@ -924,10 +1008,12 @@ function layoutAt(
 	const runEnds: number[] = []
 	const kept: number[] = []
 	const groups: number[] = []
-	const columns = Math.max(1, Math.min(16, Math.trunc(bodyPr.columns)))
+	const columns = columnsOf(bodyPr)
 	const gap = Math.max(0, bodyPr.columnSpacing)
 	const columnWidth = columns > 1 ? Math.max(1, (frameWidth - (columns - 1) * gap) / columns) : frameWidth
-	const wrap = bodyPr.wrap && !stacked
+	const wrap = bodyPr.wrap
+	// Per body column, its first line.
+	const columnLines = [0]
 	let column = 0
 	let y = 0
 	let previousAfter = 0
@@ -991,7 +1077,7 @@ function layoutAt(
 			// Only a column's first line is placed when it does not fit: later ones move to the next column.
 			const status = layouter.layout(
 				prepared,
-				geometryOf(paragraph, left, columnWidth, spacing, wrap, rtl),
+				geometryOf(paragraph, left, columnWidth, spacing, wrap, rtl, stacked),
 				out,
 				cursor,
 				y,
@@ -1002,7 +1088,7 @@ function layoutAt(
 			y = cursor.y
 
 			if (status === LayoutStatus.OVERFLOW || status === LayoutStatus.NO_ROOM) {
-				column++
+				columnLines[++column] = out.lineCount
 				y = 0
 				continue
 			}
@@ -1021,6 +1107,7 @@ function layoutAt(
 			before = exact
 			out.truncate(startLine)
 			column = startColumn
+			columnLines.length = column + 1
 			y = startY + before
 			cursor.reset()
 		}
@@ -1034,6 +1121,22 @@ function layoutAt(
 
 		previousAfter = after
 		bottom = Math.max(bottom, y)
+
+		if (extent !== undefined) {
+			const { marL = 0, marR = 0 } = paragraph.pPr
+			const word = longestWord(prepared, firstLineIndent(paragraph.pPr) / EMU_PX)
+
+			extent.word = Math.max(extent.word, (marL + marR) / EMU_PX + word)
+
+			for (let line = startLine; line < out.lineCount; line++) {
+				const at = line * LINE_FLOATS
+				const end = (out.lineFloats[at + LineFloat.X] ?? 0) + (out.lineFloats[at + LineFloat.WIDTH] ?? 0)
+
+				// The layout's floats round down too: a column a rounding shorter would wrap the line.
+				extent.line = Math.max(extent.line, end * FLOAT_CEIL + marR / EMU_PX)
+				extent.cell = Math.min(extent.cell, largestSize(session, out, line, prefixes[index] ?? 0, Infinity))
+			}
+		}
 	})
 
 	const height = bottom
@@ -1044,7 +1147,7 @@ function layoutAt(
 		bodyPr.verticalOverflow === "ellipsis" && !stacked && options.ellipsis !== false ? linesShown(out, frameHeight) : out.lineCount
 	const shownHeight = shown < out.lineCount ? out.lineTop(shown - 1) + out.lineHeight(shown - 1) : height
 
-	if (!wrap && !stacked) alignUnwrapped(out, resolved, frameWidth)
+	if (!wrap) alignUnwrapped(out, resolved, columnLines, columnWidth, gap, stacked)
 
 	const dx = anchor(out, bodyPr.anchor, bodyPr.anchorCenter, frameWidth, frameHeight, columns > 1 ? frameHeight : shownHeight, shown)
 
@@ -1300,12 +1403,26 @@ function largestSize(session: Session, out: TextLayout, line: number, prefix: nu
 	return size > 0 ? size : fallback
 }
 
-// wrap="none": each line placed by its paragraph's alignment against the box (a centred line overhangs both sides).
+// wrap="none": each line placed by its paragraph's alignment against its body column (`columnLines` holds each one's
+// first line), the box when there is one (a centred line overhangs both sides).
 // Lines come laid out at the start edge of an UNWRAPPED-wide line, which for a right-to-left paragraph is its right
-// edge: l puts such a line at the box's left edge, and the justify family (a single line is a last line) moves its
-// start edge onto the box's right edge, its start indent kept as when wrapped.
-function alignUnwrapped(out: TextLayout, resolved: ResolvedBody, frameWidth: number): void {
+// edge: l puts such a line at the column's left edge, and the justify family (a single line is a last line) moves its
+// start edge onto the column's right edge, its start indent kept as when wrapped. Stacked lines have no right-to-left
+// order.
+function alignUnwrapped(
+	out: TextLayout,
+	resolved: ResolvedBody,
+	columnLines: readonly number[],
+	columnWidth: number,
+	gap: number,
+	stacked: boolean
+): void {
+	let column = 0
+
 	for (let line = 0; line < out.lineCount; line++) {
+		while (line >= (columnLines[column + 1] ?? Infinity)) column++
+
+		const left = column * (columnWidth + gap)
 		const source = out.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? 0
 		const pPr = resolved.paragraphs[source]?.pPr
 		const algn = pPr?.algn ?? "l"
@@ -1313,14 +1430,14 @@ function alignUnwrapped(out: TextLayout, resolved: ResolvedBody, frameWidth: num
 		const x = out.lineFloats[line * LINE_FLOATS + LineFloat.X] ?? 0
 		const dx =
 			algn === "ctr"
-				? (frameWidth - width) / 2 - x
+				? left + (columnWidth - width) / 2 - x
 				: algn === "r"
-					? frameWidth - width - x
-					: pPr?.rtl !== true
+					? left + columnWidth - width - x
+					: stacked || pPr?.rtl !== true
 						? 0
 						: algn === "l"
-							? -x
-							: frameWidth - UNWRAPPED
+							? left - x
+							: columnWidth - UNWRAPPED
 
 		if (dx !== 0) shiftLine(out, line, dx)
 	}
