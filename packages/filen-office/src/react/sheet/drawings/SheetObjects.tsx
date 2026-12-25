@@ -10,7 +10,7 @@ import {
 	type ReactNode,
 	type RefObject
 } from "react"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId } from "../../../core/sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId, type SheetLayout } from "../../../core/sheet/protocol"
 import type { DrawingAnchor } from "../../../core/xlsx/drawings/anchor"
 import type { SheetDrawingObject, SheetDrawings } from "../../../core/xlsx/drawings/feature"
 import type { DrawingMacroArea } from "../../../core/xlsx/drawings/read"
@@ -22,7 +22,7 @@ import { pixelRatio, usePixelRatio } from "../../shared/pixelRatio"
 import { installedRunFonts } from "../../../core/drawingml/paintShared"
 import { drawingImages, imageMime, inlineImageUrls, paintDrawing } from "../../docx/paint/drawing"
 import { paintDrawingEffects } from "../../docx/paint/effects"
-import type { SheetGridModel } from "../model"
+import type { GridAxes, SheetGridModel } from "../model"
 import type { SheetGridHandle } from "../SheetGrid"
 import { settled } from "../settled"
 import {
@@ -36,12 +36,15 @@ import {
 	type PictureRegion
 } from "./canvasPicture"
 import { isMacPlatform, shortcutOf, type SheetKeyBindings } from "../keys"
-import { FittedPictures, fittedSize, wantsFit } from "./fitted"
+import { useDragEscape } from "./dragEscape"
+import { FittedPictures, fittedSize, wantsFit, type FittedCopy } from "./fitted"
+import { OBJECT_INK, inkReach, inkable, overlapping, reachBox, unfilledCells, type InkReach } from "./ink"
 import {
 	anchorBox,
 	anchorOf,
 	draggedBox,
 	macroAreaAt,
+	mirroredHandle,
 	nearView,
 	otherPanes,
 	placeOnScreen,
@@ -133,16 +136,41 @@ type CanvasKind = "opaque" | "canvas" | "none"
 
 const OBJECT_MEDIA_LIMITS = { maxBytes: 96 * 1024 * 1024, maxEntries: Number.POSITIVE_INFINITY }
 
+// Of a box without a height or a width, where the others would lie on these and on its middle, which moves it.
+const END_HANDLES: readonly Handle[] = ["nw", "se"]
+
 const TABBABLE = 'a[href], button, input, select, textarea, [tabindex], [contenteditable="true"]'
 
 interface ObjectSize {
 	readonly width: number
 	readonly height: number
 	readonly scale: number
+	// The object has no height or no width where it is (a drag under way does not count).
+	readonly flat: boolean
+}
+
+// The stamps the objects were last placed under, by key, for the sheet they are on.
+interface PlacedStamps {
+	readonly sheet: SheetId
+	readonly stamps: ReadonlyMap<number, string>
+}
+
+// An object's black text over nothing filled of its own (ink.ts), and what the cells under it were last found to be.
+interface ObjectInk {
+	readonly reach: InkReach
+	cells: number
+	axes: GridAxes | null
+	box: SheetBox | null
+	clear: boolean | undefined
+	// Whether a lower object overlaps it, and what that was found with.
+	covered: boolean
+	coveredFor: { readonly list: readonly SheetDrawingObject[]; readonly axes: GridAxes; readonly draft: SheetBox | null } | null
 }
 
 interface Drag {
 	readonly pointerId: number
+	// The element pressed, which holds the pointer.
+	readonly element: Element
 	readonly object: SheetDrawingObject
 	readonly handle: Handle | null
 	readonly startX: number
@@ -203,6 +231,7 @@ export function SheetObjects(props: SheetObjectsProps) {
 	// Each laid-out object's box as last placed, by key, before the one-pixel minimum of its element.
 	const laidOut = useRef<ReadonlyMap<number, SheetBox>>(new Map())
 	const [sizes, setSizes] = useState<ReadonlyMap<string, ObjectSize>>(new Map())
+	const [placed, setPlaced] = useState<PlacedStamps>({ sheet, stamps: new Map() })
 	const setEcho = (key: number, echo: number, element: HTMLDivElement | null): void => {
 		const held = echoElements.current.get(key)
 
@@ -239,10 +268,13 @@ export function SheetObjects(props: SheetObjectsProps) {
 	const regionsRef = useRef<ReadonlyMap<string, PictureRegion>>(regions)
 	// What each drawn object is: a picture on a canvas, opaque or not, or anything else (ObjectDrawing tells), by key.
 	const kindRef = useRef(new Map<string, CanvasKind>())
+	// The drawn objects whose text takes the theme's colour over cells without a fill, by stamp.
+	const inkRef = useRef(new Map<string, ObjectInk>())
 	// Pictures past the canvases' budget, drawn as SVG from then on (by key).
 	const svgOnlyRef = useRef(new Set<string>())
-	// The stamps place() last saw, by key.
+	// The stamps place() last saw, by key, and the sheet they are of.
 	const stampsRef = useRef<readonly string[]>([])
+	const stampsSheet = useRef(sheet)
 	// The view's device pixels when a picture last went to SVG: a view grown well past them lets them all try again.
 	const svgSince = useRef(0)
 	const [svgOnly, setSvgOnly] = useState<ReadonlySet<string>>(() => new Set())
@@ -303,6 +335,8 @@ export function SheetObjects(props: SheetObjectsProps) {
 					if (echo >= from && pane !== null) hideObject(pane, placedStyles(written.current, element))
 				}
 			}
+			// The boxes of the objects drawn below the one being placed, on the sheet.
+			const below: SheetBox[] = []
 			let marksChanged = false
 			const stamps = list.map(object => object.stamp)
 
@@ -315,8 +349,10 @@ export function SheetObjects(props: SheetObjectsProps) {
 					if (before === undefined || before === stamp || kindRef.current.has(stamp)) return
 
 					const kind = kindRef.current.get(before)
+					const ink = inkRef.current.get(before)
 
 					if (kind !== undefined) kindRef.current.set(stamp, kind)
+					if (ink !== undefined) inkRef.current.set(stamp, ink)
 					if (svgOnlyRef.current.has(before)) {
 						svgOnlyRef.current.add(stamp)
 						marksChanged = true
@@ -324,12 +360,20 @@ export function SheetObjects(props: SheetObjectsProps) {
 				})
 			}
 
-			if (stamps.length !== stampsRef.current.length || stamps.some((stamp, k) => stamp !== stampsRef.current[k])) {
+			if (
+				stampsSheet.current !== sheet ||
+				stamps.length !== stampsRef.current.length ||
+				stamps.some((stamp, k) => stamp !== stampsRef.current[k])
+			) {
 				// What objects gone were is forgotten.
 				const listed = new Set(stamps)
 
 				for (const stamp of kindRef.current.keys()) if (!listed.has(stamp)) kindRef.current.delete(stamp)
 				for (const stamp of svgOnlyRef.current) if (!listed.has(stamp)) svgOnlyRef.current.delete(stamp)
+				for (const stamp of inkRef.current.keys()) if (!listed.has(stamp)) inkRef.current.delete(stamp)
+
+				stampsSheet.current = sheet
+				setPlaced({ sheet, stamps: new Map(list.map(object => [object.key, object.stamp])) })
 			}
 
 			stampsRef.current = stamps
@@ -363,7 +407,9 @@ export function SheetObjects(props: SheetObjectsProps) {
 				// Off screen, an object's pane is hidden and left where it was: no style is written for it while it stays
 				// away, so a frame touches only the objects in view (the selected or dragged one is placed wherever it is: it
 				// keeps the keys and its menu's place).
-				if (nearView(view, at.box, 0) || dragged !== null || object.key === selectedKey) {
+				const onScreen = nearView(view, at.box, 0) || dragged !== null || object.key === selectedKey
+
+				if (onScreen) {
 					// The pane clips the object (its frame and handles too) below the headers and beside frozen panes.
 					placeObject(
 						pane,
@@ -408,7 +454,38 @@ export function SheetObjects(props: SheetObjectsProps) {
 				})
 				hideEchoes(object.key, others.length)
 
-				nextSizes.set(object.stamp, { width: Math.round(width), height: Math.round(height), scale: axes.scale })
+				const ink = onScreen || others.length > 0 ? inkRef.current.get(object.stamp) : undefined
+
+				if (ink !== undefined) {
+					const text = reachBox(box, ink.reach, mirrored)
+					const draftBox = draft.current?.box ?? null
+					const known = ink.coveredFor
+
+					if (known?.list !== list || known.axes !== axes || known.draft !== draftBox) {
+						ink.covered = below.some(lower => overlapping(lower, text))
+						ink.coveredFor = { list, axes, draft: draftBox }
+					}
+
+					const themed = !ink.covered && clearCells(ink, grid, sheet, layout, axes, text)
+
+					// Cells still loading say nothing yet: it stays as it is.
+					if (themed !== undefined) {
+						inkObject(element, styles, themed)
+
+						for (const copy of copies?.values() ?? []) inkObject(copy, placedStyles(written.current, copy), themed)
+					}
+				}
+
+				below.push(box)
+
+				const still = dragged === null ? box : anchorBox(object.anchor, axes)
+
+				nextSizes.set(object.stamp, {
+					width: Math.round(width),
+					height: Math.round(height),
+					scale: axes.scale,
+					flat: Math.round(still.width) <= 0 || Math.round(still.height) <= 0
+				})
 
 				boxes.set(object.key, { x, y: at.box.y, width, height })
 
@@ -610,6 +687,22 @@ export function SheetObjects(props: SheetObjectsProps) {
 		handle.current?.renderer.schedule()
 	}
 
+	// The object goes back where it was, still selected.
+	useDragEscape(drag, () => {
+		draft.current = null
+		repaint()
+	})
+
+	// A frame soon for what the drawings reported (one for any number of reports).
+	const placeLater = (): void => {
+		if (placeSoon.current !== null) return
+
+		placeSoon.current = requestAnimationFrame(() => {
+			placeSoon.current = null
+			repaint()
+		})
+	}
+
 	const begin = (event: PointerEvent<HTMLElement>, object: SheetDrawingObject, part: Handle | null): void => {
 		macroPress.current = null
 
@@ -653,6 +746,7 @@ export function SheetObjects(props: SheetObjectsProps) {
 		event.currentTarget.setPointerCapture(event.pointerId)
 		drag.current = {
 			pointerId: event.pointerId,
+			element: event.currentTarget,
 			object,
 			handle: part,
 			startX: event.clientX,
@@ -677,7 +771,15 @@ export function SheetObjects(props: SheetObjectsProps) {
 		current.moved = true
 		draft.current = {
 			key: current.object.key,
-			box: draggedBox(current.start, current.handle, dx, dy, current.keepRatio !== event.shiftKey)
+			// The handle pressed is the one on screen; the box is the sheet's.
+			box: draggedBox(
+				current.start,
+				mirrored ? mirroredHandle(current.handle) : current.handle,
+				dx,
+				dy,
+				current.keepRatio !== event.shiftKey,
+				current.object.kind === "connector"
+			)
 		}
 		repaint()
 	}
@@ -760,7 +862,14 @@ export function SheetObjects(props: SheetObjectsProps) {
 
 			if (props.canEdit && !(resize ? object.noResize : object.noMove) && axes !== null) {
 				const dx = grid.layout(sheet)?.rightToLeft === true ? -move[0] : move[0]
-				const box = draggedBox(anchorBox(object.anchor, axes), resize ? (move[0] !== 0 ? "e" : "s") : null, dx, move[1], false)
+				const box = draggedBox(
+					anchorBox(object.anchor, axes),
+					resize ? (move[0] !== 0 ? "e" : "s") : null,
+					dx,
+					move[1],
+					false,
+					object.kind === "connector"
+				)
 
 				settled(props.onMove(object, anchorOf(object.anchor, box, axes, { rows: SHEET_MAX_ROWS, cols: SHEET_MAX_COLS })))
 			}
@@ -788,11 +897,17 @@ export function SheetObjects(props: SheetObjectsProps) {
 		event.stopPropagation()
 	}
 
+	// As many objects on the same sheet as were last placed: no key names another object since (after an insert or a
+	// delete keys shift).
+	const sameListing = placed.sheet === sheet && placed.stamps.size === (drawings?.objects.length ?? 0)
+
 	// An object's pane: `echo` null for the object itself, else the index of a copy drawn in another pane of a split
 	// window that shows part of it (pressed and dragged as the object is; its keys and name stay with the object).
 	const objectPane = (object: SheetDrawingObject, echo: number | null): ReactNode => {
 		const isSelected = selected === object.key
-		const size = sizes.get(object.stamp)
+		// An object edited in place (a new stamp at its key) is what it was last placed as until place() has seen it.
+		const stamp = sizes.has(object.stamp) || !sameListing ? object.stamp : (placed.stamps.get(object.key) ?? object.stamp)
+		const size = sizes.get(stamp)
 		const drawn = echo !== null || near.has(object.key) || isSelected
 		// A slicer or timeline the host draws; else its fallback shape.
 		const control =
@@ -880,11 +995,7 @@ export function SheetObjects(props: SheetObjectsProps) {
 					}
 					onWheel={event => {
 						// The grid scrolls under the object (its scroller is not an ancestor of the overlays).
-						if (event.ctrlKey) return
-
-						const line = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1
-
-						handle.current?.renderer.scrollBy(event.deltaX * line, event.deltaY * line)
+						handle.current?.renderer.wheelOver(event)
 					}}
 				>
 					{!drawn ? null : object.kind === "chart" || object.kind === "chartex" ? (
@@ -904,11 +1015,11 @@ export function SheetObjects(props: SheetObjectsProps) {
 							region={
 								echo !== null
 									? null
-									: (regions.get(object.stamp) ??
+									: (regions.get(stamp) ??
 										(isSelected && size !== undefined ? { x: 0, y: 0, width: size.width, height: size.height } : null))
 							}
 							// A copy draws as SVG, where the platform rasters only the part its pane shows.
-							canvas={echo === null && !svgOnly.has(object.stamp)}
+							canvas={echo === null && !svgOnly.has(stamp)}
 							onKind={kind => {
 								if (echo !== null) return
 
@@ -916,17 +1027,34 @@ export function SheetObjects(props: SheetObjectsProps) {
 
 								kindRef.current.set(object.stamp, kind)
 								// What it covers or what the budget holds may change: placed again in the next frame.
-								if (placeSoon.current === null)
-									placeSoon.current = requestAnimationFrame(() => {
-										placeSoon.current = null
-										repaint()
-									})
+								placeLater()
+							}}
+							onInk={reach => {
+								if (echo !== null) return
+
+								if (reach === null) {
+									inkRef.current.delete(object.stamp)
+
+									return
+								}
+
+								inkRef.current.set(object.stamp, {
+									reach,
+									cells: -1,
+									axes: null,
+									box: null,
+									clear: undefined,
+									covered: false,
+									coveredFor: null
+								})
+								placeLater()
 							}}
 						/>
 					)}
 					{isSelected ? (
 						<SelectionFrame
-							resizable={props.canEdit && !object.noResize}
+							handles={!props.canEdit || object.noResize ? [] : size?.flat === true ? END_HANDLES : HANDLES}
+							grip={props.canEdit && !object.noMove && size?.flat === true}
 							onHandle={(event, part) => {
 								begin(event, object, part)
 							}}
@@ -1012,6 +1140,8 @@ interface PlacedStyles {
 	transform: string
 	width: string
 	height: string
+	// Its black text takes the theme's colour.
+	ink: boolean
 }
 
 function placedStyles(written: WeakMap<HTMLElement, PlacedStyles>, element: HTMLElement): PlacedStyles {
@@ -1020,7 +1150,16 @@ function placedStyles(written: WeakMap<HTMLElement, PlacedStyles>, element: HTML
 	if (known !== undefined) return known
 
 	// A pane is rendered hidden, with nothing placed.
-	const styles: PlacedStyles = { shown: false, paneTransform: "", paneWidth: "", paneHeight: "", transform: "", width: "", height: "" }
+	const styles: PlacedStyles = {
+		shown: false,
+		paneTransform: "",
+		paneWidth: "",
+		paneHeight: "",
+		transform: "",
+		width: "",
+		height: "",
+		ink: false
+	}
 
 	written.set(element, styles)
 
@@ -1032,6 +1171,45 @@ function hideObject(pane: HTMLElement, styles: PlacedStyles): void {
 
 	pane.style.visibility = "hidden"
 	styles.shown = false
+}
+
+function inkObject(element: HTMLElement, styles: PlacedStyles, themed: boolean): void {
+	if (styles.ink === themed) return
+
+	if (themed) element.style.setProperty("--fo-sheet-object-ink", "var(--fo-sheet-text, #000000)")
+	else element.style.removeProperty("--fo-sheet-object-ink")
+
+	styles.ink = themed
+}
+
+// Whether the cells under an object's text have no fill, looked up again when the cells or the box changed.
+function clearCells(
+	ink: ObjectInk,
+	grid: SheetGridModel,
+	sheet: SheetId,
+	layout: SheetLayout,
+	axes: GridAxes,
+	box: SheetBox
+): boolean | undefined {
+	const cells = grid.cellsVersion()
+	const known = ink.box
+
+	if (
+		known === null ||
+		ink.cells !== cells ||
+		ink.axes !== axes ||
+		known.x !== box.x ||
+		known.y !== box.y ||
+		known.width !== box.width ||
+		known.height !== box.height
+	) {
+		ink.cells = cells
+		ink.axes = axes
+		ink.box = box
+		ink.clear = unfilledCells(grid, sheet, layout, axes, box)
+	}
+
+	return ink.clear
 }
 
 function placeObject(
@@ -1135,7 +1313,14 @@ function sameSizes(a: ReadonlyMap<string, ObjectSize>, b: ReadonlyMap<string, Ob
 	for (const [key, size] of b) {
 		const other = a.get(key)
 
-		if (other === undefined || other.width !== size.width || other.height !== size.height || other.scale !== size.scale) return false
+		if (
+			other === undefined ||
+			other.width !== size.width ||
+			other.height !== size.height ||
+			other.scale !== size.scale ||
+			other.flat !== size.flat
+		)
+			return false
 	}
 
 	return true
@@ -1167,8 +1352,8 @@ interface ShownMedia {
 	readonly parts: readonly { readonly partName: string; readonly type: string }[]
 	// Object URLs of bitmaps the drawing carries (a metafile's).
 	readonly urls: readonly string[]
-	// Copies of pictures at the box's size (FittedPictures keys).
-	readonly fitted: readonly string[]
+	// Copies of pictures at the box's size.
+	readonly fitted: readonly FittedCopy[]
 }
 
 const NO_MEDIA: ShownMedia = { parts: [], urls: [], fitted: [] }
@@ -1192,6 +1377,9 @@ function ObjectDrawing(props: {
 	canvas: boolean
 	// What it draws: a picture on a canvas (opaque: without transparency, over its whole box), or anything else.
 	onKind: (kind: CanvasKind) => void
+	// Its black text may take the theme's colour (ink.ts): how far the text reaches, null for a drawing that keeps the
+	// file's.
+	onInk: (reach: InkReach | null) => void
 }) {
 	const host = useRef<HTMLDivElement>(null)
 	const [failed, setFailed] = useState(false)
@@ -1200,7 +1388,7 @@ function ObjectDrawing(props: {
 	// The live stamp of what is shown: asked with it, an unchanged drawing answers "same".
 	const shown = useRef<string | undefined>(undefined)
 	const shownMedia = useRef<ShownMedia>(NO_MEDIA)
-	const { sheet, object, source, media, fitted, onKind } = props
+	const { sheet, object, source, media, fitted, onKind, onInk } = props
 	const allowCanvas = props.canvas
 	const followed = live ? props.version : 0
 	const { key, stamp } = object
@@ -1208,6 +1396,8 @@ function ObjectDrawing(props: {
 	// A picture on a canvas (canvasPicture.ts): the canvas and how to read its bytes; null for the SVG path.
 	const [target, setTarget] = useState<{
 		readonly canvas: HTMLCanvasElement
+		// The media part it shows, null for bytes the drawing carries.
+		readonly part: string | null
 		readonly blob: () => Promise<Blob>
 		// The picture's size in pixels (a region decodes only its part); undefined when its header does not say.
 		readonly natural: { readonly width: number; readonly height: number } | undefined
@@ -1237,24 +1427,24 @@ function ObjectDrawing(props: {
 		const release = (held: ShownMedia): void => {
 			for (const entry of held.parts) media.release(entry.partName, entry.type)
 			for (const url of held.urls) media.revokeBytesUrl(url)
-			for (const fit of held.fitted) fitted.release(fit)
+			for (const fit of held.fitted) fit.release()
 		}
 
 		return () => {
 			release(shownMedia.current)
 			shownMedia.current = NO_MEDIA
 		}
-	}, [media, fitted])
+	}, [media])
 
 	useEffect(() => {
 		let cancelled = false
 		const parts: { partName: string; type: string }[] = []
 		const urls: string[] = []
-		const fits: string[] = []
+		const fits: FittedCopy[] = []
 		const release = (held: ShownMedia): void => {
 			for (const entry of held.parts) media.release(entry.partName, entry.type)
 			for (const url of held.urls) media.revokeBytesUrl(url)
-			for (const fit of held.fitted) fitted.release(fit)
+			for (const fit of held.fitted) fit.release()
 		}
 
 		void (async () => {
@@ -1276,6 +1466,7 @@ function ObjectDrawing(props: {
 				let blob: () => Promise<Blob>
 				let natural: { readonly width: number; readonly height: number } | undefined
 				let opaque: boolean
+				let part: string | null = null
 
 				if (plain.kind === "part") {
 					parts.push({ partName: plain.partName, type: plain.type })
@@ -1284,13 +1475,14 @@ function ObjectDrawing(props: {
 
 					if (url === undefined) throw new Error("picture unavailable")
 
-					// The cache's own blob (no copy); read through its URL where the cache keeps none.
+					part = `${plain.type}\u0000${plain.partName}`
 					natural = media.rasterSize(plain.partName, plain.type)
 					opaque = media.opaque(plain.partName, plain.type)
+					// The cache's own blob (no copy).
 					blob = () => {
 						const held = media.blob(plain.partName, plain.type)
 
-						return held === undefined ? fetch(url).then(response => response.blob()) : Promise.resolve(held)
+						return held === undefined ? Promise.reject(new Error("picture unavailable")) : Promise.resolve(held)
 					}
 				} else {
 					const bytes = new Blob([plain.bytes as Uint8Array<ArrayBuffer>], { type: plain.type })
@@ -1320,7 +1512,10 @@ function ObjectDrawing(props: {
 				release(shownMedia.current)
 				shownMedia.current = { parts, urls, fitted: fits }
 				shown.current = rendered.live
-				setTarget({ canvas, blob, natural })
+				// The same picture (the object moved or was resized): what the canvas holds of it is still right.
+				setTarget(previous =>
+					part !== null && previous?.part === part && previous.canvas === canvas ? previous : { canvas, part, blob, natural }
+				)
 				setFailed(false)
 				onKind(opaque ? "opaque" : "canvas")
 
@@ -1350,6 +1545,7 @@ function ObjectDrawing(props: {
 					const box = sizeRef.current
 
 					if (
+						cancelled ||
 						url === undefined ||
 						!picture ||
 						box === undefined ||
@@ -1360,11 +1556,13 @@ function ObjectDrawing(props: {
 						return
 
 					const size = fittedSize(box.width, box.height, pixelRatio(), image.crop)
+					const blob = media.blob(partName, type)
 
-					if (!wantsFit(media.pixels(partName, type), size)) return
+					if (blob === undefined || !wantsFit(media.pixels(partName, type), size, image.format)) return
 
-					const copy = fitted.acquire(partName, url, size)
-					fits.push(copy.key)
+					const copy = fitted.acquire(partName, blob, size)
+
+					fits.push(copy)
 					partUrls.set(partName, (await copy.url) ?? url)
 				})
 			)
@@ -1385,10 +1583,12 @@ function ObjectDrawing(props: {
 			// A sheet has no font loading of its own: text draws in the fonts installed by the names it gives, as cells do.
 			const runFonts = installedRunFonts(rendered.drawing.texts)
 			const idPrefix = paintId()
+			const themed = inkable(rendered.drawing)
 			const svg = paintDrawing(runFonts === undefined ? rendered.drawing : { ...rendered.drawing, runFonts }, {
 				document,
 				idPrefix,
-				imageUrl: image => inline.get(image) ?? partUrls.get(image.svgPartName ?? image.partName ?? "")
+				imageUrl: image => inline.get(image) ?? partUrls.get(image.svgPartName ?? image.partName ?? ""),
+				...(themed ? { ink: OBJECT_INK } : {})
 			})
 
 			paintDrawingEffects(svg, rendered.drawing.effects, rendered.drawing.width, rendered.drawing.height, idPrefix)
@@ -1399,6 +1599,7 @@ function ObjectDrawing(props: {
 
 			shown.current = rendered.live
 			setFailed(false)
+			onInk(themed ? inkReach(svg, rendered.drawing) : null)
 		})().catch(() => {
 			release({ parts, urls, fitted: fits })
 
@@ -1408,6 +1609,9 @@ function ObjectDrawing(props: {
 
 		return () => {
 			cancelled = true
+
+			// Copies still being made for a drawing that will not show are let go at once, so waiting ones are not made.
+			if (shownMedia.current.fitted !== fits) for (const fit of fits) fit.release()
 		}
 	}, [sheet, key, stamp, source, media, fitted, followed, picture, fitKey, noCanvas, allowCanvas])
 
@@ -1489,7 +1693,9 @@ function ObjectDrawing(props: {
 }
 
 function SelectionFrame(props: {
-	resizable: boolean
+	handles: readonly Handle[]
+	// A box without a height or a width is a pixel thick: a strip as thick as a handle takes the pointer for it.
+	grip: boolean
 	onHandle: (event: PointerEvent<HTMLElement>, handle: Handle) => void
 	onMove: (event: PointerEvent<HTMLElement>) => void
 	onEnd: (event: PointerEvent<HTMLElement>, commit: boolean) => void
@@ -1505,51 +1711,66 @@ function SelectionFrame(props: {
 				pointerEvents: "none"
 			}}
 		>
-			{props.resizable
-				? HANDLES.map(handle => (
-						<div
-							key={handle}
-							data-handle={handle}
-							className="fo-sheet-object-handle"
-							style={{
-								position: "absolute",
-								left: handle.includes("w") ? 0 : handle.includes("e") ? "100%" : "50%",
-								top: handle.startsWith("n") ? 0 : handle.startsWith("s") ? "100%" : "50%",
-								width: "var(--fo-sheet-object-handle-hit, 24px)",
-								height: "var(--fo-sheet-object-handle-hit, 24px)",
-								transform: "translate(-50%, -50%)",
-								pointerEvents: "auto",
-								touchAction: "none",
-								cursor: `${handle}-resize`
-							}}
-							onPointerDown={event => {
-								event.stopPropagation()
-								props.onHandle(event, handle)
-							}}
-							onPointerMove={props.onMove}
-							onPointerUp={event => {
-								props.onEnd(event, true)
-							}}
-							onPointerCancel={event => {
-								props.onEnd(event, false)
-							}}
-						>
-							<span
-								style={{
-									position: "absolute",
-									left: "50%",
-									top: "50%",
-									width: 8,
-									height: 8,
-									transform: "translate(-50%, -50%)",
-									background: "var(--fo-sheet-object-handle, #ffffff)",
-									border: "1px solid var(--fo-sheet-selection-line, #1e3a8a)",
-									borderRadius: 2
-								}}
-							/>
-						</div>
-					))
-				: null}
+			{props.grip ? (
+				<div
+					className="fo-sheet-object-grip"
+					style={{
+						position: "absolute",
+						left: "50%",
+						top: "50%",
+						width: "100%",
+						height: "100%",
+						minWidth: "var(--fo-sheet-object-handle-hit, 24px)",
+						minHeight: "var(--fo-sheet-object-handle-hit, 24px)",
+						transform: "translate(-50%, -50%)",
+						pointerEvents: "auto",
+						touchAction: "none"
+					}}
+				/>
+			) : null}
+			{props.handles.map(handle => (
+				<div
+					key={handle}
+					data-handle={handle}
+					className="fo-sheet-object-handle"
+					style={{
+						position: "absolute",
+						left: handle.includes("w") ? 0 : handle.includes("e") ? "100%" : "50%",
+						top: handle.startsWith("n") ? 0 : handle.startsWith("s") ? "100%" : "50%",
+						width: "var(--fo-sheet-object-handle-hit, 24px)",
+						height: "var(--fo-sheet-object-handle-hit, 24px)",
+						transform: "translate(-50%, -50%)",
+						pointerEvents: "auto",
+						touchAction: "none",
+						cursor: `${handle}-resize`
+					}}
+					onPointerDown={event => {
+						event.stopPropagation()
+						props.onHandle(event, handle)
+					}}
+					onPointerMove={props.onMove}
+					onPointerUp={event => {
+						props.onEnd(event, true)
+					}}
+					onPointerCancel={event => {
+						props.onEnd(event, false)
+					}}
+				>
+					<span
+						style={{
+							position: "absolute",
+							left: "50%",
+							top: "50%",
+							width: 8,
+							height: 8,
+							transform: "translate(-50%, -50%)",
+							background: "var(--fo-sheet-object-handle, #ffffff)",
+							border: "1px solid var(--fo-sheet-selection-line, #1e3a8a)",
+							borderRadius: 2
+						}}
+					/>
+				</div>
+			))}
 		</div>
 	)
 }

@@ -1,6 +1,10 @@
+import type { ImageFormat } from "../../../core/drawingml/displayList"
+import { decodeDone, decodeTurn } from "./canvasPicture"
+
 // Pictures far larger than the box they are shown in, decoded once at the box's size: the page shows a copy of that
 // size, so the platform never holds the full-size decode for them. Copies are shared by part and size and kept while
-// shown; unused ones stay (for scrolling back) within a byte budget, oldest first. Everything is revoked on dispose.
+// shown; unused ones stay (for scrolling back) within a byte budget, oldest first, but one let go before it was made is
+// not made (a zoom or a resize passes many sizes). Everything is revoked on dispose.
 
 // A picture is fitted when it decodes to more than this many times the pixels its box shows.
 export const FIT_RATIO = 4
@@ -16,6 +20,13 @@ interface FittedEntry {
 	bytes: number
 	refs: number
 	load: Promise<string | undefined>
+}
+
+export interface FittedCopy {
+	// Undefined when none could be made (the full picture is shown then), or once released unmade.
+	readonly url: Promise<string | undefined>
+	// Lets the copy go; again does nothing.
+	readonly release: () => void
 }
 
 export interface FittedSize {
@@ -37,19 +48,30 @@ export function fittedSize(
 	return { width: step(width / shown(crop.left, crop.right)), height: step(height / shown(crop.top, crop.bottom)) }
 }
 
-// Whether a picture of `pixels` is worth a copy at `size`.
-export function wantsFit(pixels: number | undefined, size: FittedSize): boolean {
-	return pixels !== undefined && pixels > FIT_RATIO * size.width * size.height
+// Whether a picture of `pixels` is worth a copy at `size` (a GIF or WebP may be animated: the copy is one frame).
+export function wantsFit(pixels: number | undefined, size: FittedSize, format: ImageFormat): boolean {
+	return format !== "gif" && format !== "webp" && pixels !== undefined && pixels > FIT_RATIO * size.width * size.height
 }
 
-// Draws `source` (an object URL) at `size` and encodes it as PNG; undefined where the platform cannot.
-async function scaledCopy(source: string, size: FittedSize): Promise<Blob | undefined> {
+// Draws `blob` at `size` and encodes it as PNG; undefined where the platform cannot, or once `unwanted`.
+async function scaledCopy(blob: Blob, size: FittedSize, unwanted: () => boolean): Promise<Blob | undefined> {
 	if (typeof createImageBitmap !== "function" || typeof document === "undefined") return undefined
 
-	const blob = await (await fetch(source)).blob()
-	const bitmap = await createImageBitmap(blob, { resizeWidth: size.width, resizeHeight: size.height, resizeQuality: "high" })
+	await decodeTurn()
+
+	let bitmap: ImageBitmap
 
 	try {
+		if (unwanted()) return undefined
+
+		bitmap = await createImageBitmap(blob, { resizeWidth: size.width, resizeHeight: size.height, resizeQuality: "high" })
+	} finally {
+		decodeDone()
+	}
+
+	try {
+		if (unwanted()) return undefined
+
 		const canvas = document.createElement("canvas")
 
 		canvas.width = size.width
@@ -81,9 +103,8 @@ export class FittedPictures {
 	private bytes = 0
 	private disposed = false
 
-	// A copy of `partName` (shown from `source`) at `size`, held until release(key); undefined when none could be
-	// made (the full picture is shown then).
-	acquire(partName: string, source: string, size: FittedSize): { readonly key: string; readonly url: Promise<string | undefined> } {
+	// A copy of `partName` (its encoded picture `blob`) at `size`, held until released.
+	acquire(partName: string, blob: Blob, size: FittedSize): FittedCopy {
 		const key = `${partName}\u0000${String(size.width)}x${String(size.height)}`
 		const entry = this.entries.get(key)
 
@@ -92,26 +113,35 @@ export class FittedPictures {
 			this.entries.set(key, entry)
 			entry.refs++
 
-			return { key, url: entry.load }
+			return this.lend(entry)
 		}
 
 		const created: FittedEntry = { key, url: undefined, bytes: 0, refs: 1, load: Promise.resolve(undefined) }
 
 		this.entries.set(key, created)
-		created.load = scaledCopy(source, size).then(
-			blob => {
+
+		const unwanted = (): boolean => {
+			if (!this.disposed && created.refs > 0) return false
+			// The next to want it starts anew.
+			if (this.entries.get(key) === created) this.entries.delete(key)
+
+			return true
+		}
+
+		created.load = scaledCopy(blob, size, unwanted).then(
+			copy => {
 				if (this.disposed || this.entries.get(key) !== created) return undefined
 
 				// Not remembered: the full picture shows, and a later mount may try again.
-				if (blob === undefined) {
+				if (copy === undefined) {
 					this.entries.delete(key)
 
 					return undefined
 				}
 
-				created.url = URL.createObjectURL(blob)
-				created.bytes = blob.size
-				this.bytes += blob.size
+				created.url = URL.createObjectURL(copy)
+				created.bytes = copy.size
+				this.bytes += copy.size
 				this.trim()
 
 				return created.url
@@ -123,16 +153,22 @@ export class FittedPictures {
 			}
 		)
 
-		return { key, url: created.load }
+		return this.lend(created)
 	}
 
-	release(key: string): void {
-		const entry = this.entries.get(key)
+	private lend(entry: FittedEntry): FittedCopy {
+		let held = true
 
-		if (entry === undefined) return
+		return {
+			url: entry.load,
+			release: () => {
+				if (!held) return
 
-		entry.refs = Math.max(0, entry.refs - 1)
-		this.trim()
+				held = false
+				entry.refs--
+				this.trim()
+			}
+		}
 	}
 
 	private trim(): void {

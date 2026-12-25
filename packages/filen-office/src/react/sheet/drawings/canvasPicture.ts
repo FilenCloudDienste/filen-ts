@@ -94,11 +94,14 @@ export function canvasPicture(drawing: SheetDrawingData): CanvasPicture | null {
 	return image.partName === undefined ? null : { kind: "part", partName: image.partName, type }
 }
 
+// Decodes take turns, a few at a time: each holds a whole decoded picture until it is cut and scaled, and a scroll over
+// many pictures would otherwise hold all of theirs at once.
 const DECODES_AT_ONCE = 2
 let decoding = 0
 const waiting: (() => void)[] = []
 
-function decodeTurn(): Promise<void> {
+// Resolves once a decode may start; decodeDone() ends it.
+export function decodeTurn(): Promise<void> {
 	if (decoding < DECODES_AT_ONCE) {
 		decoding++
 
@@ -110,7 +113,7 @@ function decodeTurn(): Promise<void> {
 	})
 }
 
-function decodeDone(): void {
+export function decodeDone(): void {
 	const next = waiting.shift()
 
 	if (next === undefined) decoding--
@@ -200,8 +203,6 @@ export async function drawPicture(
 ): Promise<boolean> {
 	if (typeof createImageBitmap !== "function") return false
 
-	// Decodes take turns, a few at a time: each holds a whole decoded picture until it is cut and scaled, and a scroll
-	// over many pictures would otherwise hold all of theirs at once.
 	await decodeTurn()
 
 	if (stale()) {

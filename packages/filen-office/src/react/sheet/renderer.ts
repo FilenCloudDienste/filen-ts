@@ -111,6 +111,14 @@ const SCROLL_IDLE_MS = 150
 // A step of the copy's moving border.
 const CLIP_STEP_MS = 100
 
+// Safari's trackpad pinch.
+const GESTURES = ["gesturestart", "gesturechange", "gestureend"] as const
+
+// Whether an event comes from an overlay (SheetGrid's children).
+function overOverlay(event: Event): boolean {
+	return event.target instanceof Element && event.target.closest(".fo-sheet-overlays") !== null
+}
+
 // The browser's scroll range for a scrolled part.
 function domRange(view: GridView["rows"]): number {
 	return Math.max(0, domExtent(bodyTotal(view)) - view.bodyView)
@@ -178,6 +186,8 @@ export class GridRenderer {
 	private touches = 0
 	// Fingers as the touch events alone count them (a pointerdown counts none).
 	private touchPoints = 0
+	// Fingers down when one last touched or left an overlay.
+	private overlayTouches = 0
 	private panning = false
 	// A mouse or pen button held on the scroller (its scrollbar's thumb, a selection dragged past the edge): the
 	// extent does not shrink under it.
@@ -314,6 +324,15 @@ export class GridRenderer {
 				event.preventDefault()
 			}
 		}
+		// The overlays (drawing objects, form controls) lie beside the scroller: a zoom over them is taken here, but not
+		// while a press on one is held (a drag measures in the zoom it started at). Their plain scrolling is wheelOver's,
+		// which one with content of its own to scroll keeps from the grid.
+		const onOverlayWheel = (event: WheelEvent): void => {
+			if (!event.ctrlKey || !overOverlay(event)) return
+
+			if (event.buttons > 0) event.preventDefault()
+			else onWheel(event)
+		}
 		// Two fingers zoom the sheet about their midpoint (touch-action keeps the page from zooming). The touchmove
 		// listener that keeps the browser from panning meanwhile is there only during the pinch.
 		const onPinchMove = (event: TouchEvent): void => {
@@ -365,6 +384,21 @@ export class GridRenderer {
 			}
 		}
 
+		// Fingers on an overlay press or drag it: only a trackpad's pinch zooms there.
+		const onOverlayTouch = (event: TouchEvent): void => {
+			if (overOverlay(event)) this.overlayTouches = event.touches.length
+		}
+		const onOverlayGesture = (event: Event): void => {
+			if (!overOverlay(event)) return
+
+			if (this.overlayTouches === 0) onGesture(event)
+			else event.preventDefault()
+		}
+
+		elements.root.addEventListener("wheel", onOverlayWheel, { passive: false })
+		for (const type of ["touchstart", "touchend", "touchcancel"] as const)
+			elements.root.addEventListener(type, onOverlayTouch, { passive: true })
+		for (const type of GESTURES) elements.root.addEventListener(type, onOverlayGesture, { passive: false })
 		elements.scroller.addEventListener("scroll", onScroll, { passive: true })
 		elements.scroller.addEventListener("wheel", onWheel, { passive: false })
 		elements.scroller.addEventListener("touchstart", onTouchStart, { passive: true })
@@ -382,6 +416,12 @@ export class GridRenderer {
 		view?.addEventListener("pointercancel", onRelease, { passive: true, capture: true })
 		resize.observe(elements.scroller)
 		this.detach.push(
+			() => elements.root.removeEventListener("wheel", onOverlayWheel),
+			() => {
+				for (const type of ["touchstart", "touchend", "touchcancel"] as const)
+					elements.root.removeEventListener(type, onOverlayTouch)
+				for (const type of GESTURES) elements.root.removeEventListener(type, onOverlayGesture)
+			},
 			() => elements.scroller.removeEventListener("scroll", onScroll),
 			() => elements.scroller.removeEventListener("wheel", onWheel),
 			() => elements.scroller.removeEventListener("touchstart", onTouchStart),
@@ -1390,6 +1430,32 @@ export class GridRenderer {
 
 		if (!scaledRows && !scaledCols) return false
 
+		const { dx, dy } = this.wheelStep(view, event)
+
+		if ((dy === 0 || !scaledRows) && (dx === 0 || !scaledCols)) return false
+
+		this.scrollBy(dx, dy)
+
+		return true
+	}
+
+	// A wheel over an overlay, which has no scroller of the browser's under it: scrolls what the pointer is over as the
+	// wheel over the cells there does (Ctrl+wheel zooms, taken as a native event).
+	wheelOver(event: Pick<WheelEvent, "deltaX" | "deltaY" | "deltaMode" | "shiftKey" | "ctrlKey" | "clientX" | "clientY">): void {
+		const view = this.view
+
+		if (view === null || event.ctrlKey || this.leadWheel(event)) return
+
+		const { dx, dy } = this.wheelStep(view, event)
+
+		this.scrollBy(dx, dy)
+	}
+
+	// A wheel's step in the sheet's laid-out pixels.
+	private wheelStep(
+		view: GridView,
+		event: Pick<WheelEvent, "deltaX" | "deltaY" | "deltaMode" | "shiftKey">
+	): { readonly dx: number; readonly dy: number } {
 		// Lines as a row (or column) at the default size, pages as the scrolled part's view.
 		const unit = (axis: GridView["rows"]): number =>
 			event.deltaMode === 1 ? axis.axis.defaultSize : event.deltaMode === 2 ? Math.max(1, axis.bodyView) : 1
@@ -1400,11 +1466,7 @@ export class GridRenderer {
 		// Mirrored, the scrollbar runs from the right: a step right brings in the columns on the left.
 		const dx = rawX * unit(view.cols) * (this.mirrored() ? -1 : 1)
 
-		if ((dy === 0 || !scaledRows) && (dx === 0 || !scaledCols)) return false
-
-		this.scrollBy(dx, dy)
-
-		return true
+		return { dx, dy }
 	}
 
 	// Fingers on the scroller, as its touch events count them.
@@ -1476,7 +1538,7 @@ export class GridRenderer {
 		this.pinch = null
 	}
 
-	// Scrolls by pixels (dragging a selection past the edge, a wheel step on a scaled axis).
+	// Scrolls by laid-out pixels (dragging a selection past the edge, a wheel step on a scaled axis or over an overlay).
 	scrollBy(dx: number, dy: number): void {
 		const view = this.view
 

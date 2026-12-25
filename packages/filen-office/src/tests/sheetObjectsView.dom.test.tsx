@@ -5,8 +5,10 @@ import { createRoot, type Root } from "react-dom/client"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { rasterOpaque } from "../core/docx/objects/images"
 import { DocxMediaCache } from "../react/docx/media"
-import { SheetObjects, type SheetObjectSource } from "../react/sheet/drawings/SheetObjects"
+import { SheetObjects, type SheetObjectSource, type SheetObjectsProps } from "../react/sheet/drawings/SheetObjects"
 import { regionIn } from "../react/sheet/drawings/canvasPicture"
+import { anchorBox, type Handle, type SheetBox } from "../react/sheet/drawings/geometry"
+import { overlapping, unfilledCells } from "../react/sheet/drawings/ink"
 import { SheetGridModel } from "../react/sheet/model"
 import type { SheetGridHandle } from "../react/sheet/SheetGrid"
 import { createGridAxis } from "../react/sheet/axis"
@@ -17,12 +19,18 @@ import { SheetSessionClosedError } from "../dom/sheet/client"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import type { DrawingAnchor } from "../core/xlsx/drawings/anchor"
 import type { SheetDrawingObject } from "../core/xlsx/drawings/feature"
-import type { SheetSplit } from "../core/sheet/protocol"
+import { SHEET_MAX_ROWS, type SheetSplit } from "../core/sheet/protocol"
 import { IMMEDIATE, buildFixture, cells } from "./sheetSessionFixtures"
 import { macroXlsm } from "./macros/fixtures/xlsm"
 
 // Objects over the grid: pictures drawn with their bitmaps (a metafile's own too), a picture's media kept lent until
 // the drawing replacing it shows, and a group holding a chart drawn again only when its chart's data changed.
+
+vi.mock("../react/sheet/drawings/ink", async original => {
+	const ink = await original<typeof import("../react/sheet/drawings/ink")>()
+
+	return { ...ink, overlapping: vi.fn(ink.overlapping), unfilledCells: vi.fn(ink.unfilledCells) }
+})
 
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true)
 
@@ -44,6 +52,7 @@ interface ShownOptions {
 	// A split window the view shows (the file's own layout otherwise).
 	readonly split?: SheetSplit
 	readonly onSelect?: (object: SheetDrawingObject | null) => void
+	readonly renderGraphic?: SheetObjectsProps["renderGraphic"]
 	readonly onMacroClick?: (
 		object: SheetDrawingObject,
 		element: HTMLElement,
@@ -166,6 +175,7 @@ async function shown(
 				onSelect={options.onSelect ?? (() => undefined)}
 				onMove={options.onMove ?? (() => Promise.resolve(true))}
 				{...(options.onMacroClick === undefined ? {} : { onMacroClick: options.onMacroClick })}
+				{...(options.renderGraphic === undefined ? {} : { renderGraphic: options.renderGraphic })}
 				mac={false}
 				onDelete={() => undefined}
 				label={object => object.name}
@@ -749,6 +759,68 @@ describe("pictures over the grid as they scroll", () => {
 			vi.unstubAllGlobals()
 		}
 	})
+
+	it("decodes a cropped picture resized meanwhile at its last size only, and shows that", async () => {
+		const big = PNG.slice()
+		const header = new DataView(big.buffer)
+		const pending: (() => void)[] = []
+		const bitmap = vi.fn(
+			(_blob: Blob, _options: ImageBitmapOptions) =>
+				new Promise(resolve => {
+					pending.push(() => {
+						resolve({ close: () => undefined })
+					})
+				})
+		)
+
+		header.setUint32(16, 4000)
+		header.setUint32(20, 3000)
+		vi.stubGlobal("createImageBitmap", bitmap)
+		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage: () => undefined } as never)
+		vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(callback => {
+			callback(new Blob(["copy"], { type: "image/png" }))
+		})
+
+		try {
+			const { model, container } = await shown(withMedia(buildFixture(cropped(DRAWINGS)), { "xl/media/image1.png": big }))
+
+			for (let k = 0; k < 4; k++) {
+				const picture = model.layout(0)?.extensions?.drawings?.objects.find(object => object.name === "Picture 1")
+
+				if (picture?.anchor.mode !== "twoCell") throw new Error("no picture")
+
+				const { anchor, key, stamp } = picture
+				const resized = await act(() =>
+					model.command({
+						type: "drawing.move",
+						sheet: 0,
+						key,
+						stamp,
+						anchor: { ...anchor, to: { ...anchor.to, col: anchor.to.col + 2 } }
+					})
+				)
+
+				expect(resized.ok).toBe(true)
+				await flush()
+			}
+
+			// Two under way, which no decode can be called off from.
+			expect(bitmap).toHaveBeenCalledTimes(2)
+
+			while (pending.length > 0) {
+				for (const next of pending.splice(0)) next()
+				await flush()
+			}
+
+			const widths = bitmap.mock.calls.map(call => call[1].resizeWidth ?? 0)
+
+			expect(widths).toHaveLength(3)
+			expect(widths[2]).toBeGreaterThan((widths[1] ?? 0) + 128)
+			expect(container.querySelector('[aria-label="Picture 1"] image')?.getAttribute("href")).toMatch(/^blob:/)
+		} finally {
+			vi.unstubAllGlobals()
+		}
+	})
 })
 
 // The fixture with Picture 1 cropped by a tenth on the left.
@@ -1203,6 +1275,108 @@ describe("plain pictures on a canvas", () => {
 		}
 	})
 
+	it.each([false, true])(
+		"keeps a picture shown, decoded once, as it moves, and decodes it once more as it is resized (selected: %s)",
+		async chosen => {
+			const { bitmap } = stubDecode()
+
+			try {
+				const { model, container, select } = await shown(DRAWINGS_BYTES)
+				const picture = (): SheetDrawingObject => {
+					const found = model.layout(0)?.extensions?.drawings?.objects.find(object => object.name === "Picture 1")
+
+					if (found === undefined) throw new Error("no picture")
+
+					return found
+				}
+				const canvas = container.querySelector<HTMLCanvasElement>('[aria-label="Picture 1"] canvas')
+
+				if (canvas === null) throw new Error("no canvas")
+				if (chosen) select(picture().key)
+
+				await flush()
+
+				const widths: number[] = []
+				let held = canvas.width
+
+				Object.defineProperty(canvas, "width", {
+					get: () => held,
+					set: (width: number) => {
+						widths.push(width)
+						held = width
+					}
+				})
+
+				const move = async (rows: number, cols: number): Promise<void> => {
+					const { anchor, key, stamp } = picture()
+
+					if (anchor.mode !== "twoCell") throw new Error("no two-cell anchor")
+
+					const moved = await act(() =>
+						model.command({
+							type: "drawing.move",
+							sheet: 0,
+							key,
+							stamp,
+							anchor: {
+								...anchor,
+								from: { ...anchor.from, row: anchor.from.row + rows },
+								to: { ...anchor.to, row: anchor.to.row + rows, col: anchor.to.col + cols }
+							}
+						})
+					)
+
+					expect(moved.ok).toBe(true)
+					await flush()
+				}
+
+				expect(bitmap).toHaveBeenCalledTimes(1)
+				await move(1, 0)
+				await move(1, 0)
+				expect(widths).toEqual([])
+				expect(bitmap).toHaveBeenCalledTimes(1)
+				await move(0, 1)
+				expect(widths).toEqual([192])
+				expect(bitmap).toHaveBeenCalledTimes(2)
+				expect(container.querySelector('[aria-label="Picture 1"] canvas')).toBe(canvas)
+			} finally {
+				vi.unstubAllGlobals()
+			}
+		}
+	)
+
+	it("lays a moved chart out at the size it has, never at none", async () => {
+		const laidOut: string[] = []
+		const { model } = await shown(DRAWINGS_BYTES, {
+			renderGraphic: (object, width, height) => {
+				if (object.kind === "chart") laidOut.push(`${String(width)}x${String(height)}`)
+
+				return null
+			}
+		})
+		const chart = model.layout(0)?.extensions?.drawings?.objects.find(object => object.name === "Chart 3")
+
+		if (chart?.anchor.mode !== "twoCell") throw new Error("no chart")
+
+		const { anchor } = chart
+
+		laidOut.length = 0
+
+		const moved = await act(() =>
+			model.command({
+				type: "drawing.move",
+				sheet: 0,
+				key: chart.key,
+				stamp: chart.stamp,
+				anchor: { ...anchor, from: { ...anchor.from, row: 9 }, to: { ...anchor.to, row: 19 } }
+			})
+		)
+
+		expect(moved.ok).toBe(true)
+		await flush()
+		expect(new Set(laidOut)).toEqual(new Set(["320x200"]))
+	})
+
 	it("keeps the SVG path for a cropped picture and where the platform cannot decode at a size", async () => {
 		const { bitmap } = stubDecode()
 
@@ -1265,6 +1439,46 @@ describe("dragging and keys on an object", () => {
 		expect(element.style.transform).not.toBe(before)
 	})
 
+	it("goes back on Escape as it is dragged, though a field beside the sheet has the keys, which it keeps", async () => {
+		vi.spyOn(Element.prototype, "setPointerCapture").mockImplementation(() => undefined)
+
+		const { container } = await shown(DRAWINGS_BYTES)
+		const element = container.querySelector<HTMLElement>('[aria-label="Picture 1"]')
+		const field = document.body.appendChild(document.createElement("input"))
+
+		if (element === null) throw new Error("no picture")
+
+		const before = element.style.transform
+		const heard = vi.fn()
+		const escape = (): KeyboardEvent => {
+			const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
+
+			act(() => {
+				field.dispatchEvent(event)
+			})
+
+			return event
+		}
+
+		field.addEventListener("keydown", heard)
+		field.addEventListener("blur", heard)
+		field.focus()
+		pointer(element, "pointerdown", 10, 10)
+		pointer(element, "pointermove", 60, 70)
+		await flush()
+		expect(element.style.transform).not.toBe(before)
+		expect(escape().defaultPrevented).toBe(true)
+		await flush()
+		expect(element.style.transform).toBe(before)
+		expect(document.activeElement).toBe(field)
+		expect(heard).not.toHaveBeenCalled()
+
+		// The drag over, the field's Escape is its own.
+		pointer(element, "pointerup", 60, 70)
+		expect(escape().defaultPrevented).toBe(false)
+		expect(heard).toHaveBeenCalledTimes(1)
+	})
+
 	it("puts a dropped object back where it is when the move rejects, leaving no rejection unhandled", async () => {
 		vi.spyOn(Element.prototype, "setPointerCapture").mockImplementation(() => undefined)
 
@@ -1303,6 +1517,380 @@ describe("dragging and keys on an object", () => {
 		await flush()
 
 		expect([undo.mock.calls.length, redo.mock.calls.length]).toEqual([1, 1])
+	})
+})
+
+// The first sheet with `sheetViews` markup, and `objects` drawn on it (the fixture's own without any).
+function onSheet(sheetViews: string, ...objects: string[]): Uint8Array {
+	const [first, ...rest] = DRAWINGS.sheets
+	const drawing = DRAWINGS.parts?.["xl/drawings/drawing1.xml"]
+
+	if (first === undefined || drawing === undefined) throw new Error("no sheet")
+
+	return withMedia(
+		buildFixture({
+			...DRAWINGS,
+			sheets: [{ ...first, body: sheetViews + (first.body ?? "") }, ...rest],
+			parts: {
+				...DRAWINGS.parts,
+				"xl/drawings/drawing1.xml": objects.length === 0 ? drawing : { ...drawing, text: wsDr(...objects) }
+			}
+		}),
+		{ "xl/media/image1.png": PNG }
+	)
+}
+
+describe("resizing an object by its handles", () => {
+	interface Resizable {
+		readonly element: HTMLElement
+		readonly sent: SheetBox[]
+		readonly handles: () => (string | undefined)[]
+		// Drags a handle from (400, 300) by (dx, dy), and drops it unless `held`.
+		readonly drag: (handle: Handle | null, dx: number, dy: number, held?: boolean) => Promise<void>
+	}
+
+	async function resizable(bytes: Uint8Array, name: string): Promise<Resizable> {
+		vi.spyOn(Element.prototype, "setPointerCapture").mockImplementation(() => undefined)
+
+		const sent: SheetBox[] = []
+		const { model, container, select } = await shown(bytes, {
+			onSelect: object => {
+				select(object?.key ?? null)
+			},
+			onMove: (_object, anchor) => {
+				const axes = model.axes(0)
+
+				if (axes !== null) sent.push(anchorBox(anchor, axes))
+
+				return Promise.resolve(false)
+			}
+		})
+		const element = container.querySelector<HTMLElement>(`[aria-label="${name}"]`)
+
+		if (element === null) throw new Error(`no ${name}`)
+
+		select(Number(element.dataset["objectKey"]))
+		await flush()
+
+		return {
+			element,
+			sent,
+			handles: () => Array.from(element.querySelectorAll<HTMLElement>("[data-handle]"), handle => handle.dataset["handle"]),
+			drag: async (handle, dx, dy, held = false) => {
+				const target = handle === null ? element : element.querySelector<HTMLElement>(`[data-handle="${handle}"]`)
+
+				if (target === null) throw new Error(`no handle ${String(handle)}`)
+
+				pointer(target, "pointerdown", 400, 300)
+				pointer(target, "pointermove", 400 + dx, 300 + dy)
+
+				if (!held) pointer(target, "pointerup", 400 + dx, 300 + dy)
+
+				await flush()
+			}
+		}
+	}
+
+	it("moves the edge under the pointer on a left-to-right and on a right-to-left sheet", async () => {
+		const left = await resizable(onSheet(""), "Picture 1")
+
+		await left.drag("w", -20, 0)
+		await left.drag("e", 20, 0)
+		expect(left.sent).toEqual([
+			{ x: 44, y: 20, width: 148, height: 80 },
+			{ x: 64, y: 20, width: 148, height: 80 }
+		])
+		act(() => root?.unmount())
+		root = null
+
+		// Column A on the right: the screen's left edge is the sheet's far one.
+		const right = await resizable(onSheet('<sheetViews><sheetView rightToLeft="1" workbookViewId="0"/></sheetViews>'), "Picture 1")
+
+		await right.drag("w", -20, 0)
+		await right.drag("e", 20, 0)
+		await right.drag("sw", -32, 0)
+		await right.drag(null, -20, 0)
+		expect(right.sent).toEqual([
+			{ x: 64, y: 20, width: 148, height: 80 },
+			{ x: 44, y: 20, width: 148, height: 80 },
+			{ x: 64, y: 20, width: 160, height: 100 },
+			{ x: 84, y: 20, width: 128, height: 80 }
+		])
+	})
+
+	it("ends at the sheet's edge as it is dragged and as it is dropped, the far edge where it was", async () => {
+		const picture = await resizable(onSheet(""), "Picture 1")
+
+		await picture.drag("w", -100, 0, true)
+		expect(picture.element.style.width).toBe("192px")
+		pointer(picture.element.querySelector<HTMLElement>('[data-handle="w"]') ?? picture.element, "pointerup", 300, 300)
+		expect(picture.sent).toEqual([{ x: 0, y: 20, width: 192, height: 80 }])
+	})
+
+	it("gives a level line an end at each side, which keep it level until pulled away, and its middle to move it", async () => {
+		const line = await resizable(onSheet(""), "Straight Connector 4")
+
+		expect(line.handles()).toEqual(["nw", "se"])
+		await line.drag("se", 30, 2)
+		await line.drag("se", 30, 20)
+		await line.drag(null, 10, 20)
+		expect(line.sent).toEqual([
+			{ x: 0, y: 0, width: 130, height: 0 },
+			{ x: 0, y: 0, width: 130, height: 20 },
+			{ x: 10, y: 20, width: 100, height: 0 }
+		])
+		// Its handles stay the ones it had until it is dropped: one holds the pointer.
+		await line.drag("se", 30, 20, true)
+		expect(line.handles()).toEqual(["nw", "se"])
+
+		act(() => root?.unmount())
+		root = null
+		expect((await resizable(onSheet(""), "Picture 1")).handles()).toHaveLength(8)
+	})
+
+	it("gives a level line a grip as thick as a handle, under its two, which moves it", async () => {
+		const { element, sent } = await resizable(onSheet(""), "Straight Connector 4")
+		const grip = element.querySelector<HTMLElement>(".fo-sheet-object-grip")
+
+		if (grip === null) throw new Error("no grip")
+
+		expect(grip.style.pointerEvents).toBe("auto")
+		expect(grip.style.minHeight).toBe("var(--fo-sheet-object-handle-hit, 24px)")
+		expect(grip.nextElementSibling?.getAttribute("data-handle")).toBe("nw")
+
+		pointer(grip, "pointerdown", 400, 300)
+		pointer(grip, "pointermove", 410, 320)
+		pointer(grip, "pointerup", 410, 320)
+		await flush()
+		expect(sent).toEqual([{ x: 10, y: 20, width: 100, height: 0 }])
+
+		act(() => root?.unmount())
+		root = null
+		expect((await resizable(onSheet(""), "Picture 1")).element.querySelector(".fo-sheet-object-grip")).toBeNull()
+	})
+
+	it.each([null, "e"] as const)("goes back where it was on Escape, still selected, and is written nowhere (handle: %s)", async handle => {
+		const { element, sent, drag } = await resizable(onSheet(""), "Picture 1")
+		const { transform, width } = element.style
+
+		await drag(handle, 60, 40, true)
+		expect([element.style.transform, element.style.width]).not.toEqual([transform, width])
+
+		const escape = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" })
+		const above = vi.fn()
+
+		document.body.addEventListener("keydown", above)
+		act(() => {
+			element.dispatchEvent(escape)
+		})
+		document.body.removeEventListener("keydown", above)
+		await flush()
+
+		// The preview's own Escape hears nothing of it.
+		expect(escape.defaultPrevented).toBe(true)
+		expect(above).not.toHaveBeenCalled()
+		expect(element.hasAttribute("data-selected")).toBe(true)
+		expect([element.style.transform, element.style.width]).toEqual([transform, width])
+
+		const target = handle === null ? element : (element.querySelector<HTMLElement>(`[data-handle="${handle}"]`) ?? element)
+
+		pointer(target, "pointermove", 500, 400)
+		pointer(target, "pointerup", 500, 400)
+		await flush()
+		expect(sent).toEqual([])
+		expect([element.style.transform, element.style.width]).toEqual([transform, width])
+
+		// Without a drag it leaves the object, as before.
+		act(() => {
+			element.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }))
+		})
+		expect(element.hasAttribute("data-selected")).toBe(false)
+	})
+})
+
+describe("black text of an object without a fill", () => {
+	const INK = "--fo-sheet-object-ink"
+
+	// A box over A21:B22 with black text, its fill and line as given.
+	const box = (id: number, name: string, properties: string): string =>
+		"<xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>20</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>" +
+		"<xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>22</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>" +
+		`<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="${String(id)}" name="${name}"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr>` +
+		`<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="381000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${properties}</xdr:spPr>` +
+		'<xdr:txBody><a:bodyPr wrap="none"/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1100"/><a:t>Label</a:t></a:r></a:p></xdr:txBody></xdr:sp>' +
+		"<xdr:clientData/></xdr:twoCellAnchor>"
+	const NO_FILL = "<a:noFill/>"
+	const OUTLINED = '<a:noFill/><a:ln><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln>'
+	const WHITE = '<a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>'
+
+	async function placed(...objects: string[]) {
+		const opened = await shown(onSheet("", ...objects))
+		const settle = async (): Promise<void> => {
+			act(() => opened.model.repaint())
+			await flush()
+			await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+			await flush()
+		}
+		const ink = (name: string): { readonly text: string | undefined; readonly themed: boolean } => {
+			const element = opened.container.querySelector<HTMLElement>(`[aria-label="${name}"]`)
+
+			return {
+				text: element?.querySelector("text")?.style.getPropertyValue("fill"),
+				themed: element?.style.getPropertyValue(INK) === "var(--fo-sheet-text, #000000)"
+			}
+		}
+
+		return { ...opened, settle, ink }
+	}
+
+	const THEMED = { text: `var(${INK}, #000000)`, themed: true }
+	const KEPT_BLACK = { text: `var(${INK}, #000000)`, themed: false }
+
+	it("takes the theme's text colour over cells without a fill, outlined or not, once they are known", async () => {
+		const { model, scroll, ink, settle } = await placed(box(2, "Plain", NO_FILL).replaceAll("<xdr:row>", "<xdr:row>64"))
+
+		// Rows 6421 and 6422, whose cells no frame has asked for.
+		scroll.top = 6410 * 20
+		act(() => model.grow(0, 6450, 0))
+		await settle()
+		expect(ink("Plain")).toEqual(KEPT_BLACK)
+
+		await act(() => model.load(0, [100, 0]))
+		await settle()
+		expect(ink("Plain")).toEqual(THEMED)
+
+		act(() => root?.unmount())
+		root = null
+
+		const outlined = await placed(box(2, "Outlined", OUTLINED))
+
+		await act(() => outlined.model.load(0, [0, 0]))
+		await outlined.settle()
+		expect(outlined.ink("Outlined")).toEqual(THEMED)
+	})
+
+	it("stays the file's on a fill: its own, a cell's, a column's, or over a lower object", async () => {
+		const own = await placed(box(2, "White", WHITE))
+
+		await act(() => own.model.load(0, [0, 0]))
+		await own.settle()
+		expect(own.ink("White")).toEqual({ text: "", themed: false })
+		act(() => root?.unmount())
+		root = null
+
+		const over = await placed(box(2, "Under", NO_FILL), box(3, "Over", NO_FILL))
+
+		await act(() => over.model.load(0, [0, 0]))
+		await over.settle()
+		expect(over.ink("Under")).toEqual(THEMED)
+		expect(over.ink("Over")).toEqual(KEPT_BLACK)
+
+		const fill = async (startRow: number, startCol: number, endRow: number, endCol: number, color: number | null): Promise<void> => {
+			const filled = await act(() =>
+				over.model.command({
+					type: "format.apply",
+					sheet: 0,
+					ranges: [{ startRow, startCol, endRow, endCol }],
+					patch: { fill: color }
+				})
+			)
+
+			expect(filled.ok).toBe(true)
+			await over.settle()
+		}
+
+		await fill(21, 1, 21, 1, 0xffff00)
+		expect(over.ink("Under")).toEqual(KEPT_BLACK)
+		await fill(21, 1, 21, 1, null)
+		expect(over.ink("Under")).toEqual(THEMED)
+		// The cell beside the box is none of its own.
+		await fill(20, 2, 22, 2, 0xffff00)
+		expect(over.ink("Under")).toEqual(THEMED)
+		await fill(0, 1, SHEET_MAX_ROWS - 1, 1, 0xffff00)
+		expect(over.ink("Under")).toEqual(KEPT_BLACK)
+	})
+
+	it("looks again at what lies below only when that changed, and not while the object is out of view", async () => {
+		const lower = box(3, "Lower", NO_FILL).replace("<xdr:row>20<", "<xdr:row>25<").replace("<xdr:row>22<", "<xdr:row>27<")
+		const { model, scroll, ink, settle } = await placed(box(2, "Upper", NO_FILL), lower)
+
+		await act(() => model.load(0, [0, 0]))
+		await settle()
+		expect([ink("Upper"), ink("Lower")]).toEqual([THEMED, THEMED])
+
+		vi.mocked(overlapping).mockClear()
+		vi.mocked(unfilledCells).mockClear()
+		scroll.top = 40
+		await settle()
+		expect(overlapping).not.toHaveBeenCalled()
+
+		// Both are away while a cell under one of them is filled.
+		scroll.top = 4000
+		await settle()
+		vi.mocked(unfilledCells).mockClear()
+
+		const filled = await act(() =>
+			model.command({
+				type: "format.apply",
+				sheet: 0,
+				ranges: [{ startRow: 21, startCol: 1, endRow: 21, endCol: 1 }],
+				patch: { fill: 0xffff00 }
+			})
+		)
+
+		expect(filled.ok).toBe(true)
+		await settle()
+		expect(unfilledCells).not.toHaveBeenCalled()
+
+		scroll.top = 0
+		await settle()
+		expect([ink("Upper"), ink("Lower")]).toEqual([KEPT_BLACK, THEMED])
+	})
+
+	it("counts the cells its text runs on over past its box", async () => {
+		vi.spyOn(SVGGraphicsElement.prototype, "getBBox").mockReturnValue(new DOMRect(0, 0, 300, 40))
+
+		const { model, ink, settle } = await placed(box(2, "Long", NO_FILL))
+
+		await act(() => model.load(0, [0, 0]))
+		await settle()
+		expect(ink("Long")).toEqual(THEMED)
+		await act(() =>
+			model.command({
+				type: "format.apply",
+				sheet: 0,
+				ranges: [{ startRow: 21, startCol: 4, endRow: 21, endCol: 4 }],
+				patch: { fill: 0xffff00 }
+			})
+		)
+		await settle()
+		expect(ink("Long")).toEqual(KEPT_BLACK)
+	})
+
+	it("is painted so for the first WordArt look", async () => {
+		const { model, container, settle } = await placed(box(2, "Plain", NO_FILL))
+
+		await act(() => model.load(0, [0, 0]))
+
+		const inserted = await act(() =>
+			model.command({
+				type: "drawing.insertShape",
+				sheet: 0,
+				placement: { from: { row: 2, col: 1, rowOff: 0, colOff: 0 } },
+				preset: "wordArt:dark",
+				text: "Title"
+			})
+		)
+
+		expect(inserted.ok).toBe(true)
+		await settle()
+
+		const object = model.layout(0)?.extensions?.drawings?.objects.at(-1)
+		const element = container.querySelector<HTMLElement>(`[aria-label="${object?.name ?? ""}"]`)
+
+		expect(element?.style.getPropertyValue(INK)).toBe("var(--fo-sheet-text, #000000)")
+		expect(element?.querySelector("text")?.style.getPropertyValue("fill")).toBe(`var(${INK}, #000000)`)
+		expect(element?.querySelector("text")?.getAttribute("fill")).toBe("#000000")
 	})
 })
 

@@ -227,8 +227,17 @@ export type Handle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w"
 
 const MIN_SIZE = 4
 
-// The box after a drag of (dx, dy) screen px from `start`, by `handle` (null: the whole object).
-export function draggedBox(start: SheetBox, handle: Handle | null, dx: number, dy: number, keepRatio: boolean): SheetBox {
+const MIRRORED: Readonly<Record<Handle, Handle>> = { nw: "ne", n: "n", ne: "nw", e: "w", se: "sw", s: "s", sw: "se", w: "e" }
+
+// The handle of the sheet's own box that a handle on screen is on a right-to-left sheet, which shows the box mirrored.
+export function mirroredHandle(handle: Handle | null): Handle | null {
+	return handle === null ? null : MIRRORED[handle]
+}
+
+// The box after a drag of (dx, dy) screen px from `start`, by `handle` (null: the whole object). A resize ends at the
+// sheet's top and left edges, its far edges staying where they are. `line`: a line or connector, which may have no
+// height or no width; a side a corner leaves within a few pixels of none has none.
+export function draggedBox(start: SheetBox, handle: Handle | null, dx: number, dy: number, keepRatio: boolean, line = false): SheetBox {
 	if (handle === null) return { ...start, x: start.x + dx, y: start.y + dy }
 
 	let { x, y, width, height } = start
@@ -236,17 +245,38 @@ export function draggedBox(start: SheetBox, handle: Handle | null, dx: number, d
 	const east = handle.includes("e")
 	const north = handle.startsWith("n")
 	const south = handle.startsWith("s")
+	const corner = (east || west) && (north || south)
+	// A side is never made thinner than a few pixels, or than it was.
+	const minWidth = line ? 0 : Math.min(MIN_SIZE, start.width)
+	const minHeight = line ? 0 : Math.min(MIN_SIZE, start.height)
 
-	if (east) width = Math.max(MIN_SIZE, start.width + dx)
-	if (west) width = Math.max(MIN_SIZE, start.width - dx)
-	if (south) height = Math.max(MIN_SIZE, start.height + dy)
-	if (north) height = Math.max(MIN_SIZE, start.height - dy)
+	if (east) width = Math.max(minWidth, start.width + dx)
+	if (west) width = Math.max(minWidth, start.width - dx)
+	if (south) height = Math.max(minHeight, start.height + dy)
+	if (north) height = Math.max(minHeight, start.height - dy)
 
-	if (keepRatio && (east || west) && (north || south) && start.width > 0 && start.height > 0) {
+	// A line keeps a length.
+	if (line && width < MIN_SIZE && height < MIN_SIZE) {
+		if (corner ? start.width >= start.height : east || west) width = MIN_SIZE
+		else height = MIN_SIZE
+	}
+
+	if (keepRatio && corner && start.width > 0 && start.height > 0) {
 		const ratio = start.width / start.height
 
 		if (width / height > ratio) height = width / ratio
 		else width = height * ratio
+
+		// One factor for both sides, by the edge met first.
+		const fit = Math.min(1, west ? (start.x + start.width) / width : 1, north ? (start.y + start.height) / height : 1)
+
+		width *= fit
+		height *= fit
+	} else {
+		if (corner && height < MIN_SIZE && (line || start.height === 0)) height = 0
+		else if (corner && width < MIN_SIZE && (line || start.width === 0)) width = 0
+		if (west) width = Math.min(width, start.x + start.width)
+		if (north) height = Math.min(height, start.y + start.height)
 	}
 
 	if (west) x = start.x + start.width - width

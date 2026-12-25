@@ -70,6 +70,9 @@ export interface DrawingPaintContext {
 	// Only the outer effects (shadows, glows, reflections) of the drawing's outermost nested elements are drawn, never
 	// its items: a slide layer cast across a cut (SlideLayer.effectsOnly).
 	readonly elementEffectsOnly?: boolean
+	// A CSS colour drawn instead of opaque black in rich text (a drawing without a fill over a themed page); the file's
+	// black without it.
+	readonly ink?: string
 }
 
 // One measuring context per document, made when first asked for (null: the document has none); a document gone takes
@@ -1957,6 +1960,9 @@ class Painter {
 
 				span.textContent = piece.text
 				this.runStyle(span, run, scale)
+
+				if (this.context.ink !== undefined && rgbaOf(run.color) === 0x000000ff) span.style.setProperty("fill", this.context.ink)
+
 				this.runOutline(span, run, scale)
 
 				if (span !== element) element.appendChild(span)
