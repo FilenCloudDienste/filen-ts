@@ -593,6 +593,216 @@ describe("comments: editing", () => {
 		expect(shortened.texts).toEqual(["only"])
 		expect(shortened.doc.child(0).attrs["src"]).toBe(7)
 		expect(apply(["a", "b", "c"]).doc).toBe(state.doc)
+
+		// Text the last paragraph shares with an earlier one: the most paragraphs stay.
+		const repeated = EditorState.create({ doc: nodes.doc.create(null, [...paragraphs.slice(0, 2), ...paragraphs.slice(0, 1)]) })
+		const changed = repeated.apply(editText(repeated, ["a", "b", "x"], null) ?? repeated.tr).doc
+
+		expect(changed.textBetween(0, changed.content.size, "|")).toBe("a|b|x")
+		expect([0, 1].map(k => changed.child(k))).toEqual(paragraphs.slice(0, 2))
+		expect(changed.child(1)).toBe(paragraphs[1])
+	})
+})
+
+describe("comments: editing by adding lines", () => {
+	const threaded = (paragraphs: string): SyntheticDocx => ({
+		...W2013,
+		comments:
+			`<w:comment w:id="0" w:author="Bo">${paragraphs}</w:comment>` +
+			'<w:comment w:id="1" w:author="Cy"><w:p w14:paraId="22222222"><w:r><w:t>Reply</w:t></w:r></w:p></w:comment>'
+	})
+	const MARK = "<w:r><w:annotationRef/></w:r>"
+	const BOLD = "<w:r><w:rPr><w:b/></w:rPr><w:t>Important</w:t></w:r>"
+	const LINK = '<w:r><w:t xml:space="preserve">see </w:t></w:r><w:hyperlink w:anchor="here"><w:r><w:t>the page</w:t></w:r></w:hyperlink>'
+	const written = async (opened: Opened): Promise<string> =>
+		/<w:comment w:id="0"[^>]*>(.*?)<\/w:comment>/.exec((await read(await save(opened), "word/comments.xml")) ?? "")?.[1] ?? ""
+	// Paragraph ids made in the session told apart from the source's.
+	const named = (xml: string): string => xml.replace(/w14:paraId="(?!11111111)[0-9A-F]{8}"/g, 'w14:paraId="new"')
+
+	it.each([
+		[
+			"a single paragraph",
+			`<w:p w14:paraId="11111111">${MARK}${BOLD}</w:p>`,
+			"Important\nmore",
+			`<w:p w14:paraId="new">${MARK}${BOLD}</w:p><w:p w14:paraId="11111111"><w:r><w:t>more</w:t></w:r></w:p>`
+		],
+		[
+			"a last paragraph holding a link",
+			`<w:p w14:paraId="11111111">${MARK}${LINK}</w:p>`,
+			"see the page\nmore",
+			`<w:p w14:paraId="new">${MARK}${LINK}</w:p><w:p w14:paraId="11111111"><w:r><w:t>more</w:t></w:r></w:p>`
+		],
+		[
+			"several paragraphs",
+			`<w:p>${MARK}<w:r><w:t>A</w:t></w:r></w:p><w:p w14:paraId="11111111">${BOLD}</w:p>`,
+			"A\nImportant\nB\nC",
+			`<w:p>${MARK}<w:r><w:t>A</w:t></w:r></w:p><w:p w14:paraId="new">${BOLD}</w:p>` +
+				'<w:p><w:r><w:t>B</w:t></w:r></w:p><w:p w14:paraId="11111111"><w:r><w:t>C</w:t></w:r></w:p>'
+		],
+		[
+			"the last of several paragraphs, the first of them changed too",
+			`<w:p>${MARK}<w:r><w:t>A</w:t></w:r></w:p><w:p w14:paraId="11111111">${BOLD}</w:p>`,
+			"A2\nImportant\nC",
+			`<w:p>${MARK}<w:r><w:t>A2</w:t></w:r></w:p><w:p w14:paraId="new">${BOLD}</w:p>` +
+				'<w:p w14:paraId="11111111"><w:r><w:t>C</w:t></w:r></w:p>'
+		],
+		[
+			"the last of several paragraphs, a line put before it too",
+			`<w:p>${MARK}<w:r><w:t>A</w:t></w:r></w:p><w:p w14:paraId="11111111">${BOLD}</w:p>`,
+			"A\nX\nImportant\nC",
+			`<w:p>${MARK}<w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>X</w:t></w:r></w:p><w:p w14:paraId="new">${BOLD}</w:p>` +
+				'<w:p w14:paraId="11111111"><w:r><w:t>C</w:t></w:r></w:p>'
+		],
+		[
+			"the last of several paragraphs, the one before it removed",
+			`<w:p>${MARK}<w:r><w:t>A</w:t></w:r></w:p><w:p w14:paraId="11111111">${BOLD}</w:p>`,
+			"Important\nC",
+			`<w:p w14:paraId="new">${MARK}${BOLD}</w:p><w:p w14:paraId="11111111"><w:r><w:t>C</w:t></w:r></w:p>`
+		]
+	])("leaves %s as it is when lines are added after it", async (_name, paragraphs, text, expected) => {
+		const opened = await open(threaded(paragraphs))
+		const store = docxComments(opened.editor)
+		const before = store.comment("0")?.text
+
+		expect(await opened.editor.execute({ type: "comment.edit", id: "0", text })).toBe(true)
+		expect(store.comment("0")?.text).toBe(text)
+		expect(named(await written(opened))).toBe(expected)
+
+		// One step to undo, the ids moved with it.
+		expect(await opened.editor.execute({ type: "history.undo" })).toBe(true)
+		expect(store.comment("0")?.text).toBe(before)
+		expect(await written(opened)).toBe(paragraphs)
+	})
+
+	it.each([
+		["the paragraph kept", "new\nImportant", BOLD],
+		["the paragraph changed", "new\nother", "<w:r><w:rPr><w:b/></w:rPr><w:t>other</w:t></w:r>"]
+	])("moves the annotation mark to a line added before a single paragraph, %s", async (_name, text, last) => {
+		const opened = await open(threaded(`<w:p w14:paraId="11111111">${MARK}${BOLD}</w:p>`))
+
+		expect(await opened.editor.execute({ type: "comment.edit", id: "0", text })).toBe(true)
+		expect(await written(opened)).toBe(`<w:p>${MARK}<w:r><w:t>new</w:t></w:r></w:p><w:p w14:paraId="11111111">${last}</w:p>`)
+	})
+
+	it("moves the annotation mark once when lines are added before several paragraphs", async () => {
+		const opened = await open(threaded(`<w:p>${MARK}<w:r><w:t>A</w:t></w:r></w:p><w:p w14:paraId="11111111">${BOLD}</w:p>`))
+
+		expect(await opened.editor.execute({ type: "comment.edit", id: "0", text: "x\ny\nA\nImportant" })).toBe(true)
+		expect(await written(opened)).toBe(
+			`<w:p>${MARK}<w:r><w:t>x</w:t></w:r></w:p><w:p><w:r><w:t>y</w:t></w:r></w:p>` +
+				`<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p w14:paraId="11111111">${BOLD}</w:p>`
+		)
+	})
+
+	it.each([
+		["with a paragraph id", 'w14:paraId="11111111"'],
+		["without one", ""]
+	])("still resolves and answers a comment %s after a line was added", async (_name, id) => {
+		const opened = await open({
+			body: W2013.body ?? "",
+			comments:
+				`<w:comment w:id="0" w:author="Bo"><w:p${id === "" ? "" : ` ${id}`}><w:r><w:t>First</w:t></w:r></w:p></w:comment>` +
+				'<w:comment w:id="1" w:author="Cy"><w:p w14:paraId="22222222"><w:r><w:t>Other</w:t></w:r></w:p></w:comment>'
+		})
+		const { editor } = opened
+
+		expect(await editor.execute({ type: "comment.edit", id: "0", text: "First\nMore" })).toBe(true)
+		expect(await editor.execute({ type: "comment.reply", id: "0", text: "Answer" })).toBe(true)
+		expect(await editor.execute({ type: "comment.resolve", id: "0" })).toBe(true)
+
+		const comments = await reopenComments(await save(opened))
+
+		expect(comments.find(comment => comment.id === "0")).toMatchObject({ done: true, text: "First\nMore" })
+		expect(comments.filter(comment => comment.parent === "0").map(comment => comment.text)).toEqual(["Answer"])
+	})
+})
+
+describe("comments: editing by removing lines", () => {
+	const MARK = "<w:r><w:annotationRef/></w:r>"
+	const bold = (text: string): string => `<w:r><w:rPr><w:b/></w:rPr><w:t>${text}</w:t></w:r>`
+	const plain = (text: string): string => `<w:r><w:t>${text}</w:t></w:r>`
+	const answered = (paragraphs: string): SyntheticDocx => ({
+		...W2019,
+		comments:
+			`<w:comment w:id="0" w:author="Bo">${paragraphs}</w:comment>` +
+			'<w:comment w:id="1" w:author="Cy"><w:p w14:paraId="22222222"><w:r><w:t>Reply</w:t></w:r></w:p></w:comment>'
+	})
+	// The comment as written, its reply still its own and its durable id still at its paragraph id.
+	const written = async (opened: Opened): Promise<string> => {
+		const bytes = await save(opened)
+
+		expect(await read(bytes, "word/commentsIds.xml")).toBe(W2019.commentsIds)
+		expect(await read(bytes, "word/commentsExtended.xml")).toBe(W2019.commentsExtended)
+
+		return /<w:comment w:id="0"[^>]*>(.*?)<\/w:comment>/.exec((await read(bytes, "word/comments.xml")) ?? "")?.[1] ?? ""
+	}
+
+	it.each([
+		["at once", false],
+		["after a save", true]
+	])("leaves a paragraph as it was when a line added after it is removed again, %s", async (_name, saved) => {
+		const paragraph = `<w:p w14:paraId="11111111">${MARK}${bold("First")}</w:p>`
+		const opened = await open(answered(paragraph))
+
+		for (const lines of ["First\nmore", "First\nmore\nstill"]) {
+			expect(await opened.editor.execute({ type: "comment.edit", id: "0", text: lines })).toBe(true)
+
+			if (saved) await written(opened)
+
+			expect(await opened.editor.execute({ type: "comment.edit", id: "0", text: "First" })).toBe(true)
+			expect(docxComments(opened.editor).comment("0")?.text).toBe("First")
+			expect(await written(opened)).toBe(paragraph)
+		}
+	})
+
+	it.each([
+		[
+			"the last line",
+			`<w:p w14:paraId="33333333">${MARK}${bold("First")}</w:p><w:p w14:paraId="11111111">${plain("Second")}</w:p>`,
+			"First",
+			`<w:p w14:paraId="11111111">${MARK}${bold("First")}</w:p>`
+		],
+		[
+			"the last lines, the first of them without an id",
+			`<w:p>${MARK}${bold("First")}</w:p><w:p>${plain("Second")}</w:p><w:p w14:paraId="11111111">${plain("Third")}</w:p>`,
+			"First",
+			`<w:p w14:paraId="11111111">${MARK}${bold("First")}</w:p>`
+		],
+		[
+			"the last line, which holds the annotation mark",
+			`<w:p>${bold("First")}</w:p><w:p w14:paraId="11111111">${MARK}${plain("Second")}</w:p>`,
+			"First",
+			`<w:p w14:paraId="11111111">${MARK}${bold("First")}</w:p>`
+		]
+	])("leaves the lines before as they are when %s goes", async (_name, paragraphs, text, expected) => {
+		const opened = await open(answered(paragraphs))
+
+		expect(await opened.editor.execute({ type: "comment.edit", id: "0", text })).toBe(true)
+		expect(docxComments(opened.editor).comment("0")?.text).toBe(text)
+		expect(await written(opened)).toBe(expected)
+
+		expect(await opened.editor.execute({ type: "history.undo" })).toBe(true)
+		expect(await written(opened)).toBe(paragraphs)
+	})
+
+	it.each([
+		["the first line goes", "B\nC", `<w:p>${MARK}${bold("B")}</w:p><w:p w14:paraId="11111111">${plain("C")}</w:p>`],
+		[
+			"the first line goes and the last changes",
+			"B\nD",
+			`<w:p>${MARK}${bold("B")}</w:p><w:p w14:paraId="11111111">${plain("D")}</w:p>`
+		],
+		["all lines but the last go", "C", `<w:p w14:paraId="11111111">${MARK}${plain("C")}</w:p>`]
+	])("moves the annotation mark to the line that is first when %s", async (_name, text, expected) => {
+		const paragraphs = `<w:p>${MARK}${plain("A")}</w:p><w:p>${bold("B")}</w:p><w:p w14:paraId="11111111">${plain("C")}</w:p>`
+		const opened = await open(answered(paragraphs))
+
+		expect(await opened.editor.execute({ type: "comment.edit", id: "0", text })).toBe(true)
+		expect(docxComments(opened.editor).comment("0")?.text).toBe(text)
+		expect(await written(opened)).toBe(expected)
+
+		expect(await opened.editor.execute({ type: "history.undo" })).toBe(true)
+		expect(await written(opened)).toBe(paragraphs)
 	})
 })
 
@@ -714,6 +924,146 @@ describe("comments: the selection and stepping", () => {
 		expect(store.step(true)).toBe(true)
 		expect(editor.snapshot().context.comment?.thread).toBe("5")
 		expect(entry).not.toHaveBeenCalled()
+	})
+
+	const COMMENTED = (id: number, text: string): string =>
+		`<w:p><w:r><w:t xml:space="preserve">x </w:t></w:r><w:commentRangeStart w:id="${String(id)}"/><w:r><w:t>${text}</w:t></w:r>` +
+		`<w:commentRangeEnd w:id="${String(id)}"/><w:r><w:commentReference w:id="${String(id)}"/></w:r></w:p>`
+	const START = (id: number): string => `<w:commentRangeStart w:id="${String(id)}"/>`
+	const END = (id: number): string => `<w:commentRangeEnd w:id="${String(id)}"/><w:r><w:commentReference w:id="${String(id)}"/></w:r>`
+	const COMMENTS = (count: number): string =>
+		Array.from(
+			{ length: count },
+			(_, id) =>
+				`<w:comment w:id="${String(id)}" w:author="Bo"><w:p w14:paraId="0000001${String(id)}"><w:r><w:t>c${String(id)}</w:t></w:r></w:p></w:comment>`
+		).join("")
+	// The threads `count` steps select, told by the calls that select them.
+	const walk = async (editor: PagedEditor, forward: boolean, count: number): Promise<string[]> => {
+		const select = vi.spyOn(docxComments(editor), "select")
+
+		for (let k = 0; k < count; k++) expect(await editor.execute({ type: forward ? "comment.next" : "comment.prev" })).toBe(true)
+
+		const out = select.mock.calls.map(([id]) => id)
+
+		select.mockRestore()
+
+		return out
+	}
+
+	it.each([
+		["nothing changes", 0],
+		["a character is typed", 1],
+		["a long text is typed", 60],
+		["a character is deleted", -1]
+	])("steps through every comment both ways while %s before them", async (_name, change) => {
+		for (const forward of [true, false]) {
+			const { editor } = await open({
+				body: p("An introduction") + COMMENTED(0, "AAA") + COMMENTED(1, "BBB") + COMMENTED(2, "CCC"),
+				comments: COMMENTS(3)
+			})
+			const store = docxComments(editor)
+			const { session } = editor
+
+			expect(store.threads()).toHaveLength(3)
+
+			select(editor, 1)
+
+			const texts: string[] = []
+
+			for (let k = 0; k < 4; k++) {
+				if (change > 0) session.dispatch(session.state.tr.insertText("y".repeat(change), 3))
+				if (change < 0) session.dispatch(session.state.tr.delete(3, 3 - change))
+
+				expect(store.step(forward)).toBe(true)
+				texts.push(textOf(editor, session.state.selection))
+			}
+
+			expect(texts).toEqual(forward ? ["AAA", "BBB", "CCC", "AAA"] : ["CCC", "BBB", "AAA", "CCC"])
+			editor.dispose()
+		}
+	})
+
+	it.each([
+		["before a paragraph", `${START(1)}<w:p><w:r><w:t>one</w:t></w:r>${END(1)}</w:p>`],
+		[
+			"before a table",
+			`${START(1)}<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>one</w:t></w:r>${END(1)}</w:p></w:tc></w:tr></w:tbl>`
+		]
+	])("steps past a comment that starts %s", async (_name, block) => {
+		const { editor } = await open({ body: COMMENTED(0, "AAA") + block + COMMENTED(2, "CCC"), comments: COMMENTS(3) })
+		const { session } = editor
+
+		expect(await walk(editor, true, 5)).toEqual(["0", "1", "2", "0", "1"])
+		expect(await walk(editor, false, 4)).toEqual(["0", "2", "1", "0"])
+
+		// From a caret of the user's own at the paragraph's start, where the range starts to them.
+		expect(docxComments(editor).select("1")).toBe(true)
+		select(editor, session.state.selection.from)
+		expect(await walk(editor, false, 1)).toEqual(["0"])
+		expect(docxComments(editor).select("1")).toBe(true)
+		select(editor, session.state.selection.from)
+		expect(await walk(editor, true, 1)).toEqual(["2"])
+		editor.dispose()
+	})
+
+	it("visits each of the comments that start at one place, both ways", async () => {
+		const { editor } = await open({
+			body:
+				COMMENTED(0, "AAA") +
+				`${START(1)}${START(2)}<w:p>${START(3)}<w:r><w:t>shared</w:t></w:r>${END(1)}${END(2)}${END(3)}</w:p>` +
+				COMMENTED(4, "CCC"),
+			comments: COMMENTS(5)
+		})
+		const { session } = editor
+
+		select(editor, 1)
+		expect(await walk(editor, true, 6)).toEqual(["0", "1", "2", "3", "4", "0"])
+		expect(await walk(editor, false, 6)).toEqual(["4", "3", "2", "1", "0", "4"])
+
+		const store = docxComments(editor)
+
+		// Resolving and reopening the comment stepped to keeps the place.
+		for (const forward of [true, false]) {
+			for (const type of ["comment.resolve", "comment.reopen"] as const) {
+				expect(store.select("2")).toBe(true)
+				expect(await editor.execute({ type, id: "2" })).toBe(true)
+				expect(store.comment("2")?.done).toBe(type === "comment.resolve")
+				expect(await walk(editor, forward, 1)).toEqual([forward ? "3" : "1"])
+			}
+		}
+
+		// A comment selected otherwise is gone on from; one that is hidden, or left by the caret, is not.
+
+		expect(store.select("2")).toBe(true)
+		expect(await walk(editor, true, 1)).toEqual(["3"])
+		expect(store.select("2")).toBe(true)
+		expect(store.step(true, thread => thread.id !== "2")).toBe(true)
+		expect(textOf(editor, session.state.selection)).toBe("CCC")
+		expect(store.select("2")).toBe(true)
+		select(editor, 1)
+		expect(await walk(editor, true, 1)).toEqual(["0"])
+		editor.dispose()
+	})
+
+	it("steps from the body's comments to those of a note, and back", async () => {
+		for (const forward of [true, false]) {
+			const { editor } = await open({
+				...NOTED,
+				body: COMMENTED(0, "AAA") + (NOTED.body ?? "") + `${START(1)}<w:p><w:r><w:t>BBB</w:t></w:r>${END(1)}</w:p>`,
+				comments: COMMENTS(2) + (NOTED.comments ?? "")
+			})
+			const texts: string[] = []
+
+			select(editor, 1)
+
+			for (let k = 0; k < 4; k++) {
+				expect(await editor.execute({ type: forward ? "comment.next" : "comment.prev" })).toBe(true)
+				texts.push(textOf(editor, editor.session.state.selection))
+			}
+
+			expect(texts).toEqual(forward ? ["AAA", "BBB", "marked", "AAA"] : ["marked", "BBB", "AAA", "marked"])
+			editor.dispose()
+		}
 	})
 
 	it("hears changes of the threads, a microtask later", async () => {

@@ -10,7 +10,7 @@ import { sourceCopies } from "../core/docx/edit/session"
 import { cloneNote } from "../core/docx/stories/clone"
 import { docxNotes, noteReferences } from "../core/docx/stories/notes"
 import { openBytes } from "./docxEditFixtures"
-import { buildDocx, p } from "./docxSynthetic"
+import { NAMESPACES, buildDocx, p } from "./docxSynthetic"
 import { pngHeader } from "./fuzz/ops/drawings"
 import { layOut, pageLines, type LineInfo } from "./layoutFixtures"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
@@ -272,6 +272,41 @@ describe("docx footnotes and endnotes", () => {
 		await run(editor, { type: "history.undo" })
 		await run(editor, { type: "history.undo" })
 		expect(Object.keys(await notesOf(await saved(opened), "footnote"))).toEqual(["1", "2"])
+		editor.dispose()
+	})
+
+	// Other writers leave a notes part without notes as one empty element.
+	it.each([
+		["footnote", "endnote", "note.convert"],
+		["footnote", "endnote", "note.convertAll"],
+		["endnote", "footnote", "note.convert"],
+		["endnote", "footnote", "note.convertAll"]
+	] as const)("converts a note to the other kind where its part is one empty element (%s to %s, %s)", async (from, to, command) => {
+		const type = (kind: string): string => `application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml`
+		const opened = await pagedEditor(
+			buildDocx({
+				body: `<w:p><w:r><w:t>One</w:t></w:r>${REFERENCE(from, "1")}<w:r><w:t xml:space="preserve"> two</w:t></w:r></w:p>`,
+				[`${from}s`]: SEPARATORS(from) + NOTE(from, "1", "first"),
+				parts: [
+					{
+						name: `word/${to}s.xml`,
+						contentType: type(`${to}s`),
+						data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:${to}s ${NAMESPACES}/>`
+					}
+				],
+				relationships: [{ id: "rIdEmpty", type: `${to}s`, target: `${to}s.xml` }]
+			})
+		)
+		const { editor } = opened
+
+		caret(editor, 4)
+		expect(await run(editor, command === "note.convert" ? { type: command } : { type: command, to })).toBe(true)
+
+		const bytes = await saved(opened)
+
+		expect(await read(bytes, "word/document.xml")).toContain(`<w:${to}Reference `)
+		expect(Object.keys(await notesOf(bytes, from))).toEqual([])
+		expect(Object.values(await notesOf(bytes, to))).toEqual([expect.stringContaining("first")])
 		editor.dispose()
 	})
 

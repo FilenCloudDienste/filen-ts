@@ -9,7 +9,7 @@ import type { StoryPart } from "../model/index"
 import { newControlId } from "../forms/controls"
 import { planNested } from "../write/nested"
 import { COPIED_RELATIONSHIP, cloneRevisionIds, ownedByCopy } from "../write/newStory"
-import { namesRelationship, relationshipIdsIn } from "../write/parts/notes"
+import { namesRelationship, openedRoot, relationshipIdsIn } from "../write/parts/notes"
 import { DocxWriteError, StoryWriter, type WriteEnvironment } from "../write/story"
 import { PENDING_MEDIA } from "../pendingMedia"
 
@@ -516,13 +516,19 @@ export function cloneNote(
 function wrapped(part: StoryPart, story: Uint8Array): XmlDocument | undefined {
 	const source = part.document
 	const root = source.documentElement()
-	const open = source.bytes.subarray(0, source.openEnd(root))
+	const prolog = source.bytes.subarray(0, source.start(root))
+	// A part without notes may be one empty element.
+	const open = source.isSelfClosing(root)
+		? encodeUtf8(openedRoot(source))
+		: source.bytes.subarray(source.start(root), source.openEnd(root))
 	const close = encodeUtf8(`</${source.name(root)}>`)
-	const whole = new Uint8Array(open.length + story.length + close.length)
+	const at = prolog.length + open.length
+	const whole = new Uint8Array(at + story.length + close.length)
 
-	whole.set(open, 0)
-	whole.set(story, open.length)
-	whole.set(close, open.length + story.length)
+	whole.set(prolog, 0)
+	whole.set(open, prolog.length)
+	whole.set(story, at)
+	whole.set(close, at + story.length)
 
 	try {
 		return parseXml(whole)

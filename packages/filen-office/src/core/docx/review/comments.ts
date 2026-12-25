@@ -1,6 +1,6 @@
 import { closeHistory } from "prosemirror-history"
-import { Mark, Node } from "prosemirror-model"
-import { Plugin, TextSelection, type EditorState, type Transaction } from "prosemirror-state"
+import { Mark, Node, type Fragment } from "prosemirror-model"
+import { Plugin, TextSelection, type EditorState, type Selection, type Transaction } from "prosemirror-state"
 import { symbolTable, symbolToUnicode } from "../../fonts/symbols"
 import { WORD_KANA, WORD_LETTER, WORD_NUMBER, wordSegments } from "../../text/index"
 import type { DocxEditContext, NewStoryKind } from "../edit/context"
@@ -331,9 +331,9 @@ function hasSorted(list: Uint32Array, value: number): boolean {
 }
 
 // A comment's paragraph id is its last paragraph's (commentsExtended and commentsIds key on it, MS-DOCX 2.5.3.1):
-// an edit leaving another paragraph last (one added after it, a split) moves the id there, and a paragraph left
-// holding it takes a new one. The comment commands keep the last paragraph; this keeps any other edit so. A
-// plugin of comment stories' sessions.
+// an edit leaving another paragraph last (one added after it, a split, the last ones removed) moves the id there, and
+// a paragraph left holding it takes a new one. The comment commands leave it to this too, where they add or remove
+// lines at the end. A plugin of comment stories' sessions.
 export function commentParaIds(context: DocxEditContext, part: StoryPart): Plugin {
 	// The w14:paraId each top-level paragraph of `doc` is written with (write/paragraph.ts, newStory.ts), by
 	// offset: a feature's id, else its source's on the first occurrence of it; a later occurrence (a copy) takes
@@ -374,15 +374,16 @@ export function commentParaIds(context: DocxEditContext, part: StoryPart): Plugi
 
 			// Every change is checked (a comment story is a few paragraphs): what a paragraph is written with
 			// depends on the others too (the first of two copies of a source paragraph is its source's).
-			const id = written(old.doc).at(-1)?.id
+			const was = written(old.doc)
+			const id = was.at(-1)?.id
 			const now = written(doc)
 			const end = now.at(-1)
 
 			if (id === undefined || end === undefined) return null
 
 			// A feature's id on the last paragraph is the comment's from now on (commentsExtended reads it there);
-			// without one, the comment keeps the id it had.
-			const target = end.mark ?? id
+			// without one, or with one an earlier paragraph had, the comment keeps the id it had.
+			const target = end.mark === undefined || was.some((entry, k) => k < was.length - 1 && entry.id === end.mark) ? id : end.mark
 
 			if (end.id === target) return null
 
@@ -458,6 +459,18 @@ function anchorsOf(index: ReviewIndex, id: string): Found | undefined {
 	}
 
 	return found
+}
+
+// The range a comment is on: from its range's start, else its reference.
+function anchoredRange(found: Found): { from: number; to: number } {
+	const from = found.start >= 0 ? found.start : found.reference
+
+	return { from, to: found.end >= 0 ? Math.max(from, found.end) : from }
+}
+
+// The selection of a comment's range: text, where the range starts or ends between blocks.
+function anchorSelection(doc: Node, range: { readonly from: number; readonly to: number }): Selection {
+	return TextSelection.between(doc.resolve(range.from), doc.resolve(range.to))
 }
 
 // Where a marker of a story's document is held: an inline node of its own, a block's (or the story's)
@@ -778,6 +791,10 @@ export class DocxComments {
 	// The version the listeners know: a change something else read first is still told.
 	private toldVersion = 0
 	private notifying = false
+	// The thread select() selected last and what that left, gone on from while it stands: threads can start at one place.
+	private selected:
+		| { readonly session: DocxEditorSession; readonly content: Fragment; readonly selection: Selection; readonly thread: string }
+		| undefined
 
 	constructor(host: CommentHost) {
 		this.host = host
@@ -859,10 +876,7 @@ export class DocxComments {
 
 		if (found === undefined) return undefined
 
-		const from = found.start >= 0 ? found.start : found.reference
-		const to = found.end >= 0 ? Math.max(from, found.end) : from
-
-		return { story: comment.story, from, to, reference: found.reference }
+		return { story: comment.story, ...anchoredRange(found), reference: found.reference }
 	}
 
 	// ---- commands -------------------------------------------------------------------------------------------
@@ -1013,7 +1027,7 @@ export class DocxComments {
 	}
 
 	// New text for comment `id` (one undoable step of its story): only paragraphs whose text changed are
-	// rewritten, so the others keep their bytes; the last paragraph stays the last (commentsExtended keys on it).
+	// rewritten, so the others keep their bytes (see editText).
 	edit(id: string, text: string): boolean {
 		const comment = this.comment(id)
 
@@ -1126,12 +1140,27 @@ export class DocxComments {
 
 		if (threads.length === 0 || session === undefined) return false
 
-		const here = this.rank(session.story.story.index, session.state.selection.from)
-		const ranked = threads.map(thread => ({ thread, rank: this.rankOf(thread.id) }))
-		const ordered = forward ? ranked : [...ranked].reverse()
-		const target = ordered.find(entry => (forward ? compare(entry.rank, here) > 0 : compare(entry.rank, here) < 0)) ?? ordered[0]
+		const current = this.selectedThread(session)
+		const at = current === undefined ? -1 : threads.findIndex(thread => thread.id === current)
 
-		return target !== undefined && this.select(target.thread.id)
+		if (at >= 0) return this.select(threads[(at + (forward ? 1 : threads.length - 1)) % threads.length]?.id ?? "")
+
+		// Compared where select() puts each. The index has the positions as edited since the threads were read; those of
+		// other stories do not matter.
+		const { doc, selection } = session.state
+		const story = session.story.story.index
+		const here = this.rank(story, selection.from)
+		const anchors = indexAnchors(session.reviewIndex)
+		const passed = (thread: DocxCommentThread): boolean => {
+			const found = thread.comment.story === story ? anchors.get(thread.id) : undefined
+			const pos = found === undefined ? selection.from : anchorSelection(doc, anchoredRange(found)).from
+			const order = compare(this.rank(thread.comment.story, pos), here)
+
+			return forward ? order > 0 : order < 0
+		}
+		const target = (forward ? threads.find(passed) : threads.findLast(passed)) ?? threads.at(forward ? 0 : -1)
+
+		return target !== undefined && this.select(target.id)
 	}
 
 	// Selects comment `id`'s range (entering its story when it is another one on the pages).
@@ -1148,9 +1177,13 @@ export class DocxComments {
 
 		if (session === undefined) return false
 
-		const doc = session.state.doc
+		if (!session.dispatch(session.state.tr.setSelection(anchorSelection(session.state.doc, anchor)))) return false
 
-		return session.dispatch(session.state.tr.setSelection(TextSelection.between(doc.resolve(anchor.from), doc.resolve(anchor.to))))
+		const { doc, selection } = session.state
+
+		this.selected = { session, content: doc.content, selection, thread: this.threadOf(id) ?? id }
+
+		return true
 	}
 
 	// ---- for the handlers, the snapshot and the save ---------------------------------------------------------
@@ -1176,6 +1209,17 @@ export class DocxComments {
 
 	private active(): DocxEditorSession | undefined {
 		return this.host.session ?? this.host.body.session
+	}
+
+	// The thread select() selected in `session`, while neither its content nor its selection changed since (resolving
+	// sets an attribute of the document only).
+	private selectedThread(session: DocxEditorSession): string | undefined {
+		const selected = this.selected
+		const { doc, selection } = session.state
+
+		return selected?.session === session && selected.content === doc.content && selected.selection.eq(selection)
+			? selected.thread
+			: undefined
 	}
 
 	private withDone(records: DocxCommentRecords, id: string, done: boolean): DocxCommentRecord {
@@ -1327,12 +1371,6 @@ export class DocxComments {
 
 	private rank(story: number, pos: number): readonly [number, number] {
 		return [story === this.host.body.session.story.story.index ? -1 : story, pos]
-	}
-
-	private rankOf(id: string): readonly [number, number] {
-		const live = this.live.get(id)
-
-		return live === undefined ? [Number.MAX_SAFE_INTEGER, 0] : this.rank(live.story, live.start >= 0 ? live.start : live.reference)
 	}
 
 	// What the threads depend on, compared item by item: each session's document attributes and review index
@@ -1760,15 +1798,9 @@ function plainDoc(doc: Node): boolean {
 	return plain
 }
 
-// The step giving a comment story's document the paragraphs `texts`: unchanged paragraphs at the start and
-// the end are kept, the last paragraph stays (its text replaced in place, its id kept), the rest is replaced.
-// Undefined when the document is not plain paragraphs.
-export function editText(state: EditorState, texts: readonly string[], styleId: string | null): Transaction | undefined {
-	const doc = state.doc
-
-	if (!plainDoc(doc) || doc.childCount === 0 || texts.length === 0) return undefined
-
-	const old = storyParagraphTexts(doc)
+// The paragraphs at the start (`prefix`) and at the end (`suffix`) that stay when the paragraphs `old` become `texts`,
+// and how many of them keep their text: the last one always stays, its text replaced.
+function keptEnds(old: readonly string[], texts: readonly string[]): { prefix: number; suffix: number; unchanged: number } {
 	const n = old.length
 	const m = texts.length
 	let suffix = 1
@@ -1779,8 +1811,55 @@ export function editText(state: EditorState, texts: readonly string[], styleId: 
 
 	while (prefix < n - suffix && prefix < m - suffix && old[prefix] === texts[prefix]) prefix++
 
+	return { prefix, suffix, unchanged: prefix + suffix - (old[n - 1] === texts[m - 1] ? 0 : 1) }
+}
+
+// How many of `lines` the paragraphs `old` become; the lines behind those are new paragraphs after the last one. All,
+// unless more paragraphs keep their text when the last one stays where its text is now.
+function linesUpToLast(old: readonly string[], lines: readonly string[]): number {
+	if (old.every((text, k) => text === lines[k])) return old.length
+
+	const count = lines.lastIndexOf(old[old.length - 1] ?? "") + 1
+
+	return count > 0 && keptEnds(old, lines.slice(0, count)).unchanged > keptEnds(old, lines).unchanged ? count : lines.length
+}
+
+// The step giving a comment story's document the paragraphs `lines`: those added behind the last one, or only
+// removed at the end, leave the paragraphs before them alone (commentParaIds then moves the comment's paragraph id
+// to the last); else unchanged paragraphs at the start and the end are kept, the last paragraph stays (its text
+// replaced in place), the rest is replaced.
+// Undefined when the document is not plain paragraphs.
+export function editText(state: EditorState, lines: readonly string[], styleId: string | null): Transaction | undefined {
+	const doc = state.doc
+
+	if (!plainDoc(doc) || doc.childCount === 0 || lines.length === 0) return undefined
+
+	const old = storyParagraphTexts(doc)
+	const n = old.length
+	const m = linesUpToLast(old, lines)
+	const texts = lines.slice(0, m)
+	const added = (list: readonly string[]): Node[] => list.map(text => newParagraph(text, styleId, undefined))
+
 	const tr = state.tr
 	const last = doc.lastChild as Node
+	const lead = doc.firstChild?.firstChild ?? null
+
+	if (m < lines.length) tr.insert(doc.content.size, added(lines.slice(m)))
+
+	if (m < n && texts.every((text, k) => text === old[k])) {
+		let kept = 0
+
+		for (let k = 0; k < m; k++) kept += doc.child(k).nodeSize
+
+		tr.delete(kept, doc.content.size)
+
+		const mark = last.firstChild
+
+		// An annotation mark of the last paragraph's moves to the first.
+		return isAnnotationMark(mark) && !isAnnotationMark(lead) ? tr.insert(1, mark) : tr
+	}
+
+	const { prefix, suffix } = keptEnds(old, texts)
 	const lastAt = doc.content.size - last.nodeSize
 
 	// The last paragraph's text, between its first and last text-like node (an annotation mark before it stays).
@@ -1814,15 +1893,20 @@ export function editText(state: EditorState, texts: readonly string[], styleId: 
 
 	for (let k = prefix; k < n - suffix; k++) to += doc.child(k).nodeSize
 
-	const blocks = texts.slice(prefix, m - suffix).map(text => newParagraph(text, styleId, undefined))
-	const lead = doc.firstChild?.firstChild ?? null
+	const blocks = added(texts.slice(prefix, m - suffix))
 
-	// The first paragraph goes: its annotation mark moves to the paragraph that is first now.
-	if (prefix === 0 && n - suffix > 0 && isAnnotationMark(lead)) {
+	// The first paragraph goes, or lines go before it: its annotation mark moves to the paragraph that is first now.
+	if (prefix === 0 && isAnnotationMark(lead)) {
 		const first = blocks[0]
+		const stays = n === suffix
 
-		if (first !== undefined) blocks[0] = first.copy(first.content.addToStart(lead))
-		else if (!isAnnotationMark(last.firstChild)) tr.insert(lastAt + 1, lead)
+		if (first !== undefined) {
+			blocks[0] = first.copy(first.content.addToStart(lead))
+
+			if (stays) tr.delete(1, 1 + lead.nodeSize)
+		} else if (!stays && !isAnnotationMark(doc.child(n - suffix).firstChild)) {
+			tr.insert(to + 1, lead)
+		}
 	}
 
 	if (to > from || blocks.length > 0) tr.replaceWith(from, to, blocks)
