@@ -122,6 +122,13 @@ export function protectionOf(context: DocxEditContext): DocxProtection {
 	return found
 }
 
+// Whether protection keeps edits to ranges or controls (forms, comments, read-only).
+export function editsLimited(context: DocxEditContext): boolean {
+	const { mode } = protectionOf(context)
+
+	return mode !== "none" && mode !== "trackedChanges"
+}
+
 // Starts protection (`setting`) or stops what applies (undefined) for the document `sessions` edit, at once and
 // without a password: the app checks one first where documentProtectionOf asks for it. Tracked changes protection
 // turns tracking on; stopped, tracking stays as it is for the user to turn off, as in Word. The track switch is the
@@ -725,7 +732,7 @@ export function protectionViolation(
 ): string | undefined {
 	const mode = protectionOf(session.context).mode
 
-	if (mode === "none" || mode === "trackedChanges" || !tr.docChanged) return undefined
+	if (!editsLimited(session.context) || !tr.docChanged) return undefined
 	if (mode === "comments" && session.story.story.kind === "comment") return undefined
 
 	const index = permissionRanges(session)

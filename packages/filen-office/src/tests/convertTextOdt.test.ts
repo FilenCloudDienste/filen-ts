@@ -439,6 +439,16 @@ describe("convertText docx → odt: tracked changes, notes, protection and links
 		expect(atEnd.features).toEqual([])
 	})
 
+	it("writes highlighting over a shading as the one background", async () => {
+		const run = (highlight: string): string =>
+			`<w:p><w:r><w:rPr><w:highlight w:val="${highlight}"/><w:shd w:val="clear" w:color="auto" w:fill="FF0000"/></w:rPr><w:t>x</w:t></w:r></w:p>`
+		const background = async (highlight: string): Promise<string | undefined> =>
+			/fo:background-color="([^"]*)"/u.exec((await converted(spec(run(highlight)))).parts.get("content.xml") ?? "")?.[1]
+
+		expect(await background("yellow")).toBe("#ffff00")
+		expect(await background("none")).toBe("#ff0000")
+	})
+
 	it("keeps read-only protection, forms protection and Track Changes as LibreOffice does, counting what has no form", async () => {
 		const settings = (xml: string): string =>
 			xml.match(/<config:config-item-set config:name="ooo:configuration-settings">[\s\S]*?<\/config:config-item-set>/u)?.[0] ?? ""
@@ -1446,6 +1456,47 @@ describe("convertText docx → odt: what Word states in more than one place", ()
 			expect(content.match(/<office:annotation-end\b/gu)).toHaveLength(1)
 			expect(content).toMatch(/<text:deletion>.*gone.*<\/text:deletion>/u)
 			expect(textStyle(parts, "one")).toContain('fo:font-weight="bold"')
+		}
+	})
+
+	it("keeps bookmarks and comment ranges marked beside each other between blocks, rows and cells", async () => {
+		const start = '<w:bookmarkStart w:id="50" w:name="X"/>'
+		const end = '<w:bookmarkEnd w:id="50"/>'
+		const cell = (inner: string): string => `<w:tc><w:tcPr/>${inner}</w:tc>`
+		const table = (rows: string): string =>
+			`<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>${rows}</w:tbl>`
+		const row = (a: string, b: string): string => `<w:tr>${cell(a)}${cell(b)}</w:tr>`
+		const one = `<w:p>${bold("one")}</w:p>`
+		const two = `<w:p>${bold("two")}${reference()}</w:p>`
+		const date = (result: string): string => `<w:fldSimple w:instr=" DATE ">${result}</w:fldSimple>`
+		// [ ] a bookmark's marks, ( ) a comment's; | ends a paragraph.
+		const marked = (xml: string): string =>
+			xml
+				.replace(/<office:annotation office:name="[^"]*">.*?<\/office:annotation>/gsu, "(")
+				.replace(/<office:annotation-end [^>]*>/gu, ")")
+				.replace(/<text:bookmark-start [^>]*>/gu, "[")
+				.replace(/<text:bookmark-end [^>]*>/gu, "]")
+				.replace(/<\/text:p>|<text:p(?: [^>]*)?\/>/gu, "|")
+				.replace(/<[^>]*>/gu, "")
+
+		for (const [blocks, written] of [
+			[`${start}${from()}${one}${two}${to()}${end}`, "[(one|two])|"],
+			[`${start}${from()}${one}${two}${end}${to()}`, "[(one|two])|"],
+			[`${from()}${start}${one}${to()}${end}${two}`, "[(one]|)two|"],
+			[`${start}${from()}${two}${table(row(one, one))}${to()}${end}`, "[(two|one|one|)]|"],
+			[`${two.replace("<w:p>", `<w:p>${start}${from()}`)}${table(row(one, one))}${end}${to()}`, "[(two|one|one|)]|"],
+			[table(`${row(one, two.replace("<w:p>", `<w:p>${start}${from()}`))}${to()}${end}${row(one, one)}`), "one|[(two]|)one|one|"],
+			[table(`<w:tr>${cell(two.replace("<w:p>", `<w:p>${start}${from()}`))}${to()}${end}${cell(one)}</w:tr>`), "[(two]|)one|"],
+			// At the end of the blocks written at once.
+			[`${one.repeat(63)}${start}${from()}${two}${to()}${end}${one}`, `${"one|".repeat(63)}[(two]|)one|`],
+			[`${one.repeat(63)}${start}${from()}${two}${to()}${end}`, `${"one|".repeat(63)}[(two])|`],
+			// In a field written with its text alone.
+			[`<w:p>${date(`${start}${from()}${bold("one")}`)}${bold("x")}</w:p>${two}${to()}${end}`, "[(onex|two])|"],
+			[`${start}${from()}${two}<w:p>${date(`${bold("one")}${to()}${end}`)}${bold("x")}</w:p>`, "[(two|one)]x|"]
+		] as const) {
+			const { parts } = await converted(spec(blocks, comments(0)))
+
+			expect(marked(body(parts)), blocks).toBe(written)
 		}
 	})
 

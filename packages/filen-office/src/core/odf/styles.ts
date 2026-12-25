@@ -335,6 +335,25 @@ export class OdfStyleSheet {
 		return overlay
 	}
 
+	// This sheet with common styles of its own to come (addCommon): what a save adds to the document's, this sheet never
+	// changing.
+	withCommon(): OdfStyleSheet {
+		const overlay = Object.create(this) as OdfStyleSheet
+		const own = overlay as unknown as { common: ScopeTables; issues: OdfStyleIssue[] }
+
+		own.common = { ...this.common, styles: new Map(this.common.styles) }
+		own.issues = []
+
+		return overlay
+	}
+
+	// Adds the common styles `container` holds to an overlay (withCommon).
+	addCommon(document: XmlDocument, container: number): void {
+		const steps = this.readContainer(document, new Namespaces(document), container, "styles", false)
+
+		while (steps.next().done !== true) continue
+	}
+
 	get defaultPageLayout(): OdfPageLayout | undefined {
 		return this.defaultLayout
 	}

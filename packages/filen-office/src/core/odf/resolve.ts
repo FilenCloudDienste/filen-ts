@@ -33,6 +33,33 @@ function formatPoints(points: number): string {
 	return `${Math.round(points * 10000) / 10000}pt`
 }
 
+const BREAKS = ["fo:break-before", "fo:break-after"] as const
+
+// The properties of a paragraph or table with one break: LibreOffice keeps a break before and one after as one setting,
+// the last a style states ("auto" too), in the place of any it inherits.
+export function oneBreak(attributes: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+	const stated = [...attributes.keys()].filter(name => name === BREAKS[0] || name === BREAKS[1])
+
+	if (stated.length < 2) return attributes
+
+	const out = new Map(attributes)
+
+	out.delete(stated[0] ?? "")
+
+	return out
+}
+
+// `attributes` with the break of `over` in the place of its own, where `over` states one.
+export function withoutBreak(attributes: ReadonlyMap<string, string>, over: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+	if (!BREAKS.some(name => over.has(name)) || !BREAKS.some(name => attributes.has(name))) return attributes
+
+	const out = new Map(attributes)
+
+	for (const name of BREAKS) out.delete(name)
+
+	return out
+}
+
 // fo:color and style:use-window-font-color are one property (LibreOffice's CharColor) in two spellings: the one `own`
 // sets takes away the other its parents set. `attributes`: the parents' with the own ones over them.
 export function settleFontColor(attributes: Map<string, string>, own: ReadonlyMap<string, string>): void {
@@ -92,7 +119,18 @@ class Resolved implements ResolvedOdfStyle {
 		if (merged === undefined) {
 			merged = NO_PROPERTIES
 
-			for (const style of this.chain) merged = merge(merged, style.properties.get(kind) ?? NO_PROPERTIES)
+			for (const style of this.chain) {
+				const own = style.properties.get(kind) ?? NO_PROPERTIES
+
+				if (kind === "paragraph" || kind === "table") {
+					const attributes = oneBreak(own.attributes)
+
+					merged = merge(
+						{ attributes: withoutBreak(merged.attributes, attributes), children: merged.children },
+						{ attributes, children: own.children }
+					)
+				} else merged = merge(merged, own)
+			}
 
 			this.merged.set(kind, merged)
 		}

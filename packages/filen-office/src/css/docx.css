@@ -80,11 +80,13 @@
 	content: "-";
 }
 
-.fo-docx-run[data-fo-link] {
+.fo-docx-run[data-fo-link],
+.fo-docx-run [data-fo-link] {
 	cursor: pointer;
 }
 
-.fo-docx-run[data-fo-link]:focus-visible {
+.fo-docx-run[data-fo-link]:focus-visible,
+.fo-docx-run [data-fo-link]:focus-visible {
 	outline: 2px solid var(--fo-focus-ring, #2563eb);
 	outline-offset: 1px;
 }

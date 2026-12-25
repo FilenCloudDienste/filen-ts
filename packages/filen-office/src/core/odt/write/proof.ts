@@ -8,6 +8,7 @@ import { RtfAborted, turn, type RtfJob } from "../../rtf/turns"
 import { assertWellFormed, assertWellFormedSliced, decodeUtf8, encodeUtf8, parseXml, type Slicing, type XmlDocument } from "../../xml/index"
 import { isEmptyRegion, NO_REGION } from "../emptyRegion"
 import { translateOdt } from "../translate"
+import type { OdtOrigin } from "../types"
 import { OdtWriteRefusal } from "./emit"
 import { blankStory, Meaning, type TableMeanings } from "./meaning"
 import { runMeaning, translateRun, type SpanFrame } from "./span"
@@ -52,7 +53,8 @@ async function meaningOf(
 	media: (part: string) => string,
 	job: RtfJob | undefined,
 	source?: XmlDocument,
-	tables?: TableMeanings
+	tables?: TableMeanings,
+	loose = false
 ): Promise<{ blocks: string[]; sections: string[] }> {
 	const names = new Map<XmlDocument, string>()
 	const parts = (name: string): XmlDocument | undefined => {
@@ -96,6 +98,7 @@ async function meaningOf(
 		compact: digestOf,
 		...(source === undefined ? {} : { source }),
 		...(tables === undefined ? {} : { tables }),
+		...(loose ? { loose } : {}),
 		...(settings === undefined ? {} : { evenAndOdd: settings.evenAndOdd, notes: settings.notes }),
 		story: id => {
 			const known = stories.get(id)
@@ -156,21 +159,60 @@ export async function expectedOf(
 	return doc.expected
 }
 
+interface Loosely {
+	readonly blocks: readonly string[]
+	readonly sections: readonly string[]
+}
+
+const sameSections = (a: Pick<Loosely, "sections">, b: Pick<Loosely, "sections">): boolean =>
+	a.sections.join("\u0001") === b.sections.join("\u0001")
+const alikeSections = async (both: Promise<{ readonly want: Loosely; readonly got: Loosely }>): Promise<boolean> => {
+	const { want, got } = await both
+
+	return sameSections(want, got)
+}
+
+// The same without page breaks, tab stops and directions (verify's `loosely`).
+export function looselyExpectedOf(
+	plan: OdtPlan,
+	doc: EditedDocument,
+	result: WriteResult,
+	job: RtfJob | undefined
+): () => Promise<{ blocks: string[]; sections: string[] }> {
+	const { eRels, tBody } = doc
+
+	return () =>
+		meaningOf(
+			name => plan.editedXml(name),
+			name => plan.editedPart(name),
+			eRels,
+			part => plan.translation.media.get(part) ?? result.pictureParts.get(part) ?? part,
+			job,
+			tBody,
+			undefined,
+			true
+		)
+}
+
 // Compares the written file's reading with the edit, segment by segment. Units whose kept bytes read differently
 // come back to be rewritten; a rewritten segment that reads differently refuses (or, in Gate 1, locks). `tables`: the
-// edit's tables' cells, to tell which paragraphs of one read differently (wrongParagraphs, by block).
+// edit's tables' cells, to tell which paragraphs of one read differently (wrongParagraphs, by block). `loosely`: what the
+// edit's blocks mean but for page breaks, tab stops and directions: kept bytes that read differently in those alone may stay so.
 export async function verify(
 	expected: { readonly blocks: readonly string[]; readonly sections: readonly string[] },
 	result: WriteResult,
 	packaged: Uint8Array,
 	source: ZipArchive,
 	job: RtfJob | undefined,
-	tables?: TableMeanings
+	tables?: TableMeanings,
+	loosely?: () => Promise<Loosely>
 ): Promise<{
 	readonly again: Set<number>
 	readonly wrong: Set<number>
 	readonly wrongBlocks: Set<number>
 	readonly wrongParagraphs: ReadonlyMap<number, readonly number[]>
+	// The sections (their headers and footers among them) read differently, no block does.
+	readonly wrongSections: boolean
 	readonly message: string | undefined
 	readonly detail: string | undefined
 }> {
@@ -182,13 +224,13 @@ export async function verify(
 		if (!was.has(gap)) throw new OdtWriteRefusal("proof", `the written manifest does not match the package (${gap})`)
 	}
 
-	const read = await translateOdt(bytesSource(packaged), job === undefined ? { strict: true } : { slicing: job.aborting, strict: true })
+	const opened = await translateOdt(bytesSource(packaged), job === undefined ? { strict: true } : { slicing: job.aborting, strict: true })
 
-	if (!read.ok) throw new OdtWriteRefusal("proof", `the written file does not open (${read.message})`)
+	if (!opened.ok) throw new OdtWriteRefusal("proof", `the written file does not open (${opened.message})`)
 
 	await turn(job)
 
-	const reread = read.translation
+	const reread = opened.translation
 	const rereadDocs = new Map<string, XmlDocument>()
 	const rereadBytes = (name: string): Uint8Array | undefined => {
 		const part = reread.parts.get(name)
@@ -212,15 +254,20 @@ export async function verify(
 	await turn(job)
 
 	const readTables: TableMeanings | undefined = tables === undefined ? undefined : new Map()
-	const actual = await meaningOf(
-		rereadPart,
-		rereadBytes,
-		relationshipsOf(rereadBytes(RELS_PART)),
-		part => reread.media.get(part) ?? part,
-		job,
-		undefined,
-		readTables
-	)
+	const read = (cells: TableMeanings | undefined, loose: boolean) =>
+		meaningOf(
+			rereadPart,
+			rereadBytes,
+			relationshipsOf(rereadBytes(RELS_PART)),
+			part => reread.media.get(part) ?? part,
+			job,
+			undefined,
+			cells,
+			loose
+		)
+	const actual = await read(readTables, false)
+	let loose: { readonly want: Loosely; readonly got: Loosely } | undefined
+	const loosened = async (meant: () => Promise<Loosely>) => (loose ??= { want: await meant(), got: await read(undefined, true) })
 
 	await turn(job)
 
@@ -229,12 +276,14 @@ export async function verify(
 	const wrongBlocks = new Set<number>()
 	const wrongParagraphs = new Map<number, readonly number[]>()
 	const wholeUnits = new Set<number>()
+	let wrongSections = false
 	let message: string | undefined
 	let detail: string | undefined
 
 	const origins = reread.origins
 		.filter(origin => origin.part === BODY_PART && origin.stream === "content.xml" && origin.count > 0)
 		.sort((a, b) => a.start - b.start)
+	const carriers = reread.carriers ?? new Set<number>()
 	// The reread blocks of each segment, by where their source elements start: the origins starting within it, found
 	// by a binary search (segments come in no order).
 	const rangeOf = (segment: Segment): { from: number; to: number } => {
@@ -248,21 +297,37 @@ export async function verify(
 			else high = middle
 		}
 
-		let from = Number.MAX_SAFE_INTEGER
-		let to = -1
+		const wanted = segment.to - segment.from
+		let first: OdtOrigin | undefined
+		let last: OdtOrigin | undefined
 
 		for (let k = low; k < origins.length; k++) {
 			const origin = origins[k]
 
 			if (origin === undefined || origin.start > segment.end) break
+			if (origin.end > segment.end) continue
 
-			if (origin.end <= segment.end) {
-				from = Math.min(from, origin.first)
-				to = Math.max(to, origin.first + origin.count)
-			}
+			first ??= origin
+			last = origin
 		}
 
-		return to < 0 ? { from: 0, to: 0 } : { from, to }
+		// The paragraph a section ends in after a table is on the edge of what holds the blocks beside it, or its last: it is of the
+		// segment that has a block more.
+		if (first === undefined || last === undefined) {
+			const before = origins[low - 1]
+			const at = before === undefined ? -1 : before.first + before.count - 1
+
+			return wanted === 1 && carriers.has(at) ? { from: at, to: at + 1 } : { from: 0, to: 0 }
+		}
+
+		let from = first.first
+		let to = last.first + last.count
+
+		if (to - from > wanted && last.start === last.end) to--
+		if (to - from > wanted && first.start === first.end) from++
+		if (to - from > wanted && carriers.has(to - 1)) to--
+
+		return { from, to }
 	}
 	let paired = 0
 
@@ -277,6 +342,16 @@ export async function verify(
 		if (same) continue
 
 		const units = segment.units.map(unit => unit.index)
+
+		if (segment.kind === "kept" && loosely !== undefined && want.length === got.length) {
+			const { want: meant, got: found } = await loosened(loosely)
+
+			if (want.every((_block, k) => meant.blocks[segment.from + k] === found.blocks[range.from + k])) {
+				want.forEach((block, k) => (actual.blocks[range.from + k] = block))
+
+				continue
+			}
+		}
 
 		if (segment.kind === "kept") for (const unit of units) again.add(unit)
 		else if (want.length === got.length && segment.from >= 0) {
@@ -327,8 +402,9 @@ export async function verify(
 			message = difference.message
 			detail = difference.detail
 			wrong.add(-1)
-		} else if (expected.sections.join("\u0001") !== actual.sections.join("\u0001")) {
+		} else if (!sameSections(expected, actual) && (loosely === undefined || !(await alikeSections(loosened(loosely))))) {
 			message = "the sections read differently"
+			wrongSections = true
 			wrong.add(-1)
 		}
 	}
@@ -336,7 +412,7 @@ export async function verify(
 	// A unit whose blocks did not pair locks whole: its blocks then stand for the unit.
 	for (const unit of wholeUnits) wrongBlocks.add(-1 - unit)
 
-	return { again, wrong, wrongBlocks, wrongParagraphs, message, detail }
+	return { again, wrong, wrongBlocks, wrongParagraphs, wrongSections, message, detail }
 }
 
 // Where a block reads back differently, never what it reads as: the message is logged, and a block's reading is a

@@ -3,7 +3,7 @@ import { TextSelection } from "prosemirror-state"
 import { bytesSource } from "@filen/office/core/opc"
 import { pageLines } from "./layoutFixtures"
 import { odtBytes, odtLayout, partText, translated, type OdtParts } from "./odtFixtures"
-import { editOdt, odtEditsOf, paragraphAt, zipPartText } from "./odtWriteFixtures"
+import { editOdt, odtEditsOf, paragraphAt, saveOdt, zipPartText } from "./odtWriteFixtures"
 import { translateOdt } from "../core/odt/translate"
 import { writeOdt } from "../core/odt/write/writer"
 import { splitParagraph } from "../core/docx/paged/index"
@@ -130,6 +130,34 @@ describe("an ODT table's space above and below", () => {
 		)
 
 		expect(spacing(bodyBlocks(xml)[2])).toBe('<w:spacing w:before="2000" w:after="0"/>')
+	})
+
+	it("stays beside a paragraph of which the drop cap alone is changed, the table's text moved to one before it", async () => {
+		const automatic = AUTOMATIC.replace(
+			'fo:margin-top="0pt" fo:margin-bottom="20pt"/>',
+			'fo:margin-top="0pt" fo:margin-bottom="20pt"><style:drop-cap style:lines="2" style:length="1"/></style:paragraph-properties>'
+		)
+		const bytes = await save(odtBytes({ ...PARTS, automatic }), ({ session }) => {
+			const { doc, tr } = session.state
+			let cell = 0
+
+			doc.descendants((node, pos) => {
+				if (node.isText && node.text === "Beta") cell = pos
+			})
+
+			const at = doc.resolve(cell)
+
+			// Its text replaced, a letter after the cap's, a table of the old text before its paragraph.
+			tr.insertText("x", cell, cell + 4)
+				.insertText("n", 2)
+				.insert(0, [doc.child(0).type.create(), at.node(1)])
+				.insertText("it ", 2 + cell - at.before(1))
+			session.dispatch(tr)
+		})
+
+		expect(await documentOf(bytes)).toContain('w:after="1400"')
+		// The table that stands there keeps its space, not the paragraphs beside it.
+		expect(await zipPartText(bytes)).toContain('<table:table table:name="T" table:style-name="T1">')
 	})
 
 	it("leaves the paragraph a section ends with, and the one starting the next after a table, without it", async () => {
@@ -322,6 +350,40 @@ describe("an ODT table's space above and below on save", () => {
 		expect((await zipPartText(written)).match(/table:style-name="T1"/gu)?.length).toBe(2)
 	})
 
+	it.each([
+		["the one above split at its end", 1, "split", 5],
+		["the one above split", 1, "split", 2],
+		["the one below split at its start", 4, "split", 0],
+		["the one above given a style", 1, "style", 0],
+		["the one below given a style", 4, "style", 0]
+	] as const)("a paragraph beside the table keeps the space it shows: %s", async (_name, paragraph, edit, offset) => {
+		const style = (name: string, properties: string): string =>
+			`<style:style style:name="${name}" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties ${properties}/></style:style>`
+		const cell = "<table:table-cell><text:p>x</text:p></table:table-cell>"
+		const bytes = odtBytes({
+			styles: `${STYLES}${style("Spaced", 'fo:margin-top="0.5cm" fo:margin-bottom="0.6cm"')}`,
+			automatic: `${style("P1", 'fo:text-align="center"')}<style:style style:name="T0" style:family="table"><style:table-properties style:width="10cm" table:align="left" fo:margin-top="0.3cm" fo:margin-bottom="0.4cm"/></style:style>`,
+			body: `<text:p>a</text:p><text:p text:style-name="P1">Above</text:p><table:table table:name="T0" table:style-name="T0"><table:table-column table:number-columns-repeated="2"/><table:table-row>${cell}${cell}</table:table-row></table:table><text:p text:style-name="P1">Below</text:p>`
+		})
+		const e = await editOdt(bytes)
+		const { session, editor } = e
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, paragraphAt(e, paragraph) + 1 + offset)))
+
+		if (edit === "split") {
+			const split = splitParagraph(session.state, session.formats)
+
+			if (split === null) throw new Error("no split")
+
+			session.dispatch(split)
+		} else expect(await editor.execute({ type: "style.apply", styleId: "Spaced" })).toBe(true)
+
+		// The save reads back as the edit shows it, or is refused.
+		const written = await saveOdt(e)
+
+		expect(written.written).toBeGreaterThan(0)
+	})
+
 	it("a paragraph split beside the table saves", async () => {
 		const written = await save(odtBytes(PARTS), e => {
 			select(e, paragraphAt(e, 1, { intoTables: false }) + 3)
@@ -334,5 +396,116 @@ describe("an ODT table's space above and below on save", () => {
 
 		expect(xml).toContain(">Ga</text:p>")
 		expect(xml).toContain(">mma</text:p>")
+	})
+
+	it("a paragraph beside the table keeps the space it shows where its style is given another", async () => {
+		const written = await save(
+			odtBytes({
+				...PARTS,
+				styles: `${STYLES}<style:style style:name="Body" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:margin-top="5pt" fo:margin-bottom="6pt"/></style:style>`,
+				body: `<text:p text:style-name="Body">Alpha</text:p>${TABLE}<text:p text:style-name="Body">Gamma</text:p><text:p text:style-name="Body">Delta</text:p>`
+			}),
+			async e => {
+				expect(
+					await e.editor.execute({ type: "style.modify", styleId: "Body", definition: { spaceBefore: 400, spaceAfter: 20 } })
+				).toBe(true)
+			}
+		)
+		const blocks = bodyBlocks(await documentOf(written))
+
+		expect(spacing(blocks[0])).toBe('<w:spacing w:before="100" w:after="1120"/>')
+		expect(spacing(blocks[2])).toBe('<w:spacing w:before="700" w:after="120"/>')
+		expect(spacing(blocks[3])).toBeUndefined()
+	})
+
+	it("a paragraph moved from below the table to above it keeps the space it shows, as the one after does", async () => {
+		const written = await save(
+			odtBytes({ ...PARTS, body: `${TABLE}<text:p text:style-name="P1">Alpha</text:p><text:p text:style-name="P2">Gamma</text:p>` }),
+			async e => {
+				select(e, paragraphAt(e, 1) + 1)
+				expect(await e.editor.execute({ type: "paragraph.move", direction: -1 })).toBe(true)
+			}
+		)
+
+		const blocks = bodyBlocks(await documentOf(written))
+
+		expect(spacing(blocks[0])).toBe('<w:spacing w:before="600" w:after="400"/>')
+		expect(spacing(blocks[2])).toBe('<w:spacing w:before="1400" w:after="0"/>')
+	})
+
+	it("one of two like tables deleted, a paragraph moved above the other", async () => {
+		const written = await save(
+			odtBytes({
+				...PARTS,
+				body: `${TABLE}${TABLE}<text:p text:style-name="P1">Alpha</text:p><text:p text:style-name="P2">Gamma</text:p>`
+			}),
+			async e => {
+				e.session.dispatch(e.session.state.tr.delete(0, e.session.state.doc.child(0).nodeSize))
+				select(e, paragraphAt(e, 1) + 1)
+				expect(await e.editor.execute({ type: "paragraph.move", direction: -1 })).toBe(true)
+			}
+		)
+
+		expect(bodyBlocks(await documentOf(written)).map(spacing)).toEqual([
+			'<w:spacing w:before="600" w:after="400"/>',
+			undefined,
+			'<w:spacing w:before="1400" w:after="0"/>'
+		])
+	})
+
+	it("stays where a paragraph moves between the letters of a drop cap below the table and their text", async () => {
+		const cap =
+			'<style:style style:name="Cap" style:family="paragraph" style:parent-style-name="Spaced"><style:paragraph-properties fo:text-align="center"><style:drop-cap style:lines="2" style:length="1"/></style:paragraph-properties></style:style>'
+		const e = await editOdt(
+			odtBytes({
+				styles: `${STYLES}<style:style style:name="Spaced" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:margin-top="6pt"/></style:style>`,
+				automatic: AUTOMATIC + cap,
+				body: `<text:p>First</text:p><text:p>Moved</text:p>${TABLE}<text:p text:style-name="Cap">Drop</text:p><text:p>Last</text:p>`
+			})
+		)
+		const at = paragraphAt(e, 1)
+		const moved = e.session.state.doc.nodeAt(at)
+
+		if (moved === null) throw new Error("no paragraph")
+
+		// Between "D" and "rop".
+		e.session.dispatch(e.session.state.tr.insert(paragraphAt(e, 4), moved).delete(at, at + moved.nodeSize))
+
+		// The save reads back as the edit shows it, or is refused.
+		expect((await saveOdt(e)).written).toBeGreaterThan(0)
+	})
+
+	it.each([
+		["none and below", "", 'fo:margin-bottom="0.2cm"'],
+		["above and both", 'fo:margin-top="0.3cm"', 'fo:margin-top="0.3cm" fo:margin-bottom="0.4cm"'],
+		["both and none", 'fo:margin-top="0.3cm" fo:margin-bottom="0.4cm"', ""]
+	])("of the table left stays where text is deleted from before or in one table into the next: %s", async (_name, first, second) => {
+		const style = (name: string, space: string): string =>
+			`<style:style style:name="${name}" style:family="table"><style:table-properties style:width="10cm" table:align="left" ${space}/></style:style>`
+		const table = (name: string, text: string): string =>
+			`<table:table table:name="${name}" table:style-name="${name}"><table:table-column table:number-columns-repeated="2"/><table:table-row><table:table-cell><text:p>${text} one</text:p></table:table-cell><table:table-cell><text:p>${text} two</text:p></table:table-cell></table:table-row></table:table>`
+
+		for (const between of ["", "<text:p>Between</text:p>"])
+			// From the paragraph above, and from the first table's first cell.
+			for (const [from, offset] of [
+				[0, 2],
+				[1, 0]
+			] as const) {
+				const e = await editOdt(
+					odtBytes({
+						styles: STYLES,
+						automatic: style("TA", first) + style("TB", second),
+						body: `<text:p>Above</text:p>${table("TA", "first")}${between}${table("TB", "next")}<text:p>Below</text:p>`
+					})
+				)
+
+				select(e, paragraphAt(e, from) + 1 + offset, paragraphAt(e, between === "" ? 3 : 4) + 3)
+				e.session.dispatch(e.session.state.tr.deleteSelection())
+
+				// The save reads back as the edit shows it, or is refused.
+				const { bytes } = await saveOdt(e)
+
+				if (from === 0) expect(await zipPartText(bytes)).toContain('<table:table table:name="TB" table:style-name="TB">')
+			}
 	})
 })

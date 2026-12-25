@@ -354,7 +354,6 @@ describe("Gate 1 and table cells", () => {
 	const row = (...cells: string[]): string =>
 		`<table:table-row>${cells.map(cell => `<table:table-cell office:value-type="string">${cell}</table:table-cell>`).join("")}</table:table-row>`
 	const plain = (text: string): string => `<text:p>${text}</text:p>`
-	// Two shapes in a group, one of an outline of its own: written anew, which the writer refuses.
 	const SHAPES =
 		'<text:p>Shapes<draw:g draw:name="G"><draw:path svg:width="1cm" svg:height="1cm" svg:viewBox="0 0 10 10" svg:d="M0 0L10 10L5 2Z"/><draw:rect svg:width="1cm" svg:height="1cm" svg:x="2cm"/></draw:g></text:p>'
 	// What Gate 1 locks, as text.
@@ -409,6 +408,16 @@ describe("Gate 1 and table cells", () => {
 	})
 
 	it("locks the paragraph of a cell the writer refuses, the table's others left", async () => {
+		const write = OdfEmitter.prototype.paragraph
+
+		vi.spyOn(OdfEmitter.prototype, "paragraph").mockImplementation(function (this: OdfEmitter, ...args) {
+			const written = write.apply(this, args)
+
+			if (written.includes("Shapes")) throw new OdtWriteRefusal("drawing", "a drawing the writer refuses")
+
+			return written
+		})
+
 		const bytes = odtBytes({ styles: STYLES, body: table(row(plain("a") + SHAPES, plain("b")) + row(plain("c"), plain("d"))) })
 
 		expect(await lockedText(bytes)).toEqual(["p:Shapes"])

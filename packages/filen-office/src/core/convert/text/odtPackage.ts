@@ -304,6 +304,10 @@ function rewrite(walk: Walk, node: number, around: Change): string | undefined {
 		} else walk.named.add(attribute.value)
 	}
 
+	// An embedded object's picture is locked for the ODT editor alone (frames.ts): here it is a picture as any other.
+	if (prefix === "a" && local === "picLocks")
+		for (const name of ["noRot", "noCrop"]) if (document.attribute(node, name) !== undefined) changes.set(name, undefined)
+
 	if (prefix === "w") {
 		if (REVISIONS.has(local) && document.attribute(node, "w:id") !== undefined) changes.set("w:id", String(state.nextRevision++))
 
