@@ -1,4 +1,4 @@
-import { SHEET_MAX_COLS, type SheetId } from "../../sheet/protocol"
+import { SHEET_MAX_COLS, tileColOf, tileRowOf, type SheetId } from "../../sheet/protocol"
 import type { SheetChangeSink, SheetHandled } from "../../sheet/registry"
 import { runSliced } from "../../slicing"
 import { MAX_RESIZE_TARGETS, PX_PER_POINT, clampSize, pxToRowHeight, rowHeightToPx } from "../../sheet/sizes/sizes"
@@ -29,12 +29,11 @@ interface XfLine {
 	readonly wraps: boolean
 }
 
-// Wrapped text the grid measured: each row's tallest wrapped cell in px at 100 % (NaN: none) over the columns it
-// looked at.
+// Wrapped text the grid measured: each row's tallest wrapped cell in px at 100 % (NaN: none) in the tiles it held,
+// their tile columns by tile row.
 export interface MeasuredWraps {
 	readonly heights: ReadonlyMap<number, number>
-	readonly firstCol: number
-	readonly lastCol: number
+	readonly tiles: ReadonlyMap<number, ReadonlySet<number>>
 }
 
 // The rows' new properties where their fitted height differs from the one they have.
@@ -73,22 +72,23 @@ export function* fittedRows(
 
 		if ((state.flags & RowFlag.CUSTOM_HEIGHT) === 0) {
 			const wrapped = measured?.heights.get(row)
+			const covered = wrapped === undefined ? undefined : measured?.tiles.get(tileRowOf(row))
 			let points = normal
 			// Wrapped text no measure covers.
 			let unmeasured = false
-			const take = (xf: number, col: number): void => {
+			// `tileCol` -1: the row's own format, in every column.
+			const take = (xf: number, tileCol: number): void => {
 				const line = lineOf(xf)
 
 				points = Math.max(points, line.points)
 
-				if (line.wraps && (wrapped === undefined || col < (measured?.firstCol ?? 0) || col > (measured?.lastCol ?? -1)))
-					unmeasured = true
+				if (line.wraps && covered?.has(tileCol) !== true) unmeasured = true
 			}
 
 			if ((state.flags & RowFlag.CUSTOM_FORMAT) !== 0 && state.style >= 0) take(state.style, -1)
 
 			store.forEachCell({ startRow: row, startCol: 0, endRow: row, endCol: SHEET_MAX_COLS - 1 }, (_row, col, slot) => {
-				take(store.style(slot), col)
+				take(store.style(slot), tileColOf(col))
 			})
 
 			// The default row holds the normal font; a taller font adds what its line adds.

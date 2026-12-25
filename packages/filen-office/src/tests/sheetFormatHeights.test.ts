@@ -93,8 +93,14 @@ describe("row heights after a font size changes", () => {
 })
 
 describe("rows fitted to the wrapped text the grid measured (axis.fit)", () => {
-	const fit = (sheet: number, rows: number[], heights: number[], firstCol = 0, lastCol = 31) =>
-		({ type: "axis.fit", sheet, rows: Uint32Array.from(rows), heights: Float32Array.from(heights), firstCol, lastCol }) as const
+	const fit = (sheet: number, rows: number[], heights: number[], tiles: number[] = [0, 0]) =>
+		({
+			type: "axis.fit",
+			sheet,
+			rows: Uint32Array.from(rows),
+			heights: Float32Array.from(heights),
+			tiles: Uint32Array.from(tiles)
+		}) as const
 
 	it("grows a row to its wrapped text and shrinks it back to its font, as one step each, ht without customHeight", async () => {
 		const { session, sheet } = await open()
@@ -115,12 +121,11 @@ describe("rows fitted to the wrapped text the grid measured (axis.fit)", () => {
 
 		ok(await session.command(fit(sheet, [1], [90])))
 		expect(await height(session, sheet, 1)).toBe(40)
-		// Row 3's wrapped A3 lies outside the measured columns: its 60 px stay.
-		const result = await session.command(fit(sheet, [2], [Number.NaN], 5, 9))
-
-		expect(result.ok).toBe(true)
+		// Row 3's wrapped A3 lies in none of the measured tiles (others of its band, its columns in another band): its
+		// 60 px stay.
+		ok(await session.command(fit(sheet, [2], [Number.NaN], [0, 1, 1, 0])))
 		expect(await height(session, sheet, 2)).toBe(60)
-		ok(await session.command(fit(sheet, [2], [Number.NaN], 0, 9)))
+		ok(await session.command(fit(sheet, [2], [Number.NaN], [0, 0, 0, 5])))
 		expect(await height(session, sheet, 2)).toBe(20)
 		session.close()
 	})

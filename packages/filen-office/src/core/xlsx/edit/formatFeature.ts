@@ -17,13 +17,13 @@ import { cellKeyOf } from "./history"
 declare module "../../sheet/protocol" {
 	interface SheetCommandMap {
 		// Rows without a height of their own fit their content (formatHeights.ts): `heights` are each row's tallest
-		// wrapped cell the grid measured over columns firstCol..lastCol, in px at 100 % (NaN: none there).
+		// wrapped cell in the tiles the grid measured, in px at 100 % (NaN: none there), `tiles` those tiles as (tile row,
+		// tile column) pairs.
 		"axis.fit": {
 			readonly sheet: SheetId
 			readonly rows: Uint32Array
 			readonly heights: Float32Array
-			readonly firstCol: number
-			readonly lastCol: number
+			readonly tiles: Uint32Array
 		}
 	}
 }
@@ -133,12 +133,17 @@ export const formattingFeature = defineSheetFeature<XlsxDocument>({
 
 				command.rows.forEach((row, k) => heights.set(row, command.heights[k] ?? Number.NaN))
 
-				return fitRows(
-					context.doc,
-					command.sheet,
-					{ heights, firstCol: command.firstCol, lastCol: command.lastCol },
-					context.changes
-				)
+				const tiles = new Map<number, Set<number>>()
+
+				for (let i = 0; i + 1 < command.tiles.length; i += 2) {
+					const tileRow = command.tiles[i] ?? 0
+					const band = tiles.get(tileRow) ?? new Set()
+
+					band.add(command.tiles[i + 1] ?? 0)
+					tiles.set(tileRow, band)
+				}
+
+				return fitRows(context.doc, command.sheet, { heights, tiles }, context.changes)
 			}
 		},
 		"format.borders": {

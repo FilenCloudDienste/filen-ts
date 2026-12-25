@@ -201,6 +201,19 @@ describe("autofitSizes", () => {
 		])
 	})
 
+	it("fits no row to the wrapped or turned text of a hidden column, its tile held or not", async () => {
+		const samples = new Map([
+			[0, { texts: ["one\ntwo\nthree"], wraps: [1] }],
+			[1, { texts: ["a turned text"], styles: [UP] }],
+			[2, { texts: ["stacked"], styles: [STACKED] }]
+		])
+		const tiles = [heldTile(0, 0, "one\ntwo\nthree")]
+		const none = [Number.NaN, Number.NaN, Number.NaN]
+
+		expect(await fit(fakeModel(samples, { tiles, colWidth: 0 }).model, "rows", [0, 1, 2])).toEqual(none)
+		expect(await fit(fakeModel(samples, { colWidth: 0 }).model, "rows", [0, 1, 2])).toEqual(none)
+	})
+
 	it("ignores the line breaks of a text that does not wrap when fitting a column", async () => {
 		const { model } = fakeModel(new Map([[0, { texts: ["ab\ncd"] }]]))
 

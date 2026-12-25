@@ -112,7 +112,7 @@ async function sought(opened: Opened): Promise<void> {
 async function fitRow({ model, sheet }: Opened): Promise<void> {
 	await act(async () => {
 		const fitted = await model.command(
-			{ type: "axis.fit", sheet, rows: Uint32Array.of(0), heights: Float32Array.of(57), firstCol: 0, lastCol: 1 },
+			{ type: "axis.fit", sheet, rows: Uint32Array.of(0), heights: Float32Array.of(57), tiles: Uint32Array.of(0, 0) },
 			false
 		)
 

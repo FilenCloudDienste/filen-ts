@@ -20,17 +20,17 @@ import { entryOf, entryText, type GridTile } from "./tiles"
 // conditional number formats show them; the core has no fonts), and the grid measures them with the canvas it draws
 // with, at 100 %. A wrapped text fits a row at its column's width when its cell is on screen (its tile held), measured
 // as the fit after an edit measures it (its rich runs and indent: rowHeight.ts), else by its own line breaks. As there,
-// a merged cell's wrapped text fits no row.
+// a merged cell's wrapped text fits no row, and neither does a hidden column's (nor its turned text).
 // Turned or stacked text is one line whatever its wrap: a row fits its height, unless its cell is merged, and a column
 // its width. Turned text is measured with its rich runs when its cell's tile is held, else in the cell's own font.
 // A column also fits what the grid takes off each cell's text: its indent, and a conditional format's icon when its
 // cell's tile is held (the sample names none). A held cell whose value such a format hides asks for its icon alone,
 // unless the sample is full with fewer shown texts than FIT_SAMPLE: longer ones may be missing from it then, and the
-// hidden values are measured in their place.
+// hidden values are measured in their place. A row's full sample short of texts in shown columns is asked for larger too.
 
 // Texts measured per index.
 const FIT_SAMPLE = 32
-// Texts asked for where hidden values take places in a full sample (the most the session answers).
+// Texts asked for where hidden ones take places in a full sample (the most the session answers).
 const MAX_FIT_SAMPLE = 1024
 // Indices one autofit measures (a select-all on a wide sheet fits the first ones).
 export const MAX_FIT_INDICES = 1024
@@ -57,12 +57,13 @@ export async function autofitSizes(
 	const layout = model.layout(sheet)
 	const defaultRow = layout?.rows.defaultSize ?? 20
 	const merges = axis === "rows" && layout !== null ? model.merges(layout) : []
+	const cols = axis === "rows" ? (model.axes(sheet)?.cols ?? null) : null
 	const sizes = new Float32Array(chosen.length)
 
 	fits.forEach((fit, k) => {
 		const { sample } = fit
 		const index = chosen[k] ?? 0
-		const iconOnly = axis === "cols" && !lacksShown(model, sheet, index, fit)
+		const iconOnly = axis === "cols" && !lacksShown(model, sheet, axis, index, fit)
 		const rowMerges = merges.filter(merge => index >= merge.startRow && index <= merge.endRow)
 		let largest = 0
 
@@ -70,8 +71,14 @@ export async function autofitSizes(
 			const style = model.style(sample.styles[i] ?? 0)
 			const font = textFont(style, base, fallback, 1, measurer.faces)
 			const at = sample.indices[i] ?? 0
+			// The sample's own mark too, should the look still be missing.
+			const wraps = wrapsText(style) || (sample.wraps[i] ?? 0) !== 0
+			const turned = (style.rotation ?? 0) !== 0
 
-			if ((style.rotation ?? 0) !== 0) {
+			// A hidden column draws no lines.
+			if ((wraps || turned) && cols?.size(at) === 0) return
+
+			if (turned) {
 				if (axis === "rows" && merged(rowMerges, at)) return
 
 				const held = axis === "rows" ? heldCell(model, sheet, index, at) : heldCell(model, sheet, at, index)
@@ -80,9 +87,6 @@ export async function autofitSizes(
 
 				return
 			}
-
-			// The sample's own mark too, should the look still be missing.
-			const wraps = wrapsText(style) || (sample.wraps[i] ?? 0) !== 0
 
 			if (axis === "cols") {
 				const held = heldCell(model, sheet, at, index)
@@ -142,7 +146,7 @@ interface FitSample {
 	readonly full: boolean
 }
 
-// The sample of one of `fitted` indices; a column's larger one where hidden values kept shown texts out of it.
+// The sample of one of `fitted` indices; a larger one where hidden texts kept shown ones out of it.
 async function sampleOf(model: SheetGridModel, sheet: SheetId, axis: SheetAxis, index: number, fitted: number): Promise<FitSample> {
 	const ask = async (limit: number): Promise<FitSample> => {
 		const sample = await model.session.query("fitSample", { sheet, axis, index, limit, fitted })
@@ -151,17 +155,21 @@ async function sampleOf(model: SheetGridModel, sheet: SheetId, axis: SheetAxis, 
 	}
 	const fit = await ask(FIT_SAMPLE)
 
-	return axis === "cols" && lacksShown(model, sheet, index, fit) ? ask(MAX_FIT_SAMPLE) : fit
+	return lacksShown(model, sheet, axis, index, fit) ? ask(MAX_FIT_SAMPLE) : fit
 }
 
-// Whether a column may have longer shown texts than its sample names, hidden values taking their places.
-function lacksShown(model: SheetGridModel, sheet: SheetId, col: number, { sample, full }: FitSample): boolean {
+// Whether a column or row may have longer shown texts than its sample names, hidden ones taking their places: values a
+// format hides in a column, a row's texts in hidden columns.
+function lacksShown(model: SheetGridModel, sheet: SheetId, axis: SheetAxis, index: number, { sample, full }: FitSample): boolean {
 	if (!full) return false
 
+	const cols = model.axes(sheet)?.cols
 	let shown = 0
 
-	for (const row of sample.indices) {
-		if (!hidesValue(heldCell(model, sheet, row, col)) && ++shown === FIT_SAMPLE) return false
+	for (const at of sample.indices) {
+		const hidden = axis === "cols" ? hidesValue(heldCell(model, sheet, at, index)) : cols?.size(at) === 0
+
+		if (!hidden && ++shown === FIT_SAMPLE) return false
 	}
 
 	return true

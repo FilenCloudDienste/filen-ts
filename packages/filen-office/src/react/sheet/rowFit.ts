@@ -1,10 +1,12 @@
 import {
+	AxisFlag,
 	TILE_COLS,
 	TILE_ROWS,
 	tileKey,
 	tileKeyCol,
 	tileKeyRow,
 	tileKeySheet,
+	tileRowOf,
 	type SheetAxisLayout,
 	type SheetChange,
 	type SheetId,
@@ -22,7 +24,7 @@ import { entryText, regionHoldsTile, type GridTile } from "./tiles"
 // turned on or off, an entry, a column's width): the core measures no text, so the grid measures the wrapped cells
 // of the rows an edit touched, as it draws them, and sends their heights (axis.fit), one step a user can undo. Only
 // rows whose tiles the grid holds (on screen or about to be) are measured, never the sheet at open: a file's
-// saved heights show as they are.
+// saved heights show as they are. So a column shown again, or one with a new width, refits the held rows alone.
 
 export interface TextMeasure {
 	// Null while the grid draws nothing (no canvas yet).
@@ -106,21 +108,30 @@ function mergesByRow(merges: readonly SheetRange[], rows: ReadonlySet<number>): 
 	return byRow
 }
 
-// The columns whose widths differ between two layouts of a sheet's columns; null: every column (the default width).
+// The width a column's entry is drawn at, 100 %: none while it is hidden.
+function drawnWidth(cols: SheetAxisLayout, k: number): number {
+	return ((cols.flags[k] ?? 0) & AxisFlag.HIDDEN) !== 0 ? 0 : (cols.sizes[k] ?? cols.defaultSize)
+}
+
+// The columns whose text rewraps between two layouts of a sheet's columns, their drawn widths differing (one hidden
+// now shows none, so its rows stay as they are); null: every column (the default width).
 function changedCols(before: SheetAxisLayout, after: SheetAxisLayout): Set<number> | null {
 	if (before.defaultSize !== after.defaultSize) return null
 
-	const sizes = new Map<number, number>()
+	const widths = new Map<number, number>()
 	const changed = new Set<number>()
 
-	before.indices.forEach((col, k) => sizes.set(col, before.sizes[k] ?? 0))
+	before.indices.forEach((col, k) => widths.set(col, drawnWidth(before, k)))
 	after.indices.forEach((col, k) => {
-		if (sizes.get(col) !== after.sizes[k]) changed.add(col)
+		const width = drawnWidth(after, k)
 
-		sizes.delete(col)
+		if (width !== 0 && width !== (widths.get(col) ?? before.defaultSize)) changed.add(col)
+
+		widths.delete(col)
 	})
 
-	for (const col of sizes.keys()) changed.add(col)
+	// Back at the default width.
+	for (const [col, width] of widths) if (width !== after.defaultSize) changed.add(col)
 
 	return changed
 }
@@ -317,8 +328,7 @@ export class RowFitter {
 							sheet,
 							rows: fitted.rows,
 							heights: fitted.heights,
-							firstCol: fitted.firstCol,
-							lastCol: fitted.lastCol
+							tiles: fitted.tiles
 						},
 						false
 					)
@@ -330,12 +340,13 @@ export class RowFitter {
 interface MeasuredRows {
 	readonly rows: Uint32Array
 	readonly heights: Float32Array
-	readonly firstCol: number
-	readonly lastCol: number
+	// The tiles held in the rows' bands, as (tile row, tile column) pairs.
+	readonly tiles: Uint32Array
 }
 
 // Each row's tallest wrapped cell among the tiles held, at 100 % (NaN: no wrapped text there, for a row that held
-// some before), over the columns those tiles cover. Null when no row has wrapped text to fit.
+// some before), and those tiles. A hidden column draws no text, so its cells fit no row. Null when no row has wrapped
+// text to fit.
 export function measureRows(
 	model: SheetGridModel,
 	sheet: SheetId,
@@ -352,8 +363,6 @@ export function measureRows(
 	const merges = mergesByRow(model.merges(layout), rows)
 	const base = model.style(0)
 	const tiles = new Map<number, GridTile[]>()
-	let firstCol = Number.POSITIVE_INFINITY
-	let lastCol = -1
 
 	for (const key of model.tiles.keys()) {
 		const tile = model.tiles.peek(key)
@@ -364,9 +373,6 @@ export function measureRows(
 
 		if (band === undefined) tiles.set(tile.tileRow, [tile])
 		else band.push(tile)
-
-		firstCol = Math.min(firstCol, tile.tileCol * TILE_COLS)
-		lastCol = Math.max(lastCol, tile.tileCol * TILE_COLS + TILE_COLS - 1)
 	}
 
 	const heights = new Map<number, number>()
@@ -393,7 +399,11 @@ export function measureRows(
 
 				if (entryText(tile, i) === "") continue
 
-				const height = wrappedCellHeight(model, tile, i, style, axes.cols.size(col) / axes.scale, measurer, base, fallback)
+				const width = axes.cols.size(col)
+
+				if (width === 0) continue
+
+				const height = wrappedCellHeight(model, tile, i, style, width / axes.scale, measurer, base, fallback)
 
 				tallest = Number.isNaN(tallest) ? height : Math.max(tallest, height)
 			}
@@ -405,11 +415,13 @@ export function measureRows(
 	if (heights.size === 0) return null
 
 	const sorted = [...heights.keys()].sort((a, b) => a - b)
+	const measured: number[] = []
+
+	for (const tileRow of new Set(sorted.map(tileRowOf))) for (const tile of tiles.get(tileRow) ?? []) measured.push(tileRow, tile.tileCol)
 
 	return {
 		rows: Uint32Array.from(sorted),
 		heights: Float32Array.from(sorted, row => heights.get(row) ?? Number.NaN),
-		firstCol,
-		lastCol
+		tiles: Uint32Array.from(measured)
 	}
 }

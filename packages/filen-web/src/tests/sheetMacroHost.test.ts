@@ -786,8 +786,7 @@ describe("[Undo run] after the grid's own undo", () => {
 			sheet,
 			rows: Uint32Array.of(0),
 			heights: Float32Array.of(57),
-			firstCol: 0,
-			lastCol: 1
+			tiles: Uint32Array.of(0, 0)
 		} as const
 
 		await model.undo()

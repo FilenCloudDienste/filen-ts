@@ -2,7 +2,18 @@
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { SHEET_MAX_ROWS, TILE_COLS, TILE_ROWS, tileKey, type SheetCommand, type SheetSessionApi } from "../core/sheet/protocol"
+import { axisEntryAt } from "../core/sheet/axisRuns"
+import {
+	SHEET_MAX_ROWS,
+	TILE_COLS,
+	TILE_ROWS,
+	tileKey,
+	tileKeyCol,
+	tileKeyRow,
+	type SheetCommand,
+	type SheetSessionApi
+} from "../core/sheet/protocol"
+import { columnName } from "../core/sheet/refs/cellRef"
 import { SheetSessionClosedError } from "../dom/sheet/client"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { autofitSizes } from "../react/sheet/autofit"
@@ -138,9 +149,12 @@ async function mount(body = BODY, styles = WRAP_STYLES, sharedStrings?: string):
 
 function height(model: SheetGridModel, row: number): number {
 	const layout = model.layout(model.getSnapshot().sheet)
-	const at = layout?.rows.indices.indexOf(row) ?? -1
 
-	return at < 0 ? (layout?.rows.defaultSize ?? -1) : (layout?.rows.sizes[at] ?? -1)
+	if (layout === null) return -1
+
+	const at = axisEntryAt(layout.rows, row)
+
+	return at < 0 ? layout.rows.defaultSize : (layout.rows.sizes[at] ?? -1)
 }
 
 const cell = (row: number) => [{ startRow: row, startCol: 0, endRow: row, endCol: 0 }]
@@ -287,6 +301,231 @@ describe("rows fitted to wrapped text", () => {
 		await settle()
 
 		expect(command.mock.calls.some(([sent]) => sent.type === "axis.fit")).toBe(true)
+	})
+})
+
+// Text cells of one row in the wrapping style, or the default one.
+function textRow(row: number, attributes: string, cells: readonly (readonly [col: string, text: string, wraps: boolean])[]): string {
+	const inner = cells.map(
+		([col, text, wraps]) =>
+			`<c r="${col}${String(row)}" t="inlineStr"${wraps ? ' s="2"' : ""}><is><t xml:space="preserve">${text}</t></is></c>`
+	)
+
+	return `<row r="${String(row)}"${attributes}>${inner.join("")}</row>`
+}
+
+function sheetBody(rows: readonly string[], cols = ""): string {
+	return `<sheetFormatPr defaultRowHeight="15"/>${cols}<sheetData>${rows.join("")}</sheetData>`
+}
+
+describe("rows fitted beside a hidden column", () => {
+	const NOTE = "wrapped words of text"
+	// 145 px.
+	const WIDE_C = '<cols><col min="3" max="3" width="20" customWidth="1"/></cols>'
+	const HIDDEN_C = WIDE_C.replace("/>", ' hidden="1"/>')
+	const setHidden = (sheet: number, hidden: boolean) =>
+		({ type: "axis.hide", sheet, axis: "cols", spans: [{ start: 2, end: 2 }], hidden }) as const
+
+	it("keep their height when a column with wrapped text is hidden, and fit it once shown again", async () => {
+		// The default width, and a width of its own (the same width in the layout, hidden or not).
+		for (const [cols, shown] of [
+			["", 56],
+			[WIDE_C, 38]
+		] as const) {
+			const model = await mount(
+				sheetBody(
+					[
+						textRow(1, ' ht="45"', [["C", NOTE, true]]),
+						textRow(2, ' ht="45"', [
+							["B", "short", true],
+							["C", NOTE, true]
+						])
+					],
+					cols
+				)
+			)
+			const sheet = model.getSnapshot().sheet
+			const command = vi.spyOn(sessionOf(model), "command")
+
+			expect((await model.command(setHidden(sheet, true))).ok).toBe(true)
+			await settle()
+			expect([height(model, 0), height(model, 1)]).toEqual([60, 60])
+			// Hiding is one step.
+			expect(command).toHaveBeenCalledTimes(1)
+
+			expect((await model.command(setHidden(sheet, false))).ok).toBe(true)
+			await settle()
+			expect([height(model, 0), height(model, 1)]).toEqual([shown, shown])
+		}
+	})
+
+	it("fit an edited row to the text of its shown columns, and to the hidden one's once shown", async () => {
+		const model = await mount(
+			sheetBody(
+				[
+					textRow(1, "", [
+						["A", "plain", false],
+						["C", NOTE, true]
+					]),
+					textRow(2, "", [
+						["A", "short", true],
+						["C", `${NOTE} ${NOTE} ${NOTE}`, true]
+					])
+				],
+				HIDDEN_C
+			)
+		)
+		const sheet = model.getSnapshot().sheet
+
+		await model.command({ ...typed(0, 0, "edited"), sheet })
+		await model.command({ ...typed(1, 0, NOTE), sheet })
+		await settle()
+		expect([height(model, 0), height(model, 1)]).toEqual([20, 56])
+		expect(parts(await savedBytes(sessionOf(model)))["xl/worksheets/sheet1.xml"]).toContain('<row r="1">')
+
+		await model.command(setHidden(sheet, false))
+		await settle()
+		expect(height(model, 0)).toBe(38)
+		expect(height(model, 1)).toBeGreaterThan(56)
+	})
+
+	it("fit on an explicit autofit to the text of the shown columns, the hidden one's tile held or not", async () => {
+		const model = await mount(
+			sheetBody(
+				[
+					textRow(1, "", [
+						["A", "x", true],
+						["C", "one&#10;two&#10;three", true],
+						["AZ", "one&#10;two&#10;three&#10;four", true]
+					]),
+					textRow(2, "", [["A", "one&#10;two", true]])
+				],
+				'<cols><col min="3" max="3" width="20" customWidth="1" hidden="1"/><col min="52" max="52" width="20" customWidth="1" hidden="1"/></cols>'
+			)
+		)
+		const sheet = model.getSnapshot().sheet
+		const fitted = await autofitSizes(model, sheet, "rows", [0, 1], new TextMeasurer(new RecordingCanvas()), "sans-serif")
+
+		expect(model.tiles.has(tileKey(sheet, 0, 1))).toBe(false)
+		expect(Array.from(fitted.sizes)).toEqual([Number.NaN, 38])
+	})
+
+	it("fit on an explicit autofit to a shown text that longer ones of hidden columns keep out of the sample", async () => {
+		const texts = (first: number, text: string) => Array.from({ length: 40 }, (_, i) => [columnName(first + i), text, true] as const)
+		const model = await mount(
+			sheetBody(
+				[
+					textRow(1, "", [["A", "one&#10;two&#10;three", true], ...texts(2, NOTE)]),
+					// As many texts, all of them shown.
+					textRow(2, "", texts(42, "one&#10;two"))
+				],
+				'<cols><col min="3" max="42" width="20" customWidth="1" hidden="1"/></cols>'
+			)
+		)
+		const sheet = model.getSnapshot().sheet
+		const query = vi.spyOn(sessionOf(model), "query")
+		const fitted = await autofitSizes(model, sheet, "rows", [0, 1], new TextMeasurer(new RecordingCanvas()), "sans-serif")
+
+		expect(Array.from(fitted.sizes)).toEqual([56, 38])
+		// Only the row with hidden texts in its sample is asked about again.
+		expect(query.mock.calls.flatMap(([type, request]) => (type === "fitSample" && "index" in request ? [request.index] : []))).toEqual([
+			0, 1, 0
+		])
+	})
+})
+
+describe("rows fitted beside wrapped text whose tile the grid does not hold", () => {
+	const LONG = "a long remark that wraps over many lines in its narrow column"
+	const held = (model: SheetGridModel): string[] =>
+		[...model.tiles.keys()].map(key => `${String(tileKeyRow(key))}:${String(tileKeyCol(key))}`).sort()
+
+	it("stay as tall as it made them where the tile lies between the held ones", async () => {
+		// CW1 is in tile column 3, GS1 in 6.
+		const model = await mount(
+			sheetBody([
+				textRow(1, ' ht="180"', [
+					["A", "short", true],
+					["CW", LONG, true],
+					["GS", "old", true]
+				])
+			])
+		)
+		const sheet = model.getSnapshot().sheet
+
+		await model.load(sheet, [0, 5, 0, 6])
+		expect(held(model)).toEqual(["0:0", "0:5", "0:6"])
+
+		await model.command({ ...typed(0, 200, "new"), sheet })
+		await settle()
+		expect(height(model, 0)).toBe(240)
+		expect(parts(await savedBytes(sessionOf(model)))["xl/worksheets/sheet1.xml"]).toContain('<row r="1" ht="180">')
+
+		// Taller text still grows it.
+		await model.command({ ...typed(0, 200, `${LONG} ${LONG} ${LONG}`), sheet })
+		await settle()
+		expect(height(model, 0)).toBeGreaterThan(240)
+	})
+
+	it("stay as tall as it made them where only other rows' tiles of its columns are held", async () => {
+		const model = await mount(
+			sheetBody([
+				textRow(701, ' ht="180"', [
+					["A", "old", true],
+					["AO", LONG, true]
+				])
+			])
+		)
+		const sheet = model.getSnapshot().sheet
+
+		await model.load(sheet, [0, 1, 10, 0])
+		expect(held(model)).toEqual(["0:0", "0:1", "10:0"])
+
+		await model.command({ ...typed(700, 0, "new"), sheet })
+		await settle()
+		expect(height(model, 700)).toBe(240)
+	})
+
+	it("shrink where every wrapped text is in a held tile, however far apart those are", async () => {
+		// As frozen columns stay on screen beside scrolled ones.
+		const model = await mount(
+			sheetBody([
+				textRow(1, ' ht="180"', [
+					["A", "short", true],
+					["GS", LONG, true]
+				])
+			])
+		)
+		const sheet = model.getSnapshot().sheet
+
+		await model.load(sheet, [0, 6])
+		await model.command({ ...typed(0, 200, "new"), sheet })
+		await settle()
+		expect(height(model, 0)).toBe(20)
+	})
+
+	it("fit in one step where an edit spans several bands of tiles", async () => {
+		const model = await mount(
+			sheetBody([textRow(1, "", [["A", "wrapped words of text", false]]), textRow(66, "", [["A", "wrapped words of text", false]])])
+		)
+		const sheet = model.getSnapshot().sheet
+
+		await model.load(sheet, [1, 0])
+
+		const command = vi.spyOn(sessionOf(model), "command")
+
+		await model.command({
+			type: "format.apply",
+			sheet,
+			ranges: [{ startRow: 0, startCol: 0, endRow: 69, endCol: 0 }],
+			patch: { wrap: true }
+		})
+		await settle()
+		expect([height(model, 0), height(model, 65)]).toEqual([56, 56])
+		expect(command.mock.calls.map(([sent]) => sent.type)).toEqual(["format.apply", "axis.fit"])
+
+		await model.undo()
+		await settle()
+		expect([height(model, 0), height(model, 65)]).toEqual([20, 20])
 	})
 })
 
