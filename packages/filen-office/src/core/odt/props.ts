@@ -473,7 +473,7 @@ type Side = (typeof SIDES)[number]
 // borders, sets the text inside the borders and joins neighbours' borders as LibreOffice does when the translation
 // asks (ODF_PADDING). The bottom border also carries what keeps neighbours apart, style:join-border false,
 // as w:frame, a line or not; a "none" border carries a shadow (w:shadow) too.
-function paragraphSide(side: Side, resolved: Attributes): string {
+export function paragraphSide(side: Side, resolved: Attributes): string {
 	const padding = Math.max(0, parseLength(resolved.get(`fo:padding-${side}`)) ?? 0)
 	const value = resolved.get(`fo:border-${side}`)
 	const line = value === undefined ? undefined : borderLine(value, resolved.get(`style:border-line-width-${side}`))
@@ -532,19 +532,21 @@ export interface ParagraphOptions {
 
 const LEADERS: Readonly<Record<string, string>> = { ".": "dot", "-": "hyphen", _: "underscore", "·": "middleDot" }
 
-// Where a tab stop of a paragraph whose left margin is `marginLeft` shows, in twips.
-function stopPosition(stop: OdfElement, marginLeft: number, options: ParagraphOptions): number {
-	return twips((parseLength(stop.attributes.get("style:position")) ?? 0) + (options.tabsRelativeToIndent ? marginLeft : 0))
+// Where a tab stop shows, in twips, its style:position counting from `marginLeft` (points) where positions do
+// (`relative`): from the whole twips that w:ind has, so that a margin written back as those moves no stop.
+export function tabStopAt(position: string | undefined, relative: boolean, marginLeft: number): number {
+	return twips(parseLength(position) ?? 0) + (relative ? twips(marginLeft) : 0)
 }
 
 // style:tab-stops as w:tabs. ODF replaces the inherited stops whole, w:tabs adds to them: those not set again are cleared.
 export function tabs(stops: OdfElement, options: ParagraphOptions): string {
-	const inherited = options.inheritedTabs
+	const { inheritedTabs, tabsRelativeToIndent } = options
 	const cleared = new Set<number>()
 	let set = ""
 
-	for (const stop of inherited?.stops.children ?? [])
-		if (stop.name === "style:tab-stop") cleared.add(stopPosition(stop, inherited?.marginLeft ?? 0, options))
+	for (const stop of inheritedTabs?.stops.children ?? [])
+		if (stop.name === "style:tab-stop")
+			cleared.add(tabStopAt(stop.attributes.get("style:position"), tabsRelativeToIndent, inheritedTabs?.marginLeft ?? 0))
 
 	for (const stop of stops.children) {
 		if (stop.name !== "style:tab-stop") continue
@@ -563,7 +565,7 @@ export function tabs(stops: OdfElement, options: ParagraphOptions): string {
 						: leaderStyle === "solid"
 							? "underscore"
 							: undefined
-		const at = stopPosition(stop, options.marginLeft, options)
+		const at = tabStopAt(stop.attributes.get("style:position"), tabsRelativeToIndent, options.marginLeft)
 
 		cleared.delete(at)
 		set += `<w:tab w:val="${alignment}"${leader === undefined ? "" : ` w:leader="${leader}"`} w:pos="${at}"/>`
@@ -637,7 +639,7 @@ export function paragraphProperties(
 	const inherited = options.inheritedTabs
 
 	if (stops !== undefined) tail += tabs(stops, options)
-	else if (inherited !== undefined && options.tabsRelativeToIndent && inherited.marginLeft !== options.marginLeft)
+	else if (inherited !== undefined && options.tabsRelativeToIndent && twips(inherited.marginLeft) !== twips(options.marginLeft))
 		tail += tabs(inherited.stops, options)
 
 	// On paragraph properties fo:hyphenate is no ODF attribute; earlier saves of this writer put it there.

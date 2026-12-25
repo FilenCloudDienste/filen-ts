@@ -3,6 +3,7 @@ import { levelNumberFormat } from "../../docx/numbering/numbering"
 import { capBefore, isAttachedCap, isLoneCap } from "../dropCap"
 import { shownLabel } from "../lists"
 import { NO_REGION } from "../emptyRegion"
+import { OTHER_PAGE_SWITCH } from "../numberFormats"
 import { effectiveTable, looksAs, tableProperties, type EffectiveCell } from "./tables"
 import { blipEffects, drawingLook, pictureOutline } from "./drawings"
 
@@ -50,7 +51,7 @@ const OFF = new Set(["0", "false", "off"])
 // Run properties nothing on a page shows (proofing, Web layout) and ODF has no form for: neither read nor written.
 const UNSHOWN = new Set(["noProof", "webHidden"])
 const REVISIONS = new Set(["ins", "del", "rPrChange"])
-// Values that say what an absent property says.
+// Values that say what an absent property says, as propsText writes them.
 const NEUTRAL = new Set([
 	'<color val="auto">',
 	'<u val="none">',
@@ -67,7 +68,9 @@ const NEUTRAL = new Set([
 // a table (tables.ts), whether named or not.
 const NO_LINE = /^(?=.* val="(?:nil|none)")(?!.* (?:frame|shadow)="1")(?!.* space="(?!0")[^"]*")/u
 const BORDER_SIDE = /<([a-zA-Z]+)[^>]*>/gu
-// Attributes merged one by one down the style chain (the rest of a property is replaced whole, borders side by side).
+const TAB_STOP = /<tab(?= )[^>]* pos="([^"]*)"[^>]*>/gu
+// Attributes merged one by one down the style chain (the rest of a property is replaced whole, borders side by side,
+// tab stops position by position).
 const MERGED = new Set(["ind", "spacing", "rFonts", "lang"])
 // Attributes that never carry meaning: revision sessions, Word 2010+ ids, theme references (a translation has no
 // theme: the faces and colours beside them, or inherited, are what shows), hints.
@@ -113,18 +116,28 @@ function revisionDate(value: string | undefined): string {
 	return /^\d{4}-\d{2}-\d{2}$/u.test(trimmed) ? `${trimmed}T00:00:00` : trimmed
 }
 
-const CLEAR = ' val="clear"'
+export interface WrittenTabStop {
+	readonly text: string
+	// In twips.
+	readonly position: number
+	// Takes away the style's stop there.
+	readonly clear: boolean
+}
 
-// The stops of w:tabs (their canonical form, readProps) by position.
-function tabStops(children: string): Map<number, string> {
-	const out = new Map<number, string>()
+// The w:tab children of a w:tabs, in order.
+export function tabStops(value: PropertyValue | undefined): WrittenTabStop[] {
+	return [...(value?.children ?? "").matchAll(TAB_STOP)].map(([text, position]) => ({
+		text,
+		position: Number(position),
+		clear: text.includes(' val="clear"')
+	}))
+}
 
-	for (const [stop] of children.matchAll(/<tab(?: [a-zA-Z:]+="[^"]*")*>/gu)) {
-		const at = Number(/ pos="([^"]*)"/u.exec(stop)?.[1] ?? "0")
+function stopsByPosition(value: PropertyValue): Map<number, WrittenTabStop> {
+	const out = new Map<number, WrittenTabStop>()
 
-		// A stop cleared and set at once is set.
-		if (!out.has(at) || !stop.includes(CLEAR)) out.set(at, stop)
-	}
+	// A stop cleared and set at once is set.
+	for (const stop of tabStops(value)) if (!out.has(stop.position) || !stop.clear) out.set(stop.position, stop)
 
 	return out
 }
@@ -133,7 +146,7 @@ function tabStops(children: string): Map<number, string> {
 export function shownTabs(props: Props): string {
 	const tabs = props.get("tabs")
 
-	return tabs === undefined ? "" : sortedStops(new Map([...tabStops(tabs.children)].filter(([, stop]) => !stop.includes(CLEAR))))
+	return tabs === undefined ? "" : sortedStops(new Map([...stopsByPosition(tabs)].filter(([, stop]) => !stop.clear)))
 }
 
 // Whether two styles' properties show the same tab stops, counted from the same indent (`relative`: TabsRelativeToIndent).
@@ -143,17 +156,17 @@ export function sameTabs(a: Props, b: Props, relative: boolean): boolean {
 	return shownTabs(a) === shownTabs(b) && (!relative || left(a) === left(b))
 }
 
-function sortedStops(stops: ReadonlyMap<number, string>): string {
+function sortedStops(stops: ReadonlyMap<number, WrittenTabStop>): string {
 	return [...stops]
 		.sort(([a], [b]) => a - b)
-		.map(([, stop]) => stop)
+		.map(([, stop]) => stop.text)
 		.join("")
 }
 
 // w:tabs over what the properties below give: stops add up, one at the position of another replaces it ("clear" removes
 // it, kept as such for what comes below still).
 export function mergeTabs(below: PropertyValue, over: PropertyValue): PropertyValue {
-	return { attributes: over.attributes, children: sortedStops(new Map([...tabStops(below.children), ...tabStops(over.children)])) }
+	return { attributes: over.attributes, children: sortedStops(new Map([...stopsByPosition(below), ...stopsByPosition(over)])) }
 }
 
 // w:numPr over what the properties below give: its list and its level each its own where it states one, else theirs.
@@ -168,21 +181,20 @@ function mergeNumbering(below: PropertyValue, over: PropertyValue): PropertyValu
 function mergeBorders(below: PropertyValue, over: PropertyValue): PropertyValue {
 	const sides = new Map<string, string>()
 
-	for (const [side, name] of `${below.children}${over.children}`.matchAll(BORDER_SIDE))
-		sides.set(name === "start" ? "left" : name === "end" ? "right" : (name ?? ""), side)
+	for (const [side, name] of `${below.children}${over.children}`.matchAll(BORDER_SIDE)) sides.set(name ?? "", side)
 
 	return { attributes: over.attributes, children: [...sides.values()].join("") }
 }
 
-// A property over what the properties below give, as the docx stack merges them (docx/styles/merge.ts).
-function mergeProperty(props: Props, local: string, value: PropertyValue): void {
-	const known = props.get(local)
+// Sets property `local` over what `into` has of it, as the docx stack merges them (docx/styles/merge.ts).
+export function mergeProperty(into: Props, local: string, value: PropertyValue): void {
+	const known = into.get(local)
 
 	if (known !== undefined && MERGED.has(local) && value.children === "")
-		props.set(local, { attributes: new Map([...known.attributes, ...value.attributes]), children: "" })
-	else if (known !== undefined && local === "numPr") props.set(local, mergeNumbering(known, value))
-	else if (known !== undefined && local === "pBdr") props.set(local, mergeBorders(known, value))
-	else props.set(local, known !== undefined && local === "tabs" ? mergeTabs(known, value) : value)
+		into.set(local, { attributes: new Map([...known.attributes, ...value.attributes]), children: "" })
+	else if (known !== undefined && local === "numPr") into.set(local, mergeNumbering(known, value))
+	else if (known !== undefined && local === "pBdr") into.set(local, mergeBorders(known, value))
+	else into.set(local, known !== undefined && local === "tabs" ? mergeTabs(known, value) : value)
 }
 
 // Run properties ODF has one attribute for, two by two.
@@ -207,14 +219,16 @@ export function shows(local: string, value: PropertyValue): boolean {
 }
 
 // The run properties of one layer (a style, direct formatting) into those below it. One of SHARED that is on takes the
-// other's place, as the attribute both are does.
+// other's place, as the attribute both are does: superscript and subscript that of a raise beside them too.
 function mergeRun(props: Props, over: Props): void {
+	const align = over.get("vertAlign")
+	const raised = align === undefined || !shows("vertAlign", align)
+
 	for (const [local, value] of over) {
 		const other = SHARED[local]
 
-		if (other !== undefined && shows(local, value) && !over.has(other)) props.delete(other)
-
-		mergeProperty(props, local, value)
+		if (other !== undefined && shows(local, value) && (!over.has(other) || local === "vertAlign")) props.delete(other)
+		if (raised || local !== "position") mergeProperty(props, local, value)
 	}
 }
 
@@ -296,8 +310,7 @@ export function readProps(document: XmlDocument, container: number, into: Props,
 		for (let inner = document.firstChildElement(child); inner >= 0; inner = document.nextSiblingElement(inner)) {
 			const text = canonicalElement(document, inner)
 
-			// An automatic border colour shows as black, as in a table (tables.ts).
-			children += local === "pBdr" ? text.replace(' color="auto"', ' color="000000"') : text
+			children += local === "pBdr" ? borderSide(text) : text
 		}
 
 		if (TOGGLES.has(local)) {
@@ -346,10 +359,32 @@ export function readProps(document: XmlDocument, container: number, into: Props,
 		}
 
 		// A stop's leader of none is none.
-		if (local === "tabs") children = sortedStops(tabStops(children.replaceAll(' leader="none"', "")))
+		if (local === "tabs") children = sortedStops(stopsByPosition({ attributes, children: children.replaceAll(' leader="none"', "") }))
 
 		mergeProperty(into, local, { attributes, children })
 	}
+}
+
+// A paragraph's border side as ODF has it: left or right, an automatic colour (or none) as black, as in a table
+// (tables.ts).
+function borderSide(text: string): string {
+	return text
+		.replace(/^<start(?=[ >])/u, "<left")
+		.replace(/^<end(?=[ >])/u, "<right")
+		.replace(/^(<[a-zA-Z]+)(?: color="auto")?(?=[ >])(?! color=)/u, '$1 color="000000"')
+}
+
+// `direct` spacing (w:spacing) with the space above and below as it takes effect: ODF consumers read the two as one
+// setting, one given alone making the other 0 (props.ts), where WordprocessingML's other falls back to `inherited`.
+export function spacingOver(inherited: PropertyValue | undefined, direct: PropertyValue): PropertyValue {
+	const above = direct.attributes.has("before")
+
+	if (above === direct.attributes.has("after")) return direct
+
+	const other = above ? "after" : "before"
+	const value = inherited?.attributes.get(other)
+
+	return value === undefined ? direct : { attributes: new Map([...direct.attributes, [other, value]]), children: direct.children }
 }
 
 // Indent and spacing attributes whose 0 says what their absence does.
@@ -371,7 +406,13 @@ function propsText(props: Props): string {
 		if (local === "pBdr") {
 			const lines = [...value.children.matchAll(BORDER_SIDE)].map(([side]) => side).filter(side => !NO_LINE.test(side))
 
-			if (lines.length > 0) out.push(`<pBdr>${lines.sort().join("")}`)
+			if (lines.length > 0)
+				out.push(
+					`<pBdr>${lines
+						.map(side => side.replace(' space="0"', ""))
+						.sort()
+						.join("")}`
+				)
 
 			continue
 		}
@@ -524,6 +565,11 @@ export class StyleChains {
 		return found
 	}
 
+	// The paragraph properties a style based on `basedOn` starts from: the document's defaults alone where that is none.
+	inherited(basedOn: string | undefined): Props {
+		return basedOn !== undefined && this.entries.get(basedOn)?.type === "paragraph" ? this.paragraph(basedOn).pPr : this.defaultPPr
+	}
+
 	// The indents of a paragraph numbered by its style, where they are not the list level's (`level`) over the style's:
 	// what is stated from the style that numbers it on is over the level's. Undefined where they are.
 	numberedIndent(styleId: string | undefined, level: PropertyValue | undefined): PropertyValue | undefined {
@@ -636,6 +682,9 @@ export class StyleChains {
 export const PARAGRAPH_SKIPPED = new Set(["rPr", "sectPr", "pPrChange"])
 
 export interface MeaningParts {
+	// Without the page breaks, tab stops and directions of paragraphs; a continuous section whose first block breaks the page
+	// is as one that starts on a new page.
+	readonly loose?: boolean
 	readonly styles: XmlDocument | undefined
 	readonly numbering: XmlDocument | undefined
 	readonly footnotes: XmlDocument | undefined
@@ -768,7 +817,14 @@ export function notesKey(notes: NotesNumbering): string {
 const PAGE_PROPERTIES = new Set(["headerReference", "footerReference", "pgSz", "pgMar", "pgBorders", "pgNumType", "titlePg", "vAlign"])
 
 // A section's properties as what they mean: header and footer references by their content.
-function sectionText(document: XmlDocument, node: number, parts: MeaningParts, inherited: Map<string, string>): string {
+function sectionText(
+	document: XmlDocument,
+	node: number,
+	parts: MeaningParts,
+	inherited: Map<string, string>,
+	// Whether its first block breaks the page: a continuous one then starts on the next page all the same (MeaningParts.loose).
+	broken: boolean
+): string {
 	const out: string[] = []
 	let continuous = false
 	let titled = false
@@ -779,6 +835,10 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 		if (local === "type" && document.attribute(child, "w:val") === "continuous") continuous = true
 		if (local === "titlePg") titled = !["0", "false", "off"].includes(document.attribute(child, "w:val") ?? "true")
 	}
+
+	const paged = continuous && broken
+
+	if (paged) continuous = false
 
 	// A header or footer a section does not name is the previous section's (ECMA-376 Part 1 §17.10.5).
 	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
@@ -816,7 +876,7 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 
 		if (local === "headerReference" || local === "footerReference" || NOTE_PROPERTIES.has(local)) continue
 		else if (local !== "sectPrChange") {
-			const form = canonicalElement(document, child)
+			const form = local === "type" && paged ? '<type val="nextPage">' : canonicalElement(document, child)
 
 			// A section starts on a new page unless it says otherwise (ECMA-376 Part 1 §17.6.22). On an odd or even
 			// one only as its page style is for one side only (style:page-usage): the page style's, which the writer
@@ -871,6 +931,33 @@ function mergedLook(props: Props, across = true): string {
 	return propsText(look)
 }
 
+// A drop cap's text paragraph's own properties (`direct`) with the page break its letters' paragraph (`cap`) says, the
+// two being one: a "no" of its own there says nothing.
+export function withCapBreak(document: XmlDocument, cap: number, direct: Props, chains: StyleChains): Props {
+	const breaks = (props: Props): boolean | undefined => {
+		const value = props.get("pageBreakBefore")
+
+		return value === undefined ? undefined : value.attributes.get("val") !== "off"
+	}
+	const inherited = (props: Props): boolean => breaks(chains.paragraph(props.get("pStyle")?.attributes.get("val")).pPr) === true
+
+	if (breaks(direct) === true) return direct
+
+	const letters: Props = new Map()
+
+	readProps(document, childNamed(document, cap, "pPr"), letters)
+
+	// Where one of the two styles starts a page and the other does not, the paragraph starts one.
+	const starts =
+		breaks(letters) ?? (inherited(letters) === inherited(direct) ? undefined : inherited(letters) || breaks(direct) !== false)
+	const props: Props = new Map(direct)
+
+	if (starts === undefined) props.delete("pageBreakBefore")
+	else props.set("pageBreakBefore", { attributes: new Map(starts ? [] : [["val", "off"]]), children: "" })
+
+	return props
+}
+
 // Whether a cell holds one paragraph alone, with nothing in it.
 function holdsNothing(document: XmlDocument, cell: number): boolean {
 	const paragraph = childNamed(document, cell, "p")
@@ -889,10 +976,30 @@ function holdsNothing(document: XmlDocument, cell: number): boolean {
 }
 
 // What reading a story's blocks in order carries on: the headers and footers sections take from the ones before
-// (sectionText), and whether the last block ended a section.
+// (sectionText), and the section the last block ended (undefined: none).
 interface SectionReading {
 	readonly inherited: Map<string, string>
-	ended: boolean
+	ended: string | undefined
+	// Whether the first block of the section being read breaks the page (undefined: not read yet).
+	broken: boolean | undefined
+}
+
+// The first paragraph of a block, or of one of a table's rows or cells.
+export function firstParagraph(document: XmlDocument, node: number): number {
+	return node < 0 || document.localName(node) === "p" ? node : descendant(document, node, "p")
+}
+
+// Whether a paragraph (or the drop cap one with it) or table breaks the page before it: a table's first paragraph does
+// (tables.ts).
+export function breaksPageBefore(document: XmlDocument, block: number): boolean {
+	const first = firstParagraph(document, block)
+
+	return [first, first < 0 ? -1 : capBefore(document, first)].some(paragraph => {
+		const pPr = paragraph < 0 ? -1 : childNamed(document, paragraph, "pPr")
+		const mark = pPr < 0 ? -1 : childNamed(document, pPr, "pageBreakBefore")
+
+		return mark >= 0 && canonicalElement(document, mark) === "<pageBreakBefore>"
+	})
 }
 
 // Whether the section block `node` is in starts on the page of the one before it.
@@ -921,8 +1028,8 @@ export class Meaning {
 	private readonly commentNodes: Map<string, number>
 	private readonly bookmarks = new Map<string, string>()
 	// Bookmarks started between blocks (the paragraph that held the start was deleted): they start at the next
-	// paragraph, as a writer puts them there.
-	private readonly pendingStarts: string[] = []
+	// paragraph, as a writer puts them there, but for one no element is written for.
+	private pendingStarts: string[] = []
 
 	constructor(parts: MeaningParts) {
 		this.parts = parts
@@ -963,7 +1070,7 @@ export class Meaning {
 		const blocks: string[] = []
 		const sections: string[] = []
 
-		const reading: SectionReading = { inherited: new Map(), ended: false }
+		const reading: SectionReading = { inherited: new Map(), ended: undefined, broken: undefined }
 
 		for (let child = document.firstChildElement(container); child >= 0; child = document.nextSiblingElement(child)) {
 			this.bodyBlock(document, child, blocks, sections, reading)
@@ -983,7 +1090,7 @@ export class Meaning {
 		const blocks: string[] = []
 		const sections: string[] = []
 
-		const reading: SectionReading = { inherited: new Map(), ended: false }
+		const reading: SectionReading = { inherited: new Map(), ended: undefined, broken: undefined }
 
 		for (let child = document.firstChildElement(container); child >= 0; child = document.nextSiblingElement(child)) {
 			await turn()
@@ -997,22 +1104,30 @@ export class Meaning {
 		const local = document.localName(child)
 		const compact = this.parts.compact ?? ((text: string) => text)
 
+		if (this.parts.loose === true && (local === "p" || local === "tbl")) reading.broken ??= breaksPageBefore(document, child)
+
 		if (local === "p") {
 			// A drop cap's paragraph is one block with the paragraph after it.
 			if (isAttachedCap(document, child)) return
 
 			const cap = capBefore(document, child)
-			const meaning = this.paragraph(document, child, reading.ended && !continuesPage(document, child))
+
+			// Letters a deletion took with the mark before them are text of it, as any paragraph's.
+			this.deletedLetters = cap >= 0 && this.markDeleted && descendant(document, cap, "t") < 0
+
+			const meaning = this.paragraph(document, child, cap, reading.ended !== undefined && !continuesPage(document, child))
+
+			this.markDeleted = childNamed(document, childNamed(document, childNamed(document, child, "pPr"), "rPr"), "del") >= 0
 
 			// One holding no text (its letters deleted) shows nothing.
 			blocks.push(compact(cap < 0 || descendant(document, cap, "t") < 0 ? meaning : `${this.cap(document, cap)}\u2029${meaning}`))
 
 			const section = sectionOf(document, child)
 
-			reading.ended = section >= 0
+			reading.ended = section < 0 ? undefined : sectionText(document, section, this.parts, reading.inherited, reading.broken === true)
 
-			if (section >= 0)
-				sections.push(compact(`${blocks.length - 1}§${sectionText(document, section, this.parts, reading.inherited)}`))
+			if (reading.ended !== undefined) reading.broken = undefined
+			if (reading.ended !== undefined) sections.push(compact(`${blocks.length - 1}§${reading.ended}`))
 		} else if (local === "tbl") {
 			const tables = this.storyDepth === 0 ? this.parts.tables : undefined
 			const cells = { frame: "", paragraphs: [] as string[] }
@@ -1022,17 +1137,26 @@ export class Meaning {
 			blocks.push(compact(this.table(document, child)))
 			this.cells = undefined
 			cells.frame = compact(cells.frame)
-			reading.ended = false
+			reading.ended = undefined
 		} else if (local === "sectPr") {
-			sections.push(compact(`-1§${sectionText(document, child, this.parts, reading.inherited)}`))
-		} else if (local === "bookmarkStart") {
-			const name = document.attribute(child, "w:name") ?? ""
+			// A last section without a block shows no page: the one before it is the last.
+			if (reading.ended !== undefined) sections.pop()
 
-			this.bookmarks.set(document.attribute(child, "w:id") ?? "", name)
-			this.pendingStarts.push(name)
-		} else if (!SKIPPED.has(local) && local !== "bookmarkEnd") {
+			sections.push(
+				compact(`-1§${reading.ended ?? sectionText(document, child, this.parts, reading.inherited, reading.broken === true)}`)
+			)
+		} else if (local === "bookmarkStart") this.startPending(document, child)
+		else if (!SKIPPED.has(local) && local !== "bookmarkEnd") {
 			blocks.push(compact(canonicalElement(document, child)))
 		}
+	}
+
+	// A bookmark starting between blocks: it starts in the next paragraph (emit.ts startsBefore).
+	private startPending(document: XmlDocument, start: number): void {
+		const name = document.attribute(start, "w:name") ?? ""
+
+		this.bookmarks.set(document.attribute(start, "w:id") ?? "", name)
+		this.pendingStarts.push(name)
 	}
 
 	// How deep in other stories than the body's the reading is, and the table of the body being read in parts.
@@ -1041,15 +1165,18 @@ export class Meaning {
 
 	// A story's blocks and sections as one list. One met in a drop cap's letters (a comment, a note) is not theirs.
 	story(document: XmlDocument, container: number): string[] {
-		const { capRun, loneCap, counts, restarted, cells } = this
+		const { capRun, loneCap, counts, restarted, cells, markDeleted, afterLetters, pendingStarts } = this
 
 		this.storyDepth++
 		this.cells = undefined
 		this.capRun = false
 		this.loneCap = false
+		this.markDeleted = false
+		this.afterLetters = false
 		// Each numbers on its own.
 		this.counts = new Map()
 		this.restarted = new Map()
+		this.pendingStarts = []
 
 		try {
 			const { blocks, sections } = this.body(document, container)
@@ -1060,13 +1187,18 @@ export class Meaning {
 			this.cells = cells
 			this.capRun = capRun
 			this.loneCap = loneCap
+			this.markDeleted = markDeleted
+			this.afterLetters = afterLetters
 			this.counts = counts
 			this.restarted = restarted
+			this.pendingStarts = pendingStarts
 		}
 	}
 
-	paragraph(document: XmlDocument, paragraph: number, opensPage = false): string {
-		const direct: Props = new Map()
+	// `cap`: its drop cap's paragraph, one with it, which may say the page break before the two. `opensPage`: a section
+	// that starts a page starts with it.
+	paragraph(document: XmlDocument, paragraph: number, cap = -1, opensPage = false): string {
+		let direct: Props = new Map()
 		const mark: Props = new Map()
 		let styleId: string | undefined
 		let numId: string | undefined
@@ -1084,6 +1216,8 @@ export class Meaning {
 
 			readProps(document, child, direct, PARAGRAPH_SKIPPED)
 		}
+
+		if (cap >= 0) direct = withCapBreak(document, cap, direct, this.chains)
 
 		// On a new page already: a page break before it breaks nothing.
 		if (opensPage && !["0", "false", "off"].includes(direct.get("pageBreakBefore")?.attributes.get("val") ?? "true"))
@@ -1110,7 +1244,12 @@ export class Meaning {
 		const levelPPr = listed === undefined ? undefined : this.levelProps.get(listed)?.get(listLevel)
 
 		for (const [local, value] of levelPPr ?? []) mergeProperty(pPr, local, value)
+
 		for (const [local, value] of direct) mergeProperty(pPr, local, value)
+
+		// A drop cap's page break is its text's (withCapBreak).
+		if (isAttachedCap(document, paragraph) || this.parts.loose === true) pPr.delete("pageBreakBefore")
+		if (this.parts.loose === true) for (const local of ["tabs", "bidi"]) pPr.delete(local)
 
 		const numPr = pPr.get("numPr")
 
@@ -1124,33 +1263,59 @@ export class Meaning {
 			ilvl = level?.[1] ?? "0"
 		}
 
-		const markProps = mergeRuns(base.rPr, mark)
 		const numbering =
 			numId === undefined || numId === "0"
 				? ""
 				: `#${this.listOf(numId)}:${ilvl}:${this.count(numId, Math.max(0, Math.min(8, Math.trunc(Number(ilvl)) || 0)))}`
-		const content: string[] = this.pendingStarts.length === 0 ? [] : this.pendingStarts.splice(0).map(name => `@bookmark:${name}`)
+		const starts = this.pendingStarts.length === 0 || unwrittenCarrier(document, paragraph) ? [] : this.pendingStarts.splice(0)
+		const content: string[] = starts.map(name => `@bookmark:${name}`)
 
 		const outer = this.loneCap
+		const lacked = this.lacked
 		const fields = this.fields
+		const letters = this.deletedLetters
+
+		this.deletedLetters = false
 
 		this.loneCap = lone
+		this.lacked = LackedMark.of(mark)
 		this.fields = []
 
+		let held: Props
+
 		try {
+			if (letters) {
+				this.loneCap = true
+				this.content(document, cap, "", base.rPr, content)
+				this.loneCap = lone
+				this.afterLetters = true
+			}
+
 			this.content(document, paragraph, "", base.rPr, content)
 
 			// A field going on past the paragraph (a table of contents' first).
 			if (this.fields.length > 0) content.push(`@fieldOpen${this.inCode() ? ":code" : ""}${this.fieldPath()}`)
+
+			held = this.lacked?.held ?? mark
 		} finally {
 			this.loneCap = outer
+			this.lacked = lacked
 			this.fields = fields
+			this.afterLetters = false
 		}
 
 		// No style is the default paragraph style.
-		return `P${styleId ?? this.chains.defaultParagraphStyle ?? ""}${numbering}|${propsText(pPr)}|M${propsText(markProps)}|${content.join("\u0001")}`
+		return `P${styleId ?? this.chains.defaultParagraphStyle ?? ""}${numbering}|${propsText(pPr)}|M${propsText(mergeRuns(base.rPr, held))}|${content.join("\u0001")}`
 	}
 
+	// What the texts of the paragraph being read show none of its mark's.
+	private lacked: LackedMark | undefined
+
+	// Whether a tracked deletion took the mark of the paragraph before; whether the paragraph to read is one with deleted
+	// letters of a drop cap after it, and whether what is read next follows them.
+	private markDeleted = false
+	private deletedLetters = false
+	private afterLetters = false
 	// Run meanings are a drop cap's letters'.
 	private capRun = false
 	// Run meanings are a lone drop cap paragraph's letters' (isLoneCap): their own size is the drop cap's.
@@ -1263,7 +1428,8 @@ export class Meaning {
 
 				this.content(document, child, `${wrapper}/${key}`, base, out)
 			} else if (local === "fldSimple") {
-				const field = { code: false, instruction: document.attribute(child, "w:instr") ?? "" }
+				// The number of another page is the current one's where a copy left what the source has of it behind.
+				const field = { code: false, instruction: (document.attribute(child, "w:instr") ?? "").replace(OTHER_PAGE_SWITCH, "") }
 
 				this.fields.push(field)
 
@@ -1324,8 +1490,9 @@ export class Meaning {
 			effective.delete("szCs")
 		}
 
+		const lacked = this.capRun || this.loneCap ? undefined : this.lacked
 		const own = runText(styleId, effective)
-		let props = this.markRun === run ? this.citation(styleId, base, direct, own) : own
+		let props = this.markRun === run ? this.citation(styleId, base, direct, effective) : own
 
 		this.markRun = -1
 
@@ -1382,10 +1549,18 @@ export class Meaning {
 
 				if (text === "") continue
 
+				lacked?.note(effective)
+
 				const textKey = `${key}${local === "delText" ? "del" : ""}`
 
-				if (current === textKey && out.length > 0) out[out.length - 1] += text
+				if (
+					(current === textKey && out.length > 0) ||
+					(this.afterLetters && out[out.length - 1]?.startsWith(`${textKey}#`) === true)
+				)
+					out[out.length - 1] += text
 				else out.push(`${textKey}#${text}`)
+
+				this.afterLetters = false
 
 				current = textKey
 
@@ -1400,7 +1575,7 @@ export class Meaning {
 					const kind = local === "footnoteReference" ? "footnote" : "endnote"
 					const follows = document.attribute(child, "w:customMarkFollows") === "1"
 					const label = follows ? customMarkOf(document, run, child) : undefined
-					const cited = this.citation(styleId, base, direct, own)
+					const cited = this.citation(styleId, base, direct, effective)
 
 					out.push(
 						`${path}${cited}@${kind}${follows ? ":custom" : ""}:${this.note(kind, document.attribute(child, "w:id") ?? "", label?.text)}`
@@ -1425,6 +1600,8 @@ export class Meaning {
 					out.push(`${wrapper}[]@${this.drawing(document, child)}`)
 					break
 				default:
+					if (local === "br" || local === "cr") lacked?.note(effective)
+
 					out.push(`${key}@${canonicalElement(document, child)}`)
 			}
 		}
@@ -1437,14 +1614,17 @@ export class Meaning {
 	// What the note being read begins with that is not its text.
 	private lead: NoteLead | undefined = undefined
 
-	// The properties of a note's reference or custom mark (`own`, as any run's). The translation makes it superscript, the
+	// The properties of a note's reference or custom mark (`shown`, as any run's). The translation makes it superscript, the
 	// edit gives one it made the note reference style: ODF keeps that look in text:notes-configuration, so the two show
-	// alike.
-	private citation(styleId: string | undefined, base: Props, direct: Props, own: string): string {
-		if (direct.has("vertAlign")) return own
+	// alike, and it takes the place of any raise of the text there.
+	private citation(styleId: string | undefined, base: Props, direct: Props, shown: Props): string {
+		const own = direct.has("vertAlign")
+		const style = !own && this.chains.notesReference(styleId) ? undefined : styleId
+		const props: Props = new Map(
+			own ? shown : mergeRuns(mergeRuns(base, this.chains.character(style)), new Map([...direct, ["vertAlign", SUPERSCRIPT]]))
+		)
 
-		const style = this.chains.notesReference(styleId) ? undefined : styleId
-		const props = mergeRuns(mergeRuns(base, this.chains.character(style)), new Map([...direct, ["vertAlign", SUPERSCRIPT]]))
+		props.delete("position")
 
 		return runText(style, props)
 	}
@@ -1527,6 +1707,11 @@ export class Meaning {
 				if (kind === NodeKind.Element) {
 					const childLocal = document.localName(child)
 
+					// What an editor may not do with it.
+					if (childLocal === "picLocks") continue
+					// None around it is what one without it has.
+					if (childLocal === "effectExtent" && document.attributes(child).every(({ value }) => value === "0")) continue
+
 					// Text box content is a story of its own.
 					children += childLocal === "txbxContent" ? `{${this.story(document, child).join("\u0002")}}` : walk(child)
 				} else if (kind === NodeKind.Text) children += document.text(child).trim()
@@ -1590,12 +1775,16 @@ export class Meaning {
 					const innerName = document.localName(inner)
 
 					if (innerName === "p") {
-						const paragraph = this.paragraph(document, inner)
+						const paragraph = isAttachedCap(document, inner)
+							? this.cap(document, inner)
+							: this.paragraph(document, inner, capBefore(document, inner))
 
 						out += `{${paragraph}}`
 						this.cells?.paragraphs.push((this.parts.compact ?? String)(paragraph))
 					} else if (innerName === "tbl") out += `{${this.table(document, inner)}}`
-					else if (innerName !== "tcPr" && !SKIPPED.has(innerName)) add(canonicalElement(document, inner))
+					else if (innerName === "bookmarkStart") this.startPending(document, inner)
+					else if (innerName !== "tcPr" && innerName !== "bookmarkEnd" && !SKIPPED.has(innerName))
+						add(canonicalElement(document, inner))
 				}
 			}
 		}
@@ -1933,6 +2122,31 @@ function markText(document: XmlDocument, first: number): string | undefined {
 	return out
 }
 
+// The empty paragraph a translation adds after a table to end a section: no paragraph of the source.
+export function sectionCarrier(document: XmlDocument, paragraph: number): boolean {
+	const pPr = document.firstChildElement(paragraph)
+
+	return (
+		pPr >= 0 &&
+		document.localName(pPr) === "pPr" &&
+		document.nextSiblingElement(pPr) < 0 &&
+		document.localName(document.firstChildElement(pPr)) === "sectPr" &&
+		document.nextSiblingElement(document.firstChildElement(pPr)) < 0
+	)
+}
+
+// Whether it is one no element is written for: the translation adds it again after a table.
+export function unwrittenCarrier(document: XmlDocument, paragraph: number): boolean {
+	if (!sectionCarrier(document, paragraph)) return false
+
+	let before = ""
+
+	for (let at = document.firstChildElement(document.parent(paragraph)); at >= 0 && at !== paragraph; at = document.nextSiblingElement(at))
+		if (!document.localName(at).startsWith("bookmark")) before = document.localName(at)
+
+	return before === "tbl"
+}
+
 // The first child element of `node` named `local`, or -1.
 export function childNamed(document: XmlDocument, node: number, local: string): number {
 	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
@@ -1998,6 +2212,63 @@ function inlinePicture(document: XmlDocument, drawing: number, target: (id: stri
 		docPr < 0 ? "" : (document.attribute(docPr, "descr") ?? ""),
 		shape
 	])}`
+}
+
+// Run properties ODF states of text but has no form to take off: text a paragraph's style gives one has it. Those that hold
+// several (faces, languages of scripts) go by each.
+const STAYING = ["rFonts", "lang", "sz", "szCs"]
+const PARTED: ReadonlySet<string> = new Set(["rFonts", "lang"])
+
+// What of a paragraph mark's own such properties some text of it shows none of (`note`, for each text with what it shows).
+export class LackedMark {
+	private readonly lacked = new Set<string>()
+	private readonly mark: Props
+
+	private constructor(mark: Props) {
+		this.mark = mark
+	}
+
+	static of(mark: Props): LackedMark | undefined {
+		return STAYING.some(local => mark.has(local)) ? new LackedMark(mark) : undefined
+	}
+
+	note(shown: Props): void {
+		for (const local of STAYING) {
+			const value = this.mark.get(local)
+
+			if (value === undefined) continue
+
+			const has = shown.get(local)
+
+			if (!PARTED.has(local)) {
+				if (has === undefined) this.lacked.add(local)
+
+				continue
+			}
+
+			for (const name of value.attributes.keys()) if (has?.attributes.has(name) !== true) this.lacked.add(`${local} ${name}`)
+		}
+	}
+
+	// The mark's properties without those: a file holds them for the mark alone nowhere.
+	get held(): Props {
+		if (this.lacked.size === 0) return this.mark
+
+		const out: Props = new Map()
+
+		for (const [local, value] of this.mark) {
+			if (this.lacked.has(local)) continue
+
+			const attributes = PARTED.has(local)
+				? new Map([...value.attributes].filter(([name]) => !this.lacked.has(`${local} ${name}`)))
+				: value.attributes
+
+			if (attributes.size === value.attributes.size) out.set(local, value)
+			else if (attributes.size > 0) out.set(local, { ...value, attributes })
+		}
+
+		return out
+	}
 }
 
 export function mergeRuns(base: Props, over: Props): Props {

@@ -238,9 +238,14 @@ export function statedBy(local: string, props: Props): string {
 // the styles below give: its own value or its partner's (statedBy), else what the styles below show there, else off.
 export function statedRun(local: string, props: Props, shown: Props, fonts: FontFaces, fontSize: number): [string, string][] | undefined {
 	const stating = statedBy(local, shown)
-	const value = props.get(stating) ?? shown.get(stating)
+	const own = props.get(stating)
 
-	return value === undefined ? neutralRun(local, fonts, fontSize) : runAttributes(stating, value, fonts, fontSize)
+	if (own !== undefined) return runAttributes(stating, own, fonts, fontSize)
+
+	const below = shown.get(stating)
+
+	// What the styles below show may have no ODF form: off then.
+	return (below === undefined ? undefined : runAttributes(stating, below, fonts, fontSize)) ?? neutralRun(local, fonts, fontSize)
 }
 
 // What turns a run property off: the attributes whose run property says what an absent one does.
@@ -347,34 +352,28 @@ function border(
 	value: PropertyValue | undefined,
 	side: string,
 	stated: StatedBorders
-): { border: string; padding: string | undefined; lineWidths?: string | undefined } | undefined {
+): { border: string; padding: string; lineWidths?: string | undefined } | undefined {
 	if (value === undefined) return undefined
 
 	const kind = value.attributes.get("val") ?? "single"
 
-	if (kind === "nil") return { border: "none", padding: undefined }
+	// The space a style below keeps from its text would show through a side leaving it out.
+	const padding = kind === "nil" ? "0pt" : `${value.attributes.get("space") ?? "0"}pt`
 
-	// The translation's padding beside no line (a border that draws nothing, with its spacing).
-	if (kind === "none") {
-		const space = value.attributes.get("space")
-
-		return { border: "none", padding: space === undefined || space === "0" ? undefined : `${space}pt` }
-	}
+	// None may keep the text off too: the translation's padding beside no line.
+	if (kind === "nil" || kind === "none") return { border: "none", padding }
 
 	const style = BORDER_STYLES[kind]
 	const size = Number(value.attributes.get("sz") ?? "4")
 	const color = value.attributes.get("color")
-	const space = value.attributes.get("space")
-	const padding = space === undefined ? undefined : `${space}pt`
-
 	const reading = `${kind} ${String(size)} ${color === undefined || color === "auto" ? "000000" : color.toLowerCase()}`
 	const own = statedLine(stated.own, side)
 	// The side's line as it is, else a double one as the nearest of its table's or the source's others are.
 	const line =
 		own?.reading === reading
 			? own
-			: kind === "double" && stated.sheet !== undefined
-				? (stated.near?.(side, reading) ?? doubleLinesOf(stated.sheet).get(reading))
+			: kind === "double"
+				? (stated.near?.(side, reading) ?? (stated.sheet === undefined ? undefined : doubleLinesOf(stated.sheet).get(reading)))
 				: undefined
 
 	if (line) return { border: line.border, lineWidths: line.lineWidths, padding }
@@ -413,13 +412,13 @@ export function borderAttributes(children: string, withPadding: boolean, stated:
 
 		if (found.lineWidths !== undefined) out.push([`style:border-line-width-${side}`, found.lineWidths])
 
-		if (withPadding && found.padding !== undefined) out.push([`fo:padding-${side}`, found.padding])
+		if (withPadding) out.push([`fo:padding-${side}`, found.padding])
 	}
 
 	return out
 }
 
-const NO_STOPS: PropertyValue = { attributes: new Map(), children: "" }
+export const NO_STOPS: PropertyValue = { attributes: new Map(), children: "" }
 
 // The w:tabs to write where the edit moved the stops a style's own style:tab-stops had replaced (`own`: undefined where it
 // has none left). Without the element those of the styles below show, but where they count from its indent (`relative`).
@@ -675,7 +674,7 @@ export function paragraphSources(local: string): readonly string[] {
 	}
 }
 
-const SIDES = ["top", "left", "bottom", "right"] as const
+export const SIDES = ["top", "left", "bottom", "right"] as const
 
 // The ODF attributes a run property element is read from.
 export function runSources(local: string): readonly string[] {

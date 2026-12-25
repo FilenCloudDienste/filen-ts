@@ -283,7 +283,7 @@ describe("a padded ODT paragraph edited", () => {
 		const content = entry === undefined ? "" : decodeUtf8(await archive.read(entry))
 
 		expect(content.match(/fo:padding(?:-top)?="(?:0\.5in|36pt)"/gu)?.length ?? 0).toBeGreaterThan(0)
-		expect(content).not.toMatch(/fo:padding-top="0/u)
+		expect(content).not.toMatch(/fo:padding-top="0[a-z]*"/u)
 	})
 
 	// Fractional points, and more than ST_PointMeasure holds.

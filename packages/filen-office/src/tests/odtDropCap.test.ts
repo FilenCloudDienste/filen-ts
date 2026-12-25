@@ -480,6 +480,39 @@ describe("ODT drop caps", () => {
 		})
 	}
 
+	for (const order of [
+		[0, 2],
+		[2, 0]
+	]) {
+		it(`starts a page at the copy that starts one alone, copied ${order[0] === 0 ? "first" : "last"}`, async () => {
+			const cap = '<style:drop-cap style:lines="3" style:length="1"/>'
+			const editing = await editOdt(
+				odtBytes({
+					automatic: `<style:style style:name="A" style:family="paragraph"><style:paragraph-properties fo:break-before="page">${cap}</style:paragraph-properties></style:style><style:style style:name="B" style:family="paragraph"><style:paragraph-properties>${cap}</style:paragraph-properties></style:style>`,
+					body: '<text:p text:style-name="A">Once upon.</text:p><text:p text:style-name="B">Then it.</text:p><text:p>Next</text:p>'
+				})
+			)
+			const session = editing.session
+			const part = session.story.part.index
+
+			for (const from of order) {
+				const { doc } = session.state
+				const slice = doc.slice(paragraphAt(editing, from), paragraphAt(editing, from + 2))
+
+				session.dispatch(
+					session.state.tr.replace(doc.content.size, undefined, freshSlice(slice, sourceCopies(session.context), part, part))
+				)
+			}
+
+			const document = documentOf((await editOdt((await saveOdt(editing)).bytes)).source.translation)
+			const caps = [...document.matchAll(/<w:p(?: [^>]*)?>(?:(?!<\/w:p>).)*w:framePr(?:(?!<\/w:p>).)*<\/w:p>/gu)].map(
+				([paragraph]) => `${paragraph.includes("<w:pageBreakBefore/>") ? "page " : ""}${paragraph.replace(/<[^>]+>/gu, "")}`
+			)
+
+			expect(caps).toEqual(["page O", "T", ...order.map(from => (from === 0 ? "page O" : "T"))])
+		})
+	}
+
 	it("saves a drop cap's letters split apart, the first as a plain paragraph", async () => {
 		const bytes = odtBytes({
 			automatic: STYLE('style:lines="2" style:length="2"'),

@@ -1,6 +1,6 @@
 import { appendAll } from "../../arrays"
 import { effectiveTabs, paragraphAttributes, runAttributes, statedBy, tabStopsMarkup } from "../../odt/write/inverse"
-import { readProps, StyleChains, type PropertyValue, type Props } from "../../odt/write/meaning"
+import { readProps, spacingOver, StyleChains, type PropertyValue, type Props } from "../../odt/write/meaning"
 import { levelStyle } from "../../odt/write/writer"
 import { symbolTable, symbolText } from "../../fonts/symbols"
 import type { DocxSettings } from "../../docx/model/settings"
@@ -323,6 +323,10 @@ export function convertStyles(
 		const next =
 			entry.type === "paragraph" ? paragraph.get(document.attribute(child(document, entry.node, "next"), "w:val") ?? "") : undefined
 		const pPr = withoutHyphenation(props(document, child(document, entry.node, "pPr"), PARAGRAPH_SKIPPED), settings)
+		const spacing = pPr.get("spacing")
+
+		if (spacing !== undefined) pPr.set("spacing", spacingOver(chains.inherited(entry.basedOn).get("spacing"), spacing))
+
 		const rPr = props(document, child(document, entry.node, "rPr"))
 		const tabs = entry.type === "paragraph" ? pPr.get("tabs") : undefined
 
