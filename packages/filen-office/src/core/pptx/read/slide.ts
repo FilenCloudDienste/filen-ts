@@ -146,7 +146,7 @@ function hfOf(r: PartReader, node: number): HeaderFooterFlags | undefined {
 	}
 }
 
-// Its source is the p:bg: an undo writes that element back.
+// Its source is the whole p:bg: what an undo writes back.
 function backgroundOf(context: ReadContext, bg: number): Background | undefined {
 	const r = context.reader
 
@@ -290,6 +290,28 @@ export function connectionOf(r: PartReader, cNvCxnSpPr: number): ShapeConnection
 	return { ...(start === undefined ? {} : { start }), ...(finish === undefined ? {} : { end: finish }) }
 }
 
+// An a14 Choice that is one text shape holding equations (as PowerPoint writes one, its Fallback a picture of
+// them): the shape is read and written as an equation shape, the whole wrapper written again when it changes.
+function equationChoice(r: PartReader, branch: number): boolean {
+	if (!r.is(branch, G.MC, "Choice")) return false
+
+	let shape = -1
+
+	for (let child = r.first(branch); child >= 0; child = r.next(child)) {
+		if (shape >= 0 || !r.is(child, G.P, "sp")) return false
+
+		shape = child
+	}
+
+	const document = r.document
+
+	if (shape < 0) return false
+
+	for (let at = shape + 1; at < document.count && document.start(at) < document.end(shape); at++) if (r.is(at, G.A14, "m")) return true
+
+	return false
+}
+
 class ShapeReader {
 	private readonly context: ReadContext
 	private readonly input: SlideReadInput
@@ -322,7 +344,7 @@ class ShapeReader {
 				const branch = this.branch(child)
 
 				if (branch >= 0) {
-					const shapes = this.tree(branch, depth, !this.equationChoice(branch))
+					const shapes = this.tree(branch, depth, !equationChoice(r, branch))
 
 					if (r.is(branch, G.MC, "Fallback")) applyZooms(shapes, zoomObjects(r, child))
 
@@ -353,31 +375,6 @@ class ShapeReader {
 		}
 
 		return out
-	}
-
-	// An a14 Choice that is one text shape holding equations (as PowerPoint writes one, its Fallback a picture of
-	// them): the shape is read and written as an equation shape, the whole wrapper written again when it changes.
-	private equationChoice(branch: number): boolean {
-		const r = this.context.reader
-
-		if (!r.is(branch, G.MC, "Choice")) return false
-
-		let shape = -1
-
-		for (let child = r.first(branch); child >= 0; child = r.next(child)) {
-			if (shape >= 0 || !r.is(child, G.P, "sp")) return false
-
-			shape = child
-		}
-
-		const document = r.document
-
-		if (shape < 0) return false
-
-		for (let at = shape + 1; at < document.count && document.start(at) < document.end(shape); at++)
-			if (r.is(at, G.A14, "m")) return true
-
-		return false
 	}
 
 	// The branch of a shape-level mc:AlternateContent: a chartex Choice (Office 2016 charts) when every cx:chart in it

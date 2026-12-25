@@ -1,8 +1,9 @@
+import { relationshipKind } from "../../docx/index"
 import { partKey, type Relationship, Relationships } from "../../opc/index"
 import type { CarriedPart, CarriedRelationship } from "../../presentation/edit/ops"
 import { refused, type Refused } from "../../presentation/model"
 import { Namespaces, NodeKind, XmlEditor, parseXml, type XmlDocument } from "../../xml/index"
-import { carryRelationship, givenRelationshipIds, heldRelationshipIds, heldRelationships } from "./parts"
+import { carryRelationship, heldRelationshipIds, heldRelationships, releasedMediaBytes } from "./parts"
 
 // Pasted markup on a slide (the shape op "paste"): the relationships it names in the part it was copied from are given
 // to the slide it lands on, each under an id the slide has free, and the markup's relationship attributes (r:embed,
@@ -58,6 +59,26 @@ export function renameRelationshipIds(raw: Uint8Array, rename: ReadonlyMap<strin
 	return editor.changed ? editor.serialize() : raw
 }
 
+// A link's element (a:hlinkClick, a:hlinkHover, a:hlinkMouseOver) whose slide has left the deck made a jump to the next
+// slide, as PowerPoint leaves it. `id`: the relationship it names the slide by.
+export function linkToNextSlide(editor: XmlEditor, document: XmlDocument, node: number, id: string): void {
+	for (const attribute of document.attributes(node))
+		if (attribute.value === id && attribute.name.endsWith(":id")) editor.setAttribute(node, attribute.name, "")
+
+	editor.setAttribute(node, "action", "ppaction://hlinkshowjump?jump=nextslide")
+}
+
+// The markup with its links that name one of the relationships `ids` made jumps to the next slide.
+function linksToNextSlide(raw: Uint8Array, ids: ReadonlySet<string>): Uint8Array {
+	const document = parseXml(raw)
+	const editor = new XmlEditor(document)
+
+	for (const [node, , id] of relationshipAttributes(document))
+		if (ids.has(id) && /^hlink(Click|Hover|MouseOver)$/u.test(document.localName(node))) linkToNextSlide(editor, document, node, id)
+
+	return editor.changed ? editor.serialize() : raw
+}
+
 // The slide's relationships with the ones held for it (released by a save for an undo, carried for a paste): what its
 // held markup names until a save writes them.
 export function withHeldRelationships(deck: object, part: string, base: Relationships): Relationships {
@@ -78,19 +99,52 @@ export function withHeldRelationships(deck: object, part: string, base: Relation
 	return extra.length === 0 ? base : new Relationships([...base.all, ...extra])
 }
 
+// The relationships held for `from` held for `to` too, a copy of it, under the same ids: the copy's shapes name them, and
+// neither part's later pastes or saves touch the other's. (A diagram's copy names held parts of its own, so none of them
+// goes `with` another.) A copy a redo makes again holds what was pasted on it under ids `from` may have given since to
+// a paste that is undone: only an id `from`'s shapes name (`named`) takes the place of one of those.
+export function copyHeldRelationships(deck: object, from: string, to: string, named: () => ReadonlySet<string>): void {
+	const own = heldRelationships(deck, to)
+	let ids: ReadonlySet<string> | undefined
+
+	for (const [id, { type, name, external }] of heldRelationships(deck, from)) {
+		const had = own.get(id)
+
+		if (had !== undefined && (had.external !== external || partKey(had.name) !== partKey(name)) && !(ids ??= named()).has(id)) continue
+
+		carryRelationship(deck, to, id, {
+			type,
+			target: name,
+			external,
+			...(external ? {} : releasedMediaBytes(deck, name)),
+			copied: true
+		})
+	}
+}
+
 export interface CarryInput {
 	readonly deck: object
 	// The slide part (a model name, "/ppt/slides/slide2.xml").
 	readonly part: string
-	// Its relationships in the package (none for a slide the session made).
+	// Its relationships in the package; for a slide no save wrote yet, those of the part its first save copies (none for
+	// one written from the model).
 	readonly relationships: Relationships
+	// That part, when the slide has none of its own: the ids held for it are not free either.
+	readonly source?: string
 	// Whether this deck has a part by that name now (the package's, or one a save let go of whose bytes are held).
 	readonly has: (name: string) => boolean
+	// Whether that part was a slide of this deck that has been deleted since.
+	readonly deleted: (name: string) => boolean
+	// Whether the package has a part by that name with other bytes (a save wrote it from an edit since).
+	readonly rewritten: (name: string, bytes: Uint8Array) => boolean
 	// A name of this deck's own for a part of another deck (its stem and extension kept, its number a free one).
 	readonly name: (like: string) => string
 }
 
 const ID = /^[A-Za-z_][\w.-]*$/u
+// The ids a paste gives: never the "rId<n>" a save counts on with (RelationshipIds), as one under way gives ids of the
+// slide the session does not know yet.
+const CARRIED_ID = "rIdP"
 
 function sameTarget(relationship: Relationship, type: string, target: string, external: boolean): boolean {
 	return (
@@ -122,9 +176,12 @@ function renameDrawingReference(bytes: Uint8Array, rename: ReadonlyMap<string, s
 }
 
 const DIAGRAM_DATA = /\/diagramData$/u
+// Relationships as a slide was given them (an op as applied holds them): a redo carries the same ones, a fresh copy never
+// does, though a part it was made from may be held under the same id and name.
+const APPLIED = new WeakSet<CarriedRelationship>()
 
-// The relationships given to the slide and the markup renamed to the ids they took. A relationship the slide has under
-// the same id keeps it; one whose id the slide holds for another target takes the next free "rIdN". A carried tree
+// The relationships given to the slide and the markup renamed to the ids they took. A relationship the slide has or
+// holds under the same id keeps it; any other takes the next free "rIdP<n>" (CARRIED_ID). A carried tree
 // (a pasted chart, diagram, embedded object or ink) is named anew in this deck, part by part, and each part is given the
 // relationships it had (held for it as their owner until a save writes it); a redo keeps the names it took.
 export function carryRelationships(
@@ -136,26 +193,21 @@ export function carryRelationships(
 	const taken = new Set<string>([
 		...input.relationships.all.map(relationship => relationship.id),
 		...heldRelationshipIds(input.deck, input.part),
-		...givenRelationshipIds(input.deck, input.part)
+		...(input.source === undefined ? [] : heldRelationshipIds(input.deck, input.source))
 	])
-	let highest = 0
-
-	for (const id of taken) {
-		const numbered = /^rId(\d+)$/u.exec(id)
-
-		if (numbered !== null) highest = Math.max(highest, Number(numbered[1]))
-	}
-
+	let last = 0
 	const free = (): string => {
-		let id = `rId${String(++highest)}`
+		let id = `${CARRIED_ID}${String(++last)}`
 
-		while (taken.has(id)) id = `rId${String(++highest)}`
+		while (taken.has(id)) id = `${CARRIED_ID}${String(++last)}`
 
 		return id
 	}
 	const rename = new Map<string, string>()
 	const placedOut: { relationship: CarriedRelationship; id: string; target: string; tree?: CarriedPart[]; carry: boolean }[] = []
 	const seen = new Set<string>()
+	// Links to a slide deleted since the copy: jumps to the next slide in the markup, their relationships left behind.
+	const dead = new Set<string>()
 
 	for (const relationship of relationships) {
 		const external = relationship.external === true
@@ -174,16 +226,22 @@ export function carryRelationships(
 
 		seen.add(relationship.id)
 
+		if (!external && relationshipKind(relationship.type) === "slide" && input.deleted(relationship.target)) {
+			dead.add(relationship.id)
+
+			continue
+		}
+
 		const own = held.get(relationship.id)
-		// A part of another deck, or a copy of this one's, comes with its bytes: named in this deck, unless the op as applied
-		// names it already.
+		// A part of another deck comes with its bytes: named in this deck, unless the op as applied names it already.
 		const placed =
-			relationship.placed === true &&
+			APPLIED.has(relationship) &&
 			!external &&
 			relationship.bytes !== undefined &&
 			own !== undefined &&
 			!own.external &&
-			partKey(own.name) === partKey(relationship.target)
+			partKey(own.name) === partKey(relationship.target) &&
+			!(tree ?? [{ name: relationship.target, bytes: relationship.bytes }]).some(part => input.rewritten(part.name, part.bytes))
 		let target = relationship.target
 
 		if (!external && relationship.bytes !== undefined && !placed) target = input.name(relationship.target)
@@ -236,7 +294,7 @@ export function carryRelationships(
 				own.external === external &&
 				(external ? own.name === target : partKey(own.name) === partKey(target))
 
-			if (base !== undefined || (taken.has(id) && !ownSame)) id = free()
+			if (base !== undefined || !ownSame) id = free()
 
 			taken.add(id)
 			carry = true
@@ -262,10 +320,14 @@ export function carryRelationships(
 			const accompanies = relationship.with === undefined ? undefined : (rename.get(relationship.with) ?? relationship.with)
 
 			if (entry.carry) {
+				const external = relationship.external === true
+
 				carryRelationship(input.deck, input.part, id, {
 					type: relationship.type,
 					target,
-					external: relationship.external === true,
+					external,
+					// A part the package has let go of keeps the bytes held for it (this entry may be the one holding them).
+					...(external || bytes !== undefined ? {} : releasedMediaBytes(input.deck, target)),
 					...(relationship.contentType === undefined ? {} : { contentType: relationship.contentType }),
 					...(bytes === undefined ? {} : { bytes }),
 					...(accompanies === undefined ? {} : { with: accompanies })
@@ -285,18 +347,23 @@ export function carryRelationships(
 					})
 				}
 
-			out.push({
+			const applied: CarriedRelationship = {
 				...relationship,
 				id,
 				target,
 				...(bytes === undefined ? {} : { bytes }),
 				...(tree === undefined ? {} : { tree }),
-				...(accompanies === undefined ? {} : { with: accompanies }),
-				placed: true
-			})
+				...(accompanies === undefined ? {} : { with: accompanies })
+			}
+
+			APPLIED.add(applied)
+			out.push(applied)
 		}
 
-		return { raws: raws.map(raw => renameRelationshipIds(raw, rename)), relationships: out }
+		return {
+			raws: raws.map(raw => renameRelationshipIds(dead.size === 0 ? raw : linksToNextSlide(raw, dead), rename)),
+			relationships: out
+		}
 	} catch {
 		return refused("malformed", "pasted markup")
 	}

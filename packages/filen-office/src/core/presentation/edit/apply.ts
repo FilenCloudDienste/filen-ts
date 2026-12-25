@@ -1,5 +1,5 @@
 import { appendAll } from "../../arrays"
-import type { Deck, Refused, SlideRef, SourceRef } from "../model"
+import type { Deck, Refused, SlideNode, SlideRef, SourceRef } from "../model"
 import type { BatchOp, DeckOp, DeckOpFamily, FamilyOp, OpOf } from "./ops"
 import { applyChart } from "./apply/chart"
 import { applyComment } from "./apply/comment"
@@ -82,6 +82,8 @@ export interface ApplyContext {
 	// embedded objects inline (core/odp/flat.ts), so an op inserting a video, an audio clip or a transition sound is
 	// refused before it lands. Absent: they can.
 	readonly holdsMedia?: boolean
+	// `copy` was made of `source`, a slide or a layout, whose shapes' markup it reads until a save writes it.
+	copied?(source: SlideNode, copy: SlideNode): void
 }
 
 export interface ApplyFamily<O extends DeckOp> {
@@ -139,8 +141,21 @@ export function applyOp(deck: Deck, op: DeckOp, context: ApplyContext): ApplyRes
 
 	const result = family.apply(deck, op, context)
 
+	if (op.family !== "slide") return result
+	if (result.kind === "applied") noteCopied(deck, result.op, context)
+
 	// A slide op keeps the show's slide range inside the deck.
-	return op.family === "slide" ? withFittedShowRange(deck, result) : result
+	return withFittedShowRange(deck, result)
+}
+
+// Tells the context of the slide or layout a duplicate made (`op` as applied).
+function noteCopied(deck: Deck, op: DeckOp, context: ApplyContext): void {
+	if (op.family !== "slide" || (op.kind !== "duplicate" && op.kind !== "duplicateLayout") || op.ref === undefined) return
+
+	const source = deck.nodes.get(op.kind === "duplicate" ? op.slide : op.layout)
+	const copy = deck.nodes.get(op.ref)
+
+	if (source !== undefined && copy !== undefined) context.copied?.(source, copy)
 }
 
 // Applies ops in order; on a refusal, what applied is undone in reverse and the refusal returned.

@@ -15,7 +15,7 @@ import { odpBytes } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { danglingReferences } from "./pptxWriteFixtures"
-import { image } from "./presentationObjectsFixtures"
+import { image, png } from "./presentationObjectsFixtures"
 import { insertedImage, pictureFillOf, registerInsertedImage } from "../core/presentation/edit/apply/picture"
 import { sessionEdits } from "../dom/presentation/engine/edit"
 import { clip as shapeClip, clipSlides } from "../dom/presentation/engine/clip"
@@ -1386,5 +1386,130 @@ describe("a held clip pasted while the save that leaves its picture's part out i
 
 		await pasteInFlight(d, "odp", async () => (await d.command(pasted(copy, slide))).ok)
 		expect(pictureShapes(d, slide)).toHaveLength(1)
+	})
+})
+
+// A picture of the file deleted in one save and its slide in a later one: what the first let go of is held for the slide
+// while it is gone, and is written with it again.
+describe("a deleted picture on a slide deleted after it, both undone across saves", () => {
+	const IMAGE = png(9, 4)
+	const PICTURE =
+		'<p:pic><p:nvPicPr><p:cNvPr id="4" name="Kept"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId9"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>' +
+		'<p:spPr><a:xfrm><a:off x="100" y="100"/><a:ext cx="2000" cy="1000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
+	const first = (notes: boolean): Uint8Array =>
+		buildPptx({
+			slides: [
+				{
+					shapes: sp(2, "Title 1", 'type="title"', "", body(para("One"))) + PICTURE,
+					rels: [["rId9", "image", "../media/image1.png"]],
+					...(notes ? { notes: para("Said") } : {})
+				},
+				{ shapes: sp(2, "Title 1", 'type="title"', "", body(para("Two"))) }
+			],
+			parts: { "ppt/media/image1.png": { data: IMAGE, type: "image/png" } }
+		})
+	const ok = async (result: Promise<{ readonly ok: boolean }>): Promise<void> => {
+		expect(await result).toMatchObject({ ok: true })
+	}
+	const removePicture = (slide: SlideNode["ref"]): DeckOp => ({ family: "shape", kind: "delete", slide, shapes: [4] })
+	const removeSlide = (slide: SlideNode["ref"]): DeckOp => ({ family: "slide", kind: "delete", slides: [slide] })
+
+	// The bytes of the image the picture shows, as its slide's part relates it.
+	async function imageOf(d: Drive, slide: SlideNode["ref"], file: ZipArchive): Promise<Uint8Array> {
+		const part = d.session.deck.nodes.get(slide)?.part ?? ""
+		const name = part.slice(part.lastIndexOf("/") + 1)
+		const embed = /name="Kept"[\s\S]*?r:embed="([^"]+)"/u.exec(await text(file, `ppt/slides/${name}`))?.[1] ?? "none"
+		const target = new RegExp(`Id="${embed}"[^>]*Target="\\.\\./([^"]+)"`, "u").exec(
+			await text(file, `ppt/slides/_rels/${name}.rels`)
+		)?.[1]
+		const entry = file.get(`ppt/${target ?? ""}`)
+
+		if (entry === undefined) throw new Error(`no image for ${embed}`)
+
+		return file.read(entry)
+	}
+
+	async function opened(bytes: Uint8Array): Promise<{ readonly d: Drive; readonly slide: SlideNode["ref"] }> {
+		const d = await driveSession(bytes, "pptx")
+
+		return { d, slide: d.session.deck.slides[0] as SlideNode["ref"] }
+	}
+
+	for (const notes of [false, true])
+		for (const between of [false, true])
+			it(`writes the image again${notes ? ", the slide with notes" : ""}${between ? ", a save between the undos" : ""}`, async () => {
+				const { d, slide } = await opened(first(notes))
+
+				await ok(d.command(removePicture(slide)))
+				expect(pictures(await saved(d, "pptx"))).toEqual([])
+				await ok(d.command(removeSlide(slide)))
+				await saved(d, "pptx")
+				await ok(d.undo())
+				if (between) expect(pictures(await saved(d, "pptx"))).toEqual([])
+				await ok(d.undo())
+				expect(await imageOf(d, slide, await saved(d, "pptx"))).toEqual(IMAGE)
+
+				// Redone and undone once more, the slide written again.
+				await ok(d.redo())
+				await ok(d.redo())
+				await saved(d, "pptx")
+				await ok(d.undo())
+				await ok(d.undo())
+				expect(await imageOf(d, slide, await saved(d, "pptx"))).toEqual(IMAGE)
+			})
+
+	it("writes it with a slide deleted while a save writes it", async () => {
+		const { d, slide } = await opened(first(false))
+
+		await ok(d.command(removePicture(slide)))
+		await saved(d, "pptx")
+		await ok(d.command({ family: "slide", kind: "hide", slides: [slide], hidden: true }))
+
+		const release = d.drive.hold()
+		const beginning = d.begin()
+
+		await ok(d.command(removeSlide(slide)))
+		release()
+		await (await beginning).commit()
+		await saved(d, "pptx")
+
+		for (let undone = 0; undone < 3; undone++) await ok(d.undo())
+
+		expect(await imageOf(d, slide, await saved(d, "pptx"))).toEqual(IMAGE)
+	})
+
+	it("writes a picture put back and saved before its slide was deleted", async () => {
+		const { d, slide } = await opened(first(false))
+
+		await ok(d.command(removePicture(slide)))
+		await saved(d, "pptx")
+		await ok(d.undo())
+		await saved(d, "pptx")
+		await ok(d.command(removeSlide(slide)))
+		await saved(d, "pptx")
+		await ok(d.undo())
+		expect(await imageOf(d, slide, await saved(d, "pptx"))).toEqual(IMAGE)
+	})
+
+	it("writes a picture put back that no save wrote before its slide was deleted", async () => {
+		const { d, slide } = await opened(first(false))
+
+		await ok(d.command(removePicture(slide)))
+		await saved(d, "pptx")
+		await ok(d.undo())
+		await ok(d.command(removeSlide(slide)))
+		await saved(d, "pptx")
+		await ok(d.undo())
+		expect(await imageOf(d, slide, await saved(d, "pptx"))).toEqual(IMAGE)
+	})
+
+	it("writes a picture put back whose steps another edit took from the history", async () => {
+		const { d, slide } = await opened(first(false))
+
+		await ok(d.command(removePicture(slide)))
+		await saved(d, "pptx")
+		await ok(d.undo())
+		await ok(d.command({ family: "shape", kind: "setName", target: { slide, id: 2 }, name: "Renamed" }))
+		expect(await imageOf(d, slide, await saved(d, "pptx"))).toEqual(IMAGE)
 	})
 })

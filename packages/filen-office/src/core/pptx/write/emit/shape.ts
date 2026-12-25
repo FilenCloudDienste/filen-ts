@@ -5,6 +5,7 @@ import { isRefused } from "../../../presentation/refusal"
 import { imageId } from "./picture"
 import { RELATIONSHIPS } from "../parts"
 import {
+	PresentationError,
 	refused,
 	type Action,
 	type Bevel,
@@ -77,8 +78,9 @@ export interface EmitExtras {
 	// read again as the reader reads it (what a held shape is spliced against).
 	readonly rawDocument?: (name: string) => XmlDocument | undefined
 	readonly rawPristine?: (name: string) => Pristine | undefined
-	// A held shape's pieces as bytes, with the boxes of what it keeps inside mc:AlternateContent as they are now.
-	readonly rawPieces?: (held: EmitContext, shape: ShapeNode, pieces: readonly EmitPiece[]) => Uint8Array | Refused
+	// What the shapes of the context's document kept inside mc:AlternateContent changed of it (a moved box, scaled text),
+	// by element: written over the wrappers copied whole.
+	readonly alternates?: (context: EmitContext, shapes: readonly ShapeNode[]) => Overlay | Refused
 	// The shape is written into an a14 mc:Choice (its equations stand as they are), or into that wrapper's Fallback
 	// (each equation written as its characters).
 	readonly mathChoice?: boolean
@@ -86,6 +88,9 @@ export interface EmitExtras {
 }
 
 export type EmitContext = PptxEmitContext & EmitExtras
+
+// Elements of a source document replaced while the holes around them are copied, by node.
+export type Overlay = Map<number, string>
 
 export const IMAGE_RELATIONSHIP = `${RELATIONSHIPS}image`
 
@@ -767,7 +772,13 @@ const FILL_LOCALS: ReadonlySet<string> = new Set(["noFill", "solidFill", "gradFi
 
 // p:spPr / p:grpSpPr: the xfrm (when it differs) and the groups an edit set (`props`) from the model, the rest of the
 // source kept.
-function spPrXml(context: EmitContext, shape: ShapeNode, tag: string, source: number, pristine: ShapeNode | undefined): Pieces | Refused {
+export function spPrXml(
+	context: EmitContext,
+	shape: ShapeNode,
+	tag: string,
+	source: number,
+	pristine: ShapeNode | undefined
+): Pieces | Refused {
 	const out = new Pieces()
 	const props = shape.props
 	const group = shape.kind === "grpSp"
@@ -1121,19 +1132,18 @@ function groupElement(context: EmitContext, shape: ShapeNode, source: number, nv
 export function childShapes(context: EmitContext, shapes: readonly ShapeNode[]): EmitResult {
 	const out = new Pieces()
 	const wrappers = new Set<number>()
-	const heldWrappers = new Set<string>()
+	const held = new Set<string>()
 
 	for (const child of shapes) {
-		if (child.src?.format === "pptx" && isRawPart(child.src.part)) {
-			const document = context.rawDocument?.(child.src.part)
-			const unit = document === undefined ? child.src.node : alternateUnit({ ...context, document }, child.src.node)
-			const wrapper = `${child.src.part} ${String(unit)}`
+		// Held markup of its own; a member of a held group is in that group's document.
+		if (child.src?.format === "pptx" && isRawPart(child.src.part) && sourceNode(context, child.src) < 0) {
+			const wrapper = heldWrapper(context, child)
 
-			if (unit !== child.src.node && heldWrappers.has(wrapper)) continue
+			if (wrapper !== undefined && held.has(wrapper)) continue
+			if (wrapper !== undefined) held.add(wrapper)
 
-			heldWrappers.add(wrapper)
-
-			const raw = rawShape(context, child)
+			const inside = wrapper === undefined ? [child] : shapes.filter(each => heldWrapper(context, each) === wrapper)
+			const raw = rawShape(context, child, inside)
 
 			if (raw.kind !== "markup") return raw
 
@@ -1210,8 +1220,10 @@ export function leadingSpace(context: EmitContext, node: number, out: Pieces): v
 }
 
 // Two shapes alike in everything the writer models (frames and media are their sources', written as holes; a chart
-// frame naming another chart than its source's is the chart family's to write).
+// frame naming another chart than its source's is the chart family's to write). One read from other markup (held for an
+// undo) may differ in what the model does not hold.
 export function sameShape(a: ShapeNode, b: ShapeNode): boolean {
+	if (a.src !== undefined && b.src !== undefined && partKey(a.src.part) !== partKey(b.src.part)) return false
 	if (a.frame?.kind === "chart" && (b.frame?.kind !== "chart" || a.frame.part !== b.frame.part)) return false
 	// A diagram that names other parts (an edit holds new ones) is written anew; its drawing link is a cache.
 	if (
@@ -1249,8 +1261,8 @@ export function sameShape(a: ShapeNode, b: ShapeNode): boolean {
 
 // A shape whose source is markup the session re-read (an undo after a save): spliced against that document as it
 // reads (whatever still reads as it was is copied as its bytes; model mode when it does not read), its holes resolved
-// there, and handed on as bytes.
-function rawShape(context: EmitContext, shape: ShapeNode): EmitResult {
+// there, and handed on as bytes. `inside`: the shapes the wrapper written holds.
+function rawShape(context: EmitContext, shape: ShapeNode, inside: readonly ShapeNode[]): EmitResult {
 	const name = shape.src?.format === "pptx" ? shape.src.part : ""
 	const document = context.rawDocument?.(name)
 
@@ -1275,37 +1287,86 @@ function rawShape(context: EmitContext, shape: ShapeNode): EmitResult {
 		return written.kind === "refused" && written.reason === "notImplemented" ? shapeElement(within, shape) : written
 	}
 	const node = sourceNode(inner, shape.src)
-	const unit = alternateUnit(inner, node)
+	const unit = node < 0 ? -1 : alternateUnit(inner, node)
 	const before = held?.shapes.get(node)
-	// In an mc:AlternateContent of the markup held: the wrapper whole, as childShapes writes one of the part's own.
-	const whole = before !== undefined && unit !== node && (sameShape(shape, before) || equationWrapper(inner, shape) !== unit)
-	const result: EmitResult = whole
-		? { kind: "markup", pieces: [{ hole: unit }] }
-		: equationShape(inner, shape, true)
-			? equationAlternate(inner, write)
-			: write(inner)
+	// Held in its mc:AlternateContent: the wrapper whole, as childShapes writes one.
+	const result =
+		unit !== node && (equationWrapper(inner, shape) !== unit || (before !== undefined && sameShape(shape, before)))
+			? new Pieces().hole(unit).markup()
+			: equationShape(inner, shape, true)
+				? equationAlternate(inner, write)
+				: write(inner)
 
 	if (result.kind !== "markup") return result.kind === "unchanged" ? refused("failed", "A held shape emitted as unchanged") : result
 
-	const bytes =
-		held === undefined || context.rawPieces === undefined
-			? joinPieces(document, result.pieces)
-			: context.rawPieces(inner, shape, result.pieces)
+	const overlay = inner.alternates?.(inner, inside)
 
-	return isRefused(bytes) ? bytes : { kind: "markup", pieces: [bytes] }
+	if (overlay !== undefined && isRefused(overlay)) return overlay
+
+	return { kind: "markup", pieces: [assemble(document, result.pieces, overlay)] }
 }
 
-// Pieces as bytes, holes copied from `document` by span.
-export function joinPieces(document: XmlDocument, pieces: readonly EmitPiece[]): Uint8Array {
+// The held document and the mc:AlternateContent in it a shape is written with whole; undefined for one written by itself.
+function heldWrapper(context: EmitContext, shape: ShapeNode): string | undefined {
+	const src = shape.src
+	const document = src?.format === "pptx" && isRawPart(src.part) ? context.rawDocument?.(src.part) : undefined
+
+	if (src === undefined || document === undefined) return undefined
+
+	const inner: EmitContext = { ...context, document, documentPart: src.part }
+	const node = sourceNode(inner, src)
+	const unit = node < 0 ? -1 : alternateUnit(inner, node)
+
+	return unit === node || equationWrapper(inner, shape) === unit ? undefined : `${src.part}#${String(unit)}`
+}
+
+// Pieces as bytes: holes copied from `document` by span, with `overlay`'s elements replaced inside them.
+export function assemble(document: XmlDocument | undefined, pieces: readonly EmitPiece[], overlay: Overlay = new Map()): Uint8Array {
 	const chunks: Uint8Array[] = []
+	let total = 0
+	const push = (chunk: Uint8Array): void => {
+		chunks.push(chunk)
+		total += chunk.length
+	}
+	const ranges = [...overlay].map(([node, markup]) => ({
+		from: document?.start(node) ?? 0,
+		to: document?.end(node) ?? 0,
+		bytes: encodeUtf8(markup)
+	}))
+
+	ranges.sort((a, b) => a.from - b.from)
 
 	for (const piece of pieces) {
-		if (typeof piece === "string") chunks.push(encodeUtf8(piece))
-		else if (piece instanceof Uint8Array) chunks.push(piece)
-		else chunks.push(document.bytes.subarray(document.start(piece.hole), document.end(piece.hole)))
+		if (typeof piece === "string") {
+			push(encodeUtf8(piece))
+
+			continue
+		}
+
+		if (piece instanceof Uint8Array) {
+			push(piece)
+
+			continue
+		}
+
+		if (document === undefined) throw new PresentationError("failed", "A hole without a source document")
+
+		const from = document.start(piece.hole)
+		const to = document.end(piece.hole)
+		let at = from
+
+		for (const range of ranges) {
+			if (range.from < from || range.to > to || range.from < at) continue
+
+			push(document.bytes.subarray(at, range.from))
+			push(range.bytes)
+			at = range.to
+		}
+
+		push(document.bytes.subarray(at, to))
 	}
 
-	const out = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0))
+	const out = new Uint8Array(total)
 	let offset = 0
 
 	for (const chunk of chunks) {

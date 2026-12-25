@@ -16,21 +16,31 @@ import {
 	pruneInsertedImages,
 	type StillNamed
 } from "../../core/presentation/edit/apply/picture"
-import { holdsChartVersions, isHeldChart, pruneChartVersions } from "../../core/presentation/edit/apply/chart"
 import { backgroundRaw, heldPageMarkup } from "../../core/presentation/edit/apply/design"
+import { heldTimingMarkup, timingSoundIds } from "../../core/presentation/edit/apply/timing"
 import { transitionRaw } from "../../core/presentation/edit/apply/transition"
-import { isRawPart, type DeckOp, type InsertedImage, type RawPart } from "../../core/presentation/edit/ops"
+import { holdsChartVersions, isHeldChart, pruneChartVersions } from "../../core/presentation/edit/apply/chart"
+import { isRawPart, restoredParts, type DeckOp, type InsertedImage, type RawPart } from "../../core/presentation/edit/ops"
 import type { PartChange } from "../../core/opc/index"
 import { hasHeldOdpMedia, keepHeldOdpMedia } from "../../core/odp/write/save"
 import { odpWriteSource } from "../../core/odp/write/source"
 import { isRestoredMedia } from "../../core/presentation/restoredMedia"
 import { forEachShape } from "../../core/presentation/shapes"
-import { hasReleasedMedia, heldRelationships, keepReleasedMedia } from "../../core/pptx/write/parts"
-import type { Deck, SlideRef, SourceRef } from "../../core/presentation/model"
+import {
+	carryRelationship,
+	handOnParts,
+	hasReleasedMedia,
+	heldRelationships,
+	keepReleasedMedia,
+	missingHeldMedia,
+	namesId
+} from "../../core/pptx/write/parts"
+import type { TimingTree } from "../../core/anim/model"
+import type { Deck, ShapeNode, SlideNode, SlideRef, SourceRef } from "../../core/presentation/model"
 import { decodeUtf8, NodeKind, transcodeUtf16, type XmlDocument } from "../../core/xml/index"
 import type { EngineSession } from "./engine"
 import type { DeckHistory, HistoryStep } from "../../core/presentation/edit/history"
-import { sessionEdits } from "./engine/edit"
+import { sessionEdits, SHARED_SHARE } from "./engine/edit"
 import { saveHistoryOf } from "./save"
 import { odpParts } from "./engine/open/odp"
 import { pptxParts } from "./engine/open/pptx"
@@ -253,7 +263,7 @@ function visit(value: unknown, deck: Deck, reach: Reach, seen: WeakSet<object>, 
 		// part's bytes come back, its relationships only with the part).
 		if (
 			(value.contentType === DIAGRAM_CONTENT_TYPES.data || value.contentType === DIAGRAM_CONTENT_TYPES.drawing) &&
-			/:(?:embed|link)="/u.test(reach.markup.texts.at(-1) ?? "")
+			/:(?:embed|link)=["']/u.test(reach.markup.texts.at(-1) ?? "")
 		)
 			reach.held.add(key(value.name))
 		if (value.rels !== undefined) reach.markup.add(value.rels)
@@ -498,6 +508,16 @@ export function pruneCommitted(session: EngineSession): void {
 // more is let go of (a step that named none cannot have held the last name of one).
 export function pruneReleased(session: EngineSession, history: DeckHistory, released: readonly HistoryStep[]): void {
 	const deck = session.deck
+	const opc = pptxParts(deck)?.opc
+
+	// A part a deleted slide was held with, the only bytes of it left (a save on its way may leave out one the package has).
+	if (opc !== undefined && hasReleasedMedia(deck))
+		handOnParts(
+			deck,
+			released
+				.flatMap(step => [step.op, ...step.inverse.ops].flatMap(restoredParts))
+				.filter(part => history.saving || !opc.has(part.name))
+		)
 
 	if (history.saving || (!holdsInsertedImages(deck) && !holdsChartVersions(deck))) return
 
@@ -611,8 +631,8 @@ function namedIn(bytes: Uint8Array, pattern: RegExp, normal: (name: string) => s
 }
 
 // The entries the markup the history holds names by href (ODP: a deleted shape's, a page's; an object by its folder's
-// name, with or without a slash after it), and the held markup
-// the deck's own pages and shapes are read from: an edit after the undo that put one back drops the step holding it.
+// name, with or without a slash after it), and the held markup the deck's own pages and shapes are read from: an edit
+// after the undo that put one back drops the step holding it.
 function heldMarkupNames(deck: Deck, history: DeckHistory): Set<string> {
 	const out = new Set<string>()
 	const add = (bytes: Uint8Array | undefined): void => {
@@ -646,26 +666,156 @@ function heldMarkupNames(deck: Deck, history: DeckHistory): Set<string> {
 }
 
 // A diagram frame names its parts by dgm:relIds r:dm, r:lo, r:qs and r:cs.
-const RELATIONSHIP_ID = /\s[\w.-]+:(?:id|embed|link|pict|dm|lo|qs|cs)="([^"]+)"/gu
+const RELATIONSHIP_ID = /\s[\w.-]+:(?:id|embed|link|pict|dm|lo|qs|cs)=["']([^"']+)["']/gu
 
-// The relationship ids the markup the history holds (a deleted shape, a background or transition replaced) names, by the
-// part key of the slide it goes back into, and those of what an undo put back on the deck's slides: an edit after the
-// undo drops the step holding it.
-function heldMarkupIds(deck: Deck, history: DeckHistory, document: (name: string) => XmlDocument | undefined): Map<string, Set<string>> {
+// The part names a step of the history can bring a deleted slide or layout back under: those of its restores.
+function restoredNames(history: DeckHistory): Map<SlideRef, Set<string>> {
+	const out = new Map<SlideRef, Set<string>>()
+	const add = (ref: SlideRef, name: string | undefined): void => {
+		if (name === undefined || name === "") return
+
+		const names = out.get(ref)
+
+		if (names === undefined) out.set(ref, new Set([name]))
+		else names.add(name)
+	}
+	const visit = (op: DeckOp): void => {
+		if (op.family === "batch") for (const each of op.ops) visit(each)
+		else if (op.family !== "slide") return
+		else if (op.kind === "restore")
+			for (const slide of op.slides) {
+				add(slide.ref, slide.parts[0]?.name)
+				add(slide.ref, slide.nodes?.[0]?.part)
+			}
+		else if (op.kind === "restoreLayout") {
+			add(op.layout.ref, op.parts[0]?.name)
+			add(op.layout.ref, op.layout.part)
+		}
+	}
+
+	for (const step of history.steps()) for (const op of [step.op, ...step.inverse.ops]) visit(op)
+
+	return out
+}
+
+// The held markup (raw parts) `shapes` and their members read from.
+export function heldSources(shapes: readonly ShapeNode[], into = new Set<string>()): Set<string> {
+	for (const { src, children } of shapes) {
+		if (src?.format === "pptx" && isRawPart(src.part)) into.add(src.part)
+		if (children !== undefined) heldSources(children, into)
+	}
+
+	return into
+}
+
+function named(raw: Uint8Array): readonly string[] {
+	return namedIn(raw, RELATIONSHIP_ID, id => id)
+}
+
+function timingIds(timing: TimingTree): string[] {
+	return [...heldTimingMarkup(timing).flatMap(named), ...timingSoundIds(timing)]
+}
+
+// The relationship ids the background, transition and timing of `node` name, held as markup.
+export function slideMarkupIds({ background, transition, timing }: SlideNode): string[] {
+	return [
+		...[
+			background === undefined ? undefined : backgroundRaw(background),
+			transition === undefined ? undefined : transitionRaw(transition)
+		].flatMap(raw => (raw === undefined ? [] : named(raw))),
+		...(timing === undefined ? [] : timingIds(timing))
+	]
+}
+
+// The relationship ids the shapes the history holds as markup (a deleted shape an undo puts back) name, by the part
+// key of the slide they go back into (each name a slide deleted since had), and those the shapes read from held markup
+// name that their slide's part does not relate (`related`): put there by a paste or an undo no save wrote yet. The
+// backgrounds, transitions and timings held as markup count the same way, and so does what a slide deleted since showed, for what
+// is held for it.
+// A deleted slide or layout is held without the media others showed then: what its parts relate them by is held too
+// (those of one op within the budget its delete had, SHARED_SHARE), so the last to show them leaves their bytes.
+function heldShapeIds(
+	deck: Deck,
+	history: DeckHistory,
+	sizeOf: (part: string) => number | undefined,
+	related: (part: string, id: string) => boolean,
+	bytesOf: (part: string) => Uint8Array | undefined
+): Map<string, Set<string>> {
 	const out = new Map<string, Set<string>>()
-	// Slides a step's undo puts back: their parts' names.
-	const deleted = new Map<SlideRef, string>()
+	const restored = restoredNames(history)
+	const add = (part: string, ids: Iterable<string>): void => {
+		const held = out.get(key(part)) ?? new Set<string>()
 
-	const note = (slide: SlideRef, raw: Uint8Array | undefined): void => {
-		const part = deck.nodes.get(slide)?.part ?? deleted.get(slide)
+		for (const id of ids) held.add(id)
 
-		if (part === undefined || raw === undefined) return
+		out.set(key(part), held)
+	}
+	const note = (slide: SlideRef, ids: readonly string[]): void => {
+		const names = new Set(restored.get(slide))
+		const part = deck.nodes.get(slide)?.part
 
-		const ids = out.get(key(part)) ?? new Set<string>()
+		if (part !== undefined) names.add(part)
 
-		for (const id of namedIn(raw, RELATIONSHIP_ID, id => id)) ids.add(id)
+		for (const name of names) add(name, ids)
+	}
+	// The ids the held markup of `shapes` names.
+	const namedBy = (shapes: readonly ShapeNode[]): string[] =>
+		[...heldSources(shapes)].flatMap(source => {
+			const bytes = bytesOf(source)
 
-		out.set(key(part), ids)
+			return bytes === undefined ? [] : named(bytes)
+		})
+	// The ids held for the drawings a slide's diagrams show again, which their data alone names.
+	const drawingIds = (node: SlideNode): string[] => {
+		const shown = new Set<string>()
+		const show = (shapes: readonly ShapeNode[]): void => {
+			for (const { frame, children } of shapes) {
+				if (frame?.kind === "smartart" && frame.drawing !== undefined) shown.add(key(frame.drawing))
+				if (children !== undefined) show(children)
+			}
+		}
+
+		show(node.shapes)
+
+		return shown.size === 0
+			? []
+			: [...heldRelationships(deck, node.part)]
+					.filter(([, { name, external }]) => !external && shown.has(key(name)))
+					.map(([id]) => id)
+	}
+	const noteDeleted = (slide: SlideRef, nodes: readonly SlideNode[]): void => {
+		for (const [at, node] of nodes.entries()) {
+			const ids = [...namedBy(node.shapes), ...slideMarkupIds(node)]
+
+			if (ids.length === 0) continue
+
+			for (const name of new Set([node.part, ...(at === 0 ? (restored.get(slide) ?? []) : [])])) {
+				const held = heldRelationships(deck, name)
+
+				add(
+					name,
+					ids.filter(id => held.has(id))
+				)
+			}
+		}
+	}
+	const noteMissing = (op: DeckOp): void => {
+		const related = missingHeldMedia(restoredParts(op))
+		const missing = related.filter(({ name }) => sizeOf(name) !== undefined)
+
+		// One gone since stays held (a copy may have been written without a relationship its markup does not name).
+		for (const { owner, id, name } of related)
+			if (sizeOf(name) === undefined && heldRelationships(deck, owner).has(id)) add(owner, [id])
+
+		const sizes = new Map(missing.map(({ name }) => [key(name), sizeOf(name) ?? 0]))
+
+		if ([...sizes.values()].reduce((sum, size) => sum + size, 0) > history.limits.maxBytes / SHARED_SHARE) return
+
+		for (const { owner, id, type, name } of missing) {
+			if (!heldRelationships(deck, owner).has(id)) carryRelationship(deck, owner, id, { type, target: name })
+
+			add(owner, [id])
+		}
 	}
 	const visit = (op: DeckOp): void => {
 		if (op.family === "batch") {
@@ -674,10 +824,36 @@ function heldMarkupIds(deck: Deck, history: DeckHistory, document: (name: string
 			return
 		}
 
-		if (op.family === "transition" || op.family === "design") {
-			if ((op.kind !== "set" && op.kind !== "setBackground") || op.raws === undefined || op.slides === "all") return
+		if (op.family === "slide") {
+			noteMissing(op)
 
-			for (const [k, slide] of op.slides.entries()) note(slide, op.raws[k])
+			if (op.kind === "restore") for (const { ref, nodes } of op.slides) noteDeleted(ref, nodes ?? [])
+			else if (op.kind === "restoreLayout") noteDeleted(op.layout.ref, [op.layout])
+
+			return
+		}
+
+		if (op.family === "timing") {
+			if (op.kind === "setTiming" && op.timing !== undefined) note(op.slide, timingIds(op.timing))
+
+			return
+		}
+
+		if (op.family === "design" || op.family === "transition") {
+			if ((op.kind !== "setBackground" && op.kind !== "set") || op.slides === "all") return
+
+			for (const [at, slide] of op.slides.entries()) {
+				const raw = op.raws?.[at]
+
+				if (raw !== undefined) note(slide, named(raw))
+			}
+
+			return
+		}
+
+		// A body put back with the markup of its shape or cell.
+		if (op.family === "text" || op.family === "table") {
+			if ((op.kind === "setText" || op.kind === "setCellText") && op.raw !== undefined) note(op.target.slide, named(op.raw))
 
 			return
 		}
@@ -686,29 +862,24 @@ function heldMarkupIds(deck: Deck, history: DeckHistory, document: (name: string
 
 		// A paste's markup names the relationships it carried to its slide.
 		if (op.kind === "paste" || op.kind === "duplicate") {
-			for (const shape of (op.kind === "paste" ? op.shapes : op.carried?.shapes) ?? []) note(op.slide, shape.raw)
+			for (const shape of (op.kind === "paste" ? op.shapes : op.carried?.shapes) ?? [])
+				if (shape.raw !== undefined) note(op.slide, named(shape.raw))
 
 			return
 		}
 
-		if (op.kind === "insert" || op.kind === "restore") note(op.kind === "insert" ? op.slide : op.target.slide, op.raw)
+		if (op.kind !== "insert" && op.kind !== "restore") return
+		if (op.raw !== undefined) note(op.kind === "insert" ? op.slide : op.target.slide, named(op.raw))
+		// A shape an undo put into a group is no part of the group's own markup: what the one it was read from names.
+		if (op.kind === "insert") note(op.slide, namedBy([op.shape]))
 	}
-	const steps = history.steps()
 
-	for (const { inverse } of steps)
-		for (const op of inverse.ops)
-			if (op.family === "slide" && op.kind === "restore")
-				for (const { ref, nodes } of op.slides) if (nodes?.[0] !== undefined) deleted.set(ref, nodes[0].part)
+	for (const step of history.steps()) for (const op of [step.op, ...step.inverse.ops]) visit(op)
 
-	for (const step of steps) for (const op of [step.op, ...step.inverse.ops]) visit(op)
+	for (const node of deck.nodes.values()) {
+		const ids = [...namedBy(node.shapes), ...slideMarkupIds(node), ...drawingIds(node)].filter(id => !related(node.part, id))
 
-	for (const { ref, background, transition, shapes } of deck.nodes.values()) {
-		if (background !== undefined) note(ref, backgroundRaw(background))
-		if (transition !== undefined) note(ref, transitionRaw(transition))
-
-		forEachShape(shapes, ({ src }) => {
-			if (src !== undefined && isRawPart(src.part)) note(ref, document(src.part)?.bytes)
-		})
+		if (ids.length > 0) add(node.part, ids)
 	}
 
 	return out
@@ -783,7 +954,7 @@ function relationshipIndex(session: EngineSession): Promise<Map<string, Related[
 }
 
 const DIAGRAM_DATA = /^ppt\/diagrams\/[^/]+\.xml$/u
-const DRAWING_IDS = /\brelId="([^"]+)"/gu
+const DRAWING_IDS = /\brelId=["']([^"']+)["']/gu
 
 // The drawings a diagram data part names, through the slides that relate it.
 async function drawingsOf(parts: NonNullable<ReturnType<typeof pptxParts>>, name: string, slides: readonly string[]): Promise<string[]> {
@@ -863,9 +1034,17 @@ async function judgePptx(
 	const index = await relationshipIndex(session)
 	const reach = reachOf(session, name => parts.document(`/${name}`)?.bytes ?? parts.document(name)?.bytes, history)
 	const heldIds =
-		history === undefined || !media ? new Map<string, Set<string>>() : heldMarkupIds(session.deck, history, parts.document.bind(parts))
+		history === undefined || !media
+			? new Map<string, Set<string>>()
+			: heldShapeIds(
+					session.deck,
+					history,
+					part => parts.opc.entry(part)?.uncompressedSize,
+					(part, id) => index.get(key(part))?.some(related => related.id === id) === true,
+					name => parts.document(name)?.bytes
+				)
 
-	// What markup the history holds relates: a save that lets it go keeps its bytes for the undo.
+	// What a deleted shape the history holds relates: a save that lets it go keeps its bytes for the undo.
 	if (media) keepReleasedMedia(session.deck, heldIds)
 
 	// A released part left in the package unread (a medium, a part over DEFLATE_HELD) the slide no longer relates: the
@@ -915,7 +1094,8 @@ async function judgePptx(
 			markup.set(source, text)
 		}
 
-		const ids = (index.get(source) ?? []).filter(related => related.target === target && text.includes(`"${related.id}"`))
+		const whole = text
+		const ids = (index.get(source) ?? []).filter(related => related.target === target && namesId(whole, related.id))
 		const node = nodesByPart.get(source)
 
 		if (ids.length === 0 || document === undefined || node === undefined) return ids.length > 0
@@ -1023,6 +1203,8 @@ async function judgePptx(
 	await spread(marked)
 
 	for (const name of live) roots.delete(name)
+	// Nor does one a step can bring back by the relationship its slide has still.
+	for (const name of recalled) roots.delete(name)
 
 	// A part related from anything but a parsed node or another part left out stays (its referrer is not judged here).
 	for (let changed = true; changed;) {
