@@ -94,6 +94,13 @@ describe("run properties", () => {
 		})
 	})
 
+	it("reads an underline only where its kind is given", () => {
+		expect(runProps('<w:u w:color="FF0000"/>')).toEqual({})
+		expect(runProps("<w:u/>")).toEqual({})
+		expect(runProps('<w:u w:val="single" w:color="FF0000"/>')).toEqual({ underline: { style: "single", val: "FF0000" } })
+		expect(runProps('<w:u w:val="none"/>')).toEqual({ underline: { style: "none" } })
+	})
+
 	it("converts universal measures (Strict and transitional 2nd edition)", () => {
 		const props = runProps('<w:sz w:val="12pt"/><w:spacing w:val="0.5pt"/><w:w w:val="150%"/><w:position w:val="-1.5pt"/>')
 

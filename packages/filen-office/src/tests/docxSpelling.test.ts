@@ -1,7 +1,7 @@
 import { Node } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import { describe, expect, it, vi } from "vitest"
-import type { DocxEditorSession } from "@filen/office/core/docx/edit"
+import { docxSchema, type DocxEditorSession } from "@filen/office/core/docx/edit"
 import {
 	DocxSpelling,
 	MAX_SPELLING_ISSUES,
@@ -235,6 +235,263 @@ describe("DocxSpelling", () => {
 		const { spelling } = await open({ body })
 
 		expect(spelling.marks()).toEqual([])
+	})
+
+	it("reads words without the deleted, moved or hidden text in them", async () => {
+		const gone: Record<string, (text: string) => string> = {
+			deletion: text => `<w:del w:id="1" w:author="a"><w:r>${EN}<w:delText xml:space="preserve">${text}</w:delText></w:r></w:del>`,
+			move: text => `<w:moveFrom w:id="1" w:author="a">${run(text)}</w:moveFrom>`,
+			"hidden text": text => run(text, '<w:rPr><w:vanish/><w:lang w:val="en-US"/></w:rPr>')
+		}
+
+		for (const [name, wrap] of Object.entries(gone)) {
+			const marksOf = async (...runs: string[]): Promise<string[]> => {
+				const { session, spelling } = await open({ body: para(...runs) })
+
+				return marked(session, spelling.marks())
+			}
+
+			expect(await marksOf(run("the worl"), wrap("l"), run("d end")), name).toEqual([])
+			expect(await marksOf(run("hello wo"), wrap("a b"), run("rld")), name).toEqual([])
+			expect(await marksOf(run("hello world"), wrap("s")), name).toEqual([])
+			expect(await marksOf(run("etc"), wrap("era"), run(". hello")), name).toEqual([])
+			// The mark ends with the word, not with what follows it unseen.
+			expect(await marksOf(run("the wrold"), wrap(" the text in program"), run(" end")), name).toEqual(["spelling:wrold"])
+			// A word after it is checked, at the paragraph's start and after a space too.
+			expect(await marksOf(wrap("recieve"), run("wrold")), name).toEqual(["spelling:wrold"])
+			expect(await marksOf(run("the "), wrap("recieve"), run("wrold")), name).toEqual(["spelling:wrold"])
+			expect(await marksOf(run("the "), wrap("old "), run("the end")), name).toEqual(["repeated:the"])
+			expect(await marksOf(run("http"), wrap("s"), run("://wrold.example "), wrap("x"), run("www.wrold.example")), name).toEqual([])
+		}
+	})
+
+	it("reads words without deleted atoms, and keeps text without proofing in them", async () => {
+		const deleted = `<w:del w:id="1" w:author="a"><w:r>${EN}<w:tab/><w:noBreakHyphen/></w:r></w:del>`
+		const atoms = await open({ body: para(run("the wo"), deleted, run("rld end")) })
+
+		expect(atoms.spelling.marks()).toEqual([])
+
+		const noProof = await open({
+			body: para(run("the wo"), run("l", '<w:rPr><w:noProof/><w:lang w:val="en-US"/></w:rPr>'), run("rld"))
+		})
+
+		expect(marked(noProof.session, noProof.spelling.marks())).toEqual(["spelling:wolrld"])
+	})
+
+	it("answers for a misspelled word with a deletion in it", async () => {
+		const body = para(
+			run("hello wr"),
+			`<w:del w:id="1" w:author="a"><w:r>${EN}<w:delText>xy</w:delText></w:r></w:del>`,
+			run("old", '<w:rPr><w:b/><w:lang w:val="en-US"/></w:rPr>'),
+			run(" end")
+		)
+		const { session, spelling } = await open({ body })
+		const from = find(session, "wr")
+
+		expect(spelling.spellingAt(from)).toMatchObject({ from, to: from + 7, word: "wrold" })
+		expect(await spelling.suggestions(from)).toEqual(["world"])
+		expect(spelling.replaceWord(from, "world")).toBe(true)
+		expect(session.state.doc.textContent).toBe("hello world end")
+	})
+
+	it("checks a word corrected while changes are tracked", async () => {
+		const { session, spelling, clock, checker } = await open({ body: para(run("the worlld end hello")) })
+		const { identity, review } = session.context
+
+		identity.author = "Ann"
+		review.tracking = true
+
+		const at = find(session, "worlld")
+
+		expect(marked(session, spelling.marks())).toEqual(["spelling:worlld"])
+		session.dispatch(session.state.tr.delete(at + 4, at + 5))
+		caret(session, session.state.doc.content.size - 1)
+		await clock.advance(1000)
+		expect(session.state.doc.textContent).toBe("the worlld end hello")
+		expect(spelling.marks()).toEqual([])
+
+		session.dispatch(session.state.tr.insertText("wrold", find(session, "hello"), find(session, "hello") + 5))
+		caret(session, 1)
+		await clock.advance(1000)
+		expect(checker.checked).toContain("wrold")
+		expect(marked(session, spelling.marks())).toEqual(["spelling:wrold"])
+	})
+
+	it("does not mark a word while letters are deleted in it, with changes tracked or not", async () => {
+		const cases: readonly { from: number; to: number; at: "start" | "end"; left: string }[] = [
+			// Backspace and Delete at the word's end, inside it and at its start, and a longer deletion.
+			{ from: 4, to: 5, at: "start", left: "worl" },
+			{ from: 4, to: 5, at: "end", left: "worl" },
+			{ from: 2, to: 3, at: "start", left: "wold" },
+			{ from: 2, to: 3, at: "end", left: "wold" },
+			{ from: 0, to: 1, at: "start", left: "orld" },
+			{ from: 0, to: 1, at: "end", left: "orld" },
+			{ from: 2, to: 5, at: "end", left: "wo" }
+		]
+
+		for (const tracking of [false, true]) {
+			for (const { from, to, at, left } of cases) {
+				const name = `${left} ${at} ${String(tracking)}`
+				const { session, spelling, clock } = await open({ body: para(run("the world end")) })
+				const word = find(session, "world")
+
+				session.context.identity.author = "Ann"
+				session.context.review.tracking = tracking
+
+				const tr = session.state.tr.delete(word + from, word + to)
+
+				session.dispatch(tr.setSelection(TextSelection.create(tr.doc, word + from)))
+				caret(session, tracking && at === "end" ? word + to : word + from)
+				await clock.advance(1000)
+				expect(spelling.marks(), name).toEqual([])
+				expect(spelling.spellingAt(word + 1)?.word, name).toBe(left)
+
+				// Marked once the caret leaves it, and when it comes back.
+				caret(session, 1)
+				expect(spelling.marks().length, name).toBe(1)
+				caret(session, word + from)
+				expect(spelling.marks().length, name).toBe(1)
+			}
+		}
+	})
+
+	it("does not mark a word through several edits in it, with changes tracked or not", async () => {
+		// Backspace, Delete or a typed letter, from a caret in "world".
+		const cases: readonly { at: number; keys: readonly string[]; left: string }[] = [
+			{ at: 3, keys: ["Delete", "Delete"], left: "wor" },
+			{ at: 1, keys: ["Delete", "Delete", "Delete", "Delete"], left: "w" },
+			{ at: 5, keys: ["Backspace", "Backspace"], left: "wor" },
+			{ at: 2, keys: ["Backspace", "Backspace"], left: "rld" },
+			{ at: 0, keys: ["Delete", "Delete"], left: "rld" },
+			{ at: 4, keys: ["Backspace", "Delete"], left: "wor" },
+			{ at: 4, keys: ["Delete", "x", "Backspace"], left: "worl" }
+		]
+
+		for (const tracking of [false, true]) {
+			for (const { at, keys, left } of cases) {
+				const name = `${left} ${keys.join(" ")} ${String(tracking)}`
+				const { session, spelling, clock } = await open({ body: para(run("the world end")) })
+				const word = find(session, "world")
+
+				session.context.identity.author = "Ann"
+				session.context.review.tracking = tracking
+				caret(session, word + at)
+
+				for (const key of keys) {
+					const { head } = session.state.selection
+
+					if (key === "Backspace") {
+						session.dispatch(session.state.tr.delete(head - 1, head))
+						caret(session, head - 1)
+					} else if (key === "Delete") {
+						const { size } = session.state.doc.content
+
+						session.dispatch(session.state.tr.delete(head, head + 1))
+						// Text that stays, marked deleted, is stepped over.
+						caret(session, session.state.doc.content.size === size ? head + 1 : head)
+					} else {
+						session.dispatch(session.state.tr.insertText(key))
+					}
+
+					await clock.advance(1000)
+					expect(spelling.marks(), name).toEqual([])
+				}
+
+				// Marked once the caret leaves it.
+				caret(session, 1)
+				expect(spelling.marks().length, name).toBe(1)
+				expect(spelling.spellingAt(spelling.marks()[0]?.from ?? -1)?.word, name).toBe(left)
+			}
+		}
+	})
+
+	it("marks a finished word above a paragraph whose start is deleted while changes are tracked", async () => {
+		const { session, spelling, clock } = await open({ body: para(run("wrold")) + para(run("the end")) })
+		const start = find(session, "the")
+
+		session.context.identity.author = "Ann"
+		session.context.review.tracking = true
+		session.dispatch(session.state.tr.delete(start, start + 4))
+		caret(session, start + 4)
+		await clock.advance(1000)
+		expect(marked(session, spelling.marks())).toEqual(["spelling:wrold"])
+	})
+
+	it("does not mark a word while its end is deleted across the author's own insertion", async () => {
+		const { session, spelling, clock } = await open({ body: para(run("the world end")) })
+		const word = find(session, "world")
+
+		session.context.identity.author = "Ann"
+		session.context.review.tracking = true
+		session.dispatch(session.state.tr.insertText("ly", word + 5))
+		session.dispatch(session.state.tr.delete(word + 4, word + 7))
+		caret(session, word + 4)
+		await clock.advance(1000)
+		expect(session.state.doc.textContent).toBe("the world end")
+		expect(spelling.spellingAt(word)?.word).toBe("worl")
+		expect(spelling.marks()).toEqual([])
+		caret(session, 1)
+		expect(spelling.marks().length).toBe(1)
+	})
+
+	it("does not mark a word typed over another while changes are tracked", async () => {
+		const { session, spelling, clock } = await open({ body: para(run("the world end")) })
+		const word = find(session, "world")
+
+		session.context.identity.author = "Ann"
+		session.context.review.tracking = true
+		session.dispatch(session.state.tr.insertText("wrold", word, word + 5))
+		await clock.advance(1000)
+		expect(spelling.marks()).toEqual([])
+		caret(session, 1)
+		expect(marked(session, spelling.marks())).toEqual(["spelling:wrold"])
+	})
+
+	it("marks a word proofed again while the caret is in it", async () => {
+		const { session, spelling, clock } = await open({ body: para(run("the wrold end")) })
+		const word = find(session, "wrold")
+		const noProof = docxSchema.marks.no_proof.create({ value: true })
+
+		caret(session, word + 5)
+		session.dispatch(session.state.tr.addMark(word, word + 5, noProof))
+		await clock.advance(1000)
+		expect(spelling.marks()).toEqual([])
+		session.dispatch(session.state.tr.removeMark(word, word + 5, noProof))
+		await clock.advance(1000)
+		expect(marked(session, spelling.marks())).toEqual(["spelling:wrold"])
+	})
+
+	it("deletes a repeated word and the space before it across a deletion", async () => {
+		const long = "a text in the program ".repeat(3)
+
+		for (const tracking of [false, true]) {
+			const { session, spelling } = await open({
+				body: para(
+					run("hello the "),
+					`<w:del w:id="1" w:author="a"><w:r>${EN}<w:delText xml:space="preserve">${long}</w:delText></w:r></w:del>`,
+					run("the end")
+				)
+			})
+			const { identity, review } = session.context
+			const mark = spelling.marks()[0]
+
+			identity.author = "Ann"
+			review.tracking = tracking
+			expect(marked(session, spelling.marks())).toEqual(["repeated:the"])
+			expect(spelling.replaceWord(mark?.from ?? -1, "")).toBe(true)
+
+			let left = ""
+			let deleted = ""
+
+			session.state.doc.descendants(node => {
+				if (node.marks.some(entry => entry.type.name === "deletion")) deleted += node.text ?? ""
+				else left += node.text ?? ""
+			})
+
+			expect(left).toBe("hello the end")
+			// The deletion between the two stays the reviewer's to decide on.
+			expect(deleted).toBe(tracking ? ` ${long}the` : long)
+		}
 	})
 
 	it("drops marks from text made hidden while editing and restores them when shown", async () => {

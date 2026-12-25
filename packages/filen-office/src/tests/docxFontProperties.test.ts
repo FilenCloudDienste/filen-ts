@@ -213,6 +213,19 @@ describe("font.set", () => {
 		expect(xml).not.toContain("<w:position")
 	})
 
+	it("keeps an underline colour without a kind through other formatting", async () => {
+		const doc = await open('<w:p><w:r><w:rPr><w:u w:color="FF0000"/></w:rPr><w:t>Plain</w:t></w:r></w:p>')
+		const session = doc.session
+
+		select(session, 1, 6)
+		expect(session.snapshot().values.underline).toBe("none")
+		expect(run(session, { type: "format.bold" })).toBe(true)
+		expect(await saved(doc)).toContain('<w:rPr><w:b/><w:bCs/><w:u w:color="FF0000"/></w:rPr>')
+		expect(run(session, { type: "format.underline" })).toBe(true)
+		expect(session.snapshot().values.underline).toBe("single")
+		expect(await saved(doc)).toMatch(/<w:rPr><w:b\/><w:bCs\/><w:u w:val="single"[^>]*\/><\/w:rPr>/)
+	})
+
 	it("keeps out-of-range scale and kerning savable when a run is written afresh", async () => {
 		for (const [rPr, mark, written] of [
 			['<w:w w:val="0"/>', "scale", '<w:w w:val="100"/>'],

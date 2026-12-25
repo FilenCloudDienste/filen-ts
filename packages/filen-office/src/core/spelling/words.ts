@@ -98,9 +98,9 @@ export function addressSpans(text: string): number[] {
 	TOKEN.lastIndex = 0
 
 	for (let match = TOKEN.exec(text); match !== null; match = TOKEN.exec(text)) {
-		const token = match[0]
+		const token = withoutInvisible(match[0])
 
-		if (MAYBE_ADDRESS.test(token) && isAddress(token)) spans.push(match.index, match.index + token.length)
+		if (MAYBE_ADDRESS.test(token) && isAddress(token)) spans.push(match.index, match.index + match[0].length)
 	}
 
 	return spans

@@ -1,14 +1,14 @@
 import { spliceAll } from "../../arrays"
 import type { MarkType, Node } from "prosemirror-model"
 import type { EditorState, Transaction } from "prosemirror-state"
-import type { Mapping } from "prosemirror-transform"
+import { AddMarkStep, type Mapping } from "prosemirror-transform"
 import type { DocxEditorSession } from "../edit/session"
 import { SetAttrsStep } from "../edit/attrs"
-import { markStepPieces, markStepTypes, markStepsOf } from "../edit/marks"
+import { type MarkPiece, SetMarksStep, markStepPieces, markStepTypes, markStepsOf } from "../edit/marks"
 import { docxSchema } from "../edit/schema"
 import type { SpellingChecker, SpellingIssue, SpellingMark, SpellingSuggestOptions } from "../../spelling/checker"
 import { type SpellingTimers, defaultTimers, inWordStyle, spellingQuery, withoutInvisible } from "../../spelling/words"
-import { ParagraphScanner } from "./scan"
+import { ParagraphScanner, ZERO_WIDTH } from "./scan"
 
 // Spelling of one editing session, headless: the issues of the document (misspelled and repeated words)
 // as ranges for a view to mark, kept in step with every edit, and the actions on them (suggestions,
@@ -42,6 +42,14 @@ const NO_MARKS: readonly SpellingMark[] = Object.freeze([])
 
 // An issue as kept here: its place moves with edits.
 type MovableIssue = Omit<SpellingIssue, "from" | "to"> & { from: number; to: number }
+
+// The range an edit changed. A deletion's is where its content was, or that content where it stays, marked deleted,
+// with the deleted and hidden content next to it (earlier deletions while changes are tracked).
+interface SpellingEdit {
+	readonly from: number
+	readonly to: number
+	readonly deletion: boolean
+}
 
 function defaultNow(): () => number {
 	const performance: unknown = Reflect.get(globalThis, "performance")
@@ -222,6 +230,28 @@ function restyledRange(tr: Transaction): { from: number; to: number } | undefine
 	return from <= to ? { from, to } : undefined
 }
 
+// The range `tr`, which moves no position, marks deleted (a deletion while changes are tracked), or undefined.
+function markedDeleted(tr: Transaction): SpellingEdit | undefined {
+	let from = Number.POSITIVE_INFINITY
+	let to = Number.NEGATIVE_INFINITY
+
+	for (const step of tr.steps) {
+		for (const part of markStepsOf(step) ?? []) {
+			if (part.mark.type !== docxSchema.marks.deletion) continue
+
+			const pieces: readonly Omit<MarkPiece, "mark">[] =
+				part instanceof SetMarksStep ? part.pieces.filter(piece => piece.mark !== null) : part instanceof AddMarkStep ? [part] : []
+
+			for (const piece of pieces) {
+				from = Math.min(from, piece.from)
+				to = Math.max(to, piece.to)
+			}
+		}
+	}
+
+	return from < to ? { from, to, deletion: true } : undefined
+}
+
 export class DocxSpelling {
 	// The document asks for spelling errors not to be shown (w:hideSpellingErrors): nothing is checked.
 	readonly hidden: boolean
@@ -252,7 +282,7 @@ export class DocxSpelling {
 	private readonly ignored = new Set<string>()
 	private readonly ignoredRepeats = new Set<string>()
 	// The last edit and the issue it is typing (not marked while the caret is in it).
-	private lastEdit: { from: number; to: number } | undefined = undefined
+	private lastEdit: SpellingEdit | undefined = undefined
 	private suppressed: SpellingIssue | undefined = undefined
 	private marksValue: readonly SpellingMark[] = NO_MARKS
 	private timer: unknown = undefined
@@ -358,10 +388,28 @@ export class DocxSpelling {
 
 		if (replacement === "") {
 			const $from = state.doc.resolve(issue.from)
-			const before = $from.parent.textBetween(Math.max(0, $from.parentOffset - 32), $from.parentOffset, undefined, "￼")
-			const spaces = before.length - before.trimEnd().length
+			const start = $from.start()
+			const before = this.scanner.textBetween($from.parent, 0, $from.parentOffset)
+			let { from, to } = issue
 
-			tr = state.tr.delete(issue.from - spaces, issue.to)
+			tr = state.tr
+
+			// Deleted and hidden content between the space and the word stays.
+			for (let k = before.length - 1; k >= 0; k--) {
+				const char = before.charAt(k)
+
+				if (char === ZERO_WIDTH) continue
+				if (char.trim() !== "") break
+
+				if (start + k + 1 !== from) {
+					tr.delete(from, to)
+					to = start + k + 1
+				}
+
+				from = start + k
+			}
+
+			tr.delete(from, to)
 		} else {
 			tr = state.tr.insertText(replacement, issue.from, issue.to)
 		}
@@ -402,12 +450,20 @@ export class DocxSpelling {
 
 		if (issue.to > doc.content.size) return false
 
-		return withoutInvisible(doc.textBetween(issue.from, issue.to, undefined, "￼")).replaceAll("￼", "") === issue.word
+		const $from = doc.resolve(issue.from)
+		const paragraph = $from.parent
+		const offset = $from.parentOffset
+		const to = offset + issue.to - issue.from
+
+		if (paragraph.type !== docxSchema.nodes.paragraph || to > paragraph.content.size) return false
+
+		return withoutInvisible(this.scanner.textBetween(paragraph, offset, to)) === issue.word
 	}
 
 	private onApplied(transactions: readonly Transaction[], state: EditorState): void {
 		let changed = false
 		let marksChanged = false
+		let edit: SpellingEdit | undefined
 
 		for (const tr of transactions) {
 			if (!tr.docChanged) continue
@@ -418,7 +474,19 @@ export class DocxSpelling {
 			marksChanged = this.mapIssues(this.issues, tr.mapping, this.suppressed) || marksChanged
 			this.dirty = mapRanges(this.dirty, tr.mapping)
 			this.waiting = mapRanges(this.waiting, tr.mapping)
-			this.lastEdit = range ?? this.lastEdit
+
+			if (range !== undefined) {
+				edit = { ...range, deletion: range.from === range.to }
+			} else if (edit?.deletion !== false) {
+				const deleted = markedDeleted(tr)
+
+				// Part of the deletion may be gone for real (the author's own insertion).
+				if (deleted !== undefined)
+					edit =
+						edit === undefined
+							? deleted
+							: { from: Math.min(edit.from, deleted.from), to: Math.max(edit.to, deleted.to), deletion: true }
+			}
 
 			// The paragraphs around it too: an edit at a paragraph's edge joins or splits paragraphs.
 			if (range !== undefined)
@@ -430,12 +498,35 @@ export class DocxSpelling {
 				this.dirty = addRange(this.dirty, Math.max(0, restyled.from - 1), Math.min(tr.doc.content.size, restyled.to + 1))
 		}
 
+		if (edit !== undefined) this.lastEdit = edit.deletion ? this.withUnseen(state.doc, edit) : edit
+
 		if (changed) {
 			this.retry()
 			this.schedule(this.delay)
 		}
 
 		this.emit(state, marksChanged)
+	}
+
+	// A deletion with the content next to it that no word reads.
+	private withUnseen(doc: Node, edit: SpellingEdit): SpellingEdit {
+		const $from = doc.resolve(edit.from)
+		const $to = doc.resolve(edit.to)
+		let { from, to } = edit
+
+		if ($from.parent.type === docxSchema.nodes.paragraph) {
+			const before = this.scanner.textBetween($from.parent, 0, $from.parentOffset)
+
+			for (let k = before.length - 1; k >= 0 && before.charAt(k) === ZERO_WIDTH; k--) from--
+		}
+
+		if ($to.parent.type === docxSchema.nodes.paragraph) {
+			const after = this.scanner.textBetween($to.parent, $to.parentOffset, $to.parent.content.size)
+
+			for (let k = 0; k < after.length && after.charAt(k) === ZERO_WIDTH; k++) to++
+		}
+
+		return { from, to, deletion: true }
 	}
 
 	// Moves the issues through an edit, in place; those it deleted go. Whether any marked one went or changed
@@ -722,18 +813,20 @@ export class DocxSpelling {
 			const caret = selection.head
 			const edit = this.lastEdit
 
-			// An insertion inside or at the end of the word, or a deletion within it (an edit that only touches
-			// the word's start, like typing before it, is not typing it).
+			// An insertion inside or at the end of the word, or a deletion within it or at its edges (an insertion
+			// that only touches the word's start, like typing before it, is not typing it).
 			const typed = (issue: SpellingIssue): boolean =>
-				edit.from === edit.to ? issue.from <= edit.from && edit.from <= issue.to : edit.from < issue.to && issue.from < edit.to
+				edit.deletion ? issue.from <= edit.to && edit.from <= issue.to : edit.from < issue.to && issue.from < edit.to
+			// Either side of content that stays, marked deleted, is where the deletion was.
+			const beside = edit.deletion && edit.from <= caret && caret <= edit.to
 
 			// The first issue ending at or after the caret, and the one after it (both may touch the caret).
-			const first = firstEndingFrom(this.issues, caret)
+			const first = firstEndingFrom(this.issues, beside ? edit.from : caret)
 
 			for (let k = first; k < first + 2 && suppressed === undefined; k++) {
 				const issue = this.issues[k]
 
-				if (issue !== undefined && issue.from <= caret && caret <= issue.to && typed(issue)) suppressed = issue
+				if (issue !== undefined && (beside || (issue.from <= caret && caret <= issue.to)) && typed(issue)) suppressed = issue
 			}
 
 			// The caret left the edited word: later visits to it are not typing.

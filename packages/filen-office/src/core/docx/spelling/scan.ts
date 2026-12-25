@@ -1,4 +1,4 @@
-import type { Mark, Node } from "prosemirror-model"
+import type { Mark, Node, NodeType } from "prosemirror-model"
 import type { SpellingChecker } from "../../spelling/checker"
 import {
 	DictionaryChoice,
@@ -25,8 +25,9 @@ const nodes = docxSchema.nodes
 
 // One character per inline atom, so text offsets are the paragraph's content offsets. Zero-width atoms
 // (range markers, Word's proofing marks, comment references, rendered page breaks) are Word_Break Format:
-// a word around them stays one word.
-const ZERO_WIDTH = "⁠"
+// a word around them stays one word. Deleted and hidden content reads as such characters too.
+export const ZERO_WIDTH = "⁠"
+const ZERO_WIDTH_ATOMS: ReadonlySet<NodeType> = new Set([nodes.marker, nodes.proof_err, nodes.comment_ref, nodes.rendered_break])
 const SOFT_HYPHEN = "­"
 const OBJECT = "￼"
 
@@ -38,17 +39,6 @@ export interface ScanOptions {
 	readonly ignoreAddresses: boolean
 	readonly flagRepeated: boolean
 }
-
-interface RunFacts {
-	readonly skip: boolean
-	// w:rtl or w:cs: the complex-script language slot applies.
-	readonly complex: boolean
-	readonly latin: string | undefined
-	readonly eastAsia: string | undefined
-	readonly bidi: string | undefined
-}
-
-const SKIPPED: RunFacts = { skip: true, complex: false, latin: undefined, eastAsia: undefined, bidi: undefined }
 
 const SLOT_LATIN = 0
 const SLOT_EAST_ASIA = 1
@@ -77,6 +67,8 @@ export interface RunStyleFacts {
 	readonly eastAsia: string | undefined
 	readonly bidi: string | undefined
 }
+
+const UNSEEN: RunStyleFacts = { noProof: true, hidden: true, complex: false, latin: undefined, eastAsia: undefined, bidi: undefined }
 
 export function runStyleFacts(
 	context: DocxEditContext,
@@ -111,6 +103,17 @@ export function runLanguage(facts: Pick<RunStyleFacts, "complex" | "latin" | "ea
 	return slot === SLOT_COMPLEX ? facts.bidi : slot === SLOT_EAST_ASIA ? facts.eastAsia : facts.latin
 }
 
+// An inline node's characters, one per position.
+function charactersOf(node: Node, facts: RunStyleFacts): string {
+	if (facts.hidden) return ZERO_WIDTH.repeat(node.nodeSize)
+	if (node.isText) return node.text ?? ""
+	if (node.type === nodes.hyphen) return node.attrs["soft"] === true ? SOFT_HYPHEN : "‑"
+	if (node.type === nodes.tab) return "\t"
+	if (node.type === nodes.break) return "\n"
+
+	return OBJECT
+}
+
 const FACTS_LIMIT = 512
 
 export class ParagraphScanner {
@@ -120,7 +123,7 @@ export class ParagraphScanner {
 	private readonly options: ScanOptions
 	// Run facts by marks (a text node's mark set), the last few hundred: a plain map (no weak references to
 	// trace), emptied when full.
-	private readonly facts = new Map<readonly Mark[], { readonly paragraph: ParagraphFormat; readonly facts: RunFacts }>()
+	private readonly facts = new Map<readonly Mark[], { readonly paragraph: ParagraphFormat; readonly facts: RunStyleFacts }>()
 	private readonly dictionaries: DictionaryChoice
 
 	constructor(context: DocxEditContext, part: StoryPart, checker: SpellingChecker, options: ScanOptions) {
@@ -131,26 +134,37 @@ export class ParagraphScanner {
 		this.dictionaries = new DictionaryChoice(checker)
 	}
 
-	private runFacts(paragraph: ParagraphFormat, marksOf: readonly Mark[]): RunFacts {
+	// The facts of an inline node; those of deleted content and of zero-width atoms are UNSEEN.
+	private factsOf(paragraph: ParagraphFormat, node: Node): RunStyleFacts {
+		if (ZERO_WIDTH_ATOMS.has(node.type)) return UNSEEN
+
+		const marksOf = node.marks
 		const cached = this.facts.get(marksOf)
 
 		if (cached !== undefined && cached.paragraph === paragraph) return cached.facts
 
-		let facts: RunFacts
-
-		if (marks.deletion.isInSet(marksOf) !== undefined || marks.move_from.isInSet(marksOf) !== undefined) {
-			facts = SKIPPED
-		} else {
-			const style = runStyleFacts(this.context, this.formats, paragraph, marksOf)
-
-			facts = { ...style, skip: style.noProof || style.hidden }
-		}
+		const deleted = marks.deletion.isInSet(marksOf) !== undefined || marks.move_from.isInSet(marksOf) !== undefined
+		const facts = deleted ? UNSEEN : runStyleFacts(this.context, this.formats, paragraph, marksOf)
 
 		if (this.facts.size >= FACTS_LIMIT) this.facts.clear()
 
 		this.facts.set(marksOf, { paragraph, facts })
 
 		return facts
+	}
+
+	// The text of a paragraph node between two offsets of its content as its words are read.
+	textBetween(paragraph: Node, from: number, to: number): string {
+		const format = this.formats.paragraph(paragraph)
+		let text = ""
+
+		paragraph.nodesBetween(from, to, (node, pos) => {
+			text += charactersOf(node, this.factsOf(format, node)).slice(Math.max(0, from - pos), to - pos)
+
+			return false
+		})
+
+		return text
 	}
 
 	// The issues of a paragraph by the verdicts known now; words without one are added to `unknown`
@@ -163,30 +177,18 @@ export class ParagraphScanner {
 	): ParagraphScan {
 		const format = this.formats.paragraph(paragraph)
 		const runStarts: number[] = []
-		const runFacts: RunFacts[] = []
+		const runFacts: RunStyleFacts[] = []
 		let text = ""
 
 		paragraph.forEach(child => {
-			if (child.isText) {
+			const facts = this.factsOf(format, child)
+
+			if (child.isText && !facts.hidden) {
 				runStarts.push(text.length)
-				runFacts.push(this.runFacts(format, child.marks))
-				text += child.text ?? ""
-			} else if (child.type === nodes.hyphen) {
-				text += child.attrs["soft"] === true ? SOFT_HYPHEN : "‑"
-			} else if (child.type === nodes.tab) {
-				text += "\t"
-			} else if (child.type === nodes.break) {
-				text += "\n"
-			} else if (
-				child.type === nodes.marker ||
-				child.type === nodes.proof_err ||
-				child.type === nodes.comment_ref ||
-				child.type === nodes.rendered_break
-			) {
-				text += ZERO_WIDTH
-			} else {
-				text += OBJECT
+				runFacts.push(facts)
 			}
+
+			text += charactersOf(child, facts)
 		})
 
 		const issues: RelativeIssue[] = []
@@ -207,15 +209,20 @@ export class ParagraphScanner {
 
 			while (run + 1 < runStarts.length && (runStarts[run + 1] ?? 0) <= start) run++
 
-			const facts = runStarts[run] !== undefined && (runStarts[run] ?? 0) <= start ? (runFacts[run] ?? SKIPPED) : SKIPPED
+			const facts = runStarts[run] !== undefined && (runStarts[run] ?? 0) <= start ? (runFacts[run] ?? UNSEEN) : UNSEEN
 
-			if (facts.skip) {
+			if (facts.noProof) {
 				words.skipped()
 
 				return
 			}
 
 			const word = withoutInvisible(text.slice(start, end))
+			// A segment takes in the zero-width characters after it: an issue ends with the word.
+			let to = end
+
+			while (text.charAt(to - 1) === ZERO_WIDTH) to--
+
 			const language = runLanguage(facts, word.codePointAt(0) ?? 0) ?? options.defaultLanguage
 
 			if (options.flagRepeated) {
@@ -224,7 +231,7 @@ export class ParagraphScanner {
 				if (repeated !== undefined && !ignoredRepeats.has(repeated)) {
 					const dictionary = language === undefined ? undefined : this.dictionaries.for(language)
 
-					issues.push({ from: start, to: end, kind: "repeated", word, language: language ?? "", dictionary: dictionary ?? "" })
+					issues.push({ from: start, to, kind: "repeated", word, language: language ?? "", dictionary: dictionary ?? "" })
 
 					return
 				}
@@ -245,7 +252,7 @@ export class ParagraphScanner {
 			if (correct === undefined) {
 				complete = false
 			} else if (!correct) {
-				issues.push({ from: start, to: end, kind: "spelling", word, language, dictionary })
+				issues.push({ from: start, to, kind: "spelling", word, language, dictionary })
 			}
 		})
 

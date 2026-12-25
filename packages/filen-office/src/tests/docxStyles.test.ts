@@ -276,6 +276,19 @@ describe("run resolution", () => {
 		expect(f.resolver.run(paragraph, f.run('<w:color w:val="00FF00" w:themeColor="accent9"/>')).color).toBe("00FF00")
 	})
 
+	it("takes the kind of an underline that only names its colour from the styles", () => {
+		const f = fixture(
+			'<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:u w:color="000000"/></w:rPr></w:style>' +
+				'<w:style w:type="paragraph" w:styleId="Lined"><w:name w:val="Lined"/><w:basedOn w:val="Normal"/><w:rPr><w:u w:val="single"/></w:rPr></w:style>'
+		)
+		const plain = f.resolver.paragraph(f.paragraph(""))
+		const lined = f.resolver.paragraph(f.paragraph('<w:pStyle w:val="Lined"/>'))
+
+		expect(f.resolver.run(plain, f.run("")).underline).toBeUndefined()
+		expect(f.resolver.run(plain, f.run('<w:u w:color="FF0000"/>')).underline).toBeUndefined()
+		expect(f.resolver.run(lined, f.run('<w:u w:color="FF0000"/>')).underline?.style).toBe("single")
+	})
+
 	it("keeps Word's stored value when it agrees with the theme colour, and recomputes a stale one", () => {
 		const f = fixture(NORMAL)
 		const paragraph = f.resolver.paragraph(f.paragraph(""))
@@ -318,6 +331,30 @@ describe("run resolution", () => {
 })
 
 describe("paragraph resolution", () => {
+	it("clears a document default's or a list level's tab stop where a style says so", () => {
+		const clear = (pos: number): string => `<w:tabs><w:tab w:val="clear" w:pos="${String(pos)}"/></w:tabs>`
+		const style = (id: string, pPr: string): string =>
+			`<w:style w:type="paragraph" w:styleId="${id}"><w:basedOn w:val="Normal"/><w:pPr>${pPr}</w:pPr></w:style>`
+		const numPr = '<w:numPr><w:numId w:val="1"/></w:numPr>'
+		const f = fixture(
+			NORMAL +
+				style("Plain", "<w:keepNext/>") +
+				style("Cleared", clear(1000)) +
+				style("Listed", numPr) +
+				style("ListCleared", `${numPr}${clear(2000)}`),
+			'<w:pPrDefault><w:pPr><w:tabs><w:tab w:val="left" w:pos="1000"/></w:tabs></w:pPr></w:pPrDefault>',
+			'<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:tabs><w:tab w:val="num" w:pos="2000"/></w:tabs></w:pPr></w:lvl></w:abstractNum>' +
+				'<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'
+		)
+		const stops = (id: string): number[] =>
+			f.resolver.paragraph(f.paragraph(`<w:pStyle w:val="${id}"/>`)).props.tabs.map(tab => tab.position)
+
+		expect(stops("Plain")).toEqual([1000])
+		expect(stops("Cleared")).toEqual([])
+		expect(stops("Listed")).toEqual([1000, 2000])
+		expect(stops("ListCleared")).toEqual([1000])
+	})
+
 	it("merges spacing per attribute, indents with firstLine/hanging exclusivity and tabs with clears", () => {
 		const f = fixture(
 			NORMAL +

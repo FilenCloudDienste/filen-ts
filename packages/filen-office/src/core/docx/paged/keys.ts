@@ -4,7 +4,7 @@ import { canJoin } from "prosemirror-transform"
 import { RUN_FORMATTING, docxSchema } from "../edit/index"
 import { AttrChanges } from "../edit/attrs"
 import { caretMarks, type FormatResolver } from "../edit/formats"
-import type { IndentAttrs } from "../edit/schema"
+import { NO_SOURCE, type IndentAttrs } from "../edit/schema"
 import { revisionHidden, type RevisionView } from "../model/kinds"
 
 // The rebindable shortcuts and their matcher live with the command table (no engine), for a host's keymap.
@@ -202,7 +202,7 @@ export function joinBackward(state: EditorState, formats?: FormatResolver): Tran
 		return false
 	}
 
-	return canJoin(state.doc, before) ? state.tr.join(before).scrollIntoView() : false
+	return joinAt(state, before)
 }
 
 export function joinForward(state: EditorState): Transaction | null | false {
@@ -219,7 +219,33 @@ export function joinForward(state: EditorState): Transaction | null | false {
 		return false
 	}
 
-	return canJoin(state.doc, after) ? state.tr.join(after).scrollIntoView() : false
+	return joinAt(state, after)
+}
+
+// Joins the paragraphs around `pos` into the first one. An empty first paragraph above one with content goes
+// instead, so the next one keeps its style, list and alignment, as in Word (the session's invariants move the
+// range markers before it to the next one); not one that ends a section, whose break would go with it.
+function joinAt(state: EditorState, pos: number): Transaction | false {
+	if (!canJoin(state.doc, pos)) return false
+
+	const tr = state.tr
+	const { nodeBefore: first, nodeAfter: next } = state.doc.resolve(pos)
+	const type = docxSchema.nodes.paragraph
+
+	if (
+		first?.type !== type ||
+		next?.type !== type ||
+		first.content.size > 0 ||
+		(first.attrs["sectPr"] as number) !== NO_SOURCE ||
+		holdsNoContent(next, 0, next.content.size)
+	)
+		return tr.join(pos).scrollIntoView()
+
+	const from = pos - first.nodeSize
+
+	tr.delete(from, pos)
+
+	return tr.setSelection(TextSelection.create(tr.doc, from + 1)).scrollIntoView()
 }
 
 export function selectAll(state: EditorState): Transaction {

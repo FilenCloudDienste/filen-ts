@@ -260,8 +260,13 @@ function parseFonts(r: PropsReader, node: number): FontsProps {
 	return out
 }
 
-function parseUnderline(r: PropsReader, node: number): UnderlineProps {
-	const out: Mutable<UnderlineProps> = { style: r.string(node, "val") ?? "single" }
+// Without a kind (a colour alone) an underline leaves the kind to the styles, and to none after them.
+function parseUnderline(r: PropsReader, node: number): UnderlineProps | undefined {
+	const style = r.string(node, "val")
+
+	if (style === undefined) return undefined
+
+	const out: Mutable<UnderlineProps> = { style }
 	const color = parseColorOf(r, node)
 
 	if (color !== undefined) Object.assign(out, color)
@@ -442,9 +447,13 @@ export function parseRunProps(r: PropsReader, node: number): RunProps {
 
 				break
 			}
-			case "u":
-				out.underline = parseUnderline(r, c)
+			case "u": {
+				const value = parseUnderline(r, c)
+
+				if (value !== undefined) out.underline = value
+
 				break
+			}
 			case "effect": {
 				const value = r.string(c, "val")
 

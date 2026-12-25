@@ -85,6 +85,18 @@ function lineMetrics(page: DocxPageData, source: number): { x: number; char: num
 }
 
 describe("docx annotations", () => {
+	it("underlines a comment's text only where the underline's kind is given", async () => {
+		const run = (u: string): string => `<w:r><w:rPr>${u}</w:rPr><w:t>x</w:t></w:r>`
+		const { annotations } = await open(
+			buildDocx({
+				body: '<w:p><w:r><w:t>x</w:t></w:r><w:r><w:commentReference w:id="1"/></w:r></w:p>',
+				comments: `<w:comment w:id="1" w:author="Alice"><w:p>${run('<w:u w:val="single"/>')}${run('<w:u w:color="FF0000"/>')}</w:p></w:comment>`
+			})
+		)
+
+		expect(annotations?.comments[0]?.paragraphs[0]?.map(entry => entry.underline)).toEqual([true, false])
+	})
+
 	it("reports comments with their thread, text and anchor boxes", async () => {
 		const { annotations, pages, counts } = await open(REVIEWED)
 

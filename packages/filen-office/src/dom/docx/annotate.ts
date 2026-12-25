@@ -142,7 +142,8 @@ function runText(part: StoryPart, run: number): string {
 	return out
 }
 
-function toggle(part: StoryPart, rPr: number, name: string): boolean {
+// Whether a run property is on; `bare`: what the element says without a w:val.
+function toggle(part: StoryPart, rPr: number, name: string, bare = true): boolean {
 	if (rPr < 0) return false
 
 	const element = part.reader.child(rPr, Ns.W, name)
@@ -151,7 +152,7 @@ function toggle(part: StoryPart, rPr: number, name: string): boolean {
 
 	const value = part.reader.attr(element, Ns.W, "val")
 
-	return value === undefined || !OFF_VALUES.has(value.toLowerCase())
+	return value === undefined ? bare : !OFF_VALUES.has(value.toLowerCase())
 }
 
 function commentRun(part: StoryPart, run: number, text: string): DocxCommentRun {
@@ -162,7 +163,8 @@ function commentRun(part: StoryPart, run: number, text: string): DocxCommentRun 
 		text,
 		bold: toggle(part, rPr, "b"),
 		italic: toggle(part, rPr, "i"),
-		underline: toggle(part, rPr, "u"),
+		// Without a kind, a colour alone.
+		underline: toggle(part, rPr, "u", false),
 		strike: toggle(part, rPr, "strike") || toggle(part, rPr, "dstrike")
 	}
 }

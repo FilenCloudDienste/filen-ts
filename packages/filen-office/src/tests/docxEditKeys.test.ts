@@ -1,10 +1,12 @@
 import type { Node } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
-import type { DocxEditorSession } from "@filen/office/core/docx/edit"
-import { joinBackward, splitParagraph, type KeyLike } from "../core/docx/paged/keys"
+import { RevisionFlag } from "@filen/office/core/docx"
+import { markerKey, type DocxEditorSession, type MarkerList } from "@filen/office/core/docx/edit"
+import { joinBackward, joinForward, splitParagraph, type KeyLike } from "../core/docx/paged/keys"
+import { resolveChanges, storyReviewIndex } from "../core/docx/review/accept"
 import { commandForKey } from "./docxKeyHelpers"
-import { NUMBERING_PART, STYLES_PART, sessionOf } from "./docxEditFixtures"
+import { NUMBERING_PART, STYLES_PART, markerKeys, sessionOf } from "./docxEditFixtures"
 import { buildDocx, p } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
 
@@ -196,6 +198,159 @@ describe("docx Backspace", () => {
 		expect(join !== null && join !== false && session.dispatch(join)).toBe(true)
 		expect(session.state.doc.childCount).toBe(1)
 		expect(session.state.doc.child(0).textContent).toBe("onetwo")
+	})
+})
+
+describe("docx joining at an empty paragraph", () => {
+	const HEADING = '<w:pStyle w:val="Heading1"/><w:jc w:val="center"/>'
+	const DIRECTIONS = ["Backspace", "Delete"] as const
+
+	// The key at the edge between paragraph `index` and the next one.
+	function join(session: DocxEditorSession, direction: (typeof DIRECTIONS)[number], index: number): boolean {
+		let at = 0
+
+		for (let k = 0; k <= index; k++) at += session.state.doc.child(k).nodeSize
+
+		caret(session, direction === "Backspace" ? at + 1 : at - 1)
+
+		const tr = direction === "Backspace" ? joinBackward(session.state, session.formats) : joinForward(session.state)
+
+		return tr !== null && tr !== false && session.dispatch(tr)
+	}
+
+	function shown(session: DocxEditorSession): unknown[] {
+		const out: unknown[] = []
+
+		session.state.doc.forEach(node => out.push([node.textContent, node.attrs["styleId"], node.attrs["align"]]))
+
+		return out
+	}
+
+	for (const direction of DIRECTIONS) {
+		it(`keeps the formatting of the paragraph below through ${direction}`, async () => {
+			const session = await sessionOf({ body: p("Intro") + "<w:p/>" + p("Head", HEADING) + p("End"), ...PARTS })
+			const doc = session.state.doc
+
+			expect(join(session, direction, 1)).toBe(true)
+			expect(shown(session)).toEqual([
+				["Intro", null, null],
+				["Head", "Heading1", "center"],
+				["End", null, null]
+			])
+			expect(session.state.selection.head).toBe(session.state.doc.child(0).nodeSize + 1)
+			expect(session.execute({ type: "history.undo" })).toBe(true)
+			expect(session.state.doc.eq(doc)).toBe(true)
+		})
+
+		it(`does not make body text below an empty heading a heading through ${direction}`, async () => {
+			const session = await sessionOf({ body: `<w:p><w:pPr>${HEADING}</w:pPr></w:p>` + p("Body"), ...PARTS })
+
+			expect(join(session, direction, 0)).toBe(true)
+			expect(shown(session)).toEqual([["Body", null, null]])
+		})
+
+		it(`joins two empty paragraphs, and text to text, as the first one through ${direction}`, async () => {
+			const empty = await sessionOf({ body: `<w:p><w:pPr>${HEADING}</w:pPr></w:p><w:p/>` + p("End"), ...PARTS })
+
+			expect(join(empty, direction, 0)).toBe(true)
+			expect(shown(empty)).toEqual([
+				["", "Heading1", "center"],
+				["End", null, null]
+			])
+
+			const text = await sessionOf({ body: p("Head", HEADING) + p("Body"), ...PARTS })
+
+			expect(join(text, direction, 0)).toBe(true)
+			expect(shown(text)).toEqual([["HeadBody", "Heading1", "center"]])
+		})
+
+		it(`keeps an empty paragraph that ends a section through ${direction}`, async () => {
+			const session = await sessionOf({
+				body: p("Intro") + '<w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr></w:p>' + p("Head", HEADING),
+				...PARTS
+			})
+			const doc = session.state.doc
+
+			expect(join(session, direction, 1)).toBe(false)
+			expect(session.state.doc.eq(doc)).toBe(true)
+		})
+
+		it(`keeps the range markers before the empty paragraph in their order through ${direction}`, async () => {
+			const session = await sessionOf({
+				body:
+					'<w:p><w:bookmarkStart w:id="1" w:name="a"/><w:r><w:t>Intro</w:t></w:r></w:p>' +
+					'<w:bookmarkEnd w:id="1"/><w:bookmarkStart w:id="3" w:name="c"/><w:bookmarkEnd w:id="3"/><w:bookmarkStart w:id="2" w:name="b"/><w:p/>' +
+					'<w:bookmarkStart w:id="4" w:name="d"/>' +
+					p("Head", HEADING) +
+					'<w:bookmarkEnd w:id="2"/><w:bookmarkEnd w:id="4"/>' +
+					p("End"),
+				...PARTS
+			})
+			const keys = markerKeys(session.state.doc)
+
+			expect(join(session, direction, 1)).toBe(true)
+			expect(markerKeys(session.state.doc)).toEqual(keys)
+
+			const head = session.state.doc.child(1)
+
+			expect([head.textContent, head.attrs["styleId"]]).toEqual(["Head", "Heading1"])
+			expect((head.attrs["before"] as MarkerList).map(markerKey)).toEqual([
+				"bookmarkEnd:1",
+				"bookmarkStart:3",
+				"bookmarkEnd:3",
+				"bookmarkStart:2",
+				"bookmarkStart:4"
+			])
+		})
+
+		it(`records the empty paragraph as deleted while changes are tracked through ${direction}`, async () => {
+			for (const between of ["", '<w:bookmarkEnd w:id="1"/>']) {
+				const session = await sessionOf({
+					body:
+						(between === ""
+							? p("Intro")
+							: '<w:p><w:bookmarkStart w:id="1" w:name="a"/><w:r><w:t>Intro</w:t></w:r></w:p>' + between) +
+						"<w:p/>" +
+						p("Head", HEADING),
+					...PARTS
+				})
+				const { identity, review } = session.context
+
+				identity.author = "Ann"
+				review.tracking = true
+
+				const keys = markerKeys(session.state.doc)
+
+				expect(join(session, direction, 1)).toBe(true)
+				expect(shown(session)).toEqual([
+					["Intro", null, null],
+					["", null, null],
+					["Head", "Heading1", "center"]
+				])
+				expect(session.state.doc.child(1).attrs["revision"]).toBe(RevisionFlag.Deleted)
+				expect(markerKeys(session.state.doc)).toEqual(keys)
+				// Past the deleted line, as typing goes on.
+				expect(session.state.selection.head).toBe(
+					direction === "Backspace" ? session.state.doc.child(0).nodeSize + 1 : session.state.doc.child(0).nodeSize + 3
+				)
+
+				const accepted = resolveChanges(session, storyReviewIndex(session), { all: true }, true)
+
+				expect(accepted.tr !== null && session.dispatch(accepted.tr)).toBe(true)
+				expect(shown(session)).toEqual([
+					["Intro", null, null],
+					["Head", "Heading1", "center"]
+				])
+			}
+		})
+	}
+
+	it("keeps the number of a list item below through Delete", async () => {
+		const session = await sessionOf({ body: p("Intro") + "<w:p/>" + p("item", NUM), ...PARTS })
+
+		expect(join(session, "Delete", 1)).toBe(true)
+		expect(session.state.doc.childCount).toBe(2)
+		expect(session.formats.listOf(session.state.doc.child(1))).toBeDefined()
 	})
 })
 
