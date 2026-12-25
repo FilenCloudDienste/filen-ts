@@ -2,10 +2,11 @@ import type { Mark, Node, NodeType, Slice } from "prosemirror-model"
 import { isHistoryTransaction } from "prosemirror-history"
 import type { EditorState, Transaction } from "prosemirror-state"
 import { AttrStep, ReplaceAroundStep, ReplaceStep } from "prosemirror-transform"
+import { sessionOfDoc } from "../../forms/sessions"
 import { RevisionFlag } from "../../model/index"
 import { SetAttrsStep } from "../attrs"
 import { NO_SOURCE, docxSchema, tableEdge } from "../schema"
-import { cellOverrides, rowOverrides } from "../tables/map"
+import { cellOverrides, rowGrid, rowOverrides } from "../tables/map"
 import { planOf, type RevisionStamp } from "../../review/track"
 import { changedRanges, isCommand, isInternal, markInternal, orderedResolve, positionBefore, replacesOf } from "./core"
 import type { InvariantStage } from "./index"
@@ -198,9 +199,9 @@ const TRACKED: readonly [number, "ins" | "del"][] = [
 ]
 
 // The vertical merges of new rows (a pasted copy of part of a table, a table of its own or rows that went into
-// another: new rows have no grid columns before their cells) that continue under no merge: such a cell starts
-// the merge when the cell below continues it, and is no merge when nothing does.
-function healMerges(table: Node, tablePos: number, fixes: { pos: number; vMerge: string | null }[]): void {
+// another) that continue under no merge: such a cell starts the merge when the cell below continues it, and is no
+// merge when nothing does. `before` is the grid columns before a row's cells (a copied row keeps its source's).
+function healMerges(table: Node, tablePos: number, before: (row: Node) => number, fixes: { pos: number; vMerge: string | null }[]): void {
 	const rows: {
 		start: number
 		span: number
@@ -218,7 +219,7 @@ function healMerges(table: Node, tablePos: number, fixes: { pos: number; vMerge:
 			vMerge: string | null
 			pos: number
 		}[] = []
-		let column = 0
+		let column = before(row)
 
 		row.forEach((cell, cellOffset) => {
 			const span = Math.max(1, cell.attrs["colspan"] as number)
@@ -278,9 +279,11 @@ function withinTextblocks(tr: Transaction): boolean {
 
 // A row or cell the end of a step's deletion lay in, which ProseMirror's fitting opens again from its type and
 // attributes alone (Fitter.openFrontierNode): its node marks (properties commands set, tracked-change stamps)
-// are left behind. Where it is in the state's document (inside it), and what it had.
+// are left behind. Where it is in the state's document (inside it, and no earlier than `from`, where the step
+// starts: what starts before was there already, the end's content joined into it), and what it had.
 interface Reopened {
 	pos: number
+	from: number
 	readonly type: NodeType
 	readonly attrs: Node["attrs"]
 	readonly marks: readonly Mark[]
@@ -305,8 +308,11 @@ function reopened(tr: Transaction, out: Reopened[]): void {
 			)
 				continue
 
+			const mapping = tr.mapping.slice(index)
+
 			out.push({
-				pos: tr.mapping.slice(index).map(step.to, 1),
+				pos: mapping.map(step.to, 1),
+				from: mapping.map(step.from, -1),
 				type: node.type,
 				attrs: node.attrs,
 				marks: node.marks
@@ -387,6 +393,12 @@ function repair(transactions: readonly Transaction[], state: EditorState): Trans
 	const lost: Reopened[] = []
 	const merges: { pos: number; vMerge: string | null }[] = []
 	const healed = new Set<number>()
+	let session: ReturnType<typeof sessionOfDoc> | null = null
+	const before = (row: Node): number => {
+		if (session === null) session = transactions[0] === undefined ? undefined : sessionOfDoc(transactions[0].before)
+
+		return session === undefined ? (rowOverrides(row).gridBefore ?? 0) : rowGrid(session.story.part, session.context.store, row).before
+	}
 
 	// What the transactions changed, mapped to the state's document, in order and merged; an edit of many blocks
 	// (a property of every paragraph) has a range per block, so past a few their whole span is read once.
@@ -417,8 +429,10 @@ function repair(transactions: readonly Transaction[], state: EditorState): Trans
 			const entry = lost[k]
 
 			if (entry !== undefined)
-				for (let later = index + 1; later < transactions.length; later++)
+				for (let later = index + 1; later < transactions.length; later++) {
 					entry.pos = transactions[later]?.mapping.map(entry.pos, 1) ?? entry.pos
+					entry.from = transactions[later]?.mapping.map(entry.from, -1) ?? entry.from
+				}
 		}
 
 		// Inline marks change no table structure.
@@ -449,10 +463,10 @@ function repair(transactions: readonly Transaction[], state: EditorState): Trans
 
 		for (let depth = $pos.depth; depth > 0; depth--) {
 			const node = $pos.node(depth)
-
-			if (!node.hasMarkup(entry.type, entry.attrs)) continue
-
 			const at = $pos.before(depth)
+
+			if (at < entry.from) break
+			if (!node.hasMarkup(entry.type, entry.attrs)) continue
 
 			fix ??= state.tr
 
@@ -485,7 +499,7 @@ function repair(transactions: readonly Transaction[], state: EditorState): Trans
 
 			if (node.type === nodes.table && pos >= from && (node.attrs["src"] as number) === NO_SOURCE && !healed.has(pos)) {
 				healed.add(pos)
-				healMerges(node, pos, merges)
+				healMerges(node, pos, before, merges)
 			}
 
 			if (pos < from || (node.type !== nodes.table_row && node.type !== nodes.table_cell)) return true
@@ -497,7 +511,7 @@ function repair(transactions: readonly Transaction[], state: EditorState): Trans
 
 				if (!healed.has(tablePos)) {
 					healed.add(tablePos)
-					healMerges($row.parent, tablePos, merges)
+					healMerges($row.parent, tablePos, before, merges)
 				}
 			}
 
