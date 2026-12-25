@@ -84,6 +84,29 @@ describe("the fuzz's reading of a saved workbook", () => {
 		expect((await readSaved(saved, bytes)).problems).toEqual([])
 	})
 
+	it.each([
+		{ label: "a cell format that keeps a custom number format", col: 0, patch: { bold: true } },
+		{ label: "a custom number format the source holds, applied to another cell", col: 1, patch: { numFmt: "0.000" } }
+	])("keeps the source's wrong count with $label", async ({ col, patch }) => {
+		const { session, info, bytes } = await openFixture({
+			sheets: [{ name: "One", body: '<sheetData><row r="1"><c r="A1" s="1"><v>1</v></c></row></sheetData>' }],
+			styles: WRONG_COUNT
+		})
+		const one = info.sheets[0]!.id
+
+		await firstTile(session, one)
+		await session.intent()
+		await session.command({ type: "format.apply", sheet: one, ranges: [{ startRow: 0, startCol: col, endRow: 0, endCol: col }], patch })
+
+		const saved = await savedBytes(session)
+
+		session.close()
+
+		// No number format appended: the section is the source's.
+		expect(parts(saved)["xl/styles.xml"]).toContain(WRONG_COUNT.slice(0, WRONG_COUNT.indexOf("<fonts")))
+		expect((await readSaved(saved, bytes)).problems).toEqual([])
+	})
+
 	it("finds nothing after an edit is undone on a source whose counts are wrong", async () => {
 		const { session, info, bytes } = await openFixture({
 			sheets: [{ name: "One", body: '<sheetData><row r="1"><c r="A1" s="1"><v>1</v></c></row></sheetData>' }],

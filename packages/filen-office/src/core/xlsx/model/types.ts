@@ -578,6 +578,12 @@ export interface XlsxWorkbookModel {
 	readonly sheets: XlsxSheetEntry[]
 	readonly definedNames: XlsxDefinedName[]
 	readonly styles: XlsxStyleTable
+	// Style indexes past the source's last cell format that cells, rows and columns of the sheets read so far had
+	// (normally none, at most MAX_CELL_XFS): the gate takes those as the file's, not a save's.
+	readonly sourceDanglingStyles?: ReadonlySet<number>
+	// The mergeCells sections of deleted sheets that had any: their cells, and overlaps of theirs, may have moved to
+	// another sheet before.
+	readonly deletedMerges?: Map<SheetId, readonly XlsxSection[]>
 	readonly sharedStrings: XlsxSharedStrings
 	readonly theme: XlsxTheme | null
 	readonly date1904: boolean

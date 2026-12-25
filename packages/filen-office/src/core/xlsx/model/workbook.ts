@@ -85,6 +85,8 @@ export class XlsxWorkbook implements XlsxWorkbookModel {
 	readonly sheets: XlsxSheetEntry[]
 	readonly definedNames: XlsxDefinedName[]
 	readonly styles: StyleTable
+	readonly sourceDanglingStyles = new Set<number>()
+	readonly deletedMerges = new Map<SheetId, readonly XlsxSection[]>()
 	readonly sharedStrings: SharedStrings
 	readonly theme: XlsxTheme | null
 	readonly date1904: boolean
@@ -262,6 +264,7 @@ export class XlsxWorkbook implements XlsxWorkbookModel {
 				relationships,
 				limits: this.limits,
 				sharedStrings: this.sharedStrings.sourceLength,
+				styles: { count: this.styles.sourceCounts.cellXfs, dangling: this.sourceDanglingStyles },
 				cellBudget: this.limits.maxCells,
 				budget: this.budget,
 				clock,

@@ -3,6 +3,7 @@ import { SHEET_MAX_COLS, type SheetId, type SheetProtectedAction, type SheetRang
 import type { SliceClock } from "../../slicing"
 import { parseXml, parseXmlSliced, transcodeUtf16, XmlError, type XmlDocument } from "../../xml/index"
 import { FormulaTable } from "../model/formulas"
+import { MAX_CELL_XFS } from "../model/styles"
 import { SheetStore, orphanedSharedSteps, type RowBlock } from "../model/store"
 import { SheetStrings } from "../model/strings"
 import {
@@ -119,6 +120,8 @@ export interface WorksheetReadOptions {
 	readonly relationships: Relationships
 	readonly limits: XlsxLimits
 	readonly sharedStrings: number
+	// The cell formats the source holds, and where the style indexes past them go (absent: not collected).
+	readonly styles?: { readonly count: number; readonly dangling: Set<number> }
 	readonly cellBudget: number
 	// The workbook's budget, shared by its sheets: what this sheet reads is taken from it, and given back if the
 	// reading fails.
@@ -326,6 +329,21 @@ async function readSheet(input: Uint8Array, options: WorksheetReadOptions, lease
 
 	await interpretSections(sheet, options.clock)
 
+	if (options.styles !== undefined) {
+		const { count, dangling } = options.styles
+		// Style 0 is what an unformatted cell has, held or not.
+		const end = Math.max(1, count)
+
+		for (const col of sheet.cols) if (col.style >= end) noteDangling(dangling, col.style)
+
+		for (const block of blocks) {
+			danglingStyles(block, end, dangling)
+
+			if (options.signal?.aborted === true) throw new XlsxReadError("aborted", "Reading was aborted", part)
+			if (options.clock?.due === true) await options.clock.pause()
+		}
+	}
+
 	// Shared formula children the file itself leaves without a master (kept as written; the gate accepts them).
 	const orphaned = orphanedSharedSteps(store)
 
@@ -341,6 +359,28 @@ async function readSheet(input: Uint8Array, options: WorksheetReadOptions, lease
 	}
 
 	return sheet
+}
+
+// No more than a workbook can have formats: a file may give every cell another index.
+function noteDangling(out: Set<number>, style: number): void {
+	if (out.size < MAX_CELL_XFS) out.add(style)
+}
+
+// The style indexes of a block's rows and cells from `end` on, into `out`.
+function danglingStyles(block: RowBlock, end: number, out: Set<number>): void {
+	const { rowStyles, styles } = block
+
+	for (let index = 0; index < block.rowCount; index++) {
+		const style = rowStyles[index] as number
+
+		if (style >= end) noteDangling(out, style)
+	}
+
+	for (let slot = block.rowStarts[0] ?? 0, last = block.rowStarts[block.rowCount] ?? 0; slot < last; slot++) {
+		const style = styles[slot] as number
+
+		if (style >= end) noteDangling(out, style)
+	}
 }
 
 function isUtf16(bytes: Uint8Array): boolean {

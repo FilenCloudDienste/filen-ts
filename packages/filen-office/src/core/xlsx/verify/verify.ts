@@ -29,12 +29,15 @@ import {
 	type XlsxFormula,
 	type XlsxRichRun,
 	type XlsxRowBlock,
+	type XlsxSection,
 	type XlsxSheetModel,
-	type XlsxStyleTable
+	type XlsxStyleTable,
+	type XlsxWorkbookModel
 } from "../model/types"
 import { XlsxReadError } from "../read/errors"
 import { Scanner } from "../read/scan"
 import { SheetDataReader } from "../read/sheetData"
+import { intValue } from "../read/styleRecords"
 import { orderInversions } from "../write/assemble"
 import { orphanedSharedSteps } from "../model/store"
 import { decodeRowElement, sameFormula, sameRowProperties, sameValue, usedRange, type WrittenRow } from "../write/cells"
@@ -194,11 +197,13 @@ class Outcome {
 
 // The store against the file's limits: rows ascending and in the sheet, and in every row the save wrote anew
 // (the others are their source bytes) columns ascending and every style and string index in range.
-// `styles` and `shared`: the cell formats and shared strings the package holds after the save.
+// `styles` and `shared`: the cell formats and shared strings the package holds after the save. `dangling`: the style
+// indexes past its last format the source already had, which are the file's, kept as written.
 async function checkStore(
 	sheet: XlsxSheetModel,
 	name: string,
 	styles: number,
+	dangling: ReadonlySet<number> | undefined,
 	shared: number,
 	clock: SliceClock | undefined
 ): Promise<void> {
@@ -221,7 +226,8 @@ async function checkStore(
 
 			const rowStyle = block.rowStyles[index] ?? -1
 
-			if (rowStyle > 0 && rowStyle >= styles) fail("reference", `${name}: row ${row + 1} has style ${rowStyle} of ${styles}`)
+			if (rowStyle > 0 && rowStyle >= styles && dangling?.has(rowStyle) !== true)
+				fail("reference", `${name}: row ${row + 1} has style ${rowStyle} of ${styles}`)
 
 			let lastCol = -1
 
@@ -238,7 +244,8 @@ async function checkStore(
 				const style = block.styles[slot] ?? 0
 				const formula = block.formulas?.[slot] ?? -1
 
-				if (style > 0 && style >= styles) fail("reference", `${name}: ${cellRef(row, col)} has style ${style} of ${styles}`)
+				if (style > 0 && style >= styles && dangling?.has(style) !== true)
+					fail("reference", `${name}: ${cellRef(row, col)} has style ${style} of ${styles}`)
 				if (formula >= formulas) fail("reference", `${name}: ${cellRef(row, col)} has formula ${formula} of ${formulas}`)
 				if (kind === CellKind.SHARED_STRING && !(Number.isInteger(value) && value >= 0 && value < shared)) {
 					fail("reference", `${name}: ${cellRef(row, col)} refers to shared string ${value} of ${shared}`)
@@ -388,32 +395,76 @@ function checkRenumbered(name: string, block: XlsxRowBlock, index: number, bytes
 
 // --- Sheets ---
 
-function checkMerges(name: string, merges: Uint32Array): void {
+function mergeRanges(merges: Uint32Array): SheetRange[] {
 	const ranges: SheetRange[] = []
 
-	for (let k = 0; k + 3 < merges.length; k += 4) {
-		const range = { startRow: merges[k] ?? 0, startCol: merges[k + 1] ?? 0, endRow: merges[k + 2] ?? 0, endCol: merges[k + 3] ?? 0 }
+	for (let k = 0; k + 3 < merges.length; k += 4)
+		ranges.push({ startRow: merges[k] ?? 0, startCol: merges[k + 1] ?? 0, endRow: merges[k + 2] ?? 0, endCol: merges[k + 3] ?? 0 })
 
-		if (!inSheet(range) || range.startRow > range.endRow || range.startCol > range.endCol)
-			fail("reference", `${name}: merge ${k / 4} is not a range in the sheet`)
+	return ranges
+}
 
-		ranges.push(range)
-	}
+// Overlapping pairs counted at most: a sheet can hold a million merges, any number of them on one cell.
+const MAX_MERGE_OVERLAPS = 1024
 
+// The pairs of ranges that overlap, counted up to `limit` (`ranges` is sorted). Inserted and deleted rows and columns
+// make no two ranges overlap that did not.
+function mergeOverlaps(ranges: SheetRange[], limit: number): number {
 	ranges.sort((a, b) => a.startRow - b.startRow || a.startCol - b.startCol)
 
 	// Ranges still open at the current row, checked pairwise in columns.
 	let open: SheetRange[] = []
+	let overlaps = 0
 
 	for (const range of ranges) {
 		open = open.filter(other => other.endRow >= range.startRow)
 
-		for (const other of open) {
-			if (other.startCol <= range.endCol && range.startCol <= other.endCol) fail("reference", `${name}: merged ranges overlap`)
-		}
+		for (const other of open)
+			if (other.startCol <= range.endCol && range.startCol <= other.endCol && ++overlaps >= limit) return overlaps
 
 		open.push(range)
 	}
+
+	return overlaps
+}
+
+// The overlapping pairs of the merges a sheet was read (or copied) with, up to `limit`.
+function sourceMergeOverlaps(sections: readonly XlsxSection[], limit: number): number {
+	const ranges: SheetRange[] = []
+
+	for (const section of sections)
+		if (section.name === "mergeCells")
+			for (const range of mergeRanges(readMerges(section.bytes))) if (inSheet(range)) ranges.push(range)
+
+	return mergeOverlaps(ranges, limit)
+}
+
+// Overlaps the source's merges already had are the file's, kept as written: the sheet's own, and those of the others
+// (deleted ones too), whose cells may have moved here.
+function checkMerges(name: string, sheet: XlsxSheetModel, workbook: XlsxWorkbookModel): void {
+	const ranges = mergeRanges(sheet.merges)
+
+	ranges.forEach((range, k) => {
+		if (!inSheet(range) || range.startRow > range.endRow || range.startCol > range.endCol)
+			fail("reference", `${name}: merge ${k} is not a range in the sheet`)
+	})
+
+	let overlaps = mergeOverlaps(ranges, MAX_MERGE_OVERLAPS)
+
+	if (overlaps > 0) overlaps -= sourceMergeOverlaps(sheet.sections, overlaps)
+
+	for (const { model } of workbook.sheets) {
+		if (overlaps === 0) return
+		if (model !== null && model !== sheet) overlaps -= sourceMergeOverlaps(model.sections, overlaps)
+	}
+
+	for (const sections of workbook.deletedMerges?.values() ?? []) {
+		if (overlaps === 0) return
+
+		overlaps -= sourceMergeOverlaps(sections, overlaps)
+	}
+
+	if (overlaps > 0) fail("reference", `${name}: merged ranges overlap`)
 }
 
 // Column ranges that start at or before the end of the one before them.
@@ -430,11 +481,19 @@ function colOverlaps(cols: readonly XlsxColRange[]): number {
 	return overlaps
 }
 
-// Overlaps the source's cols section already had are the file's, kept as written (`source`: that section).
-function checkCols(name: string, sheet: XlsxSheetModel, styles: number, source: Uint8Array | null): void {
+// Overlaps the source's cols section already had are the file's, kept as written (`source`: that section), as are its
+// `dangling` style indexes.
+function checkCols(
+	name: string,
+	sheet: XlsxSheetModel,
+	styles: number,
+	dangling: ReadonlySet<number> | undefined,
+	source: Uint8Array | null
+): void {
 	for (const col of sheet.cols) {
 		if (col.first > col.last || col.last >= MAX_COLS) fail("reference", `${name}: column ranges overlap or leave the sheet`)
-		if (col.style > 0 && col.style >= styles) fail("reference", `${name}: a column has style ${col.style} of ${styles}`)
+		if (col.style > 0 && col.style >= styles && dangling?.has(col.style) !== true)
+			fail("reference", `${name}: a column has style ${col.style} of ${styles}`)
 	}
 
 	const overlaps = colOverlaps(sheet.cols)
@@ -773,6 +832,7 @@ const ROW_CHUNK_BYTES = 1 << 20
 
 async function checkSheet(written: WrittenSheet, draft: XlsxDraft, outcome: Outcome, clock: SliceClock | undefined): Promise<void> {
 	const sheet = written.entry.model as XlsxSheetModel
+	const workbook = draft.input.workbook
 	const name = written.part
 	const order = sheetOrder(written.entry)
 	const open = written.rootOpen
@@ -882,7 +942,7 @@ async function checkSheet(written: WrittenSheet, draft: XlsxDraft, outcome: Outc
 		await checkSectionReferences(written, section, markup, draft, relationships, relationshipsPrefix)
 
 	if (written.rows !== null) {
-		await checkStore(sheet, name, draft.cellXfCount, draft.sharedStringCount, clock)
+		await checkStore(sheet, name, draft.cellXfCount, workbook.sourceDanglingStyles, draft.sharedStringCount, clock)
 
 		const spliced: WrittenRow[] = []
 
@@ -910,7 +970,7 @@ async function checkSheet(written: WrittenSheet, draft: XlsxDraft, outcome: Outc
 	if (replaced("mergeCells")) {
 		if (!sameQuads(readMerges(section("mergeCells")), sheet.merges)) fail("model", `${name}: merged cells read back differently`)
 
-		checkMerges(name, sheet.merges)
+		checkMerges(name, sheet, workbook)
 	}
 
 	if (replaced("cols")) {
@@ -919,7 +979,13 @@ async function checkSheet(written: WrittenSheet, draft: XlsxDraft, outcome: Outc
 		if (cols.length !== sheet.cols.length || !cols.every((col, k) => sameCol(col, sheet.cols[k])))
 			fail("model", `${name}: columns read back differently`)
 
-		checkCols(name, sheet, draft.cellXfCount, sheet.sections.find(candidate => candidate.name === "cols")?.bytes ?? null)
+		checkCols(
+			name,
+			sheet,
+			draft.cellXfCount,
+			workbook.sourceDanglingStyles,
+			sheet.sections.find(candidate => candidate.name === "cols")?.bytes ?? null
+		)
 	}
 
 	if (replaced("sheetProtection") && !sameProtection(readProtection(section("sheetProtection")), sheet.protection)) {
@@ -1350,7 +1416,12 @@ async function checkStylesPart(
 	const numFmts = containers.get("numFmts")
 	const numFmtsTag = numFmts === undefined ? undefined : scanTag(bytes, numFmts.start)
 
-	await records("numFmts", extent.numFmts.size > 0, 0)
+	// Written formats use the source's too (its ids come first): only one of those added since is an append.
+	await records(
+		"numFmts",
+		[...styles.numFmts.keys()].slice(counts.numFmts).some(id => extent.numFmts.has(id)),
+		0
+	)
 
 	if (numFmts !== undefined && numFmtsTag !== undefined && !numFmtsTag.selfClosing) {
 		await eachChild(scanner, numFmts.start, numFmtsTag.end, clock, start => {
@@ -1364,7 +1435,11 @@ async function checkStylesPart(
 				return at < 0 ? undefined : decodeCharacterData(bytes, tag.attributes[at + 2] ?? 0, tag.attributes[at + 3] ?? 0, true)
 			}
 
-			formats.set(Number(value("numFmtId")), value("formatCode") ?? "")
+			// As the reader takes them: the first record of an id, none without a valid one or a code.
+			const id = intValue(value("numFmtId"), -1)
+			const code = value("formatCode")
+
+			if (id >= 0 && code !== undefined && !formats.has(id)) formats.set(id, code)
 		})
 	}
 

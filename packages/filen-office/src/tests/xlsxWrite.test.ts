@@ -1,14 +1,17 @@
 import { deflateSync, unzipSync, zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { Relationships } from "../core/opc/index"
-import { DEFAULT_FORMAT, DEFAULT_VIEW, FormulaTable, SheetStore, SheetStrings } from "../core/xlsx/read/index"
+import { DEFAULT_FORMAT, DEFAULT_VIEW, FormulaTable, MAX_CELL_XFS, SheetStore, SheetStrings } from "../core/xlsx/read/index"
 import { CellKind, ColFlag, FormulaKind, RowFlag, XfApply, type XlsxFormula } from "../core/xlsx/model/types"
 import { planRefEdit } from "../core/xlsx/refs/index"
 import { rootTag } from "../core/xlsx/write/markup"
 import { saveXlsx } from "../core/xlsx/write/save"
+import { cellRef } from "../core/xlsx/write/text"
 import { decodeUtf8, encodeUtf8 } from "../core/xml/index"
 import { seedImpliedStyles } from "../core/xlsx/write/styles"
-import { buildFixture, changedEntries, difference, equalBytes, openWorkbook, parts, R, saved, SML } from "./xlsxWriteFixtures"
+import type { SheetCommand, SheetId, SheetRange } from "../core/sheet/protocol"
+import { cells, changeOf, openFixture, savedBytes } from "./sheetSessionFixtures"
+import { buildFixture, changedEntries, difference, equalBytes, openWorkbook, parts, R, saved, SML, STYLES } from "./xlsxWriteFixtures"
 import { ZIP_ENTRY_TIME } from "./zipTime"
 
 const SHARED_STRINGS = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<sst xmlns="${SML}" count="3" uniqueCount="2"><si><t>alpha</t></si><si><t>beta</t></si></sst>`
@@ -856,6 +859,219 @@ describe("the save gate and defects the source already had", () => {
 		)
 
 		expect(await saveXlsx({ opc: other.opc, workbook: other })).toMatchObject({ ok: false, reason: "relationship" })
+	})
+
+	const area = (startRow: number, startCol: number, endRow = startRow, endCol = startCol): SheetRange => ({
+		startRow,
+		startCol,
+		endRow,
+		endCol
+	})
+
+	// The parts a save leaves after commands on the fixture's first sheet.
+	async function edited(
+		fixture: Parameters<typeof openFixture>[0],
+		commands: (sheet: SheetId, sheets: readonly SheetId[]) => readonly SheetCommand[]
+	): Promise<Record<string, string>> {
+		const { session, info } = await openFixture(fixture)
+
+		try {
+			const ids = info.sheets.map(sheet => sheet.id)
+
+			for (const command of commands(ids[0] as SheetId, ids)) changeOf(await session.command(command))
+
+			return parts(await savedBytes(session))
+		} finally {
+			session.close()
+		}
+	}
+
+	const insertRow = (sheet: SheetId, at = 0): SheetCommand => ({ type: "axis.insert", sheet, axis: "rows", at, count: 1 })
+
+	describe.each([
+		{ label: "overlapping", refs: ["C3:D4", "D4:E5"], sections: 1 },
+		{ label: "repeated", refs: ["C3:D4", "C3:D4"], sections: 1 },
+		{ label: "overlapping merges of two sections, with", refs: ["C3:D4", "D4:E5"], sections: 2 }
+	])("$label merges", ({ refs, sections }) => {
+		const markup =
+			sections === 1
+				? `<mergeCells count="2">${refs.map(ref => `<mergeCell ref="${ref}"/>`).join("")}</mergeCells>`
+				: refs.map(ref => `<mergeCells count="1"><mergeCell ref="${ref}"/></mergeCells>`).join("")
+		const fixture = {
+			sheets: [
+				{ name: "One", body: `<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>${markup}` },
+				{ name: "Two", body: "<sheetData/>" }
+			]
+		}
+		const merged = (part: string | undefined): string[] =>
+			[...(part ?? "").matchAll(/<mergeCell ref="([^"]*)"/g)].map(match => match[1] ?? "")
+		const moved = (rows: number, cols: number): string[] =>
+			refs.map(ref =>
+				ref.replace(
+					/([A-Z])(\d+)/g,
+					(_, col: string, row: string) => `${String.fromCharCode(col.charCodeAt(0) + cols)}${String(Number(row) + rows)}`
+				)
+			)
+
+		it("are kept through a row insert, a row delete and an unrelated merge", async () => {
+			expect(merged((await edited(fixture, sheet => [insertRow(sheet)]))["xl/worksheets/sheet1.xml"])).toEqual(moved(1, 0))
+			expect(
+				merged(
+					(await edited(fixture, sheet => [{ type: "axis.delete", sheet, axis: "rows", at: 0, count: 1 }]))[
+						"xl/worksheets/sheet1.xml"
+					]
+				)
+			).toEqual(moved(-1, 0))
+			expect(
+				merged(
+					(await edited(fixture, sheet => [{ type: "merge.cells", sheet, ranges: [area(9, 0, 10, 1)], mode: "merge" }]))[
+						"xl/worksheets/sheet1.xml"
+					]
+				)
+			).toEqual([...refs, "A10:B11"])
+		})
+
+		it("do not allow an overlap added to them", async () => {
+			const workbook = await openWorkbook(buildFixture(fixture))
+			const sheet = await workbook.load(0)
+
+			sheet.merges = Uint32Array.from([...sheet.merges, 20, 0, 21, 1, 21, 1, 22, 2])
+			workbook.changes.sheetSection(0, "mergeCells")
+
+			expect(await saveXlsx({ opc: workbook.opc, workbook })).toMatchObject({ ok: false, reason: "reference" })
+		})
+
+		it.each([
+			{ after: "", deleted: false },
+			{ after: ", their own deleted after", deleted: true }
+		])("go to another sheet with their cells$after", async ({ deleted }) => {
+			const { session, info } = await openFixture(fixture)
+			const [one, two] = info.sheets.map(sheet => sheet.id) as [SheetId, SheetId]
+			const cut = await session.query("copy", { sheet: one, range: area(2, 2, 4, 4), cut: true })
+
+			if ("refused" in cut) throw new Error("copy refused")
+
+			changeOf(await session.command({ type: "clipboard.paste", sheet: two, at: { row: 0, col: 0 }, text: cut.text, clip: cut.clip }))
+
+			if (deleted) changeOf(await session.command({ type: "sheet.delete", sheet: one }))
+
+			const saved = parts(await savedBytes(session))
+
+			session.close()
+			expect(saved["xl/worksheets/sheet1.xml"] === undefined).toBe(deleted)
+			expect(merged(saved["xl/worksheets/sheet1.xml"])).toEqual([])
+			expect(merged(saved["xl/worksheets/sheet2.xml"])).toEqual(moved(-2, -2))
+		})
+
+		it("are copied with their sheet", async () => {
+			const saved = await edited(fixture, sheet => [{ type: "sheet.duplicate", sheet }])
+
+			expect(merged(saved["xl/worksheets/sheet3.xml"])).toEqual(refs)
+		})
+	})
+
+	it("saves a sheet with thousands of repeated merges after a row insert", async () => {
+		const refs = Array.from({ length: 20_000 }, () => '<mergeCell ref="C3:D4"/>').join("")
+		const saved = await edited(
+			{ sheets: [{ name: "One", body: `<sheetData/><mergeCells count="20000">${refs}</mergeCells>` }] },
+			sheet => [insertRow(sheet)]
+		)
+
+		expect(saved["xl/worksheets/sheet1.xml"]?.split('<mergeCell ref="C4:D5"/>')).toHaveLength(20_001)
+	})
+
+	describe("a style past the last cell format", () => {
+		const cell =
+			'<sheetData><row r="1"><c r="A1" s="50"><v>1</v></c><c r="B1"><v>2</v></c></row><row r="2" s="44" customFormat="1"><c r="B2"><v>3</v></c></row></sheetData>'
+		const column =
+			'<cols><col min="1" max="1" width="9" style="44"/></cols><sheetData><row r="1"><c r="B1"><v>2</v></c></row></sheetData>'
+		const one = (body: string) => ({ sheets: [{ name: "One", body }, { name: "Two" }] })
+		const bold = (sheet: SheetId, range: SheetRange): SheetCommand => ({
+			type: "format.apply",
+			sheet,
+			ranges: [range],
+			patch: { bold: true }
+		})
+
+		it("is kept in a cell or a row as others in it change or move", async () => {
+			const typed = await edited(one(cell), sheet => [
+				{
+					type: "cells.set",
+					sheet,
+					cells: cells([
+						[0, 1, "5"],
+						[1, 1, "6"]
+					])
+				}
+			])
+
+			expect(typed["xl/worksheets/sheet1.xml"]).toContain('<c r="A1" s="50"><v>1</v></c><c r="B1"><v>5</v></c>')
+			expect(typed["xl/worksheets/sheet1.xml"]).toContain('<row r="2" s="44" customFormat="1"><c r="B2"><v>6</v></c>')
+
+			const moved = await edited(one(cell), sheet => [insertRow(sheet), bold(sheet, area(1, 1))])
+
+			expect(moved["xl/worksheets/sheet1.xml"]).toContain('<c r="A2" s="50"><v>1</v></c>')
+		})
+
+		it("is kept in a column, and taken by a cell typed into it", async () => {
+			const inserted = await edited(one(column), sheet => [{ type: "axis.insert", sheet, axis: "cols", at: 0, count: 1 }])
+
+			expect(inserted["xl/worksheets/sheet1.xml"]).toMatch(/<col [^>]*min="2"[^>]*style="44"/)
+
+			const typed = await edited(one(column), sheet => [{ type: "cells.set", sheet, cells: cells([[2, 0, "7"]]) }])
+
+			expect(typed["xl/worksheets/sheet1.xml"]).toContain('<c r="A3" s="44"><v>7</v></c>')
+		})
+
+		it("is copied with its sheet, which may go", async () => {
+			const saved = await edited(one(cell), sheet => [
+				{ type: "sheet.duplicate", sheet },
+				{ type: "sheet.delete", sheet }
+			])
+
+			expect(saved["xl/worksheets/sheet3.xml"]).toContain('<c r="A1" s="50">')
+		})
+
+		it("is noted for as many indexes as a workbook can have formats", async () => {
+			const rows = Array.from({ length: 70 }, (_, row) => {
+				const written = Array.from({ length: 1000 }, (_, col) => `<c r="${cellRef(row, col)}" s="${100 + row * 1000 + col}"/>`)
+
+				return `<row r="${row + 1}">${written.join("")}</row>`
+			})
+			const workbook = await openWorkbook(buildFixture(one(`<sheetData>${rows.join("")}</sheetData>`)))
+
+			await workbook.load(0)
+
+			expect(workbook.sourceDanglingStyles.size).toBe(MAX_CELL_XFS)
+		})
+
+		it("is refused where the source has none by that index", async () => {
+			const workbook = await openWorkbook(buildFixture(one(cell)))
+			const sheet = await workbook.load(0)
+
+			sheet.store.setCell(0, 0, CellKind.NUMBER, 1, 51, -1)
+			workbook.changes.sheetRows(0)
+
+			expect(await saveXlsx({ opc: workbook.opc, workbook })).toMatchObject({ ok: false, reason: "reference" })
+		})
+	})
+
+	it.each([
+		{ label: "a repeated id", records: '<numFmt numFmtId="164" formatCode="0.0"/><numFmt numFmtId="164" formatCode="0.00"/>' },
+		{ label: "no code", records: '<numFmt numFmtId="164" formatCode="0.0"/><numFmt numFmtId="165"/>' },
+		{ label: "no valid id", records: '<numFmt numFmtId="164" formatCode="0.0"/><numFmt numFmtId="x" formatCode="0.00"/>' }
+	])("keeps a number format record with $label through a format edit", async ({ records }) => {
+		const section = `<numFmts count="2">${records}</numFmts>`
+		const saved = await edited(
+			{
+				sheets: [{ name: "One", body: '<sheetData><row r="1"><c r="A1" s="1"><v>1</v></c></row></sheetData>' }],
+				styles: section + STYLES.replace('numFmtId="14"', 'numFmtId="164"')
+			},
+			sheet => [{ type: "format.apply", sheet, ranges: [area(0, 0)], patch: { bold: true } }]
+		)
+
+		expect(saved["xl/styles.xml"]).toContain(section)
+		expect(saved["xl/worksheets/sheet1.xml"]).toContain('<c r="A1" s="2">')
 	})
 })
 

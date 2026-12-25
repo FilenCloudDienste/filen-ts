@@ -286,11 +286,14 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 	const nextActive = sheets[shownAfter]
 	const results = document.shownResults.get(sheet)
 	const log = new CellLog()
+	const merges = entry.model?.sections.filter(section => section.name === "mergeCells") ?? []
 	let unselect: () => void = () => undefined
 
 	const forward = (): void => {
 		plan.apply()
 		sheets.splice(index, 1)
+
+		if (merges.length > 0) workbook.deletedMerges?.set(sheet, merges)
 
 		for (const name of parts) changeLog.removePart(name)
 
@@ -338,6 +341,7 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 			}
 
 			sheets.splice(index, 0, entry)
+			workbook.deletedMerges?.delete(sheet)
 			workbook.activeTab = activeBefore
 			plan.revert()
 			document.structureChanged()
