@@ -4,7 +4,7 @@ import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetCommandResult, type SheetRang
 import { openTextSession } from "../core/sheet/text"
 import { BORDER_SLOP, cellSpot, draggable, dragKeys, dropAt, onBorder, sameDrop } from "../react/sheet/cellDrag"
 import { equalBytes, parts, type Fixture } from "./xlsxWriteFixtures"
-import { firstTile, openFixture, savedBytes, tileEntry, changeOf } from "./sheetSessionFixtures"
+import { cells, firstTile, openFixture, savedBytes, tileEntry, changeOf } from "./sheetSessionFixtures"
 
 // Dragging the selection's border (cells.move), as Excel: a move (formulas referring to the moved cells follow them,
 // the moved formulas keep what they refer to), a copy (relative references move), an insert (the cells there shift,
@@ -148,6 +148,80 @@ describe("cells.move in a workbook", () => {
 		// The clipboard's copy still pastes as itself.
 		changeOf(await session.command({ type: "clipboard.paste", sheet, at: { row: 9, col: 9 }, text: copy.text, clip: copy.clip }))
 		expect(await inputAt(session, sheet, 9, 9)).toBe("3")
+		session.close()
+	})
+
+	it("copies a spill reference pushed off the sheet as #REF!, as any other reference", async () => {
+		const { session, sheet } = await opened()
+
+		await session.intent()
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet,
+				cells: cells([
+					[5, 0, "=SEQUENCE(3)"],
+					[9, 2, "=SUM(A6#)+1"],
+					[10, 2, "=SUM(One!A6#)+SUM(A6:A7)"]
+				])
+			})
+		)
+		changeOf(await session.command({ type: "cells.move", sheet, range: range(9, 2, 10, 2), to: { row: 0, col: 4 }, copy: true }))
+		expect(await textAt(session, sheet, 9, 2)).toBe("7")
+		expect([await textAt(session, sheet, 0, 4), await textAt(session, sheet, 1, 4)]).toEqual(["#REF!", "#REF!"])
+
+		const xml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+		expect(xml).toContain(">SUM(_xlfn.ANCHORARRAY(#REF!))+1</f>")
+		expect(xml).toContain(">SUM(_xlfn.ANCHORARRAY(One!#REF!))+SUM(#REF!)</f>")
+		session.close()
+	})
+
+	it("copies a file's formulas taking one value of a range pushed off the sheet, with the cells beside them", async () => {
+		const formulas = [
+			"C2:C4*2",
+			"LEN(C2:E2)",
+			"VLOOKUP(C2:C4,C2:D4,2,FALSE)",
+			"SUM(LEN(C2:C4))",
+			"_xlfn.SINGLE(C2:C4)",
+			"_xlfn.SINGLE(One!C2:C4)+_xlfn.SINGLE(_xlfn.ANCHORARRAY(C2))"
+		]
+		const { session, sheet } = await opened({
+			sheets: [
+				{
+					name: "One",
+					body: `<sheetData><row r="2"><c r="C2"><v>4</v></c></row><row r="10">${formulas.map((formula, index) => `<c r="${"ABCDEFG".charAt(index)}10"><f>${formula}</f><v>1</v></c>`).join("")}<c r="G10"><v>7</v></c></row></sheetData>`
+				}
+			]
+		})
+
+		await session.intent()
+
+		const copied = await session.query("copy", { sheet, range: range(9, 0, 9, 6), cut: false })
+
+		if ("refused" in copied) throw new Error("copy refused")
+
+		changeOf(await session.command({ type: "cells.move", sheet, range: range(9, 0, 9, 6), to: { row: 0, col: 7 }, copy: true }))
+		changeOf(await session.command({ type: "clipboard.paste", sheet, at: { row: 1, col: 7 }, text: copied.text, clip: copied.clip }))
+
+		for (const row of [0, 1])
+			expect(await Promise.all([7, 8, 9, 10, 11, 12, 13].map(col => textAt(session, sheet, row, col)))).toEqual([
+				...formulas.map(() => "#REF!"),
+				"7"
+			])
+
+		const xml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+		for (const row of ["1", "2"])
+			expect([...xml.matchAll(new RegExp(`<c r="[H-M]${row}"[^>]*><f[^>]*>(.*?)</f>`, "g"))].map(match => match[1])).toEqual([
+				"_xlfn.SINGLE(#REF!)*2",
+				"LEN(_xlfn.SINGLE(#REF!))",
+				"VLOOKUP(_xlfn.SINGLE(#REF!),#REF!,2,FALSE)",
+				"SUM(LEN(_xlfn.SINGLE(#REF!)))",
+				"_xlfn.SINGLE(#REF!)",
+				"_xlfn.SINGLE(One!#REF!)+_xlfn.SINGLE(_xlfn.ANCHORARRAY(#REF!))"
+			])
+
 		session.close()
 	})
 

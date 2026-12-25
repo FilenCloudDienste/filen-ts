@@ -47,7 +47,9 @@ function set(engine: FormulaEngine, a1: string, content: Typed): RecalculatedCel
 describe("OFFSET with computed arguments", () => {
 	it("keeps the engine's own OFFSET where every argument is an integer literal", () => {
 		expect(engineCellFormula("SUM(OFFSET(A1,0,0,2,1))")).toBe("=SUM(OFFSET(A1,0,0,2,1))")
-		expect(engineCellFormula("OFFSET(A1, -1, +2)")).toBe("=OFFSET(A1, -1, +2)")
+		expect(engineCellFormula("OFFSET(A2, -1, +2)")).toBe("=OFFSET(A2, -1, +2)")
+		// Off the grid: the engine would keep its #REF! for every row it is filled down.
+		expect(engineCellFormula("OFFSET(A1, -1, +2)")).toBe("=FILEN.OFFSET(A1, -1, +2)")
 		expect(engineCellFormula("A1:OFFSET(A1,2,0)")).toBe("=A1:OFFSET(A1,2,0)")
 		expect(engineCellFormula("OFFSET(A1,0,B1-1)")).toBe("=FILEN.OFFSET(A1,0,B1-1)")
 		expect(engineCellFormula("COUNTA(OFFSET(A1,,,3))")).toBe("=COUNTA(FILEN.OFFSET(A1,,,3))")
@@ -82,6 +84,20 @@ describe("OFFSET with computed arguments", () => {
 				11,
 				"!#VALUE!"
 			])
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	it("is an error where it leaves the grid, and in no other row it is filled down", () => {
+		const engine = build([
+			[1, "=OFFSET(A1,-1,0)"],
+			[2, "=OFFSET(A2,-1,0)"],
+			[3, "=OFFSET(A3,-1,0)"]
+		])
+
+		try {
+			expect([value(engine, "B1"), value(engine, "B2"), value(engine, "B3")]).toEqual(["!#REF!", 1, 2])
 		} finally {
 			engine.destroy()
 		}

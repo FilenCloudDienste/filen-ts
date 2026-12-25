@@ -30,6 +30,7 @@ describe("OpenFormula to Excel's grammar", () => {
 		expect(text("of:=SUM([$Sheet1.$A$1:.$A$3])")).toBe("SUM(Sheet1!$A$1:$A$3)")
 		expect(text("of:=SUM([.A:.A])")).toBe("SUM(A:A)")
 		expect(text("of:=SUM([.2:.3])")).toBe("SUM(2:3)")
+		expect(text("of:=SUM([$Sheet1.1:$Sheet3.3])")).toBe("SUM(Sheet1:Sheet3!1:3)")
 		expect(text("of:=['It''s'.A1]")).toBe("'It''s'!A1")
 		expect(text("of:=[.#REF!]+1")).toBe("#REF!+1")
 	})

@@ -1,4 +1,4 @@
-import { appendAll, spliceAll } from "../../arrays"
+import { spliceAll } from "../../arrays"
 import { partKey } from "../../opc/partNames"
 import type { Relationship } from "../../opc/relationships"
 import type { SheetId, SheetRange, SheetRefusal } from "../../sheet/protocol"
@@ -84,7 +84,7 @@ export interface RefPlan {
 	// What the plan holds to be undone.
 	readonly bytes: number
 	// The header cells naming the table columns the edit adds, each formatted as the cell at `styleFrom` (a column of the
-	// header row). The plan writes them, but for cells shifted in a band: it moves no cell then, and the caller does both.
+	// header row). The plan writes them, but for cells shifted in a band: it moves none of those (the caller does).
 	readonly headers: readonly TableHeader[]
 	// Of a folded plan (planRefEdit): the formula changes its apply and revert leave out.
 	readonly foldedFormulas: ReadonlyMap<SheetId, SheetFormulaPlan>
@@ -643,13 +643,10 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit, folded: boolean)
 		planSheet(workbook, entry, model, job, steps, formulaPlans, folded, touch)
 	}
 
-	const headers: TableHeader[] = []
+	const headers = shift === null || targetModel === null ? [] : tableHeaders(shift, [...tableShifts.values()])
 
-	if (shift !== null && targetModel !== null) {
-		if (shift.band === undefined) planCells(workbook, target, targetModel, shift, [...tableShifts.values()], steps, folded, touch)
-
-		appendAll(headers, tableHeaders(shift, [...tableShifts.values()]))
-	}
+	if (shift !== null && targetModel !== null && shift.band === undefined)
+		planCells(workbook, target, targetModel, shift, headers, steps, folded, touch)
 
 	// --- Defined names and the workbook's other children ---
 
@@ -1054,14 +1051,13 @@ function planCells(
 	entry: XlsxSheetEntry,
 	model: XlsxSheetModel,
 	shift: AxisShift,
-	tables: readonly TableShift[],
+	headers: readonly TableHeader[],
 	steps: Step[],
 	folded: boolean,
 	touch: (construct: RefConstruct) => void
 ): void {
 	const store = model.store as SheetStore
 	const strings = shift.type === "delete" ? sharedStringCells(model, shift) : 0
-	const headers = tableHeaders(shift, tables)
 
 	let snapshot: StoreSnapshot | null = null
 	// An insert of columns marks the rows it moves as changed, and so does the delete that reverts it: their flags as

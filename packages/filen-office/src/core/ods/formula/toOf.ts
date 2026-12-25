@@ -1,6 +1,13 @@
 import { SHEET_MAX_FORMULA_TEXT } from "../../sheet/protocol"
 import { columnName } from "../../sheet/refs/cellRef"
-import { referenceText, sheetSpanReferences, withoutPrefix, type RefArea, type SheetSpanReference } from "../../sheet/refs/formulaRefs"
+import {
+	optionalParameter,
+	referenceText,
+	sheetSpanReferences,
+	withoutPrefix,
+	type RefArea,
+	type SheetSpanReference
+} from "../../sheet/refs/formulaRefs"
 import { OPENFORMULA_NAMES } from "./functions.generated"
 import { translateFormula, type Translated } from "./toXlsx"
 
@@ -343,6 +350,9 @@ class Writer {
 				let j = at
 
 				while (j < to && isWord(text[j] ?? "") && this.spanAt(j) === undefined) j++
+
+				// OpenFormula has no optional LAMBDA parameter.
+				if (optionalParameter(text.slice(at, j)) !== null) return { refused: "reference" }
 
 				// A LET or LAMBDA name bare, as OpenFormula holds it (_xlpm. is SpreadsheetML's file syntax).
 				const word = withoutPrefix(text.slice(at, j))

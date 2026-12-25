@@ -28,6 +28,10 @@ function refusal(text: string): string {
 }
 
 describe("Formulas written as OpenFormula", () => {
+	it("refuses an optional LAMBDA parameter, which OpenFormula has none of", () => {
+		expect(refusal("_xlfn.LAMBDA(_xlpm.a,_xlop.b,_xlpm.a)")).toBe("reference")
+	})
+
 	it("writes LET and LAMBDA names bare, without SpreadsheetML's _xlpm. prefix", () => {
 		expect(written("_xlfn.LET(_xlpm.x,1,_xlpm.x+1)")).toBe("of:=COM.MICROSOFT.LET(x;1;x+1)")
 		expect(written("_xlfn.LAMBDA(_xlpm.a,_xlpm.b,_xlpm.a*_xlpm.b)")).toBe("of:=COM.MICROSOFT.LAMBDA(a;b;a*b)")

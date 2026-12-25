@@ -1,6 +1,6 @@
 import { functionPrefix, functionSupport, functionVolatility, sheetFunction } from "../functions/catalogue"
 import { columnIndex, columnName } from "./cellRef"
-import { CELL, COLUMN, ROW, isWordChar, readWord, skipQuoted } from "./scan"
+import { CELL, COLUMN, ROW, isSpace, isWordChar, readWord, skipQuoted } from "./scan"
 import type { AxisEdit } from "../model/edits"
 import { builtInName } from "../definedNames"
 import { MAX_COLUMNS, MAX_ROWS, type CellRange } from "../model/model"
@@ -128,8 +128,24 @@ function skipBracket(text: string, start: number): number {
 	return text.length
 }
 
+function pastSpace(text: string, start: number): number {
+	let index = start
+
+	while (isSpace(text.charCodeAt(index))) index++
+
+	return index
+}
+
+// Whether an error literal starts at an index, not the "#" of a spill range reference (A1#).
+function startsError(text: string, index: number): boolean {
+	return text.charCodeAt(index) === HASH && /[A-Za-z]/.test(text.charAt(index + 1))
+}
+
+// Past an error literal (#REF!, #N/A), or past the "#" alone where no letter follows it (A1#/2).
 function skipError(text: string, start: number): number {
 	let index = start + 1
+
+	if (!startsError(text, start)) return index
 
 	while (index < text.length) {
 		const code = text.charCodeAt(index)
@@ -265,7 +281,119 @@ function callPattern(names: Iterable<string>): RegExp {
 	return new RegExp(`(?<![\\w.])(?:_xlfn\\.)?(?:_xlws\\.)?(?:${namesPattern(names)})\\(`, "i")
 }
 
-// A function's name typed whole as an argument of a LAMBDA helper, as a file stores it: _xleta.SUM.
+// Where GROUPBY and PIVOTBY take their function; the other helpers take it last.
+const FUNCTION_ARGUMENT: ReadonlyMap<string, number> = new Map([
+	["GROUPBY", 2],
+	["PIVOTBY", 3]
+])
+
+// The index of a helper's function among its `count` arguments: the last where fewer are given than it takes.
+function functionArgument(helper: string, count: number): number {
+	return Math.min(FUNCTION_ARGUMENT.get(helper) ?? count, count - 1)
+}
+
+// The functions giving one of their arguments, and whether the argument at `index` of `count` is such a value.
+const CHOSEN_ARGUMENT: ReadonlyMap<string, (index: number, count: number) => boolean> = new Map([
+	["IF", (index: number) => index > 0],
+	["IFS", (index: number) => index % 2 === 1],
+	// The results, and the default after the last pair.
+	["SWITCH", (index: number, count: number) => index > 1 && (index % 2 === 0 || index === count - 1)],
+	["CHOOSE", (index: number) => index > 0]
+])
+const LET_CALL = callPattern(["LET"])
+
+// Whether a text is a worksheet function's name alone.
+function functionName(name: string): boolean {
+	return /^[A-Za-z][A-Za-z0-9.]*$/.test(name) && sheetFunction(name) !== undefined
+}
+
+function etaName(text: string): string {
+	const name = text.trim()
+
+	return text.replace(name, `${ETA_PREFIX}${name.toUpperCase()}`)
+}
+
+// The call a text is, white space around it aside: its function's name (upper case, without prefixes), its arguments, and
+// the text before and after them; null for anything else.
+function soleCall(
+	text: string
+): { readonly name: string; readonly args: readonly string[]; readonly head: string; readonly tail: string } | null {
+	const start = text.length - text.trimStart().length
+	const open = readWord(text, start)
+	const call = open > start && text.charCodeAt(open) === 40 ? callArguments(text, open) : null
+
+	return call === null || text.slice(call.end).trim() !== ""
+		? null
+		: {
+				name: bareFunctionName(text.slice(start, open)).toUpperCase(),
+				args: call.args,
+				head: text.slice(0, open + 1),
+				tail: text.slice(call.end - 1)
+			}
+}
+
+// An argument read as a function, as a file stores it: a function's name typed whole, the values IF, IFS, SWITCH and
+// CHOOSE choose from, and (`stacks`: GROUPBY's and PIVOTBY's) the items of one HSTACK or VSTACK. A condition, or any other
+// argument, is no function's name: a defined name may be spelled like one (Year).
+function etaValue(text: string, stacks: boolean): string {
+	if (functionName(text.trim())) return etaName(text)
+
+	const call = soleCall(text)
+	const stacked = call !== null && stacks && (call.name === "HSTACK" || call.name === "VSTACK")
+	const chosen = call === null ? undefined : CHOSEN_ARGUMENT.get(call.name)
+
+	if (call === null || (!stacked && chosen === undefined)) return storedEta(text)
+
+	const args = call.args.map((arg, index) =>
+		stacked ? etaValue(arg, false) : chosen?.(index, call.args.length) === true ? etaValue(arg, stacks) : storedEta(arg)
+	)
+
+	return `${call.head}${args.join(",")}${call.tail}`
+}
+
+// Whether a LET name (as prefixParameters writes it) is used as a function in `text`: called, or given to a LAMBDA
+// helper as its function.
+function usedAsFunction(name: string, text: string): boolean {
+	const key = name.toLowerCase()
+	const given = (value: string): boolean => {
+		if (value.trim().toLowerCase() === key) return true
+
+		const call = soleCall(value)
+		const chosen = call === null ? undefined : CHOSEN_ARGUMENT.get(call.name)
+		const stacked = call?.name === "HSTACK" || call?.name === "VSTACK"
+
+		return call !== null && call.args.some((arg, index) => (stacked || chosen?.(index, call.args.length) === true) && given(arg))
+	}
+	let index = 0
+
+	while (index < text.length) {
+		const code = text.charCodeAt(index)
+
+		if (code === QUOTE || code === APOSTROPHE) index = skipQuoted(text, index, code)
+		else if (code === BRACKET_OPEN) index = skipBracket(text, index)
+		else if (isWordChar(code)) {
+			const end = readWord(text, index)
+
+			if (text.charCodeAt(end) === 40) {
+				const word = text.slice(index, end)
+
+				if (word.toLowerCase() === key) return true
+
+				const helper = bareFunctionName(word).toUpperCase()
+				const args = HELPERS.has(helper) ? callArguments(text, end)?.args : undefined
+
+				if (args !== undefined && given(args[functionArgument(helper, args.length)] ?? "")) return true
+			}
+
+			index = end
+		} else index++
+	}
+
+	return false
+}
+
+// A function's name standing for a function, as a file stores it (_xleta.SUM): the function argument of a LAMBDA helper,
+// or among what that chooses from or stacks (etaValue), or the value of a LET name used as a function.
 function storedEta(formula: string): string {
 	let text = ""
 	let index = 0
@@ -273,8 +401,8 @@ function storedEta(formula: string): string {
 	while (index < formula.length) {
 		const code = formula.charCodeAt(index)
 
-		if (code === QUOTE || code === APOSTROPHE) {
-			const end = skipQuoted(formula, index, code)
+		if (code === QUOTE || code === APOSTROPHE || code === BRACKET_OPEN) {
+			const end = code === BRACKET_OPEN ? skipBracket(formula, index) : skipQuoted(formula, index, code)
 
 			text += formula.slice(index, end)
 			index = end
@@ -285,8 +413,8 @@ function storedEta(formula: string): string {
 		if (isWordChar(code)) {
 			const end = readWord(formula, index)
 			const word = formula.slice(index, end)
-			const call =
-				formula.charCodeAt(end) === 40 && HELPERS.has(bareFunctionName(word).toUpperCase()) ? callArguments(formula, end) : null
+			const name = formula.charCodeAt(end) === 40 ? bareFunctionName(word).toUpperCase() : ""
+			const call = name === "LET" || HELPERS.has(name) ? callArguments(formula, end) : null
 
 			if (call === null) {
 				text += word
@@ -295,12 +423,17 @@ function storedEta(formula: string): string {
 				continue
 			}
 
-			const args = call.args.map(arg => {
-				const name = arg.trim()
+			const given = functionArgument(name, call.args.length)
+			const args = call.args.map((arg, at) => {
+				if (name === "LET") {
+					if (at % 2 === 0 || at === call.args.length - 1) return storedEta(arg)
 
-				return /^[A-Za-z][A-Za-z0-9.]*$/.test(name) && sheetFunction(name) !== undefined
-					? arg.replace(name, `${ETA_PREFIX}${name.toUpperCase()}`)
-					: storedEta(arg)
+					return usedAsFunction((call.args[at - 1] ?? "").trim(), call.args.slice(at + 1).join(","))
+						? etaValue(arg, true)
+						: storedEta(arg)
+				}
+
+				return at === given ? etaValue(arg, FUNCTION_ARGUMENT.has(name)) : storedEta(arg)
 			})
 
 			text += `${word}(${args.join(",")})`
@@ -318,9 +451,25 @@ function storedEta(formula: string): string {
 
 const SINGLE_CALL = "_xlfn.SINGLE("
 
+// Calls nest 64 deep in a cell; each "@" is one. More of them, as a pasted text may hold, are no operand.
+const MAX_SINGLES = 64
+
 // The end of the operand starting at `start`, or `start` for none: a reference, a name (with the workbook and sheet
-// before it, Sheet1!MyName, and a table's brackets after it, Table1[Amount]) or a call with its arguments.
-function operandEnd(formula: string, start: number): number {
+// before it, Sheet1!MyName, and a table's brackets after it, Table1[Amount]), a call with its arguments (called in turn,
+// LAMBDA(x,x)(1)), a group in parentheses, an error (#REF!, what a lost reference becomes) or another "@" with its own.
+function operandEnd(formula: string, start: number, singles = 0): number {
+	if (formula.charCodeAt(start) === 40) return callArguments(formula, start)?.end ?? start
+	if (startsError(formula, start)) return errorEnd(formula, start)
+
+	if (formula.charCodeAt(start) === 64) {
+		if (singles === MAX_SINGLES) return start
+
+		const inner = pastSpace(formula, start + 1)
+		const end = operandEnd(formula, inner, singles + 1)
+
+		return end > inner ? end : start
+	}
+
 	const first = formulaParts(formula.slice(start))[0]
 
 	if (first !== undefined && typeof first !== "string" && first.ref.area !== null)
@@ -329,12 +478,21 @@ function operandEnd(formula: string, start: number): number {
 	const end = nameEnd(formula, start)
 
 	if (end < 0) return start
-	if (formula.charCodeAt(end) === 40) return callArguments(formula, end)?.end ?? end
 
-	return end
+	let stop = end
+
+	while (formula.charCodeAt(stop) === 40) {
+		const call = callArguments(formula, stop)
+
+		if (call === null) break
+
+		stop = call.end
+	}
+
+	return stop
 }
 
-// The implicit intersection operator as typed (@A1:A9, @INDEX(...)) as a file stores it: _xlfn.SINGLE(A1:A9).
+// The implicit intersection operator as typed (@A1:A9, @INDEX(...), @(A1:A9)) as a file stores it: _xlfn.SINGLE(A1:A9).
 // `keep` false: its operand alone.
 function storedIntersections(formula: string, keep = true): string {
 	let text = ""
@@ -371,10 +529,11 @@ function storedIntersections(formula: string, keep = true): string {
 		}
 
 		if (code === 64) {
-			const end = operandEnd(formula, index + 1)
+			const start = pastSpace(formula, index + 1)
+			const end = operandEnd(formula, start)
 
-			if (end > index + 1) {
-				const operand = storedIntersections(formula.slice(index + 1, end), keep)
+			if (end > start) {
+				const operand = storedIntersections(formula.slice(start, end), keep)
 
 				text += keep ? `${SINGLE_CALL}${operand})` : operand
 				index = end
@@ -466,7 +625,7 @@ function scopedName(part: RefPart): boolean {
 
 // What follows "#" after a reference or a name when it is a spill range operator rather than an error literal (#REF!).
 function spillsAt(text: string, at: number): boolean {
-	return text.charCodeAt(at) === HASH && !/^#[A-Z/0]/i.test(text.slice(at, at + 2))
+	return text.charCodeAt(at) === HASH && !/[A-Z]/i.test(text.charAt(at + 1))
 }
 
 // The names before "#" in a run of formula text outside any reference (SUM(MyName#)), as a file stores them:
@@ -503,7 +662,8 @@ function storedNameSpills(text: string): string {
 }
 
 // A spill range reference as typed (A1#, Sheet2!B3#, MyName#, Sheet2!MyName#) as a file stores it:
-// _xlfn.ANCHORARRAY(A1) ([MS-XLSX] 2.2.2).
+// _xlfn.ANCHORARRAY(A1) ([MS-XLSX] 2.2.2). After a range it is its last cell's (A1:B2# is A1:_xlfn.ANCHORARRAY(B2)), on
+// the range's sheet.
 function storedSpillReferences(formula: string): string {
 	const parts = formulaParts(formula)
 	let text = ""
@@ -530,6 +690,16 @@ function storedSpillReferences(formula: string): string {
 
 		if (oneCell(part) && spillsAt(after, 0)) {
 			text += `${ANCHOR_CALL}${written})${storedNameSpills(after.slice(1))}`
+			index++
+
+			continue
+		}
+
+		if (part.ref.area?.kind === "cell" && !part.ref.external && part.ref.lastSheet === null && spillsAt(after, 0)) {
+			const colon = part.areaText.indexOf(":")
+			const last = `${part.prefix}${part.areaText.slice(colon + 1)}`
+
+			text += `${part.prefix}${part.areaText.slice(0, colon + 1)}${ANCHOR_CALL}${last})${storedNameSpills(after.slice(1))}`
 			index++
 
 			continue
@@ -685,8 +855,9 @@ function formulaParts(text: string): Part[] {
 				index = skipBracket(text, end)
 			} else {
 				// A sheet named like a cell is always quoted, so an unquoted cell before ":" is a range's end
-				// (Jan!A1:B2:C3:Dec!D4), never a 3-D span's first sheet.
-				const lastEnd = next === 58 && point(text.slice(index, end))?.kind !== "cell" ? readWord(text, end + 1) : end
+				// (Jan!A1:B2:C3:Dec!D4), never a 3-D span's first sheet; nor is a LET name (_xlpm.x:Dec!D4).
+				const word = next === 58 ? text.slice(index, end) : ""
+				const lastEnd = next === 58 && point(word)?.kind !== "cell" && !isParameter(word) ? readWord(text, end + 1) : end
 
 				if (lastEnd > end + 1 && text.charCodeAt(lastEnd) === 33) {
 					index = emit(index, lastEnd + 1, text.slice(index, end), text.slice(end + 1, lastEnd), false)
@@ -741,13 +912,16 @@ export function sheetPrefix(sheet: string, lastSheet: string | null = null): str
 }
 
 // The formula with each reference `visit` returns something for replaced: a changed reference, or null
-// for #REF!. undefined keeps the reference as written.
+// for #REF!, a spill range reference (A1#) then as a file stores it (_xlfn.ANCHORARRAY(#REF!)): "#REF!#" is none.
+// undefined keeps the reference as written.
 function render(parts: readonly Part[], visit: (ref: FormulaRef, prefix: string) => FormulaRef | null | undefined): string {
 	let text = ""
+	let skip = 0
 
-	for (const part of parts) {
+	for (const [index, part] of parts.entries()) {
 		if (typeof part === "string") {
-			text += part
+			text += part.slice(skip)
+			skip = 0
 
 			continue
 		}
@@ -757,7 +931,11 @@ function render(parts: readonly Part[], visit: (ref: FormulaRef, prefix: string)
 		if (next === undefined) {
 			text += part.prefix + part.areaText
 		} else if (next === null) {
-			text += `${part.prefix}#REF!`
+			const after = parts[index + 1]
+			const spills = typeof after === "string" && spillsAt(after, 0)
+
+			text += spills ? `${ANCHOR_CALL}${part.prefix}#REF!)` : `${part.prefix}#REF!`
+			skip = spills ? 1 : 0
 		} else {
 			const prefix =
 				next.sheet === part.ref.sheet && next.lastSheet === part.ref.lastSheet
@@ -1705,8 +1883,8 @@ function bareFunctionName(name: string): string {
 }
 
 // Rewrites each word in a formula (outside strings, quoted sheet names and brackets), told whether it
-// calls a function.
-function mapWords(formula: string, map: (word: string, called: boolean) => string): string {
+// calls a function and where it stands.
+function mapWords(formula: string, map: (word: string, called: boolean, at: number) => string): string {
 	let text = ""
 	let index = 0
 
@@ -1727,7 +1905,7 @@ function mapWords(formula: string, map: (word: string, called: boolean) => strin
 			const end = readWord(formula, index)
 			const word = formula.slice(index, end)
 
-			text += map(word, formula.charCodeAt(end) === 40)
+			text += map(word, formula.charCodeAt(end) === 40, index)
 			index = end
 		} else {
 			text += formula[index] ?? ""
@@ -2125,6 +2303,9 @@ export function formulaInputs(formula: string): FormulaInputs {
 }
 
 const PARAMETER = "_xlpm."
+// What a file stores before an optional LAMBDA parameter's name where it is declared ([y]); its uses are _xlpm.y ([MS-XLSX]
+// 2.2.2 lambda-parameter-name).
+const OPTIONAL_PARAMETER = "_xlop."
 const SCOPES = /\b(?:LET|LAMBDA)\(/i
 
 // Calls a file stores that are no worksheet function of the catalogue's, and the engine-only functions they reach it
@@ -2176,17 +2357,68 @@ export function withoutPrefix(name: string): string {
 		: name
 }
 
-// Space, tab, line feed, carriage return: what may stand between a formula's tokens.
-function isSpace(code: number): boolean {
-	return code === 32 || code === 9 || code === 10 || code === 13
-}
-
 function nextCode(text: string, from: number): number {
 	let index = from
 
 	while (isSpace(text.charCodeAt(index))) index++
 
 	return text.charCodeAt(index)
+}
+
+// The name of an optional LAMBDA parameter as a file declares it (y of _xlop.y), or null for any other word.
+export function optionalParameter(word: string): string | null {
+	return word.length > OPTIONAL_PARAMETER.length && word.slice(0, OPTIONAL_PARAMETER.length).toLowerCase() === OPTIONAL_PARAMETER
+		? word.slice(OPTIONAL_PARAMETER.length)
+		: null
+}
+
+// Whether a reference may go on past the ":" after `end` (spaces aside) to the word there; its start, -1 for none.
+function afterColon(text: string, end: number): number {
+	let index = end
+
+	while (isSpace(text.charCodeAt(index))) index++
+
+	if (text.charCodeAt(index) !== 58) return -1
+
+	index++
+
+	while (isSpace(text.charCodeAt(index))) index++
+
+	return index
+}
+
+// Whether the word at `start` reads as a whole column (A of A:A); `bare`: without its _xlpm. prefix.
+function columnAt(text: string, start: number, bare = false): boolean {
+	const end = readWord(text, start)
+	const word = text.slice(start, end)
+
+	return end > start && point(bare ? withoutPrefix(word) : word)?.kind === "cols" && endsReference(text, end)
+}
+
+// Whether the word before the ":" before `index` (spaces aside) reads as a whole column.
+function columnBefore(text: string, index: number, bare = false): boolean {
+	let end = index - 1
+
+	while (isSpace(text.charCodeAt(end))) end--
+
+	end--
+
+	while (isSpace(text.charCodeAt(end))) end--
+
+	let start = end + 1
+
+	while (start > 0 && isWordChar(text.charCodeAt(start - 1))) start--
+
+	return columnAt(text, start, bare)
+}
+
+// Whether the word from `start` to `end` is an end of a range of two whole columns (A:A), as columnAt reads them.
+function columnEnd(text: string, start: number, end: number, bare = false): boolean {
+	if (!columnAt(text, start, bare)) return false
+
+	const past = afterColon(text, end)
+
+	return (past >= 0 && columnAt(text, past, bare)) || (significant(text, start - 1, true) === 58 && columnBefore(text, start, bare))
 }
 
 interface Scope {
@@ -2203,7 +2435,9 @@ interface Scope {
 
 // The names LET and LAMBDA bind, where declared and where used within their call, with the prefix a file
 // stores them with (Excel reads the bare name as a defined name). A name already prefixed stays as it is.
-// A word beside ":" is a range's end, and one before "(" a function, unless the name is bound and names no function.
+// A word before "(" is a function, unless the name is bound and names no function. One beside ":" is a name in scope as
+// any other (first:last), but where both ends read as whole columns (A:A), it reads as a cell, or it is an unquoted 3-D
+// reference's first sheet (Jan:Mar!A1). A LAMBDA's [y] declares y as optional: _xlop.y.
 export function prefixParameters(formula: string): string {
 	if (!SCOPES.test(formula)) return formula
 
@@ -2228,8 +2462,17 @@ export function prefixParameters(formula: string): string {
 
 		if (code === QUOTE || code === APOSTROPHE || code === BRACKET_OPEN) {
 			const end = code === BRACKET_OPEN ? skipBracket(formula, index) : skipQuoted(formula, index, code)
+			const optional =
+				code === BRACKET_OPEN && frame?.binds === "LAMBDA" && frame.fresh && nextCode(formula, end) === 44
+					? formula.slice(index + 1, end - 1).trim()
+					: ""
 
-			text += formula.slice(index, end)
+			// A structured reference ([Amount]) is an argument LAMBDA takes last alone.
+			if (PLAIN_NAME.test(optional)) {
+				frame?.names.set(optional.toLowerCase(), false)
+				text += `${OPTIONAL_PARAMETER}${optional}`
+			} else text += formula.slice(index, end)
+
 			index = end
 
 			if (frame !== undefined) frame.fresh = false
@@ -2245,7 +2488,12 @@ export function prefixParameters(formula: string): string {
 			const after = formula.charCodeAt(end)
 			const before = formula.charCodeAt(index - 1)
 			const called = after === 40
-			const reference = after === 33 || before === 33 || after === 58 || before === 58
+			const reference =
+				after === 33 ||
+				before === 33 ||
+				(after === 58 && (formula.charCodeAt(readWord(formula, end + 1)) === 33 || point(word)?.kind === "cell")) ||
+				(before === 58 && point(word)?.kind === "cell") ||
+				columnEnd(formula, index, end)
 			const bare = bareFunctionName(name).toUpperCase()
 			let bound = false
 
@@ -2267,10 +2515,12 @@ export function prefixParameters(formula: string): string {
 					ends === 44 &&
 					(frame.binds === "LAMBDA" || frame.argument % 2 === 0)
 				) {
-					if (frame.binds === "LAMBDA") frame.names.set(key, false)
+					const optional = frame.binds === "LAMBDA" ? optionalParameter(word) : null
+
+					if (frame.binds === "LAMBDA") frame.names.set(optional?.toLowerCase() ?? key, false)
 					else frame.pending = key
 
-					bound = true
+					bound = optional === null
 				} else {
 					const callable = lookup(key)
 
@@ -2326,7 +2576,7 @@ export function storedFormula(formula: string): string {
 	// After the LET and LAMBDA names are marked: a bound name in a helper's argument is no function's.
 	const bound = prefixParameters(operators)
 
-	return mapWords(HELPER_CALL.test(bound) ? storedEta(bound) : bound, (name, called) => {
+	return mapWords(HELPER_CALL.test(bound) || LET_CALL.test(bound) ? storedEta(bound) : bound, (name, called) => {
 		if (!called || name.startsWith("_")) return name
 
 		const prefix = prefixOf(name)
@@ -2336,7 +2586,9 @@ export function storedFormula(formula: string): string {
 }
 
 // A stored formula as the user reads and edits it: known prefixes left out (storedFormula puts them back).
-// A prefix on a function it does not know stays, so nothing is lost by editing.
+// A prefix on a function it does not know stays, so nothing is lost by editing, as do those of two LET names that would
+// read as whole columns (_xlpm.s:_xlpm.e), and of one that would read as a 3-D reference's first sheet
+// (_xlpm.start:Data!A9).
 export function shownFormula(formula: string): string {
 	if (!formula.includes("_xl")) return formula
 
@@ -2345,12 +2597,19 @@ export function shownFormula(formula: string): string {
 	const spills = /_xlfn\.ANCHORARRAY\(/i.test(operators) ? shownSpillReferences(operators) : operators
 	const trims = /_xlfn\._TRO_/i.test(spills) ? shownTrimReferences(spills) : spills
 
-	return mapWords(trims, (name, called) => {
+	return mapWords(trims, (name, called, at) => {
 		if (!called && name.length > ETA_PREFIX.length && name.slice(0, ETA_PREFIX.length).toLowerCase() === ETA_PREFIX)
 			return name.slice(ETA_PREFIX.length)
 
 		const unbound = withoutPrefix(name)
+		const optional = called ? null : optionalParameter(unbound)
 
+		if (optional !== null) return `[${optional}]`
+		if (unbound !== name && !called) {
+			const end = at + name.length
+
+			return joinsSheets(trims, end) || columnEnd(trims, at, end, true) ? name : unbound
+		}
 		if (unbound !== name || !called) return unbound
 
 		const bare = bareFunctionName(name)
@@ -2370,16 +2629,19 @@ const TRIM_FUNCTION = /^_TRO_(?:ALL|TRAILING|LEADING)$/
 // A reference's end beside a trim operator: a cell, a column or a row, with a sheet before the first. One after a
 // 3-D span's ":" (Sheet1:Sheet2!A1:.A9) or before a spill's "#" is left as typed (unstoredTrimReference).
 const TRIM_END = String.raw`\$?[A-Za-z]{1,3}\$?\d+|\$?[A-Za-z]{1,3}|\$?\d+`
+// A sheet's prefix as the grammar has it (sheetPrefix).
+const TRIM_SHEET = String.raw`'(?:[^']|'')+'!|[\p{L}_][\p{L}\p{N}_.]*!`
 const TRIM_OPERATOR = new RegExp(
-	String.raw`(^|[^A-Za-z0-9_.$!:'\]])((?:'(?:[^']|'')+'!|[A-Za-z_][\w.]*!)?(?:${TRIM_END}))(\.?):(\.?)(${TRIM_END})(?![\w.(!#])`,
-	"g"
+	String.raw`(^|[^\p{L}\p{N}\p{M}_.$!:'\]])((?:${TRIM_SHEET})?(?:${TRIM_END}))(\.?):(\.?)(${TRIM_END})(?![\p{L}\p{N}\p{M}_.(!#])`,
+	"gu"
 )
 
 // A stored trim call whose argument is a reference alone, shown as its operator: neither beside a range's ":", which
-// would join the reference to another, nor before "#".
+// would join the reference to another, nor before "#". A letter past ASCII may stand before the call: the text a sheet's
+// name was once cut by (Ü_xlfn._TRO_TRAILING(bersicht!A1:A9)) is shown as it was typed.
 const TRIM_STORED = new RegExp(
-	String.raw`(^|[^\w.:$!'\]])_xlfn\._TRO_(ALL|TRAILING|LEADING)\(((?:'(?:[^']|'')+'!|[A-Za-z_][\w.]*!)?(?:${TRIM_END})):(${TRIM_END})\)(?!\s*[:#])`,
-	"gi"
+	String.raw`(^|[^\w.:$!'\]])_xlfn\._TRO_(ALL|TRAILING|LEADING)\(((?:${TRIM_SHEET})?(?:${TRIM_END})):(${TRIM_END})\)(?!\s*[:#])`,
+	"giu"
 )
 
 // Typed trim references as a file stores them (_xlfn._TRO_ALL(A1:E10)).
@@ -2455,9 +2717,11 @@ export function holdsTrimReference(formula: string): boolean {
 const NAME_CHAR = /[\p{L}\p{N}_.]/u
 const SHEET_AFTER = /[\p{L}_][\p{L}\p{N}_.]*(?=!)/uy
 
-// Whether the ":" at `colon` spans a 3-D reference's sheets, as the reference grammar reads it: an unquoted sheet name
+// Whether a ":" at `colon` spans a 3-D reference's sheets, as the reference grammar reads it: an unquoted sheet name
 // before it and one followed by "!" after it.
 function joinsSheets(formula: string, colon: number): boolean {
+	if (formula.charCodeAt(colon) !== 58) return false
+
 	let start = colon
 
 	while (start > 0 && NAME_CHAR.test(formula.charAt(start - 1))) start--
@@ -2576,28 +2840,31 @@ export function manyCells(ref: FormulaRef): boolean {
 // before a range or a call that may give one (RANGE_CALLS, or a function `known` does not know) that is the whole
 // result, or in an argument that takes one value (`oneValue`), alone or in an operation (=@A1:A9*2, =LEN(@A1:A9)).
 // A range a function reads whole (SUM) is left as it is, as is anything inside an argument not known to take one
-// value. Shown as typed again, the formula means what it did. A defined name `named` knows as such a range (told the
-// sheet qualifying it, null for none) takes its @ as the range does.
+// value and anything at any depth inside one calculated as an array (`array`: SUMPRODUCT's). Shown as typed again, the
+// formula means what it did. A defined name `named` knows as such a range (told the sheet qualifying it, null for none)
+// takes its @ as the range does.
 export function legacyIntersections(
 	formula: string,
 	oneValue: (name: string, index: number) => boolean,
 	known: (name: string) => boolean,
-	named?: (name: string, sheet: string | null) => boolean
+	named?: (name: string, sheet: string | null) => boolean,
+	array: (name: string, index: number) => boolean = () => false
 ): string {
 	if (named === undefined && !formula.includes(":") && !formula.includes("(")) return formula
 
-	// One frame per open parenthesis: whether its current argument takes one value, and the call it belongs to; for a
-	// call of ARRAY_CALLS read for one value, where its name is in `text` (its @ goes there once a reference to more
+	// One frame per open parenthesis: whether its current argument takes one value, whether the call stands inside an
+	// argument calculated as an array, and the call it belongs to; for a call of ARRAY_CALLS read for one value, where its name is in `text` (its @ goes there once a reference to more
 	// than one cell is among its arguments: `ranged`).
 	interface Frame {
 		one: boolean
+		whole: boolean
 		call: string | null
 		argument: number
 		at: number
 		ranged: boolean
 	}
 
-	const frames: Frame[] = [{ one: true, call: null, argument: 0, at: -1, ranged: false }]
+	const frames: Frame[] = [{ one: true, whole: false, call: null, argument: 0, at: -1, ranged: false }]
 	let text = ""
 	let call: string | null = null
 	// Where the last call's name was written, and whether it is one of ARRAY_CALLS read for one value.
@@ -2618,7 +2885,7 @@ export function legacyIntersections(
 	}
 
 	for (const [at, part] of parts.entries()) {
-		const frame = frames.at(-1) ?? { one: false, call: null, argument: 0, at: -1, ranged: false }
+		const frame = frames.at(-1) ?? { one: false, whole: false, call: null, argument: 0, at: -1, ranged: false }
 		const before = parts[at - 1]
 
 		if (typeof part !== "string") {
@@ -2641,7 +2908,7 @@ export function legacyIntersections(
 
 		while (index < part.length) {
 			const code = part.charCodeAt(index)
-			const top = frames.at(-1) ?? { one: false, call: null, argument: 0, at: -1, ranged: false }
+			const top = frames.at(-1) ?? { one: false, whole: false, call: null, argument: 0, at: -1, ranged: false }
 
 			// A string, a quoted name or a structured reference's brackets (T[[#This Row],[x]]): whole, its commas no
 			// argument's.
@@ -2678,22 +2945,25 @@ export function legacyIntersections(
 				continue
 			}
 
-			if (code === 40)
+			if (code === 40) {
+				const whole = top.whole || (top.call !== null && array(top.call, top.argument))
+
 				frames.push({
-					one: call === null ? top.one : oneValue(call, 0),
+					one: call === null ? top.one : !whole && oneValue(call, 0),
+					whole,
 					call,
 					argument: 0,
 					at: call === null ? -1 : callAt,
 					ranged: false
 				})
-			else if (code === 123) frames.push({ one: false, call: null, argument: 0, at: -1, ranged: false })
+			} else if (code === 123) frames.push({ one: false, whole: false, call: null, argument: 0, at: -1, ranged: false })
 			else if ((code === 41 || code === 125) && frames.length > 1) {
 				frames.pop()
 
 				if (top.at >= 0 && top.ranged) text = `${text.slice(0, top.at)}@${text.slice(top.at)}`
 			} else if (code === 44 && top.call !== null) {
 				top.argument++
-				top.one = oneValue(top.call, top.argument)
+				top.one = !top.whole && oneValue(top.call, top.argument)
 			}
 
 			call = null
@@ -2788,9 +3058,32 @@ function nameEnd(text: string, start: number): number {
 	return index > start ? index : -1
 }
 
-// What may begin an operand right after a space, which between two operands intersects them.
-function startsOperand(code: number): boolean {
-	return isWordChar(code) || code === APOSTROPHE || code === BRACKET_OPEN || code === 40
+// What may begin a reference right after a space, which between two operands intersects them, or after "@": a lost
+// one (#REF!) and one of its own "@" too.
+function startsOperand(text: string, index: number): boolean {
+	const code = text.charCodeAt(index)
+
+	return isWordChar(code) || code === APOSTROPHE || code === BRACKET_OPEN || code === 40 || code === 64 || startsError(text, index)
+}
+
+// Past an error an operand starts with: a reference into a deleted sheet (#REF!A1) goes on past it.
+function errorEnd(text: string, start: number): number {
+	const end = skipError(text, start)
+
+	return text.charCodeAt(end - 1) === 33 && isWordChar(text.charCodeAt(end)) ? readWord(text, end) : end
+}
+
+// What a word an operand starts with may be: a number, which between ":" is a row's (3:3), or a truth value, neither a
+// reference on its own; else a name or a reference.
+type OperandKind = "number" | "value" | "reference"
+
+function wordKind(word: string): OperandKind {
+	const sheet = word.lastIndexOf("!") + 1
+
+	// Beside a trim operator's "." too (1.:.3).
+	if (point(word.slice(sheet).replace(/^\.|\.$/g, ""))?.kind === "rows") return "number"
+
+	return sheet === 0 && (/^(?:TRUE|FALSE)$/i.test(word) || /^[$.]?\d/.test(word)) ? "value" : "reference"
 }
 
 const ARRAY_NUMBER = /(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/y
@@ -2837,17 +3130,57 @@ function arrayEnd(text: string, start: number): number {
 
 // Whether a typed formula (without its "=") reads as one, as Excel's grammar has it: strings, quoted sheet
 // names and brackets closed, parentheses paired, an operand on either side of every operator, array
-// constants of constants only, and ";" only between an array's rows (an argument separator elsewhere, as
-// some locales type it, is not Excel's). Anything past the grammar (an unknown name, a wrong argument
-// count) is a result for the formula to show, not a reason to refuse it.
+// constants of constants only, a space between two references alone, "#" and "@" only where a file has a spelling for them
+// (ANCHORARRAY, SINGLE), and ";" only between an array's rows (an argument separator elsewhere, as some locales type it, is
+// not Excel's). Anything past the grammar (an unknown name, a wrong argument count) is a result for the formula to show,
+// not a reason to refuse it.
 export function wellFormedFormula(formula: string): boolean {
 	// Each open parenthesis: a call's, whose arguments may be left empty, or a group's.
-	const frames: ("call" | "group")[] = []
+	const frames: {
+		readonly kind: "call" | "group"
+		readonly start: number
+		readonly left: OperandKind | null
+		readonly meets: boolean
+	}[] = []
 	// Whether an operand comes next, rather than an operator; and whether, right after a call's "(" or
 	// ",", nothing may come instead (an argument left empty).
 	let operand = true
 	let empty = false
 	let index = 0
+	// The last operand read, a range as one: what it is, and where it starts.
+	let last = "value" as OperandKind
+	let start = 0
+	// The first end of the range whose ":" was read; whether the operand coming is an intersection's second. Both only
+	// until it is read.
+	let left: OperandKind | null = null
+	let meets = false
+
+	const begins = (at: number): void => {
+		if (left === null) start = at
+	}
+	const opens = (kind: "call" | "group"): void => {
+		frames.push({ kind, start, left, meets })
+		left = null
+		meets = false
+	}
+	// An operand ends at `end`. False where a range has it that is of no references or rows (A1:5), or it meets another
+	// and is no reference: a number may still be a row's (3:3).
+	const ends = (kind: OperandKind, end: number): boolean => {
+		// A row's number with its ":" to come, first or after a reference's ":" (A1:B2:3:4): a range of its own.
+		const row = kind === "number" && (left === null || left === "reference") && nextCode(formula, end) === 58
+
+		if (left !== null && !row && (kind === "value" || left !== kind)) return false
+
+		last = left === null || row ? kind : "reference"
+		left = null
+		operand = false
+
+		if (meets && last !== "reference") return row
+
+		meets = false
+
+		return true
+	}
 
 	while (index < formula.length) {
 		const code = formula.charCodeAt(index)
@@ -2856,8 +3189,13 @@ export function wellFormedFormula(formula: string): boolean {
 		if (isSpace(code)) {
 			while (isSpace(formula.charCodeAt(index))) index++
 
-			// Between two operands, a space is the intersection operator.
-			if (!operand && index < formula.length && startsOperand(formula.charCodeAt(index))) operand = true
+			// Between two references, a space is the intersection operator.
+			if (!operand && startsOperand(formula, index)) {
+				if (last !== "reference") return false
+
+				operand = true
+				meets = true
+			}
 
 			continue
 		}
@@ -2871,26 +3209,31 @@ export function wellFormedFormula(formula: string): boolean {
 
 			if (!operand || end < 0) return false
 
+			begins(index)
 			index = end
-			operand = false
+
+			if (!ends("value", index)) return false
 
 			continue
 		}
 
 		if (isWordChar(code) || code === APOSTROPHE || code === BRACKET_OPEN) {
-			const end = operand ? nameEnd(formula, index) : -1
+			let end = operand ? nameEnd(formula, index) : -1
 
+			// A 3-D reference's first sheet (Jan:Mar!1:3): one operand with what follows its ":".
+			if (end >= 0 && !formula.slice(index, end).includes("!") && joinsSheets(formula, end)) end = nameEnd(formula, end + 1)
 			if (end < 0) return false
 
+			const word = formula.slice(index, end)
+
+			begins(index)
 			index = end
 
 			if (formula.charCodeAt(index) === 40) {
-				frames.push("call")
+				opens("call")
 				index++
 				empty = true
-			} else {
-				operand = false
-			}
+			} else if (!ends(wordKind(word), index)) return false
 
 			continue
 		}
@@ -2905,18 +3248,27 @@ export function wellFormedFormula(formula: string): boolean {
 
 					if (end === index) return false
 
-					// A reference into a deleted sheet (#REF!A1) goes on past its error.
-					index = formula.charCodeAt(end - 1) === 33 && isWordChar(formula.charCodeAt(end)) ? readWord(formula, end) : end
-					operand = false
+					begins(index - 1)
+					index = errorEnd(formula, index - 1)
+
+					if (!ends(index === end ? "reference" : wordKind(formula.slice(end - 1, index)), index)) return false
+				} else if (
+					last !== "reference" ||
+					(storedSpillReferences(formula.slice(start, index)).endsWith("#") && !holdsTrimReference(formula.slice(start, index)))
+				) {
+					// Of one cell or a name alone: a file spells no other (one after a trim operator is unstoredTrimReference's to
+					// tell).
+					return false
 				}
 
 				break
 			case 40:
 				// A group, or a call on what a call returned (LAMBDA(x, x + 1)(2)).
 				if (operand) {
-					frames.push("group")
+					begins(index - 1)
+					opens("group")
 				} else if (formula.charCodeAt(index - 2) === 41) {
-					frames.push("call")
+					opens("call")
 					operand = true
 					empty = true
 				} else {
@@ -2924,18 +3276,23 @@ export function wellFormedFormula(formula: string): boolean {
 				}
 
 				break
-			case 41:
-				if ((operand && !(frame === "call" && allowsEmpty)) || frames.pop() === undefined) return false
+			case 41: {
+				if ((operand && !(frame?.kind === "call" && allowsEmpty)) || frames.pop() === undefined || frame === undefined) return false
 
-				operand = false
+				start = frame.start
+				left = frame.left
+				meets = frame.meets
+
+				if (!ends("reference", index)) return false
 
 				break
+			}
 			case 44:
 				// An argument may be left empty; anywhere else a comma joins two operands.
-				if (operand && !(frame === "call" && allowsEmpty)) return false
+				if (operand && !(frame?.kind === "call" && allowsEmpty)) return false
 
 				operand = true
-				empty = frame === "call"
+				empty = frame?.kind === "call"
 
 				break
 			case 43:
@@ -2945,11 +3302,13 @@ export function wellFormedFormula(formula: string): boolean {
 				break
 			case 64:
 				// Implicit intersection, before what it applies to.
-				if (!operand) return false
+				if (!operand || !startsOperand(formula, pastSpace(formula, index))) return false
 
 				break
 			case 37:
 				if (operand) return false
+
+				last = "value"
 
 				break
 			case 42:
@@ -2971,6 +3330,8 @@ export function wellFormedFormula(formula: string): boolean {
 				}
 
 				operand = true
+
+				if (code === 58) left = last
 
 				break
 			default:
@@ -3457,8 +3818,9 @@ function resizedSumRanges(formula: string): string {
 	return out
 }
 
-// `sum` from its top-left cell with `range`'s size, or null when it already has it (or either spans whole rows or
-// columns, whose size the text does not give).
+// `sum` from its top-left cell with `range`'s size, or null when it already has it. Null too where either spans whole rows or
+// columns: a block written for one would move with the rows inserted above it where the whole column does not, so SUMIF and
+// AVERAGEIF read those at `range`'s size as they calculate (formula/functions/criteria.ts).
 function resizedArea(range: RefArea, sum: RefArea): RefArea | null {
 	if (range.kind !== "cell" || sum.kind !== "cell") return null
 
@@ -3770,9 +4132,11 @@ function unions(parts: readonly Part[]): string {
 }
 
 // Where a formula may hold what the engine cannot parse: OFFSET, which it resolves as it parses and so only with
-// integer literals, or a range with a function at an end (A1:INDEX(A:A,3), XLOOKUP(..):B9, A1:CHOOSE(..)), of which it
-// reads OFFSET's alone.
-const DYNAMIC_REFERENCE = /(?:OFFSET|INDEX|INDIRECT)\(|\)\s*:|:\s*[\p{L}_][\p{L}\p{N}_.]*\s*\(/iu
+// integer literals, or a range with a function or a LET name at an end (A1:INDEX(A:A,3), XLOOKUP(..):B9, A1:CHOOSE(..),
+// _xlpm.x:B9), of which it reads OFFSET's alone, or a deleted reference with its sheet or at an end of a range (S!#REF!,
+// #REF!:B9).
+const DYNAMIC_REFERENCE =
+	/[!:]#REF!|#REF!:|(?:OFFSET|INDEX|INDIRECT)\(|\)\s*:|:\s*[\p{L}_][\p{L}\p{N}_.]*\s*\(|:\s*_xlpm\.|_xlpm\.[^\s:(),]*\s*:/iu
 
 // The first sheet of an unquoted 3-D reference at the end of the text so far (Jan: of Jan:Mar!A1).
 const SPAN_START = /(?:^|[^\p{L}\p{N}_.$'])([\p{L}_][\p{L}\p{N}_.]*):$/u
@@ -3798,16 +4162,18 @@ interface Block {
 	readonly endCol: number
 }
 
-// The cell OFFSET(base, rows, cols) gives, with the literal arguments staticOffset takes.
-function offsetCell(args: readonly string[]): Block | null {
+// The cells OFFSET(base, rows, cols, height, width) gives, with literal arguments; null off the grid.
+function offsetCells(args: readonly string[]): Block | null {
 	const area = singleReference((args[0] ?? "").trim())?.area
 
 	if (area === null || area === undefined) return null
 
-	const row = area.startRow + Number((args[1] ?? "").trim())
-	const col = area.startCol + Number((args[2] ?? "").trim())
+	const startRow = area.startRow + Number((args[1] ?? "").trim())
+	const startCol = area.startCol + Number((args[2] ?? "").trim())
+	const endRow = startRow + Number((args[3] ?? "1").trim()) - 1
+	const endCol = startCol + Number((args[4] ?? "1").trim()) - 1
 
-	return { startRow: row, startCol: col, endRow: row, endCol: col }
+	return startRow < 0 || startCol < 0 || endRow >= MAX_ROWS || endCol >= MAX_COLUMNS ? null : { startRow, startCol, endRow, endCol }
 }
 
 // The block an end of a range spans: what a static OFFSET gives, or a literal reference's cells.
@@ -3844,7 +4210,8 @@ function oneCellReference(text: string): boolean {
 }
 
 // Whether the engine resolves OFFSET with these arguments as it parses (its handleOffsetHeuristic): a cell reference,
-// integer rows and cols, and positive integer height and width, each a literal.
+// integer rows and cols, and positive integer height and width, each a literal. One off the grid is no such: the engine
+// keeps what it resolved for every formula alike but for its place (filled down), the error of the first with it.
 function staticOffset(args: readonly string[]): boolean {
 	const [base, rows, cols, height, width] = args.map(arg => arg.trim())
 
@@ -3858,8 +4225,36 @@ function staticOffset(args: readonly string[]): boolean {
 		(height === undefined || (/^\d+$/.test(height) && Number(height) > 0)) &&
 		(width === undefined || (/^\d+$/.test(width) && Number(width) > 0)) &&
 		// The engine reads a block it resolves every address of: a larger one goes to OFFSET_FUNCTION, which refuses it.
-		Number(height ?? 1) * Number(width ?? 1) <= MAX_RANGE_CELLS
+		Number(height ?? 1) * Number(width ?? 1) <= MAX_RANGE_CELLS &&
+		offsetCells(args) !== null
 	)
+}
+
+// A reference Excel writes for cells that are gone, outside string literals and quoted sheet names: into a deleted
+// sheet (#REF!$A$1, #REF!A1:B2, #REF!$A:$A), to a sheet's deleted cells (S!#REF!, 'My Sheet'!#REF!), or both
+// (#REF!#REF!). The engine cannot read it, and Excel gives the error itself for it.
+const DEAD_REFERENCE =
+	/(?:'(?:[^']|'')*'|[A-Z_\u00C0-\uFFFF][\w.\u00C0-\uFFFF]*)!#REF!(?![\w.(!$:])|"(?:[^"]|"")*"|'(?:[^']|'')*'|#REF!(?:#REF!|\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)(?![\w.(!$:])/gi
+const DEAD_ERROR = /#REF!/i
+
+// A formula with each reference to cells that are gone spelled as the bare #REF! the engine reads: it (what reads it, a
+// defined name's) is calculated (#REF!, or what IFERROR makes of it), not held at a result the edit made stale.
+export function deadReferences(formula: string): string {
+	return DEAD_ERROR.test(formula)
+		? formula.replace(DEAD_REFERENCE, match => (match.startsWith('"') || match.endsWith("'") ? match : "#REF!"))
+		: formula
+}
+
+const REF = "#REF!"
+
+// A deleted reference up to `end`, what it was of left out: the engine reads the error alone.
+function deletedReference(end: number): Operand {
+	return { text: REF, end, call: null, args: "", staticCell: false, block: null }
+}
+
+// Whether a deleted reference stands at `at`, and not a deleted sheet's (#REF!A1).
+function deletedAt(text: string, at: number): boolean {
+	return text.startsWith(REF, at) && !isWordChar(text.charCodeAt(at + REF.length))
 }
 
 // The operand at `start`: a reference ('My Sheet'!A1, an end of A1:B2) or another word, or a function call, its
@@ -3868,17 +4263,23 @@ function dynamicOperand(text: string, start: number): Operand | null {
 	const code = text.charCodeAt(start)
 	let end: number
 
+	if (code === HASH) return deletedAt(text, start) ? deletedReference(start + REF.length) : null
+
 	if (code === APOSTROPHE) {
 		end = skipQuoted(text, start, APOSTROPHE)
 
 		if (text.charCodeAt(end) !== 33) return null
+		if (deletedAt(text, end + 1)) return deletedReference(end + 1 + REF.length)
 
 		end = readWord(text, end + 1)
 	} else if (isWordChar(code)) {
 		end = readWord(text, start)
 
-		if (text.charCodeAt(end) === 33) end = readWord(text, end + 1)
-		else if (text.charCodeAt(end) === 40) {
+		if (text.charCodeAt(end) === 33) {
+			if (deletedAt(text, end + 1)) return deletedReference(end + 1 + REF.length)
+
+			end = readWord(text, end + 1)
+		} else if (text.charCodeAt(end) === 40) {
 			const call = callArguments(text, end)
 
 			if (call !== null) {
@@ -3895,7 +4296,7 @@ function dynamicOperand(text: string, start: number): Operand | null {
 					call: name,
 					args,
 					staticCell,
-					block: staticCell ? offsetCell(call.args) : null
+					block: staticCell ? offsetCells(call.args) : null
 				}
 			}
 		}
@@ -3910,17 +4311,17 @@ function rangeEnd(operand: Operand): string {
 }
 
 // A formula's text with each OFFSET the engine cannot resolve as it parses given to OFFSET_FUNCTION, and each range
-// with a function at an end (A1:INDEX(A:A,3), INDIRECT("A1"):B2, A1:OFFSET(A1,B1,0)) to RANGE_FUNCTION. A range of
-// two references, or of a cell and an OFFSET the engine resolves to one, stays as written: the latter only within
-// MAX_RANGE_CELLS (the engine resolves it as it parses, and no later bound sees it), past it to RANGE_FUNCTION, which
-// refuses it.
+// with a function or a LET name at an end (A1:INDEX(A:A,3), INDIRECT("A1"):B2, A1:OFFSET(A1,B1,0), _xlpm.x:B2) to
+// RANGE_FUNCTION. A range of two references, or of a cell and an OFFSET the engine resolves to one, stays as written: the
+// latter only within MAX_RANGE_CELLS (the engine resolves it as it parses, and no later bound sees it), past it to
+// RANGE_FUNCTION, which refuses it.
 function dynamicReferences(text: string): string {
 	let out = ""
 	let index = 0
 
 	while (index < text.length) {
 		const code = text.charCodeAt(index)
-		let operand = code === QUOTE || code === HASH || code === BRACKET_OPEN ? null : dynamicOperand(text, index)
+		let operand = code === QUOTE || code === BRACKET_OPEN ? null : dynamicOperand(text, index)
 
 		if (operand === null) {
 			const end =
@@ -3944,8 +4345,14 @@ function dynamicReferences(text: string): string {
 
 			if (right === null) break
 
+			if (left.text === REF || right.text === REF) {
+				operand = deletedReference(right.end)
+
+				continue
+			}
+
 			const written =
-				(left.call === null && right.call === null) ||
+				(left.call === null && right.call === null && !isParameter(left.text) && !isParameter(right.text)) ||
 				(left.staticCell && (right.staticCell || (right.call === null && oneCellReference(right.text)))) ||
 				(right.staticCell && left.call === null && oneCellReference(left.text))
 			const offsetEnd = left.block !== null || right.block !== null
@@ -3967,6 +4374,54 @@ function dynamicReferences(text: string): string {
 	}
 
 	return out
+}
+
+// An OFFSET the engine resolves as it parses, in a formula as the engine takes it (engineFormula): the others are
+// OFFSET_FUNCTION's.
+const FIXED_OFFSET = /(?<![\w.])OFFSET\(/i
+
+// Whether a formula as the engine takes it holds an OFFSET the engine resolves as it parses.
+export function holdsFixedOffset(formula: string): boolean {
+	return FIXED_OFFSET.test(formula)
+}
+
+// The formula with each such OFFSET spelled as the reference the engine reads for it (A3 for OFFSET(A1,2,0)).
+function fixedOffsets(formula: string): string {
+	return outsideStrings(formula, text => {
+		let out = ""
+		let from = 0
+
+		for (const match of text.matchAll(/(?<![\w.])OFFSET\(/gi)) {
+			const call = callArguments(text, match.index + match[0].length - 1)
+			const base = call === null || !staticOffset(call.args) ? null : singleReference((call.args[0] ?? "").trim())
+			const cells = call === null || base === null ? null : offsetCells(call.args)
+
+			if (call === null || base === null || base.area === null || cells === null) continue
+
+			const area = areaText({ ...base.area, ...cells, range: call.args.length > 3 })
+
+			out += `${text.slice(from, match.index)}${base.sheet === null ? "" : sheetPrefix(base.sheet)}${area}`
+			from = call.end
+		}
+
+		return out + text.slice(from)
+	})
+}
+
+// A formula as the engine takes it, on `ownSheet`, after rows or columns of `target` were inserted or deleted, where the
+// engine has to be given it again: it moved the cells it had resolved an OFFSET to, but OFFSET counts from the cell it is
+// given (OFFSET(A1,2,0) is A3 whatever was inserted between them). `shifted` is the formula as shiftFormula gives it. Null
+// where the engine reads the same cells.
+export function repositionedOffsets(formula: string, shifted: string, ownSheet: string, target: string, edit: AxisEdit): string | null {
+	if (!FIXED_OFFSET.test(formula)) return null
+
+	const moved = shiftFormula(fixedOffsets(formula), ownSheet, target, edit)
+
+	// Of a range one end of which was deleted (S!A3:OFFSET(S!A6,-1,0)) the engine keeps the rest: given again.
+	if (!moved.cut && moved.formula === fixedOffsets(shifted)) return null
+
+	// One left without its cell (#REF!) or off the grid is OFFSET_FUNCTION's now.
+	return dynamicReferences(shifted)
 }
 
 // White space the engine reads past that may hide a range from the size bounds: beside a ":" (L1 : AO100000), or
@@ -4108,15 +4563,50 @@ function referenceOperators(formula: string): string {
 	return REFERENCE_OPERATOR.test(formula) ? unions(intersected(formulaParts(formula))) : formula
 }
 
+// A backslash HyperFormula's lexer would read as escaping what follows it, where that ends the literal (the quote) or
+// cannot be escaped (a line's end): the last of an odd run.
+const ESCAPING_BACKSLASH = /(?<!\\)(?:\\\\)*\\(?=$|[\n\r\u2028\u2029])/g
+
+// A string literal as HyperFormula reads it: Excel escapes a quote by doubling it and nothing by a backslash, HyperFormula
+// the other way round, so a doubled quote is spelled with CHAR(34) and an escaping backslash with CHAR(92).
+function engineLiteral(literal: string): string {
+	const inner = literal.slice(1, -1)
+	const backslashes = inner.includes("\\")
+
+	if (!backslashes && !inner.includes('""')) return literal
+
+	const terms: string[] = []
+
+	inner.split('""').forEach((piece, at) => {
+		let from = 0
+
+		if (at > 0) terms.push("CHAR(34)")
+
+		if (backslashes) {
+			for (const match of piece.matchAll(ESCAPING_BACKSLASH)) {
+				const end = match.index + match[0].length - 1
+
+				if (end > from) terms.push(`"${piece.slice(from, end)}"`)
+
+				terms.push("CHAR(92)")
+				from = end + 1
+			}
+		}
+
+		if (from === 0 || from < piece.length) terms.push(`"${piece.slice(from)}"`)
+	})
+
+	return terms.length === 1 && terms[0] === literal ? literal : `(${terms.join("&")})`
+}
+
 // Excel formula text as HyperFormula reads it, where only the spelling differs: function names lose the
 // _xlfn./_xlws. prefixes files store for newer functions, TRUE and FALSE become the functions HyperFormula
-// has for them, exponents take a lower-case "e", a string literal with a doubled quote is spelled with
-// CHAR(34) (HyperFormula has no escape for it; inside an array constant it is left to fail), and calls
-// that evaluate arrays are wrapped in ARRAYFORMULA. Intersections and unions of references are rewritten where the
-// text tells what they give (referenceOperators). What HyperFormula still cannot read (other intersections and
-// unions, structured and external references) fails to parse there, and the caller keeps the file's own
-// result. A defined name in `aliases` (upper case) is spelled as its alias: the engine reads some names Excel
-// takes (CustomCost1, R2D2) as references.
+// has for them, exponents take a lower-case "e", a doubled quote or an escaping backslash in a string literal is spelled
+// with CHAR (engineLiteral; inside an array constant, which holds no call, it is left to fail), and calls that evaluate
+// arrays are wrapped in ARRAYFORMULA. Intersections and unions of references are rewritten where the text tells what they
+// give (referenceOperators). What HyperFormula still cannot read (other intersections and unions, structured and external
+// references) fails to parse there, and the caller keeps the file's own result. A defined name in `aliases` (upper case)
+// is spelled as its alias: the engine reads some names Excel takes (CustomCost1, R2D2) as references.
 export function engineFormula(written: string, aliases?: ReadonlyMap<string, string>, lambdas?: ReadonlySet<string>): string {
 	const source = referenceOperators(rangeSpacing(written))
 	const trimmed = /_xlfn\._TRO_/i.test(source) ? engineTrimReferences(source) : source
@@ -4148,14 +4638,7 @@ export function engineFormula(written: string, aliases?: ReadonlyMap<string, str
 			const end = skipQuoted(formula, index, QUOTE)
 			const literal = formula.slice(index, end)
 
-			text +=
-				braces === 0 && literal.length > 2 && literal.slice(1, -1).includes('""')
-					? `(${literal
-							.slice(1, -1)
-							.split('""')
-							.map(piece => `"${piece}"`)
-							.join("&CHAR(34)&")})`
-					: literal
+			text += braces === 0 && literal.length > 2 ? engineLiteral(literal) : literal
 			index = end
 		} else if (code === APOSTROPHE) {
 			const end = skipQuoted(formula, index, APOSTROPHE)

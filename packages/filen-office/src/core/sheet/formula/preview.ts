@@ -4,7 +4,8 @@ import type { FormulaEngine } from "./formulaEngine"
 
 // Whether a typed formula (the file's syntax, without its "=") is one the engine can be given to calculate.
 export function previewable(formula: string): boolean {
-	return wellFormedFormula(formula) && !holdsBracket(formula)
+	// As stored: a LAMBDA's optional parameter ([y]) is then no bracket.
+	return wellFormedFormula(formula) && !(holdsBracket(formula) && holdsBracket(storedFormula(formula)))
 }
 
 // A typed formula (the file's syntax, without its "=") calculated on a sheet (by engine index) as the engine would

@@ -31,7 +31,7 @@ import { StyleLimitError, appendXf, reportLogged, restoreEngineCells, restoringE
 import { holdsLockedCell } from "./lockedCells"
 import { documentHeadings } from "./structure-view"
 import type { FormulaEngine, RecalculatedCell } from "../../sheet/formula/index"
-import { CellLog, rowState, type CellState } from "./history"
+import { CellLog, rowState, type CellState, type ShownResult } from "./history"
 import { SpanFold } from "./spanFold"
 
 // Rows and columns inserted or deleted, and sheets added and renamed. Every construct that refers to cells moves
@@ -220,7 +220,8 @@ export async function moveAxis(
 
 			const before = fold.take(sheet, formula)
 
-			if (before?.shown !== undefined) gone.touch(sheet, row, col, () => before, true)
+			if (before !== null && (before.shown !== undefined || document.state(sheet, row, col).shown !== undefined))
+				gone.touch(sheet, row, col, () => before, true)
 
 			const kind = store.formulas.kind(formula)
 
@@ -236,10 +237,12 @@ export async function moveAxis(
 	const cellNames = new Set(
 		type === "delete" ? document.workbook.definedNames.filter(name => absoluteCell(name.formula) !== null).map(nameKey) : []
 	)
+	// The results shown for deleted formulas the file keeps none for, given back on undo.
+	let deletedShown: ReadonlyMap<number, ShownResult> = new Map()
 	const forward = (): void => {
 		apply()
 		document.nameCellsMoved()
-		document.shiftShown(sheet, edit)
+		deletedShown = document.shiftShown(sheet, edit)
 		document.structureChanged()
 	}
 	// The engine live when the edit is made or redone, its index of the sheet then: one built since the edit (none
@@ -261,9 +264,9 @@ export async function moveAxis(
 				: live.engine.removeSliced(live.index, axis, at, count, clock)
 		)
 
-		if (headers.length === 0) return results
+		// The headers the plan writes for new table columns, to the engine empty cells: a formula over them reads them too.
+		if (headers.length === 0 || document.engine !== live.engine) return results
 
-		// The headers the plan writes for new table columns: a formula over them reads them too.
 		const written = headers.map(({ row, col }) => document.engineCell(model, row, col))
 
 		return [...results, ...document.guarded(() => live.engine.set(live.index, written))]
@@ -332,7 +335,7 @@ export async function moveAxis(
 		bytes += results
 	}
 
-	bytes += post.bytes + (inherited?.bytes ?? 0)
+	bytes += post.bytes + deletedShown.size * 48 + (inherited?.bytes ?? 0)
 	fold.moves++
 	report(changes)
 
@@ -358,6 +361,7 @@ export async function moveAxis(
 
 			document.nameCellsMoved()
 			document.shiftShown(sheet, inverse)
+			document.restoreShown(sheet, deletedShown)
 			await document.restoreLogSliced(gone, "before", clock)
 			document.structureChanged()
 			await document.loadTables()
@@ -686,9 +690,14 @@ function readsSheetOrder(document: XlsxDocument): boolean {
 }
 
 // Before an edit of the sheets' order or count: the engine built from the cells as they stand when none is live, only
-// where a formula reads that order. One built after the edit keeps those formulas' stored results.
-export async function engineBeforeOrder(document: XlsxDocument, changes: SheetChangeSink): Promise<void> {
-	if (document.engine === null && readsSheetOrder(document)) await document.engineBeforeRows(changes)
+// where a formula reads that order. One built after the edit keeps those formulas' stored results. `build`
+// (SheetReadContext.engine) builds it with what that shows sent as a change of its own, for an edit the session may yet
+// refuse; an edit's own changes then go with it.
+export async function engineBeforeOrder(document: XlsxDocument, changes: SheetChangeSink, build?: () => Promise<void>): Promise<void> {
+	if (document.engine !== null || !readsSheetOrder(document)) return
+
+	await build?.().catch(() => undefined)
+	await document.engineBeforeRows(changes)
 }
 
 // sheet.add: an empty worksheet at `index` (after the last by default), named as asked or "SheetN".

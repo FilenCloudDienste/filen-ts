@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest"
 import type { SheetCommandResult, SheetSessionApi } from "../core/sheet/protocol"
 import { parts, type Fixture, type FixtureSheet } from "./xlsxWriteFixtures"
-import { firstTile, openFixture, savedBytes, tileEntry, changeOf } from "./sheetSessionFixtures"
+import { openKeys, sheetBody } from "./sheetKeysFixtures"
+import { cells, firstTile, openFixture, savedBytes, tileEntry, tileTexts, changeOf } from "./sheetSessionFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
 
 // Rows and columns inserted and deleted, and sheets renamed, by the session's basic structure path: what moves
@@ -470,4 +471,81 @@ describe("sheet session: structure edits undone", () => {
 			session.close()
 		})
 	}
+
+	it("shows the results of deleted formulas the file keeps none for again", async () => {
+		const { session } = await openKeys({
+			sheets: [
+				{
+					name: "S",
+					body: sheetBody([
+						[1, "=A1+1"],
+						[3, "=A2+5"],
+						["=A1+A2", "=B2*2"]
+					])
+				}
+			]
+		})
+		const shown = async (): Promise<string[]> => [...tileTexts(await firstTile(session, 0)).values()]
+		const all = ["1", "2", "3", "8", "4", "16"]
+
+		await session.intent()
+		expect(await shown()).toEqual(all)
+
+		for (const [axis, at, left] of [
+			["rows", 2, ["1", "2", "3", "8"]],
+			["cols", 1, ["1", "3", "4"]]
+		] as const) {
+			changeOf(await session.command({ type: "axis.delete", sheet: 0, axis, at, count: 1 }))
+			expect(await shown()).toEqual(left)
+			changeOf(await session.undo())
+			expect(await shown()).toEqual(all)
+			changeOf(await session.redo())
+			expect(await shown()).toEqual(left)
+			changeOf(await session.undo())
+			expect(await shown()).toEqual(all)
+		}
+
+		// Followed as any other after it.
+		changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[1, 0, "4"]]) }))
+		expect(await shown()).toEqual(["1", "2", "4", "9", "5", "18"])
+		session.close()
+	})
+
+	it("shows the results of formulas deleted at several spans at once again, those a span before changed among them", async () => {
+		const { session } = await openKeys({
+			// A2 reads row 4, which is deleted before its own.
+			sheets: [{ name: "S", body: sheetBody([[1, "=A1+1"], ["=A1+A4", "=A2*2"], [3, "=A3+5"], ["=A1*4", "=A5+1"], [5]]) }]
+		})
+		const shown = async (): Promise<string[]> => [...tileTexts(await firstTile(session, 0)).values()]
+		const all = ["1", "2", "5", "10", "3", "8", "4", "6", "5"]
+		const left = ["1", "2", "3", "8", "5"]
+
+		await session.intent()
+		expect(await shown()).toEqual(all)
+		changeOf(
+			await session.command({
+				type: "axis.delete",
+				sheet: 0,
+				axis: "rows",
+				spans: [
+					{ at: 1, count: 1 },
+					{ at: 3, count: 1 }
+				]
+			})
+		)
+		expect(await shown()).toEqual(left)
+
+		for (const [step, texts] of [
+			["undo", all],
+			["redo", left],
+			["undo", all]
+		] as const) {
+			changeOf(await session[step]())
+			expect(await shown()).toEqual(texts)
+		}
+
+		changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[0, 0, "2"]]) }))
+		expect(await shown()).toEqual(["2", "3", "10", "20", "3", "8", "8", "6", "5"])
+		session.close()
+	})
 })

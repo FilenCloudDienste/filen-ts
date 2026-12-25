@@ -1,4 +1,12 @@
-import { CellError, EmptyValue, FunctionArgumentType, SimpleRangeValue, type FunctionPlugin, type ImplementedFunctions } from "hyperformula"
+import {
+	CellError,
+	EmptyValue,
+	ErrorType,
+	FunctionArgumentType,
+	SimpleRangeValue,
+	type FunctionPlugin,
+	type ImplementedFunctions
+} from "hyperformula"
 import { CRITERION_FUNCTION } from "../../functions/engineNames"
 import {
 	criteriaGroup,
@@ -11,6 +19,7 @@ import {
 	type CriteriaRange,
 	type Positions
 } from "../criteriaCache"
+import { recordRead } from "./indirect"
 import {
 	divError,
 	ERROR_TEXT,
@@ -19,6 +28,8 @@ import {
 	rawNumber,
 	SheetFunctionPlugin,
 	valueError,
+	wholeSize,
+	type PluginAst,
 	type PluginCall,
 	type PluginScalar,
 	type PluginState
@@ -155,6 +166,18 @@ interface Test {
 // The cell of a range at (row, col) of it.
 type Cells = (row: number, col: number) => PluginScalar
 
+// The cells SUMIF or AVERAGEIF reads of a sum_range of another size than its range (CriteriaFunctions.sized).
+interface SizedCells {
+	readonly area: CriteriaRange
+	readonly cells: Cells
+	// Whether the formula's own cell is among them: what they give is then that formula's alone.
+	readonly own: boolean
+	height(): number
+	width(): number
+}
+
+type Values = SimpleRangeValue | SizedCells
+
 // An error matches cells holding that error (COUNTIF(A:A,#N/A) counts them): its text as the criterion. One Excel does
 // not have stays the result.
 function criterionOf(criterion: PluginScalar): PluginScalar {
@@ -166,13 +189,14 @@ function rawCriterion(criterion: PluginScalar): string | boolean | number {
 	return typeof criterion === "string" || typeof criterion === "boolean" ? criterion : (rawNumber(criterion) ?? 0)
 }
 
-// The cells of an argument, `reads` of them read: the values its group holds in an array, else its range's cells straight
-// from the graph, without the copy its `data` makes at each call (a row array per row); an array computed, its data.
-function cellsOf(where: SimpleRangeValue, graph: CriteriaGraph, group: CriteriaGroup | null, operand: number, reads: number): Cells {
-	const width = where.width()
+// The cells of an argument, `reads` of them read: the values its group holds in an array, `width` to a row, else its
+// range's cells straight from the graph, without the copy its `data` makes at each call (a row array per row); an array
+// computed, its data.
+function cellsOf(where: Values, graph: CriteriaGraph, group: CriteriaGroup | null, operand: number, width: number, reads: number): Cells {
 	const values = group === null ? null : criteriaValues(graph, group, operand, reads)
 
 	if (values !== null) return (row, col) => (values[row * width + col] ?? EmptyValue) as PluginScalar
+	if (!(where instanceof SimpleRangeValue)) return where.cells
 
 	const range = where.range
 
@@ -339,22 +363,26 @@ export class CriteriaFunctions extends SheetFunctionPlugin {
 	// is calculated, which reports the error in its order.
 	private kept(
 		kind: string,
-		values: SimpleRangeValue,
+		values: Values,
 		conditions: readonly (SimpleRangeValue | PluginScalar)[],
 		calculate: (group: CriteriaGroup | null) => number | CellError
 	): number | CellError {
+		const sized = values instanceof SimpleRangeValue ? null : values
+
+		if (sized?.own === true) return calculate(null)
+
 		const height = values.height()
 		const width = values.width()
-		const ranges: CriteriaRange[] = []
+		const ranges: CriteriaRange[] = sized === null ? [] : [sized.area]
 		let key = kind
 
-		for (let index = -2; index < conditions.length; index += 2) {
+		for (let index = sized === null ? -2 : 0; index < conditions.length; index += 2) {
 			const range = index < 0 ? values : conditions[index]
 			const given = conditions[index + 1]
 			const criterion = given === undefined || given instanceof SimpleRangeValue ? undefined : criterionOf(given)
 
-			if (!(range instanceof SimpleRangeValue) || range.range === undefined || range.height() !== height || range.width() !== width)
-				return calculate(null)
+			if (!(range instanceof SimpleRangeValue) || range.range === undefined) return calculate(null)
+			if (sized === null && (range.height() !== height || range.width() !== width)) return calculate(null)
 
 			ranges.push({ sheet: range.range.sheet, top: range.range.start.row, left: range.range.start.col, height, width })
 
@@ -383,7 +411,7 @@ export class CriteriaFunctions extends SheetFunctionPlugin {
 
 	// The conditions (range, criterion pairs) as tests over ranges of `values`' size, or the error they give: ranges of
 	// another size #VALUE!, a criterion the engine cannot read #VALUE!.
-	private tests(values: SimpleRangeValue, conditions: readonly (SimpleRangeValue | PluginScalar)[]): Test[] | CellError {
+	private tests(values: Values, conditions: readonly (SimpleRangeValue | PluginScalar)[]): Test[] | CellError {
 		const height = values.height()
 		const width = values.width()
 		const tests: Test[] = []
@@ -393,7 +421,7 @@ export class CriteriaFunctions extends SheetFunctionPlugin {
 			const given = conditions[index + 1]
 
 			if (!(range instanceof SimpleRangeValue) || given === undefined || given instanceof SimpleRangeValue) return valueError()
-			if (range.height() !== height || range.width() !== width) return valueError()
+			if (values instanceof SimpleRangeValue && (range.height() !== height || range.width() !== width)) return valueError()
 
 			const criterion = criterionOf(given)
 
@@ -424,7 +452,7 @@ export class CriteriaFunctions extends SheetFunctionPlugin {
 	// condition are the only ones the others are compared at; where it is the only one, `count` is given their number
 	// and none is visited.
 	private matching(
-		values: SimpleRangeValue,
+		values: Values,
 		conditions: readonly (SimpleRangeValue | PluginScalar)[],
 		group: CriteriaGroup | null,
 		visit: (value: PluginScalar) => CellError | undefined,
@@ -458,8 +486,8 @@ export class CriteriaFunctions extends SheetFunctionPlugin {
 		const reads = found === null ? values.height() * width : found.count
 		const bySlot: Cells[] = []
 		// Operands of one range share its cells, whose reads count once.
-		const operandCells = (range: SimpleRangeValue, operand: number): Cells =>
-			(bySlot[group?.slots[operand] ?? operand] ??= cellsOf(range, this.graph, group, operand, reads))
+		const operandCells = (range: Values, operand: number): Cells =>
+			(bySlot[group?.slots[operand] ?? operand] ??= cellsOf(range, this.graph, group, operand, width, reads))
 		const cells = operandCells(values, 0)
 		const others = tests
 			.filter(test => test !== finding)
@@ -493,7 +521,7 @@ export class CriteriaFunctions extends SheetFunctionPlugin {
 
 	// The sum of the numbers among the cells meeting the criteria, the first error among them its result ("SUMIF
 	// function": text, logical values and empty cells are left out).
-	private summed(values: SimpleRangeValue, conditions: readonly (SimpleRangeValue | PluginScalar)[]): number | CellError {
+	private summed(values: Values, conditions: readonly (SimpleRangeValue | PluginScalar)[]): number | CellError {
 		return this.kept("sum", values, conditions, group => {
 			let total = 0
 
@@ -513,7 +541,7 @@ export class CriteriaFunctions extends SheetFunctionPlugin {
 
 	// The mean of the numbers among the cells meeting the criteria, #DIV/0! when there are none ("AVERAGEIF function",
 	// "AVERAGEIFS function": empty and non-numeric cells are left out).
-	private averaged(values: SimpleRangeValue, conditions: readonly (SimpleRangeValue | PluginScalar)[]): number | CellError {
+	private averaged(values: Values, conditions: readonly (SimpleRangeValue | PluginScalar)[]): number | CellError {
 		return this.kept("average", values, conditions, group => {
 			let total = 0
 			let count = 0
@@ -553,6 +581,51 @@ export class CriteriaFunctions extends SheetFunctionPlugin {
 		})
 	}
 
+	// The cells SUMIF and AVERAGEIF read of their sum_range: from its upper-left cell with `range`'s size (support.microsoft.com
+	// "SUMIF function"). One of another size (the text gives most of them one size: refs/formulaRefs.ts resizedSumRanges) is
+	// read in place, the cells past those the engine linked recorded as read (indirect.ts); #VALUE! for no reference. Beside
+	// a whole column, which the engine reads only as far as its own cells reach, as far as the sum_range's sheet does.
+	private sized(range: SimpleRangeValue, values: SimpleRangeValue | undefined, ast: PluginCall, state: PluginState): Values | CellError {
+		const arg: PluginAst | undefined = ast.args[2]
+
+		if (values === undefined || arg === undefined) return range
+		if (values.height() === range.height() && values.width() === range.width()) return values
+
+		const area = this.referenceArea(arg, state)
+
+		if (area instanceof CellError) return area
+		if (area === null) return valueError()
+
+		const graph = this.graph
+		const { sheet, startRow, startCol } = area
+		const whole = wholeSize(range)
+		const rows = whole?.rows ?? range.height()
+		const cols = whole?.cols ?? range.width()
+		const height = Math.max(range.height(), Math.min(rows, this.dependencyGraph.getSheetHeight(sheet) - startRow))
+		const width = Math.max(range.width(), Math.min(cols, this.dependencyGraph.getSheetWidth(sheet) - startCol))
+		const own = state.formulaAddress
+
+		recordRead(own, { sheet, startRow, startCol, endRow: startRow + rows - 1, endCol: startCol + cols - 1 })
+		// What is recorded does not move with inserted or deleted rows and columns: calculated again at each.
+		if (state.formulaVertex !== undefined) this.dependencyGraph.markAsDependentOnStructureChange(state.formulaVertex)
+
+		return {
+			area: { sheet, top: startRow, left: startCol, height, width },
+			own:
+				own.sheet === sheet &&
+				own.row >= startRow &&
+				own.row < startRow + height &&
+				own.col >= startCol &&
+				own.col < startCol + width,
+			height: () => height,
+			width: () => width,
+			cells: (row, col) =>
+				own.sheet === sheet && own.row === startRow + row && own.col === startCol + col
+					? new CellError(ErrorType.CYCLE)
+					: (graph.getScalarValue({ sheet, row: startRow + row, col: startCol + col }) as PluginScalar)
+		}
+	}
+
 	countif(ast: PluginCall, state: PluginState): unknown {
 		return this.runFunction(ast.args, state, this.metadata("COUNTIF"), (range: SimpleRangeValue, criterion: PluginScalar) =>
 			this.counted(range, [range, criterion])
@@ -572,8 +645,11 @@ export class CriteriaFunctions extends SheetFunctionPlugin {
 			ast.args,
 			state,
 			this.metadata("SUMIF"),
-			(range: SimpleRangeValue, criterion: PluginScalar, values: SimpleRangeValue | undefined) =>
-				this.summed(values ?? range, [range, criterion])
+			(range: SimpleRangeValue, criterion: PluginScalar, values: SimpleRangeValue | undefined) => {
+				const cells = this.sized(range, values, ast, state)
+
+				return cells instanceof CellError ? cells : this.summed(cells, [range, criterion])
+			}
 		)
 	}
 
@@ -591,8 +667,11 @@ export class CriteriaFunctions extends SheetFunctionPlugin {
 			ast.args,
 			state,
 			this.metadata("AVERAGEIF"),
-			(range: SimpleRangeValue, criterion: PluginScalar, values: SimpleRangeValue | undefined) =>
-				this.averaged(values ?? range, [range, criterion])
+			(range: SimpleRangeValue, criterion: PluginScalar, values: SimpleRangeValue | undefined) => {
+				const cells = this.sized(range, values, ast, state)
+
+				return cells instanceof CellError ? cells : this.averaged(cells, [range, criterion])
+			}
 		)
 	}
 

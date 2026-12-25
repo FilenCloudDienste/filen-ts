@@ -1,7 +1,7 @@
 import { strFromU8, unzipSync } from "fflate"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { odsProof } from "../core/ods/write/save"
-import type { SheetCommand, SheetCommandResult } from "../core/sheet/protocol"
+import type { SheetCommand, SheetCommandResult, SheetEvent } from "../core/sheet/protocol"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { UnheldCollector, unheldDifference, type OdsUnheld, type UnheldItem } from "../core/ods/unheld"
 import { SourceAxis } from "../core/ods/write/axis"
@@ -96,6 +96,36 @@ describe("ODS formulas the model does not carry", () => {
 		const result = await run(session, { type: "axis.delete", sheet: sheets[0] ?? 0, axis: "cols", at: 2, count: 1 })
 
 		expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "unsupported", detail: "keptReferences" })
+		session.close()
+	})
+
+	it("refuses deleting the sheet it reads, results the file lacks shown all the same", async () => {
+		const events: SheetEvent[] = []
+		const missing = '<table:table-cell table:formula="of:=[.C1]*4"/>'
+		const body = sheet(DATA) + sheet(`<table:table-row>${kept("of:=FORMULA([$S.C5])")}${missing}${cell("9")}</table:table-row>`, "T")
+		const opened = await inThreadSheetHost().open(
+			odsBytes({ body }),
+			{ kind: "ods", slicing: IMMEDIATE, settings: { author: "Test" } },
+			event => events.push(event)
+		)
+
+		if (opened.kind !== "opened") throw new Error(opened.kind)
+
+		const { session, info } = opened
+		const [s = 0, t = 0] = info.sheets.map(entry => entry.id)
+		const texts = async (): Promise<string | undefined> => {
+			const [tile] = (await session.tiles(t, Uint32Array.of(0, 0))).tiles
+
+			return tile === undefined ? undefined : tileTexts(tile).get("0,1")
+		}
+
+		expect((await texts()) ?? "").toBe("")
+
+		const result = await run(session, { type: "sheet.delete", sheet: s })
+		const patches = events.flatMap(event => (event.type === "change" ? event.change.patches : []))
+
+		expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "unsupported", detail: "keptReferences" })
+		expect(patches.map(patch => tileTexts(patch).get("0,1"))).toContain("36")
 		session.close()
 	})
 

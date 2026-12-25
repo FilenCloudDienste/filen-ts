@@ -274,6 +274,22 @@ describe("whole-column references ending at their columns' cells", () => {
 		}
 	})
 
+	it("give the blank cell of a formula's own row or column past the cells", () => {
+		const typed = ["=B:B*2", "=-B:B", "=B:B%", '=B:B=""', '=B:B&"x"', "=LEN(B:B)", "=ABS(B:B)", "=IF(B:B>1,1,2)", "=2:2+1"]
+		const rows: EngineSheet["rows"] = [[null, 5], [1, 6], [], [null, null, null, ...typed]]
+		const built = engine(rows)
+
+		try {
+			expect(typed.map((_, index) => built.result(0, 3, 3 + index).value)).toEqual([0, 0, 0, true, "x", 0, 0, 2, 1])
+
+			built.set(0, [{ row: 3, col: 1, content: 7 }])
+
+			expect(typed.map((_, index) => built.result(0, 3, 3 + index).value)).toEqual([14, -7, 0.07, false, "7x", 1, 7, 1, 1])
+		} finally {
+			built.destroy()
+		}
+	})
+
 	// Excel's columns have 1,048,576 rows: a blank-matching criterion counts every empty one, as COUNTBLANK does.
 	it("count a whole column's blanks to its last row in COUNTIF, COUNTIFS and SUMPRODUCT, as COUNTBLANK does", () => {
 		const rows: EngineSheet["rows"] = [
