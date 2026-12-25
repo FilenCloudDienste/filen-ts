@@ -1,9 +1,11 @@
 import type { FreshOdpServices } from "../../odp/write/fresh"
-import type { Relationships } from "../../opc/index"
+import { Relationships } from "../../opc/index"
 import type { PptxParts } from "../../pptx/package"
 import { readBlipFill, readEffects, readFill, readLine, readTextBody, readXfrm, sourceRef, type ReadContext } from "../../pptx/read/drawing"
 import { styleOf } from "../../pptx/read/slide"
 import { G, partReader } from "../../pptx/read/xml"
+import { withHeldRelationships } from "../../pptx/write/carry"
+import { releasedMediaBytes } from "../../pptx/write/parts"
 import { compileCustomGeometry } from "../../drawingml/geometry/custom"
 import { evaluateGuides, textRect } from "../../drawingml/geometry/evaluate"
 import { GEOM_COMMAND_ARITY, GeomCommand, PATH_FILL_MASK, PATH_FILL_NAMES, PATH_NO_STROKE } from "../../drawingml/geometry/program"
@@ -12,6 +14,8 @@ import { drawingTheme, type DrawingTheme } from "../../drawingml/color"
 import { presentationChartObject } from "../../odp/write/chartObject"
 import { chartDocument, isHeldChart } from "../../presentation/edit/apply/chart"
 import { cm } from "../../odp/write/styles"
+import { diagramRelationshipOwner } from "../../presentation/edit/apply/smartart"
+import { isRawPart } from "../../presentation/edit/ops"
 import { themeFillStyle } from "../../presentation/background"
 import { forEachShape } from "../../presentation/shapes"
 import { effectiveClrMap, readTheme, themeOf, themeSlot } from "../../presentation/theme"
@@ -210,6 +214,20 @@ export function pptxServices(deck: Deck, parts: PptxParts, options: PptxServices
 	const drawings = new Map<string, XmlDocument>()
 	const diagrams = new WeakMap<ShapeNode, readonly ShapeNode[]>()
 	const documentOf = (part: string): XmlDocument | undefined => parts.document(part) ?? drawings.get(part)
+	// A part of the package within the XML budget, or one a save let go of that an undo put back on a slide: read from
+	// what is held of it until the next save writes it.
+	const xmlOf = async (part: string): Promise<XmlDocument | undefined> => {
+		const limit = parts.tally.budgets.xmlPartBytes
+		const entry = parts.opc.entry(part)
+
+		if (entry !== undefined) return entry.uncompressedSize > limit ? undefined : await parts.opc.xml(part)
+
+		const held = releasedMediaBytes(deck, part)?.bytes
+
+		return held === undefined || held.length > limit ? undefined : parseXml(held)
+	}
+	const relationshipsOf = async (part: string): Promise<Relationships> =>
+		withHeldRelationships(deck, part, parts.opc.has(part) ? await parts.opc.relationships(part.slice(1)) : new Relationships([]))
 	// A diagram's drawing: its cached part when that has shapes, else its layout (options.relayout), read once.
 	const drawingOf = async (
 		frame: SmartArtFrame,
@@ -218,32 +236,28 @@ export function pptxServices(deck: Deck, parts: PptxParts, options: PptxServices
 		key: string
 	): Promise<{ readonly part: string; readonly document: XmlDocument } | undefined> => {
 		const cached = frame.drawing
-		const entry = cached === undefined ? undefined : parts.opc.entry(cached)
+		const document = cached === undefined ? undefined : (drawings.get(cached) ?? (await xmlOf(cached)))
 
-		if (cached !== undefined && entry !== undefined && entry.uncompressedSize <= parts.tally.budgets.xmlPartBytes) {
-			const document = drawings.get(cached) ?? (await parts.opc.xml(cached))
+		if (cached !== undefined && document !== undefined && hasShapes(document)) {
+			drawings.set(cached, document)
 
-			if (hasShapes(document)) {
-				drawings.set(cached, document)
+			if (!relationships.has(cached)) relationships.set(cached, await relationshipsOf(cached))
 
-				if (!relationships.has(cached)) relationships.set(cached, await parts.opc.relationships(cached.slice(1)))
-
-				return { part: cached, document }
-			}
+			return { part: cached, document }
 		}
 
 		const markup = await options.relayout?.(frame, { w: xfrm.cx, h: xfrm.cy }, node)
 
-		if (markup === undefined || !parts.opc.has(frame.data)) return undefined
+		if (markup === undefined) return undefined
 
 		// Its shapes' relationships are the data part's; its src names a part of its own.
 		const part = `${frame.data}#${node.part}#${key}`
-		const document = parseXml(new TextEncoder().encode(markup))
+		const laidOut = parseXml(new TextEncoder().encode(markup))
 
-		drawings.set(part, document)
-		relationships.set(part, relationships.get(frame.data) ?? (await parts.opc.relationships(frame.data.slice(1))))
+		drawings.set(part, laidOut)
+		relationships.set(part, await relationshipsOf(diagramRelationshipOwner(deck, frame.data) ?? frame.data))
 
-		return { part, document }
+		return { part, document: laidOut }
 	}
 	// Chart parts, read in preload.
 	const charts = new Map<string, XmlDocument>()
@@ -395,9 +409,11 @@ export function pptxServices(deck: Deck, parts: PptxParts, options: PptxServices
 			return fill < 0 ? undefined : readBlipFill(context, fill)
 		},
 		async picture(part) {
-			if (!parts.opc.has(part)) return undefined
+			if (parts.opc.has(part)) return { bytes: await parts.opc.read(part), mediaType: parts.contentTypes.typeOf(part.slice(1)) ?? "" }
 
-			return { bytes: await parts.opc.read(part), mediaType: parts.contentTypes.typeOf(part.slice(1)) ?? "" }
+			const held = releasedMediaBytes(deck, part)
+
+			return held === undefined ? undefined : { bytes: held.bytes, mediaType: held.contentType }
 		},
 		diagram: shape => diagrams.get(shape),
 		// A chart frame's object (odp/write/chartObject.ts), from its part read in preload, its theme the slide's.
@@ -417,17 +433,34 @@ export function pptxServices(deck: Deck, parts: PptxParts, options: PptxServices
 				for (const part of theme === undefined ? [node.part] : [node.part, theme]) {
 					if (part === "" || relationships.has(part) || !parts.opc.has(part)) continue
 
-					relationships.set(part, await parts.opc.relationships(part.slice(1)))
+					relationships.set(part, await relationshipsOf(part))
 				}
+
+				// A shape an undo put back is read from held markup, which names the relationships of the slide it is on (for a
+				// slide no save wrote yet, those of the one it copies).
+				const held = new Set<string>()
+
+				forEachShape(node.shapes, ({ src }) => {
+					if (src?.format === "pptx" && isRawPart(src.part)) held.add(src.part)
+				})
+
+				if (held.size === 0) continue
+
+				const base = parts.opc.has(node.part) ? node.part : (node.src?.part ?? node.part)
+				const own = withHeldRelationships(deck, node.part, await relationshipsOf(base))
+
+				for (const part of held) relationships.set(part, own)
 			}
 
 			for (const node of deck.nodes.values()) {
 				for (const shape of framesOf(node.shapes, "chart")) {
 					const part = shape.frame?.kind === "chart" ? shape.frame.part : undefined
-					const entry = part === undefined || charts.has(part) || isHeldChart(part) ? undefined : parts.opc.entry(part)
 
-					if (part !== undefined && entry !== undefined && entry.uncompressedSize <= parts.tally.budgets.xmlPartBytes)
-						charts.set(part, await parts.opc.xml(part))
+					if (part === undefined || charts.has(part) || isHeldChart(part)) continue
+
+					const document = await xmlOf(part)
+
+					if (document !== undefined) charts.set(part, document)
 				}
 
 				const budget: DiagramRead = { next: maxId(node.shapes, 0) + 1, left: parts.tally.budgets.shapesPerSlide }

@@ -27,6 +27,7 @@ import {
 import type { CallContext, EngineSession, FindCapability } from "../engine"
 import { holdSlide, useSlide } from "./residency"
 import { pptxParts } from "./open/pptx"
+import { restoredPart } from "./smartart"
 import { viewParts, type ViewParts } from "./view"
 
 // Find across the deck, slide by slide in deck order. Per match, PRESENTATION_FIND_INTS ints: the slide's index in the
@@ -81,6 +82,7 @@ class Results {
 }
 
 interface Search {
+	readonly session: EngineSession
 	readonly matcher: Matcher
 	readonly results: Results
 	readonly scopes: ReadonlySet<string>
@@ -110,7 +112,7 @@ const TEXT_POINTS: ReadonlySet<string> = new Set(["node", "asst"])
 
 // The texts of a diagram's node and assistant points in data order; empty when the data part cannot be read. Kept in
 // `diagrams`, so one walk reads each data part once.
-async function diagramTexts(search: Pick<Search, "parts" | "clock" | "diagrams">, part: string): Promise<readonly string[]> {
+async function diagramTexts(search: Pick<Search, "session" | "parts" | "clock" | "diagrams">, part: string): Promise<readonly string[]> {
 	const held = search.diagrams.get(part)
 
 	if (held !== undefined) return held
@@ -121,7 +123,8 @@ async function diagramTexts(search: Pick<Search, "parts" | "clock" | "diagrams">
 	if (parts !== undefined) {
 		try {
 			const key = partKey(part)
-			const document = parts.document(part) ?? (parts.opc.has(key) ? await parts.opc.xml(key, search.clock) : undefined)
+			const document =
+				parts.document(part) ?? (parts.opc.has(key) ? await parts.opc.xml(key, search.clock) : restoredPart(search.session, part))
 			const model = document === undefined ? undefined : parseDataModel(document)
 
 			if (model !== undefined) {
@@ -205,6 +208,7 @@ export async function findInDeck(context: CallContext, query: string, options: F
 
 	const deck = context.session.deck
 	const search: Search = {
+		session: context.session,
 		matcher,
 		results,
 		scopes: options.scope === undefined ? ALL_SCOPES : new Set(options.scope),
@@ -252,7 +256,7 @@ async function searchSlide(search: Search, deck: Deck, node: SlideNode | undefin
 
 // SmartArt points' texts of `shapes` (groups entered), a line each, after the shapes' own (shapeText).
 async function diagramLines(
-	walk: Pick<Search, "parts" | "clock" | "diagrams">,
+	walk: Pick<Search, "session" | "parts" | "clock" | "diagrams">,
 	shapes: readonly ShapeNode[],
 	out: string[]
 ): Promise<void> {
@@ -266,7 +270,12 @@ async function diagramLines(
 // reached, never an edit state), yielding between slides once the slice is used.
 export async function textOfSlides(context: CallContext, from: number, to: number, maxChars: number): Promise<SlideTexts> {
 	const deck = context.session.deck
-	const walk = { parts: viewParts(deck), clock: sliceClock(context.slicing), diagrams: new Map<string, readonly string[]>() }
+	const walk = {
+		session: context.session,
+		parts: viewParts(deck),
+		clock: sliceClock(context.slicing),
+		diagrams: new Map<string, readonly string[]>()
+	}
 	const slides: { index: number; text: string; notes: string }[] = []
 	let room = Math.max(0, Math.trunc(maxChars))
 

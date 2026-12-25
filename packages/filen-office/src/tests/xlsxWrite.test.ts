@@ -4,7 +4,9 @@ import { Relationships } from "../core/opc/index"
 import { DEFAULT_FORMAT, DEFAULT_VIEW, FormulaTable, MAX_CELL_XFS, SheetStore, SheetStrings } from "../core/xlsx/read/index"
 import { CellKind, ColFlag, FormulaKind, RowFlag, XfApply, type XlsxFormula } from "../core/xlsx/model/types"
 import { planRefEdit } from "../core/xlsx/refs/index"
+import { ChangeLog } from "../core/xlsx/model/changes"
 import { rootTag } from "../core/xlsx/write/markup"
+import { freeRelationshipId } from "../core/xlsx/write/parts"
 import { saveXlsx } from "../core/xlsx/write/save"
 import { cellRef } from "../core/xlsx/write/text"
 import { decodeUtf8, encodeUtf8 } from "../core/xml/index"
@@ -638,6 +640,19 @@ describe("xlsx splice writer", () => {
 
 		expect(after.startsWith('<?xml version="1.0" encoding="UTF-8"  standalone="yes"?>')).toBe(true)
 		expect(after).toContain('<row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>3</v></c></row>')
+	})
+
+	it("numbers new relationships past ids too large to count on, each one its own", () => {
+		const ids = ["rId3", "rId4503599627370496", "rId4503599627370497", "rId9007199254740992", "rId99999999999999999999"]
+		const source = new Relationships(ids.map(id => ({ id, type: "t", target: "a.xml", external: false, partName: "a.xml" })))
+		const changes = new ChangeLog(() => source)
+		const added = Array.from({ length: 3 }, (_, k) => changes.addRelationship("b.xml", { type: "t", target: `${String(k)}.xml` }).id)
+		const taken = new Set(ids)
+		const free = [freeRelationshipId(taken), freeRelationshipId(taken), freeRelationshipId(taken)]
+
+		expect(added).toEqual(["rId4503599627370498", "rId4503599627370499", "rId4503599627370500"])
+		expect(free).toEqual(added)
+		expect(taken.size).toBe(ids.length + 3)
 	})
 
 	it("adds a sheet with its part, relationship and content type", async () => {

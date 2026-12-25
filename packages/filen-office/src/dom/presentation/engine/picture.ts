@@ -8,6 +8,7 @@ import {
 	sourcePictureSize,
 	type PictureFill
 } from "../../../core/presentation/edit/apply/picture"
+import { releasedMediaBytes } from "../../../core/pptx/write/parts"
 import { findShape } from "../../../core/presentation/edit/changes"
 import { PresentationError, type ShapeRef } from "../../../core/presentation/model"
 import { isRefused } from "../../../core/presentation/refusal"
@@ -58,13 +59,18 @@ async function imageSize(context: CallContext, fill: PictureFill | undefined): P
 	const key = partKey(fill.part)
 	const entry = parts?.opc.entry(key)
 
-	if (parts === undefined || entry === undefined || entry.uncompressedSize > MAX_SIZED_PICTURE_BYTES) return undefined
+	// One an undo put back after a save let it go: what is held of it.
+	const held = entry === undefined ? releasedMediaBytes(deck, fill.part)?.bytes : undefined
+
+	if (parts === undefined || (entry?.uncompressedSize ?? held?.length ?? Infinity) > MAX_SIZED_PICTURE_BYTES) return undefined
 
 	const archive = archiveOf(deck)
 	const size =
-		archive === undefined
-			? pictureSize(await parts.opc.read(key, context.slicing))
-			: await entryPictureSize(archive, entry, parts.contentTypes.typeOf(key))
+		entry === undefined
+			? pictureSize(held ?? new Uint8Array(0))
+			: archive === undefined
+				? pictureSize(await parts.opc.read(key, context.slicing))
+				: await entryPictureSize(archive, entry, parts.contentTypes.typeOf(key))
 
 	if (size === undefined || !(size.width > 0) || !(size.height > 0)) return undefined
 

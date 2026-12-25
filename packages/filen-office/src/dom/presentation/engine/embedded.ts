@@ -1,4 +1,5 @@
 import { embeddedFile, embeddedObjects } from "../../../core/opc/index"
+import { releasedMediaBytes } from "../../../core/pptx/write/parts"
 import { PresentationError } from "../../../core/presentation/model"
 import type { EmbeddedCapability } from "../engine"
 
@@ -18,11 +19,14 @@ export const embeddedCapability: EmbeddedCapability = {
 		return objects
 	},
 	embeddedFile: async (context, part) => {
-		const opc = context.session.package.opc
+		const { deck, package: opened } = context.session
+		const opc = opened.opc
+		// An object an undo put back after a save let it go is read from what is held of it.
+		const bytes = opc?.entry(part) === undefined ? releasedMediaBytes(deck, part)?.bytes : await opc.read(part, context.slicing)
 
-		if (opc === undefined || opc.entry(part) === undefined) return null
+		if (bytes === undefined) return null
 
-		const found = await embeddedFile(part, await opc.read(part, context.slicing))
+		const found = await embeddedFile(part, bytes)
 
 		if (context.signal.aborted) throw new PresentationError("aborted", "embeddedFile")
 

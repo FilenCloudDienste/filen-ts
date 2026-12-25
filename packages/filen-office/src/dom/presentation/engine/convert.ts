@@ -7,7 +7,6 @@ import {
 } from "../../../core/convert/presentation/index"
 import type { Slicing } from "../../../core/opc/index"
 import { PresentationError, type Deck } from "../../../core/presentation/model"
-import type { XmlDocument } from "../../../core/xml/index"
 import { packageSealer } from "../../encryption/seal"
 import { passwordOfficeKey } from "../../encryption/webCrypto"
 import type { ConvertCapability, EngineSession } from "../engine"
@@ -21,7 +20,7 @@ import { pptLosses } from "./open/ppt"
 import { pptxParts } from "./open/pptx"
 import { pptxSaveSource, sealPptx } from "./save"
 import { deckPassword } from "./password"
-import { relayoutDiagram } from "./smartart"
+import { diagramPart, relayoutDiagram } from "./smartart"
 import { AVERAGE_MEASURER } from "../../../core/smartart/relayout"
 
 // freshParts: the session's deck, unsaved edits included, written as a new package of the other format (or a
@@ -119,22 +118,16 @@ async function svgPng(svg: Uint8Array): Promise<Uint8Array | undefined> {
 // A diagram without a drawing cache laid out by the SmartArt engine from its parts (text measured by average
 // advances: the conversion runs without the view's measurer), its drawing markup as PowerPoint would cache it.
 function relayoutOf(session: EngineSession): PptxServicesOptions["relayout"] {
-	const parts = pptxParts(session.deck)
-
-	if (parts === undefined) return undefined
-
-	const xml = async (part: string): Promise<XmlDocument | undefined> => {
-		const name = part.replace(/^\//u, "")
-
-		return parts.opc.has(name) ? parts.opc.xml(name) : undefined
-	}
+	if (pptxParts(session.deck) === undefined) return undefined
 
 	return async (frame, box) => {
-		const [data, layout, style, colors] = await Promise.all([xml(frame.data), xml(frame.layout), xml(frame.style), xml(frame.colors)])
-
-		if (data === undefined || layout === undefined) return undefined
-
 		try {
+			const [data, layout, style, colors] = await Promise.all(
+				[frame.data, frame.layout, frame.style, frame.colors].map(part => diagramPart(session, part))
+			)
+
+			if (data === undefined || layout === undefined) return undefined
+
 			return relayoutDiagram({ data, layout, style, colors }, box, () => AVERAGE_MEASURER).drawingXml
 		} catch (error) {
 			if (error instanceof PresentationError && error.reason !== "aborted") return undefined

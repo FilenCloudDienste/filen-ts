@@ -1,6 +1,6 @@
 import { insertedPartId } from "../../../core/presentation/inserted"
 import { heldOdpMedia } from "../../../core/odp/write/save"
-import { releasedMediaBytes, releasedMediaRelationship } from "../../../core/pptx/write/parts"
+import { heldRelationships, releasedMediaBytes, releasedMediaRelationship } from "../../../core/pptx/write/parts"
 import { scriptForLanguage } from "../../../core/docx/theme/index"
 import { FontManager, logEmbeddedFontFailures, type FontRequest } from "../../../core/fonts/index"
 import { partKey, ZipError, type Relationships, type Slicing, type ZipEntry } from "../../../core/opc/index"
@@ -12,6 +12,7 @@ import { diagramRelationshipOwner } from "../../../core/presentation/edit/apply/
 import { foreignDesignPart } from "../../../core/presentation/edit/apply/design"
 import { prepareSlideMedia } from "../media"
 import { cloneModel } from "../../../core/presentation/edit/changes"
+import { isRawPart } from "../../../core/presentation/edit/ops"
 import { bodyShowsNumber } from "../../../core/presentation/slideNumbers"
 import {
 	bodyHasText,
@@ -19,6 +20,7 @@ import {
 	refused,
 	type Deck,
 	type Refused,
+	type ShapeNode,
 	type ShapeRef,
 	type SlideNode,
 	type SlideRef,
@@ -34,7 +36,7 @@ import { effectiveClrMap, resolveColor, themeOf, themeTypeface, toRgba, type Pre
 import type { DataPoint } from "../../../core/smartart/data"
 import { smartArtFontRequests, textAdapterMeasurer, type TextMeasurer } from "../../../core/smartart/measure"
 import { MeasureCache } from "../../../core/text/index"
-import type { XmlDocument } from "../../../core/xml/index"
+import { parseXml, type XmlDocument } from "../../../core/xml/index"
 import { XmlError } from "../../../core/xml/errors"
 import type { DocxFontFace } from "../../docx/protocol"
 import type { ShadedPng } from "../protocol"
@@ -193,7 +195,12 @@ function stateOf(session: EngineSession): ViewState {
 		xml: part => chartDocument(session.deck, part) ?? parts.document(part) ?? documents.get(partKey(part)) ?? undefined,
 		relationship(part, id) {
 			// A held diagram edit's pictures are its package data part's relationships; a held chart's, its home part's.
-			const owner = diagramRelationshipOwner(session.deck, part) ?? chartRelationshipOwner(session.deck, part) ?? part
+			// A shape's held markup (an undo's), the part the shape is on.
+			const owner =
+				diagramRelationshipOwner(session.deck, part) ??
+				chartRelationshipOwner(session.deck, part) ??
+				(isRawPart(part) ? shapeOwner(session.deck, part) : undefined) ??
+				part
 			const relationship = relationships.get(partKey(owner))?.byId(id)
 
 			if (relationship === undefined) {
@@ -211,7 +218,10 @@ function stateOf(session: EngineSession): ViewState {
 				? { target: relationship.target, external: true, type: relationship.type }
 				: { target: `/${relationship.partName}`, external: false, type: relationship.type }
 		},
-		contentType: part => insertedContentType(session.deck, part) ?? parts.contentTypes.typeOf(partKey(part)),
+		contentType: part =>
+			insertedContentType(session.deck, part) ??
+			parts.contentTypes.typeOf(partKey(part)) ??
+			releasedMediaBytes(session.deck, part)?.contentType,
 		budgets: parts.budgets,
 		...(session.options.chartText === undefined ? {} : { chartText: session.options.chartText }),
 		// EMF/WMF pictures and OLE previews, converted into the drawing by the renderer.
@@ -219,7 +229,11 @@ function stateOf(session: EngineSession): ViewState {
 			const key = partKey(part)
 			const entry = parts.opc.entry(key)
 
-			return entry === undefined || entry.uncompressedSize > limit ? undefined : await parts.opc.read(key)
+			if (entry !== undefined) return entry.uncompressedSize > limit ? undefined : await parts.opc.read(key)
+
+			const held = releasedMediaBytes(session.deck, part)?.bytes
+
+			return held === undefined || held.length > limit ? undefined : held
 		},
 		...(text === undefined ? {} : { layoutText: request => layoutRequest(parts, text, request) })
 	}
@@ -334,6 +348,16 @@ function smartArtHost(session: EngineSession, text: ViewText | undefined): Param
 	}
 }
 
+// The part a shape read from held markup (`raw`) is on.
+function shapeOwner(deck: Deck, raw: string): string | undefined {
+	const holds = (shapes: readonly ShapeNode[]): boolean =>
+		shapes.some(shape => shape.src?.part === raw || (shape.children !== undefined && holds(shape.children)))
+
+	for (const node of deck.nodes.values()) if (holds(node.shapes)) return node.part
+
+	return undefined
+}
+
 // A part the renderer reads as XML: an XML content type, pictures aside (an SVG picture is drawn from its bytes, and
 // Illustrator's carry an internal DTD subset the XML reader refuses).
 function isXml(type: string | undefined): boolean {
@@ -345,6 +369,19 @@ function isXml(type: string | undefined): boolean {
 async function readableXml(parts: ViewParts, key: string, slicing: Slicing): Promise<XmlDocument | null> {
 	try {
 		return await parts.opc.xml(key, slicing)
+	} catch (error) {
+		if (error instanceof XmlError) return null
+
+		throw error
+	}
+}
+
+// A held part as readableXml reads one of the package.
+function heldXml(parts: ViewParts, held: { readonly bytes: Uint8Array; readonly contentType: string }): XmlDocument | null {
+	if (!isXml(held.contentType) || held.bytes.length > parts.budgets.xmlPartBytes) return null
+
+	try {
+		return parseXml(held.bytes)
 	} catch (error) {
 		if (error instanceof XmlError) return null
 
@@ -439,7 +476,10 @@ async function prepare(context: CallContext, state: ViewState, ref: SlideRef): P
 		state.aheadOf.set(ref, own)
 	}
 
-	let frontier = levels.map(level => level.part)
+	// A slide no save wrote yet (a duplicate) names the relationships of the part it copies.
+	let frontier = levels.flatMap(({ part, src }) =>
+		src?.format !== "pptx" || src.part === part || isRawPart(src.part) ? [part] : [part, src.part]
+	)
 
 	for (let depth = 0; depth <= AHEAD_DEPTH && frontier.length > 0; depth++) {
 		const next: string[] = []
@@ -463,7 +503,17 @@ async function prepare(context: CallContext, state: ViewState, ref: SlideRef): P
 
 			users.add(ref)
 
-			if (!parts.opc.has(key)) continue
+			// What a save let go of for the part, or of it, while an undo may name it: read from what is held of it.
+			for (const relationship of heldRelationships(deck, part).values())
+				if (!relationship.external && !parts.opc.has(relationship.name)) next.push(`/${relationship.name}`)
+
+			if (!parts.opc.has(key)) {
+				const held = parts.document(part) === undefined && !state.documents.has(key) ? releasedMediaBytes(deck, part) : undefined
+
+				if (held !== undefined) state.documents.set(key, heldXml(parts, held))
+
+				continue
+			}
 
 			if (parts.document(part) === undefined && !state.documents.has(key)) {
 				const entry = parts.opc.entry(key)

@@ -1,4 +1,5 @@
 import { RELATIONSHIPS_NAMESPACE, type Relationship, type Relationships } from "../../opc/index"
+import { RelationshipIds } from "../../opc/relationships"
 import { XmlEditor, encodeUtf8, parseXml, utf8Part } from "../../xml/index"
 import { attr, qualify, rootTag } from "./markup"
 
@@ -32,15 +33,11 @@ export function editRelationships(source: Uint8Array | null, added: readonly Rel
 
 // The next "rId<n>" free of `taken`.
 export function freeRelationshipId(taken: Set<string>): string {
-	let highest = 0
+	const ids = new RelationshipIds()
 
-	for (const id of taken) {
-		const numbered = /^rId(\d+)$/.exec(id)
+	for (const id of taken) ids.take(id)
 
-		if (numbered !== null) highest = Math.max(highest, Number(numbered[1]))
-	}
-
-	const id = `rId${highest + 1}`
+	const id = ids.next()
 
 	taken.add(id)
 

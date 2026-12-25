@@ -110,6 +110,10 @@ export class RelationshipIds {
 		if (value <= COUNTED_ID_LIMIT) this.highest = Math.max(this.highest, value)
 	}
 
+	has(id: string): boolean {
+		return this.taken.has(id)
+	}
+
 	next(): string {
 		let id = `rId${String(++this.highest)}`
 

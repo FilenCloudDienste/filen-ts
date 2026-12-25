@@ -1,4 +1,4 @@
-import type { NewRelationship, Relationship, Relationships } from "../../opc/relationships"
+import { RelationshipIds, type NewRelationship, type Relationship, type Relationships } from "../../opc/relationships"
 import { partKey, resolvePartName } from "../../opc/partNames"
 import type { SheetId, SheetRange } from "../../sheet/protocol"
 import { XlsxReadError } from "../read/errors"
@@ -42,8 +42,8 @@ export class ChangeLog implements XlsxChangeLog {
 	private readonly calculated = new Map<SheetId, { startRow: number; startCol: number; endRow: number; endCol: number }>()
 	// Copies of sheets edited since open (sheetCopied): they hold what those edits left.
 	private readonly copiedEdits = new Set<SheetId>()
-	// Highest numeric rId handed out per source part (removed ones included), so an id is never reused.
-	private readonly highest = new Map<string, number>()
+	// The rIds taken per source part (removed ones included), so an id is never reused.
+	private readonly allocated = new Map<string, RelationshipIds>()
 	// Added relationships removed again, by source and identity, latest last: added once more without an id, each
 	// gets one of theirs back; readdRelationship puts back the very one a step recorded.
 	private readonly retired = new Map<string, Relationship[]>()
@@ -243,9 +243,9 @@ export class ChangeLog implements XlsxChangeLog {
 			return retired
 		}
 
-		let highest = this.highest.get(source)
+		let ids = this.allocated.get(source)
 
-		if (highest === undefined) {
+		if (ids === undefined) {
 			const existing = this.relationshipsOf(source)
 
 			if (existing === undefined) {
@@ -256,21 +256,17 @@ export class ChangeLog implements XlsxChangeLog {
 				)
 			}
 
-			highest = 0
+			ids = new RelationshipIds()
 
-			for (const { id } of existing.all) {
-				const numbered = /^rId(\d+)$/.exec(id)
+			for (const { id } of existing.all) ids.take(id)
 
-				if (numbered !== null) highest = Math.max(highest, Number(numbered[1]))
-			}
+			this.allocated.set(source, ids)
 		}
 
 		const taken = this.relationshipsOf(source)
-		let id = `rId${++highest}`
+		let id = ids.next()
 
-		while (taken?.byId(id) !== undefined) id = `rId${++highest}`
-
-		this.highest.set(source, highest)
+		while (taken?.byId(id) !== undefined) id = ids.next()
 
 		const external = relationship.external === true
 		const added: Relationship = {

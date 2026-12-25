@@ -17,8 +17,9 @@ import {
 	type ZipChanges
 } from "../../opc/index"
 import { DEFLATE_HELD, storedByType } from "../../opc/mediaPolicy"
+import { parseRelationships, RelationshipIds } from "../../opc/relationships"
 import { formerName, issuedNames, noteFormerName, noteIssuedNames } from "../../presentation/issuedNames"
-import { PresentationError } from "../../presentation/model"
+import { PresentationError, type SlideRef } from "../../presentation/model"
 import { noteRestoredMedia } from "../../presentation/restoredMedia"
 import { XmlEditor, XmlError, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, utf8Named, type XmlDocument } from "../../xml/index"
 import type { PartsApi, PptxPartKind } from "./types"
@@ -198,30 +199,16 @@ class RelationshipsEdit {
 	readonly removed = new Set<string>()
 	readonly retargeted = new Map<string, string>()
 	readonly added: PendingRelationship[] = []
-	private highest = 0
-	private readonly taken = new Set<string>()
-	private readonly given: Set<string> | undefined
+	private readonly ids = new RelationshipIds()
+	private readonly dropped: ReadonlySet<string>
 
-	// `given`: takes the ids numbered or dropped here (givenRelationshipIds).
-	constructor(source: string, base: readonly Relationship[], retired: Iterable<string> = [], given?: Set<string>) {
+	constructor(source: string, base: readonly Relationship[], retired: Iterable<string> = [], dropped: ReadonlySet<string> = new Set()) {
 		this.source = source
 		this.base = base
-		this.given = given
+		this.dropped = dropped
 
-		for (const relationship of base) this.claim(relationship.id)
-		for (const id of retired) this.claim(id)
-	}
-
-	private claim(id: string): void {
-		this.taken.add(id)
-		this.reserve(id)
-	}
-
-	// An id no new relationship is numbered with; one asked for by it still takes it.
-	reserve(id: string): void {
-		const numbered = /^rId(\d+)$/u.exec(id)
-
-		if (numbered !== null) this.highest = Math.max(this.highest, Number(numbered[1]))
+		for (const relationship of base) this.ids.take(relationship.id)
+		for (const id of retired) this.ids.take(id)
 	}
 
 	get changed(): boolean {
@@ -250,17 +237,11 @@ class RelationshipsEdit {
 	}
 
 	add(type: string, target: string, external: boolean, id?: string): string {
-		let next = id
+		let next = id === undefined || this.ids.has(id) ? this.ids.next() : id
 
-		if (next === undefined || this.taken.has(next)) {
-			next = `rId${String(++this.highest)}`
+		while (next !== id && this.dropped.has(next)) next = this.ids.next()
 
-			while (this.taken.has(next)) next = `rId${String(++this.highest)}`
-
-			this.given?.add(next)
-		}
-
-		this.claim(next)
+		this.ids.take(next)
 		this.added.push({ id: next, type, target, external })
 
 		return next
@@ -268,14 +249,12 @@ class RelationshipsEdit {
 
 	// A relationship under an id of its own that no live relationship has (a retired one an undo's markup names).
 	restore(type: string, target: string, id: string, external = false): void {
-		this.claim(id)
+		this.ids.take(id)
 		this.added.push({ id, type, target, external })
 	}
 
 	remove(id: string): void {
 		const index = this.added.findIndex(relationship => relationship.id === id)
-
-		this.given?.add(id)
 
 		if (index >= 0) this.added.splice(index, 1)
 		else this.removed.add(id)
@@ -341,6 +320,13 @@ export function relationshipsPartBytes(source: string, relationships: readonly P
 	return encodeUtf8(`${XML_DECLARATION}<Relationships xmlns="${RELS_NAMESPACE}">${lines.join("")}</Relationships>`)
 }
 
+interface Released {
+	// The owner's part key.
+	readonly owner: string
+	readonly relationship: PendingRelationship
+	readonly with?: string
+}
+
 interface AddedPart {
 	readonly name: string
 	readonly contentType: string
@@ -370,6 +356,9 @@ export interface RelatingWithId {
 	relationshipIds(type: string): readonly string[]
 	// The type of the emitted part's relationship `id`; undefined when it has none by that id.
 	relationshipType(id: string): string | undefined
+	// Whether relationship `id` of the emitted part, let go of by an earlier save, was to a part the package still has:
+	// another's by now (the slide this one was copied from).
+	heldToAnother(id: string): boolean
 }
 
 // What the session's history names, for the deck's next save (dom/presentation/prune.ts prunePlan.hold; undefined: not
@@ -395,9 +384,10 @@ function zipNameOf(part: string): string {
 // parts it had) is handed to another part.
 export { issuedNames as issuedPartNames } from "../../presentation/issuedNames"
 
-// Media a save let go of (a picture, a medium or an embedded object of the source deleted): what each owner related,
-// by its relationship id, with the part's bytes when the part left the package, while a step the history holds names
-// the part (an undo puts the shape back: the save writing it relates them again, the part re-added). By deck, then
+// Media a save let go of (a picture, a medium, an embedded object, a chart, a diagram or a link of the source deleted):
+// what each owner related, by its relationship id, with the part's bytes when the part left the package, while a step
+// the history holds names the part (an undo puts the shape back: the save writing it relates them again, the part
+// re-added). What a part that left related (a chart its workbook) is held with that part as its owner. By deck, then
 // owner part key.
 // A pasted element's relationships (carryRelationship) are held the same way, under the ids its markup names.
 interface ReleasedMedia {
@@ -409,29 +399,49 @@ interface ReleasedMedia {
 	readonly external?: true
 	// Related with the relationship of this id, which names its target (a pasted diagram's drawing, by its data part).
 	readonly with?: string
+	// A part the package never had (a damaged source): related again as it was.
+	readonly absent?: true
+	// Held for a copy of the slide it was held for: a part a copied slide gets its own copy of (copiedKind) is written as
+	// one.
+	readonly copied?: true
 }
 
 const releasedMedia = new WeakMap<object, Map<string, Map<string, ReleasedMedia>>>()
+
+// Whether a held relationship lacks the bytes of its part (a link's slide is no part of what holds it).
+function lacksBytes(media: ReleasedMedia): boolean {
+	return media.external !== true && media.bytes === undefined && relationshipKind(media.type) !== "slide"
+}
+
 // Relationship ids released media had, by deck and owner part key: never given to another relationship (an undo's
 // markup names them).
 const retiredIds = new WeakMap<object, Map<string, Set<string>>>()
+// Ids emits or a removal dropped a relationship of, by deck and owner part key: no new relationship is given one (an undo's markup
+// may name it still), but one an emit relates under that very id.
+const droppedIds = new WeakMap<object, Map<string, Set<string>>>()
 
-// Relationship ids the deck's saves numbered or dropped, by deck and owner part key: a save still uploading has them in
-// no package a paste could read them from, and an undo may name a dropped one again (a diagram's drawing, which only its
-// data names).
-const givenIds = new WeakMap<object, Map<string, Set<string>>>()
+// The slides the dropped ids related, by deck, then "<owner part key>|<id>".
+const droppedJumps = new WeakMap<object, Map<string, SlideRef>>()
 
-function givenIdsOf(deck: object, owner: string): Set<string> {
-	const owners = givenIds.get(deck) ?? new Map<string, Set<string>>()
-	const ids = owners.get(partKey(owner)) ?? new Set<string>()
+// The relationship kinds of media a slide's markup names (pictures, video, audio, embedded objects) and of the parts a
+// frame owns (its chart, its diagram's, its ink; a diagram's drawing goes with its data, releaseDrawings).
+const MEDIA_KINDS: ReadonlySet<string> = new Set(["image", "video", "audio", "media", "oleObject", "package", "hdphoto"])
+const FRAME_KINDS: ReadonlySet<string> = new Set([
+	"chart",
+	"diagramData",
+	"diagramLayout",
+	"diagramQuickStyle",
+	"diagramColors",
+	"customXml"
+])
+// Whether a relationship goes with the shape whose markup named it: a medium's (embedded or linked), a frame's part, a
+// link's address.
+function releasable({ type, external }: PendingRelationship): boolean {
+	const kind = relationshipKind(type) ?? ""
 
-	givenIds.set(deck, owners.set(partKey(owner), ids))
-
-	return ids
+	return MEDIA_KINDS.has(kind) || (external ? kind === "hyperlink" : type === CHARTEX || FRAME_KINDS.has(kind))
 }
 
-// The relationship kinds of media a slide's markup names (pictures, video, audio, embedded objects).
-const MEDIA_KINDS: ReadonlySet<string> = new Set(["image", "video", "audio", "media", "oleObject", "package", "hdphoto"])
 // The kinds whose parts are only ever streamed or read by range (core/opc/mediaPolicy.ts): never held as bytes.
 const STREAMED_KINDS: ReadonlySet<string> = new Set(["video", "audio", "media"])
 
@@ -450,6 +460,99 @@ export function releasedMediaRelationship(
 	return media === undefined ? undefined : { type: media.type, name: media.name, external: media.external === true }
 }
 
+// A part the session's edits hold whole outside the released media (one a slide's delete held), as the package had it.
+export interface HeldPart {
+	readonly name: string
+	readonly contentType: string
+	readonly bytes: Uint8Array
+	readonly rels?: Uint8Array
+	// Targets of its relationships the package did not have (RawPart.absent).
+	readonly absent?: readonly string[]
+}
+
+// `leaving`: asked for a part the package still has, which a save takes out; none is answered for it otherwise.
+type FindHeldPart = (part: string, leaving: boolean) => HeldPart | undefined
+
+const heldParts = new WeakMap<object, FindHeldPart>()
+
+// Where the deck's edits answer for the parts they hold (dom/presentation/engine/edit.ts): asked for a part released media
+// name without its bytes.
+export function findHeldParts(deck: object, find: FindHeldPart): void {
+	heldParts.set(deck, find)
+}
+
+// What a held part relates, held with that part as its owner, as for one a save let go of (releasedMedia).
+function carryHeldRelationships(deck: object, part: HeldPart): void {
+	if (part.rels === undefined || releasedMedia.get(deck)?.has(partKey(part.name)) === true) return
+
+	for (const { id, type, target, external, partName } of parseRelationships(part.rels, zipNameOf(part.name)).all)
+		if (external || partName !== undefined)
+			carryRelationship(deck, part.name, id, {
+				type,
+				target: external ? target : (partName ?? target),
+				external,
+				absent: !external && part.absent?.some(name => partKey(name) === partKey(partName ?? target)) === true
+			})
+}
+
+interface MissingMedia {
+	readonly owner: string
+	readonly id: string
+	readonly type: string
+	readonly name: string
+}
+
+// The media and frame parts each held part relates, read once per part.
+const relatedMedia = new WeakMap<HeldPart, readonly MissingMedia[]>()
+
+// The media and frame parts the held `parts` of a deleted slide relate that are not among them (another slide showed them
+// then).
+export function missingHeldMedia(parts: readonly HeldPart[]): MissingMedia[] {
+	const own = new Set(parts.map(part => partKey(part.name)))
+
+	return parts.flatMap(part => {
+		let related = relatedMedia.get(part)
+
+		if (related === undefined) {
+			related =
+				part.rels === undefined
+					? []
+					: parseRelationships(part.rels, zipNameOf(part.name)).all.flatMap(({ id, type, target, external, partName }) =>
+							external || partName === undefined || !releasable({ id, type, target, external })
+								? []
+								: [{ owner: part.name, id, type, name: partName }]
+						)
+			relatedMedia.set(part, related)
+		}
+
+		return related.filter(({ name }) => !own.has(partKey(name)))
+	})
+}
+
+// `parts` are about to be held no more: each relationship held without the bytes of one of them takes them, and what
+// that part relates in turn.
+export function handOnParts(deck: object, parts: readonly HeldPart[]): void {
+	if (!hasReleasedMedia(deck)) return
+
+	const left = new Map(parts.map(part => [partKey(part.name), part]))
+
+	for (let found = true; found && left.size > 0;) {
+		found = false
+
+		for (const byId of [...(releasedMedia.get(deck)?.values() ?? [])])
+			for (const media of [...byId.values()]) {
+				const part = lacksBytes(media) ? left.get(partKey(media.name)) : undefined
+
+				if (part === undefined) continue
+
+				left.delete(partKey(part.name))
+				holdPartBytes(deck, part.name, part.bytes, part.contentType)
+				carryHeldRelationships(deck, part)
+				found = true
+			}
+	}
+}
+
 // The bytes of a part a save let go of, held for an undo (by part name).
 export function releasedMediaBytes(deck: object, part: string): { readonly bytes: Uint8Array; readonly contentType: string } | undefined {
 	const key = partKey(part)
@@ -459,13 +562,38 @@ export function releasedMediaBytes(deck: object, part: string): { readonly bytes
 			if (media.external !== true && partKey(media.name) === key && media.bytes !== undefined && media.contentType !== undefined)
 				return { bytes: media.bytes, contentType: media.contentType }
 
+	// Held without its bytes, which a slide's delete holds.
+	const held = unreadMedia(deck, name => name === key) === undefined ? undefined : heldParts.get(deck)?.(part, false)
+
+	if (held === undefined) return undefined
+
+	carryHeldRelationships(deck, held)
+
+	return { bytes: held.bytes, contentType: held.contentType }
+}
+
+// A relationship held without its part's bytes, whose part key passes `test`.
+function unreadMedia(deck: object, test: (key: string) => boolean): ReleasedMedia | undefined {
+	for (const byId of releasedMedia.get(deck)?.values() ?? [])
+		for (const media of byId.values()) if (lacksBytes(media) && media.absent !== true && test(partKey(media.name))) return media
+
 	return undefined
+}
+
+// The bytes of a part that leaves the package (or may), given to every relationship held for it without them: which of
+// them an undo names, or is let go of first, is not known yet.
+export function holdPartBytes(deck: object, part: string, bytes: Uint8Array, contentType: string | undefined): void {
+	const key = partKey(part)
+
+	for (const byId of releasedMedia.get(deck)?.values() ?? [])
+		for (const [id, media] of byId)
+			if (lacksBytes(media) && partKey(media.name) === key)
+				byId.set(id, { ...media, bytes, contentType: media.contentType ?? contentType })
 }
 
 // A relationship a pasted element's markup names under `id` that `owner` (a slide part) does not have: held as
 // released media are, so the render resolves it and the save writing the slide relates it under that id (the part
-// added from `bytes`, or from what is held of a part a save let go of, when the package has none by its name). The id is
-// never handed to another relationship.
+// added from `bytes` when the package has none by its name). The id is never handed to another relationship.
 export function carryRelationship(
 	deck: object,
 	owner: string,
@@ -477,6 +605,8 @@ export function carryRelationship(
 		readonly contentType?: string
 		readonly bytes?: Uint8Array
 		readonly with?: string
+		readonly absent?: boolean
+		readonly copied?: boolean
 	}
 ): void {
 	const key = partKey(owner)
@@ -487,27 +617,31 @@ export function carryRelationship(
 		releasedMedia.set(deck, owners)
 	}
 
-	let retired = retiredIds.get(deck)
-
-	if (retired === undefined) {
-		retired = new Map()
-		retiredIds.set(deck, retired)
-	}
-
 	const byId = owners.get(key) ?? new Map<string, ReleasedMedia>()
-	const held =
-		relationship.external === true || relationship.bytes !== undefined ? undefined : releasedMediaBytes(deck, relationship.target)
 
 	owners.set(key, byId)
 	byId.set(id, {
 		type: relationship.type,
 		name: relationship.target,
-		contentType: relationship.contentType ?? held?.contentType,
-		bytes: relationship.bytes ?? held?.bytes,
+		contentType: relationship.contentType,
+		bytes: relationship.bytes,
 		...(relationship.external === true ? { external: true as const } : {}),
-		...(relationship.with === undefined ? {} : { with: relationship.with })
+		...(relationship.with === undefined ? {} : { with: relationship.with }),
+		...(relationship.absent === true ? { absent: true as const } : {}),
+		...(relationship.copied === true ? { copied: true as const } : {})
 	})
-	retired.set(key, (retired.get(key) ?? new Set()).add(id))
+	noteId(retiredIds, deck, key, id)
+}
+
+function noteId(into: WeakMap<object, Map<string, Set<string>>>, deck: object, owner: string, id: string): void {
+	let ids = into.get(deck)
+
+	if (ids === undefined) {
+		ids = new Map()
+		into.set(deck, ids)
+	}
+
+	ids.set(owner, (ids.get(owner) ?? new Set()).add(id))
 }
 
 // A part a carried relationship holds (a pasted chart, its workbook…; a picture a save let go of): its bytes and the
@@ -524,6 +658,7 @@ export function carriedPart(
 				readonly type: string
 				readonly name: string
 				readonly external: boolean
+				readonly absent?: true
 			}[]
 	  }
 	| undefined {
@@ -538,11 +673,16 @@ export function carriedPart(
 export function heldRelationships(
 	deck: object,
 	owner: string
-): ReadonlyMap<string, { readonly type: string; readonly name: string; readonly external: boolean }> {
-	const out = new Map<string, { readonly type: string; readonly name: string; readonly external: boolean }>()
+): ReadonlyMap<string, { readonly type: string; readonly name: string; readonly external: boolean; readonly absent?: true }> {
+	const out = new Map<string, { readonly type: string; readonly name: string; readonly external: boolean; readonly absent?: true }>()
 
 	for (const [id, media] of releasedMedia.get(deck)?.get(partKey(owner)) ?? [])
-		out.set(id, { type: media.type, name: media.name, external: media.external === true })
+		out.set(id, {
+			type: media.type,
+			name: media.name,
+			external: media.external === true,
+			...(media.absent === undefined ? {} : { absent: media.absent })
+		})
 
 	return out
 }
@@ -553,9 +693,14 @@ export function heldRelationshipIds(deck: object, owner: string): ReadonlySet<st
 	return retiredIds.get(deck)?.get(partKey(owner)) ?? new Set()
 }
 
-// The relationship ids the deck's saves gave `owner` or took from it, that of a save still uploading among them.
-export function givenRelationshipIds(deck: object, owner: string): ReadonlySet<string> {
-	return givenIds.get(deck)?.get(partKey(owner)) ?? new Set()
+// The ids `owner` had relationships under that emits or a removal dropped.
+export function droppedRelationshipIds(deck: object, owner: string): ReadonlySet<string> {
+	return droppedIds.get(deck)?.get(partKey(owner)) ?? new Set()
+}
+
+// The slide `owner`'s relationship `id` was to before a save took the slide out.
+export function droppedJump(deck: object, owner: string, id: string): SlideRef | undefined {
+	return droppedJumps.get(deck)?.get(`${partKey(owner)}|${id}`)
 }
 
 // Lets go of released media no step the history holds names: `named` (owner part key → relationship ids the held
@@ -565,6 +710,8 @@ export function keepReleasedMedia(deck: object, named: ReadonlyMap<string, Reado
 
 	if (owners === undefined) return
 
+	// Bytes let go of here that a kept relationship lacks go to it.
+	const loose = new Map<string, ReleasedMedia>()
 	// A kept relationship's target keeps what is held for it as an owner (a pasted chart's workbook), transitively.
 	const kept = new Set<string>()
 	const keep = (owner: string): void => {
@@ -587,10 +734,16 @@ export function keepReleasedMedia(deck: object, named: ReadonlyMap<string, Reado
 
 		if (!kept.has(owner))
 			for (const [id, media] of byId)
-				if (ids?.has(id) !== true && !(media.with !== undefined && ids?.has(media.with) === true)) byId.delete(id)
+				if (ids?.has(id) !== true && !(media.with !== undefined && ids?.has(media.with) === true)) {
+					byId.delete(id)
+
+					if (media.bytes !== undefined) loose.set(partKey(media.name), media)
+				}
 
 		if (byId.size === 0) owners.delete(owner)
 	}
+
+	for (const { name, bytes, contentType } of loose.values()) if (bytes !== undefined) holdPartBytes(deck, name, bytes, contentType)
 }
 
 export function noteDeckReleased(deck: object, parts: readonly string[]): void {
@@ -609,7 +762,7 @@ export class PackageWriter {
 	readonly notices: SaveNotice[] = []
 	// Targets of copied relationships that the base package already lacked.
 	readonly inheritedMissing = new Set<string>()
-	// Held parts an undone slide brought back, added under their own names: a chart version whose home this is may
+	// Held parts an undone slide or shape brought back, added under their own names: a chart version whose home this is may
 	// replace it (its bytes are only the held state).
 	readonly restored = new Set<string>()
 	private readonly documents = new Map<string, XmlDocument>()
@@ -626,8 +779,6 @@ export class PackageWriter {
 	// Parts added under an addPart `shared` key in this save.
 	private readonly sharedParts = new WeakMap<object, string>()
 	private readonly removed = new Set<string>()
-	// New parts written from another's markup, with the part whose held relationships they take (reserveHeld), by key.
-	private readonly heldFrom = new Map<string, string>()
 	private readonly overrides = new Map<string, string>()
 	// Every name taken: base parts (removed ones too: a removed name is never reused in the same save) and new ones.
 	private readonly taken = new Set<string>()
@@ -711,6 +862,13 @@ export class PackageWriter {
 		return name
 	}
 
+	// Whether this save adds `name` with these bytes.
+	adds(name: string, bytes: Uint8Array): boolean {
+		const added = this.added.get(partKey(name))?.bytes
+
+		return added instanceof Uint8Array && equalBytes(added, bytes)
+	}
+
 	// The part exists after the edits so far.
 	exists(name: string): boolean {
 		const key = partKey(name)
@@ -765,10 +923,7 @@ export class PackageWriter {
 			const name = `${directory}${base}${String(n)}${extension}`
 
 			if (!this.taken.has(partKey(name)) && !this.issued.has(partKey(name))) {
-				this.taken.add(partKey(name))
-
-				// At once: what is pasted or duplicated while this save uploads takes no name it writes.
-				if (this.deck !== undefined && !this.scratch) noteIssuedNames(this.deck, [name])
+				this.take(name)
 
 				return name
 			}
@@ -777,13 +932,18 @@ export class PackageWriter {
 
 	// Claims `name` for a new part when it is free (a name the model already chose); false when taken.
 	claim(name: string): boolean {
-		const key = partKey(name)
+		if (this.taken.has(partKey(name))) return false
 
-		if (this.taken.has(key)) return false
-
-		this.taken.add(key)
+		this.take(name)
 
 		return true
+	}
+
+	// Issued at once: what is pasted or duplicated while this save uploads takes no name it writes.
+	private take(name: string): void {
+		this.taken.add(partKey(name))
+
+		if (this.deck !== undefined && !this.scratch) noteIssuedNames(this.deck, [name])
 	}
 
 	async loadDocument(name: string): Promise<XmlDocument> {
@@ -834,26 +994,15 @@ export class PackageWriter {
 		else this.replaced.set(key, bytes)
 	}
 
-	// A copy's relationships to charts this save copied for it that its written markup names by no id: the copy's
-	// frame was written into a chart part of its own (a chart the session holds), so the copied chart goes, with what
-	// only it related, unless something else relates it. (Notes and comments are related by type, never named.)
+	// A copy's media relationships (releasable) its written markup names by no id: the copy's shape was deleted, or its
+	// frame was written into a chart part of its own (a chart the session holds). The parts this save copied for them go,
+	// with what only they related, unless something else relates them. (Notes and comments are related by type, never
+	// named.)
 	async dropUnnamedCopies(name: string): Promise<void> {
-		const key = partKey(name)
-		const added = this.added.get(key)
-		const edit = this.relationshipEdits.get(key)
+		const added = this.added.get(partKey(name))
+		const edit = this.relationshipEdits.get(partKey(name))
 
-		if (added === undefined || edit === undefined) return
-
-		const text = decodeUtf8(await this.bytesOf(added))
-
-		for (const relationship of edit.all()) {
-			if (relationship.external || relationshipKind(relationship.type) !== "chart" || !this.copies.has(partKey(relationship.target)))
-				continue
-			if (text.includes(`"${relationship.id}"`) || text.includes(`'${relationship.id}'`)) continue
-
-			edit.remove(relationship.id)
-			this.unrelated.push(relationship.target)
-		}
+		if (added !== undefined && edit !== undefined) await this.releaseUnnamed(name, edit, decodeUtf8(await this.bytesOf(added)))
 	}
 
 	// Of `candidates` (part keys), those a part this save writes names (the save's own output, whatever the session
@@ -914,11 +1063,11 @@ export class PackageWriter {
 
 				if (relationshipKind(relationship.type) !== "diagramData" || (!written.has(key) && !written.has(data))) continue
 
-				for (const match of (await textOf(data)).matchAll(/(?<![:\w])relId="([^"]+)"/gu)) drawingIds.add(match[1] ?? "")
+				for (const match of (await textOf(data)).matchAll(/(?<![:\w])relId=["']([^"']+)["']/gu)) drawingIds.add(match[1] ?? "")
 			}
 
 			for (const relationship of hits)
-				if (text?.includes(`"${relationship.id}"`) === true || drawingIds.has(relationship.id))
+				if ((text !== undefined && namesId(text, relationship.id)) || drawingIds.has(relationship.id))
 					named.add(partKey(relationship.target))
 		}
 
@@ -990,8 +1139,8 @@ export class PackageWriter {
 			edit = new RelationshipsEdit(
 				this.opc.entry(source)?.name ?? source,
 				base,
-				this.deck === undefined ? [] : (retiredIds.get(this.deck)?.get(key) ?? []),
-				this.deck === undefined || this.scratch ? undefined : givenIdsOf(this.deck, key)
+				this.deck === undefined ? [] : heldRelationshipIds(this.deck, key),
+				this.deck === undefined ? undefined : droppedRelationshipIds(this.deck, key)
 			)
 			this.relationshipEdits.set(key, edit)
 		}
@@ -1016,6 +1165,21 @@ export class PackageWriter {
 		if (!this.relationshipEdits.has(key)) this.relationshipEdits.set(key, new RelationshipsEdit(name, []))
 
 		return name
+	}
+
+	// Whether relationship id `id` of `owner`, which nothing has now, may be given to one of `type` to `target`: a free id,
+	// or one a save let go of for that very part (an undo writes it again) or for a diagram's drawing, which its data
+	// names by that id whatever part it is written to.
+	private givesAgain(owner: string, id: string, type: string, target: string): boolean {
+		const own = this.deck === undefined ? undefined : releasedMediaRelationship(this.deck, owner, id)
+
+		if (own === undefined) return true
+
+		return (
+			!own.external &&
+			own.type === type &&
+			(type === RELATIONSHIP_TYPES.diagramDrawing || partKey(zipNameOf(own.name)) === partKey(target))
+		)
 	}
 
 	// A relationship from `source` to `target` of `type`, reused when one exists.
@@ -1055,6 +1219,16 @@ export class PackageWriter {
 				this.released.push(name)
 			},
 			relationshipType: id => this.relationshipsOf(ownerName).byId(id)?.type,
+			heldToAnother: id => {
+				const held = this.deck === undefined ? undefined : releasedMediaRelationship(this.deck, ownerName, id)
+
+				return (
+					held !== undefined &&
+					!held.external &&
+					this.relationshipsOf(ownerName).byId(id) === undefined &&
+					this.exists(zipNameOf(held.name))
+				)
+			},
 			relationshipIds: type =>
 				this.relationshipsOf(ownerName)
 					.all()
@@ -1083,7 +1257,13 @@ export class PackageWriter {
 					return true
 				}
 
-				return made(edit.add(type, to, false, id)) === id
+				if (!this.givesAgain(ownerName, id, type, to)) return false
+				if (!this.exists(to)) this.writeHeld(to)
+
+				edit.restore(type, to, id)
+				made(id)
+
+				return true
 			},
 			owner,
 			addPart: (kind, content, contentType, options) => {
@@ -1099,10 +1279,13 @@ export class PackageWriter {
 				this.add(name, contentType, content, options?.crc32 === undefined ? {} : { crc32: options.crc32 })
 
 				const source = options?.from === undefined ? ownerName : this.addedSource(options.from)
-				const rId =
-					options?.id === undefined
-						? this.relate(source, name, RELATIONSHIP_TYPES[kind])
-						: this.relationshipsOf(source).add(RELATIONSHIP_TYPES[kind], name, false, options.id)
+				const type = RELATIONSHIP_TYPES[kind]
+				const edit = this.relationshipsOf(source)
+				let rId = options?.id
+
+				if (rId === undefined) rId = this.relate(source, name, type)
+				else if (edit.byId(rId) === undefined && this.givesAgain(source, rId, type, name)) edit.restore(type, name, rId)
+				else rId = edit.add(type, name, false, rId)
 
 				return { part: `/${name}`, rId: source === ownerName ? made(rId) : rId }
 			},
@@ -1112,7 +1295,9 @@ export class PackageWriter {
 				const to = external ? target : target.startsWith("/") ? target.slice(1) : target
 
 				if (options?.id === undefined) return this.relate(source, to, type, external)
-				if (!external && !this.exists(to)) this.writeHeld(to)
+				// One no package of the session had (a damaged source's chart without its workbook) is no damage of this save.
+				if (!external && !this.exists(to) && !this.writeHeld(to) && !this.issued.has(partKey(to)))
+					this.inheritedMissing.add(partKey(to))
 
 				return this.relationshipsOf(source).add(type, to, external, options.id)
 			},
@@ -1136,18 +1321,27 @@ export class PackageWriter {
 				if (relationship !== undefined) return relationship.external ? undefined : `/${relationship.target}`
 
 				// One a pasted element names that the save relates once it writes the part (restoreMedia).
-				const owners = this.deck === undefined ? undefined : releasedMedia.get(this.deck)
-				const held = owners?.get(partKey(ownerName))?.get(rId) ?? owners?.get(this.heldFrom.get(partKey(ownerName)) ?? "")?.get(rId)
+				const held = this.deck === undefined ? undefined : releasedMedia.get(this.deck)?.get(partKey(ownerName))?.get(rId)
 
-				return held === undefined || held.external === true
-					? undefined
-					: `/${held.name.startsWith("/") ? held.name.slice(1) : held.name}`
+				if (held === undefined || held.external === true) return undefined
+
+				// A copied slide's own part: made now, so what the emit writes into it is its copy, not the original's part.
+				if (held.copied === true && copiedKind(held.type)) {
+					this.restoreMedia(ownerName, `"${rId}"`)
+
+					const own = this.relationshipsOf(ownerName).byId(rId)
+
+					if (own !== undefined) return `/${own.target}`
+				}
+
+				return `/${held.name.startsWith("/") ? held.name.slice(1) : held.name}`
 			},
 			removePart: part => this.remove(part.startsWith("/") ? part.slice(1) : part),
 			replacePart: (part, content) => {
 				const name = part.startsWith("/") ? part.slice(1) : part
 
-				if (!this.exists(name) || (this.isAdded(name) && !this.restored.has(partKey(name)))) return false
+				// One a save let go of comes back under its name first (an undo): written in its place, with what it relates.
+				if ((!this.exists(name) && !this.writeHeld(name)) || (this.isAdded(name) && !this.restored.has(partKey(name)))) return false
 
 				this.replace(name, content)
 
@@ -1170,7 +1364,10 @@ export class PackageWriter {
 
 				edit.remove(rId)
 
+				if (this.deck !== undefined && !this.scratch) noteId(droppedIds, this.deck, partKey(ownerName), rId)
 				if (!relationship.external) this.unrelated.push(relationship.target)
+				if (relationshipKind(relationship.type) === "diagramDrawing")
+					this.unrelatedDrawings.push({ owner: partKey(ownerName), relationship })
 			},
 			targetFrom: (from, rId) => {
 				const relationship = this.relationshipEdits.get(partKey(from.startsWith("/") ? from.slice(1) : from))?.byId(rId)
@@ -1205,23 +1402,34 @@ export class PackageWriter {
 	}
 
 	// Copies `source` and the parts only it should own (COPIED_KINDS, recursively) under new names (`name` when given
-	// and free); relationships to `backFrom` (the original slide, from its notes slide) point at `backTo` instead.
-	// Returns the new name.
-	async copyPart(source: string, like: string | undefined, backFrom?: string, backTo?: string, name?: string): Promise<string> {
+	// and free); what relates a part below them back to `backFrom` (its notes slide to the original slide) points at
+	// `backTo` instead. `copies`: the copies made so far under one copied relationship, by the source's key. Returns the
+	// new name.
+	async copyPart(
+		source: string,
+		like: string | undefined,
+		backFrom?: string,
+		backTo?: string,
+		name?: string,
+		copies = new Map<string, string>()
+	): Promise<string> {
 		const contentType = this.typeOf(source) ?? PART_CONTENT_TYPES.xml
 		const target =
 			name !== undefined && !this.opc.has(name) && this.claim(name) ? name : this.allocate(undefined, contentType, like ?? source)
 
 		this.add(target, contentType, await this.opc.read(source), { compress: this.opc.entry(source)?.method !== 0 })
 		this.copies.set(partKey(target), `/${source}`)
-		await this.copyRelationships(source, target, backFrom ?? source, backTo ?? target)
+		// Named before what it relates is copied: a part below that relates this one relates the copy.
+		copies.set(partKey(source), target)
+		await this.copyRelationships(source, target, backFrom ?? source, backTo ?? target, undefined, undefined, copies)
 
 		return target
 	}
 
 	// The relationships of `from` given to `to`: copied targets for COPIED_KINDS, the same targets otherwise; ids kept
-	// (the copied markup names them). `nameOf` picks the name of a copied target (a notes slide the model named); `self`
-	// is what a relationship of `from` to itself becomes (a shape's link to its own slide).
+	// (the copied markup names them). `nameOf` picks the name of a copied target (a notes slide the model named). A part's
+	// own links to `backFrom` (a slide's to itself, its notes text's to the slide) stay links to it, as the model has
+	// them. Below one relationship each part is copied once (`copies`), however often and in whatever cycle it is related.
 	async copyRelationships(
 		from: string,
 		to: string,
@@ -1229,7 +1437,7 @@ export class PackageWriter {
 		backTo: string,
 		nameOf?: (relationship: PendingRelationship) => string | undefined,
 		keep?: (relationship: PendingRelationship) => boolean,
-		self: string = to
+		copies?: Map<string, string>
 	): Promise<void> {
 		// The source's relationships as the base has them (edits to the original in this save are its own).
 		const base: PendingRelationship[] = this.added.has(partKey(from))
@@ -1242,8 +1450,14 @@ export class PackageWriter {
 						: [{ id: relationship.id, type: relationship.type, target, external: relationship.external }]
 				})
 		const edit = await this.loadRelationships(to)
+		const given = new Set(edit.all().map(relationship => relationship.id))
 
 		this.seed(to, keep === undefined ? base : base.filter(relationship => keep(relationship)))
+
+		const back = partKey(from) === partKey(backFrom) ? undefined : partKey(backFrom)
+		const backs = base.filter(relationship => !relationship.external && partKey(relationship.target) === back)
+		const text = backs.length > 0 && this.typeOf(from) === PART_CONTENT_TYPES.notesSlide ? await this.writtenText(from) : ""
+		const links = new Set(backs.filter(({ id }) => namesId(text, id)))
 
 		for (const relationship of base) {
 			if (keep?.(relationship) === false) continue
@@ -1254,24 +1468,24 @@ export class PackageWriter {
 				// A target the source already lacked (a damaged package) is copied as it is, and remembered as the source's.
 				if (!this.opc.has(target)) this.inheritedMissing.add(partKey(target))
 
-				if (partKey(target) === partKey(from)) target = self
-				else if (partKey(target) === partKey(backFrom)) target = backTo
+				if (partKey(target) === back) target = links.has(relationship) ? target : backTo
 				else if (copiedKind(relationship.type) && this.opc.has(target))
-					target = await this.copyPart(target, undefined, backFrom, backTo, nameOf?.(relationship))
+					target =
+						copies?.get(partKey(target)) ??
+						(await this.copyPart(target, undefined, backFrom, backTo, nameOf?.(relationship), copies))
 			}
 
-			edit.add(relationship.type, target, relationship.external, relationship.id)
+			// Under its own id, one retired for an undo included (the copied markup names it).
+			if (given.has(relationship.id)) edit.add(relationship.type, target, relationship.external)
+			else edit.restore(relationship.type, target, relationship.id, relationship.external)
+
+			given.add(relationship.id)
 		}
-	}
 
-	// The ids the markup `from` was given names (carried relationships, ones a save released) kept for them in `to`, a part
-	// written from that markup: restoreMedia relates them once it is.
-	async reserveHeld(from: string, to: string): Promise<void> {
-		const edit = await this.loadRelationships(to)
+		// A link shares the relationship back: the copy gets one of its own.
+		const shared = backs[0]
 
-		this.heldFrom.set(partKey(to), partKey(from))
-
-		if (this.deck !== undefined) for (const id of heldRelationshipIds(this.deck, from)) edit.reserve(id)
+		if (shared !== undefined && links.size === backs.length) edit.add(shared.type, backTo, false)
 	}
 
 	// The relationship ids a new part's markup came with (a copy's or a restored part's): gate 2 tells an id this save
@@ -1324,8 +1538,14 @@ export class PackageWriter {
 	private holdAll = false
 	// Parts emits stopped naming (letGo), by zip name.
 	private readonly released: string[] = []
-	// Media relationships written slides stopped naming (releaseMedia), by owner part key.
-	private readonly releasing: { owner: string; id: string; type: string; target: string }[] = []
+	// Media relationships written slides stopped naming (releaseMedia), by owner part key; `with` as ReleasedMedia has it.
+	private readonly releasing: Released[] = []
+	// Diagram drawings emits unrelated: one whose diagram the save lets go of too is held with it (releaseDrawings).
+	private readonly unrelatedDrawings: Released[] = []
+	// Parts planned to go once every other part is written (planRemoval), by key.
+	private readonly leaving = new Set<string>()
+	// Released relationships this save holds whose part is in the package yet: its bytes are read when it goes.
+	private readonly unread: Released[] = []
 
 	// undefined: what the history names is not known, so no part an emit lets go of goes with this save.
 	holdParts(parts: readonly string[] | undefined): void {
@@ -1348,6 +1568,8 @@ export class PackageWriter {
 	// surviving referrer (new parts included, so a copy keeps what it shares with a removed original). A part that was
 	// already unreferenced is not touched. Returns the part keys that go.
 	async planRemoval(parts: readonly string[]): Promise<Set<string>> {
+		for (const part of parts) this.leaving.add(partKey(part))
+
 		return this.plan(parts, this.liveRelationships(await this.everyRelationship()))
 	}
 
@@ -1394,7 +1616,7 @@ export class PackageWriter {
 				if ((referrers.get(key) ?? []).some(source => source !== key && !gone.has(source))) continue
 
 				// A part the session may name again stays, the session's to leave out once nothing names it.
-				if (this.kept.has(key)) {
+				if (this.kept.has(key) || this.heldLarge(key, live)) {
 					this.released.push(this.opc.entry(key)?.name ?? key)
 
 					continue
@@ -1409,6 +1631,29 @@ export class PackageWriter {
 		return gone
 	}
 
+	// Whether an earlier save's released relationship names part `key`, which no save could hold the bytes of
+	// (removeUnrelated).
+	private heldLarge(key: string, live: ReadonlyMap<string, { name: string; all: PendingRelationship[] }>): boolean {
+		const held = this.deck === undefined ? undefined : unreadMedia(this.deck, name => name === key)
+
+		if (held === undefined) return false
+
+		const seen = new Set<string>()
+
+		for (const queue = [key]; queue.length > 0;) {
+			const at = queue.pop() as string
+
+			if (seen.has(at)) continue
+			if ((this.opc.entry(at)?.uncompressedSize ?? 0) > DEFLATE_HELD) return true
+
+			seen.add(at)
+
+			for (const { external, target } of live.get(at)?.all ?? []) if (!external) queue.push(partKey(target))
+		}
+
+		return STREAMED_KINDS.has(relationshipKind(held.type) ?? "")
+	}
+
 	// Removes `parts` and what they take with them (planRemoval). Relationships from surviving parts (new ones
 	// included) to a removed one are handed to `dangling`. Returns the part keys removed.
 	async removeWithOrphans(
@@ -1418,12 +1663,12 @@ export class PackageWriter {
 		const live = this.liveRelationships(await this.everyRelationship())
 		const gone = this.plan(parts, live)
 
+		await this.holdRemoved(gone)
+
 		for (const key of gone) {
 			const entry = this.opc.entry(key)
 
-			if (entry === undefined) continue
-			if (await this.holdRemoved(key, entry)) this.remove(entry.name)
-			else gone.delete(key)
+			if (entry !== undefined) this.remove(entry.name)
 		}
 
 		// Surviving parts that still point at a removed one.
@@ -1438,46 +1683,45 @@ export class PackageWriter {
 		return gone
 	}
 
-	// A media part about to leave the package that an earlier save's release still names (another slide related it then):
-	// its bytes held there, or false for one never held whole, which stays as removeUnrelated leaves one.
-	private async holdRemoved(key: string, entry: { readonly name: string; readonly uncompressedSize: number }): Promise<boolean> {
-		if (this.deck === undefined || this.scratch) return true
-
-		let bytes: Uint8Array | undefined
-
-		for (const byId of releasedMedia.get(this.deck)?.values() ?? [])
-			for (const [id, media] of byId) {
-				if (media.external === true || media.bytes !== undefined || partKey(media.name) !== key) continue
-
-				if (STREAMED_KINDS.has(relationshipKind(media.type) ?? "") || entry.uncompressedSize > DEFLATE_HELD) {
-					if (!this.released.includes(entry.name)) this.released.push(entry.name)
-
-					return false
-				}
-
-				bytes ??= await this.opc.read(entry.name)
-				byId.set(id, { ...media, bytes })
-			}
-
-		return true
-	}
-
 	// A part's markup as this save writes it.
 	async writtenText(name: string): Promise<string> {
 		const key = partKey(name)
 		const editor = this.editors.get(key)
 		const added = this.added.get(key)
+		const replaced = this.replaced.get(key)
 		const entry = this.opc.entry(key)
 		const bytes =
 			editor?.changed === true
 				? editor.serialize()
 				: added?.bytes !== undefined
 					? await this.bytesOf(added)
-					: entry === undefined
-						? new Uint8Array(0)
-						: await this.opc.read(entry.name)
+					: replaced !== undefined
+						? await joinBytes(replaced)
+						: entry === undefined
+							? new Uint8Array(0)
+							: await this.opc.read(entry.name)
 
 		return decodeUtf8(bytes)
+	}
+
+	// Drops `source`'s relationship `id` to a part the save takes out (`slide`: the slide it was): an undo's markup may name
+	// it still.
+	async drop(source: string, id: string, slide: SlideRef | undefined): Promise<void> {
+		const { deck } = this
+
+		;(await this.loadRelationships(source)).remove(id)
+
+		if (deck === undefined || this.scratch) return
+
+		const owner = partKey(source)
+
+		noteId(droppedIds, deck, owner, id)
+
+		if (slide === undefined) return
+
+		const jumps = droppedJumps.get(deck) ?? new Map<string, SlideRef>()
+
+		droppedJumps.set(deck, jumps.set(`${owner}|${id}`, slide))
 	}
 
 	// Whether media `owner` once related were released while a step the history holds names them.
@@ -1486,27 +1730,92 @@ export class PackageWriter {
 	}
 
 	// The media relationships of `owner` its source markup named and its written markup (`text`) names by no id (a
-	// picture, medium or object deleted, an image replaced): dropped, their parts left to removeUnrelated (gone when
-	// nothing relates them). A relationship the source already named by no id stays as it was.
-	async releaseMedia(owner: string, text: string): Promise<void> {
+	// picture, medium, object, chart, diagram or linked shape deleted, an image replaced): dropped, their parts left to
+	// removeUnrelated (gone when nothing relates them). A relationship the source already named by no id stays as it was,
+	// as does one to a part the package lacks.
+	// `held`: the markup a part this save adds was made from, held since its delete.
+	async releaseMedia(owner: string, text: string, held?: Uint8Array): Promise<void> {
 		const edit = await this.loadRelationships(owner)
 		const entry = this.opc.entry(partKey(owner))
-		const source = entry === undefined ? "" : decodeUtf8(await this.opc.read(entry.name))
+		const source = held !== undefined ? decodeUtf8(held) : entry === undefined ? "" : decodeUtf8(await this.opc.read(entry.name))
+
+		// An equation written anew lets the picture its Fallback showed go without a step of the history naming it: held until
+		// the next save, for one an undo during the upload puts back with its markup.
+		const fallbacks = [...source.matchAll(FALLBACK)].map(match => match[0]).join("")
+
+		for (const { id, target, external } of edit.all())
+			if (!external && namesId(fallbacks, id) && !namesId(text, id)) this.held.add(partKey(target))
+
+		await this.releaseUnnamed(owner, edit, text, id => namesId(source, id))
+	}
+
+	private async releaseUnnamed(
+		owner: string,
+		edit: RelationshipsEdit,
+		text: string,
+		named: (id: string) => boolean = () => true
+	): Promise<void> {
+		const diagrams: PendingRelationship[] = []
 
 		for (const relationship of edit.all()) {
-			const quoted = `"${relationship.id}"`
+			if (!releasable(relationship) || namesId(text, relationship.id) || !named(relationship.id)) continue
+			if (!relationship.external && !this.exists(relationship.target)) continue
 
-			if (
-				relationship.external ||
-				!MEDIA_KINDS.has(relationshipKind(relationship.type) ?? "") ||
-				text.includes(quoted) ||
-				!source.includes(quoted)
-			)
-				continue
+			this.release(owner, edit, relationship)
 
-			edit.remove(relationship.id)
-			this.unrelated.push(relationship.target)
-			this.releasing.push({ owner: partKey(owner), id: relationship.id, type: relationship.type, target: relationship.target })
+			if (relationshipKind(relationship.type) === "diagramData") diagrams.push(relationship)
+		}
+
+		if (diagrams.length > 0) await this.releaseDrawings(owner, edit, diagrams, text)
+	}
+
+	private release(owner: string, edit: RelationshipsEdit, relationship: PendingRelationship, accompanies?: string): void {
+		edit.remove(relationship.id)
+		this.releasing.push({ owner: partKey(owner), relationship, ...(accompanies === undefined ? {} : { with: accompanies }) })
+
+		if (!relationship.external) this.unrelated.push(relationship.target)
+	}
+
+	// The drawings of the diagrams whose data `owner` let go of (`diagrams`): their relationships are the slide's, named
+	// by the data (dsp:dataModelExt@relId). One the data of another diagram names stays; one no data names goes with the
+	// last diagram. A diagram `text` (the owner's written markup) names again, not related yet (restoreMedia), is another.
+	private async releaseDrawings(
+		owner: string,
+		edit: RelationshipsEdit,
+		diagrams: readonly PendingRelationship[],
+		text: string
+	): Promise<void> {
+		const { deck } = this
+		const drawingIds = async (data: string): Promise<string[]> => {
+			const held = deck === undefined || this.exists(data) ? undefined : releasedMediaBytes(deck, data)?.bytes
+			const markup = held === undefined ? await this.writtenText(data) : decodeUtf8(held)
+
+			return [...markup.matchAll(/(?<![:\w])relId=(?:"([^"]+)"|'([^']+)')/gu)].map(match => match[1] ?? match[2] ?? "")
+		}
+		const relationships = edit.all().filter(relationship => !relationship.external && this.exists(relationship.target))
+		const back = [...(deck === undefined ? [] : heldRelationships(deck, owner))].flatMap(([id, { type, name }]) =>
+			namesId(text, id) && edit.byId(id) === undefined ? [{ type, target: name }] : []
+		)
+		const others = [...relationships, ...back].filter(relationship => relationshipKind(relationship.type) === "diagramData")
+		const kept = new Set<string>()
+		const named = new Map<string, string>()
+
+		for (const { target } of others) for (const id of await drawingIds(target)) kept.add(id)
+		for (const { id: data, target } of diagrams) for (const id of await drawingIds(target)) named.set(id, data)
+
+		for (const relationship of relationships) {
+			if (relationshipKind(relationship.type) !== "diagramDrawing" || kept.has(relationship.id)) continue
+
+			const data = named.get(relationship.id) ?? (others.length === 0 ? diagrams[0]?.id : undefined)
+
+			if (data !== undefined) this.release(owner, edit, relationship, data)
+		}
+
+		// One the edit of another diagram of the slide unrelated before (emit/smartart.ts), no diagram left naming it.
+		for (const dropped of this.unrelatedDrawings) {
+			const data = named.get(dropped.relationship.id)
+
+			if (dropped.owner === partKey(owner) && data !== undefined) this.releasing.push({ ...dropped, with: data })
 		}
 	}
 
@@ -1538,23 +1847,65 @@ export class PackageWriter {
 		return true
 	}
 
+	// The drawings held for `from` with a diagram's data that no longer names them as this save writes it for `owner` (an
+	// edit went in between), but those a diagram of the slide shows (`shown`, by part key: one whose data never named it):
+	// not related again, else a reader takes the drawing for the edited diagram's.
+	async unshownDrawings(owner: string, from: string, shown: ReadonlySet<string>): Promise<Set<string>> {
+		const deck = this.deck
+		const byId = deck === undefined ? undefined : releasedMedia.get(deck)?.get(partKey(from))
+		const out = new Set<string>()
+
+		if (deck === undefined || byId === undefined) return out
+
+		for (const [id, media] of byId) {
+			if (media.with === undefined || shown.has(partKey(media.name))) continue
+
+			const data = this.relationshipsOf(owner).byId(media.with)?.target ?? byId.get(media.with)?.name
+
+			if (data === undefined) continue
+
+			const held = this.exists(data) ? undefined : releasedMediaBytes(deck, data)?.bytes
+			const text = held === undefined ? await this.writtenText(data) : decodeUtf8(held)
+
+			if (!namesId(text, id)) out.add(id)
+		}
+
+		return out
+	}
+
 	// Released media `owner`'s written markup (`text`) names again (an undo put the shape back): related under their
 	// ids, a part that left the package added again from its held bytes, under its own name where it is free. Carried
 	// relationships (carryRelationship) are written the same way. `from`: the part whose held relationships these are
 	// (a copy's source slide; the owner itself otherwise).
 	// A part added here that a carried tree holds relationships for (a pasted chart's workbook, style and colours) is
-	// given them all, whatever its markup names, and the parts they reach are added the same way.
-	restoreMedia(owner: string, text: string, from: string = owner, all = false): void {
+	// given them all, whatever its markup names, and the parts they reach are added the same way. `copy`: `owner` is itself
+	// a copy, so the parts it owns are new ones. `unshown`: held ids that stay held (unshownDrawings).
+	restoreMedia(
+		owner: string,
+		text: string,
+		from: string = owner,
+		all = false,
+		copy = false,
+		unshown: ReadonlySet<string> = new Set()
+	): void {
 		const deck = this.deck
 		const byId = deck === undefined ? undefined : releasedMedia.get(deck)?.get(partKey(from))
 
 		if (deck === undefined || byId === undefined) return
 
 		const edit = this.relationshipsOf(owner)
-		const restored: string[] = []
+		const restored: { readonly name: string; readonly from: string; readonly copy: boolean }[] = []
+		// What names a relationship held `with` another may be related under a new id (a frame written from the model).
+		const relates = (target: string): boolean =>
+			edit.all().some(relationship => !relationship.external && partKey(relationship.target) === partKey(target))
 
 		for (const [id, media] of byId) {
-			const named = all || text.includes(`"${id}"`) || (media.with !== undefined && text.includes(`"${media.with}"`))
+			if (unshown.has(id)) continue
+
+			const named =
+				all ||
+				namesId(text, id) ||
+				(media.with !== undefined && (namesId(text, media.with) || relates(byId.get(media.with)?.name ?? "")))
 
 			if (!named || edit.byId(id) !== undefined) continue
 
@@ -1565,14 +1916,18 @@ export class PackageWriter {
 			}
 
 			let name = media.name
-			// A copy's owner takes parts only one owner should have (a pasted chart, its workbook) under names of their own.
-			const copied = from !== owner && copiedKind(media.type) && media.bytes !== undefined && media.contentType !== undefined
+			// A part that stayed for another owner's sake is held for that one once it left too.
+			const { bytes, contentType } = media.bytes === undefined ? (releasedMediaBytes(deck, name) ?? media) : media
+			const own = (copy || media.copied === true) && copiedKind(media.type) && bytes !== undefined
 
-			if (copied || !this.exists(name)) {
-				if (media.bytes === undefined || media.contentType === undefined) continue
+			if (media.absent === true) this.inheritedMissing.add(partKey(name))
+			else if (own || !this.exists(name)) {
+				if (bytes === undefined || contentType === undefined) continue
 
-				name = !copied && this.claim(name) ? name : this.allocate(undefined, media.contentType, name)
-				this.add(name, media.contentType, media.bytes)
+				name = !own && this.claim(name) ? name : this.allocate(undefined, contentType, name)
+				this.add(name, contentType, bytes)
+				if (own) this.copies.set(partKey(name), `/${zipNameOf(media.name)}`)
+				if (partKey(name) === partKey(media.name)) this.restored.add(partKey(name))
 				if (!this.scratch) noteRestoredMedia(deck, name)
 
 				const held = releasedMedia.get(deck)?.get(partKey(media.name))
@@ -1583,19 +1938,19 @@ export class PackageWriter {
 						name,
 						[...held.keys()].map(each => ({ id: each }))
 					)
-					restored.push(name, media.name)
+					restored.push({ name, from: media.name, copy: own })
 				}
 			}
 
 			edit.restore(media.type, name, id)
 		}
 
-		for (let at = 0; at < restored.length; at += 2) this.restoreMedia(restored[at] ?? "", "", restored[at + 1], true)
+		for (const each of restored) this.restoreMedia(each.name, "", each.from, true, each.copy)
 	}
 
 	// The base parts emits unrelated (PartsApi.unrelate) that nothing relates now, removed with what only they kept.
 	async removeUnrelated(dangling: (source: string, relationship: PendingRelationship) => Promise<void>): Promise<void> {
-		if (this.unrelated.length === 0) return
+		if (this.unrelated.length === 0) return this.holdReleased()
 
 		const live = this.liveRelationships(await this.everyRelationship())
 		const related = new Set<string>()
@@ -1605,21 +1960,51 @@ export class PackageWriter {
 
 		const keys = [...new Set(this.unrelated.map(partKey))]
 		// Media a written slide no longer names go whatever the history names: an undo adds them again from their held
-		// bytes (restoreMedia). A medium (audio, video) or a part over DEFLATE_HELD is never held whole: while a step the
-		// history holds names it, it stays in the package unrelated, the session's to leave out once none does.
+		// bytes (restoreMedia). A medium (audio, video) or a part over DEFLATE_HELD is never held whole, nor is a part one
+		// would go with (a chart's workbook): while a step the history holds names it, it stays in the package unrelated,
+		// the session's to leave out once none does.
 		const media = new Set<string>()
+		// What leaves with the save: the removed parts and the released ones, with all only they relate.
+		const leaving =
+			this.releasing.length === 0 ? new Set<string>() : this.plan([...this.leaving, ...keys.filter(key => !related.has(key))], live)
+		const large = (key: string): boolean => {
+			const seen = new Set<string>()
 
-		for (const { type, target } of this.releasing) {
+			for (const queue = [key]; queue.length > 0;) {
+				const at = queue.pop() as string
+
+				if (seen.has(at) || !leaving.has(at)) continue
+				if ((this.opc.entry(at)?.uncompressedSize ?? 0) > DEFLATE_HELD) return true
+
+				seen.add(at)
+
+				for (const { external, target } of live.get(at)?.all ?? []) if (!external) queue.push(partKey(target))
+			}
+
+			return false
+		}
+
+		for (const released of this.releasing) {
+			const { type, external, target } = this.sourceOf(released).relationship
+
+			if (external) continue
+
 			const key = partKey(target)
 			const entry = this.opc.entry(key)
 
 			if (
 				entry === undefined ||
-				!(this.holdAll || this.held.has(key)) ||
-				!(STREAMED_KINDS.has(relationshipKind(type) ?? "") || entry.uncompressedSize > DEFLATE_HELD)
-			)
+				!(this.added.has(released.owner) || this.holdAll || this.held.has(key)) ||
+				!(STREAMED_KINDS.has(relationshipKind(type) ?? "") || large(key))
+			) {
 				media.add(key)
-			else if (!this.released.includes(entry.name)) this.released.push(entry.name)
+
+				continue
+			}
+
+			this.kept.add(key)
+
+			if (!this.released.includes(entry.name)) this.released.push(entry.name)
 		}
 
 		const loose = keys.filter(
@@ -1632,71 +2017,160 @@ export class PackageWriter {
 
 		this.unrelated.length = 0
 
-		// A part this save added (a copy's own) that nothing relates now goes, and what only it related after it.
-		for (let added = keys.filter(key => !related.has(key) && this.added.has(key)); added.length > 0;) {
-			const next: string[] = []
+		// (One this save adds is held from the bytes it adds it with.)
+		await this.holdReleased()
 
-			for (const key of added) {
-				const part = this.added.get(key)
+		this.dropAdded(keys, live)
 
-				if (part === undefined || this.kept.has(key)) continue
+		if (loose.length > 0) await this.removeWithOrphans(loose, dangling)
+	}
 
-				const targets = this.relationshipEdits.get(key)?.all() ?? []
+	// Parts this save added (a copy's own) that nothing relates now go, with those only they relate (one another too).
+	private dropAdded(keys: readonly string[], live: ReadonlyMap<string, { name: string; all: PendingRelationship[] }>): void {
+		const reached = (from: readonly string[], within: (key: string) => boolean): Set<string> => {
+			const out = new Set<string>()
 
-				this.remove(part.name)
+			for (const queue = [...from]; queue.length > 0;) {
+				const key = queue.pop() as string
 
-				const live = this.liveRelationships(await this.everyRelationship())
-				const still = new Set<string>()
+				if (out.has(key) || !within(key)) continue
 
-				for (const { all } of live.values())
-					for (const relationship of all) if (!relationship.external) still.add(partKey(relationship.target))
-				for (const relationship of targets)
-					if (!relationship.external && this.added.has(partKey(relationship.target)) && !still.has(partKey(relationship.target)))
-						next.push(partKey(relationship.target))
+				out.add(key)
+
+				for (const relationship of live.get(key)?.all ?? []) if (!relationship.external) queue.push(partKey(relationship.target))
 			}
 
-			added = next
+			return out
 		}
+		const loose = reached(keys, key => this.added.has(key) && !this.kept.has(key))
 
-		const gone = loose.length > 0 ? await this.removeWithOrphans(loose, dangling) : new Set<string>()
+		if (loose.size === 0) return
 
-		await this.holdReleased(gone)
+		const related = [...live].flatMap(([source, { all }]) =>
+			loose.has(source) ? [] : all.flatMap(({ external, target }) => (external ? [] : [partKey(target)]))
+		)
+		const stay = reached(related, key => loose.has(key))
+
+		for (const key of loose) if (!stay.has(key)) this.remove(this.added.get(key)?.name ?? key)
+	}
+
+	// A relationship a copy made by this save let go of, as the part it was copied from: what an undo relates.
+	private sourceOf(released: Released): Released {
+		const copied = this.added.has(released.owner) ? this.copies.get(partKey(released.relationship.target)) : undefined
+
+		return copied === undefined ? released : { ...released, relationship: { ...released.relationship, target: zipNameOf(copied) } }
 	}
 
 	// What the save released that a step the history holds names: kept for an undo (restoreMedia), with the part's
-	// bytes when it left the package (never a medium's or a large part's: those stay, removeUnrelated); its
-	// relationship id never given out again.
-	private async holdReleased(gone: ReadonlySet<string>): Promise<void> {
+	// bytes once it leaves the package (holdRemoved); its relationship id never given out again.
+	private async holdReleased(): Promise<void> {
 		const deck = this.deck
 
-		if (deck === undefined || this.releasing.length === 0) return
+		if (deck === undefined || this.scratch) return
 
-		for (const { owner, id, type, target } of this.releasing.splice(0)) {
-			const key = partKey(target)
+		const held = new Set<string>()
 
-			if (!this.holdAll && !this.held.has(key)) continue
+		for (const released of this.releasing.splice(0)) {
+			const { external, target } = released.relationship
 
-			const entry = this.opc.entry(key)
-			const bytes = gone.has(key) && entry !== undefined ? await this.opc.read(entry.name) : undefined
-			let owners = releasedMedia.get(deck)
-
-			if (owners === undefined) {
-				owners = new Map()
-				releasedMedia.set(deck, owners)
-			}
-
-			const byId = owners.get(owner) ?? new Map<string, ReleasedMedia>()
-			let retired = retiredIds.get(deck)
-
-			if (retired === undefined) {
-				retired = new Map()
-				retiredIds.set(deck, retired)
-			}
-
-			owners.set(owner, byId)
-			byId.set(id, { type, name: entry?.name ?? target, contentType: this.typeOf(entry?.name ?? target), bytes })
-			retired.set(owner, (retired.get(owner) ?? new Set()).add(id))
+			if (this.added.has(released.owner) || external || this.holdAll || this.held.has(partKey(target)))
+				await this.holdAdded(deck, this.sourceOf(released), held)
 		}
+	}
+
+	// `released` held, with the bytes of a part this save adds (a restored slide's) and all that part relates: no package
+	// keeps them.
+	private async holdAdded(deck: object, released: Released, held: Set<string>): Promise<void> {
+		const { external, target } = released.relationship
+		const key = partKey(target)
+		const added = external ? undefined : this.added.get(key)
+
+		this.hold(deck, released, added?.bytes === undefined ? undefined : await this.bytesOf(added))
+
+		if (added === undefined || held.has(key)) return
+
+		held.add(key)
+
+		for (const relationship of this.relationshipEdits.get(key)?.all() ?? [])
+			await this.holdAdded(deck, { owner: key, relationship }, held)
+	}
+
+	private hold(deck: object, released: Released, bytes?: Uint8Array): void {
+		const { id, type, target, external } = released.relationship
+		const entry = external ? undefined : this.opc.entry(partKey(target))
+		const contentType = external ? undefined : this.typeOf(entry?.name ?? target)
+
+		carryRelationship(deck, released.owner, id, {
+			type,
+			target: entry?.name ?? target,
+			external,
+			...(contentType === undefined ? {} : { contentType }),
+			...(bytes === undefined ? {} : { bytes }),
+			...(released.with === undefined ? {} : { with: released.with }),
+			absent: !external && entry === undefined && !this.exists(target)
+		})
+
+		if (bytes === undefined && entry !== undefined) this.unread.push(released)
+	}
+
+	// The bytes of the held parts among those that go (whichever removal takes them), and what they related, held alike
+	// with the part as owner. A medium's or a large part's are never among them: those stay (removeUnrelated, heldLarge).
+	private async holdRemoved(gone: ReadonlySet<string>): Promise<void> {
+		const deck = this.deck
+
+		if (deck === undefined || this.scratch) return
+
+		const read = new Map<string, Uint8Array>()
+		const stay: Released[] = []
+
+		// One an earlier save let go of, its part in the package until now for another slide's sake (a deleted slide
+		// that is held with the part has the bytes).
+		const { opc } = this
+		const elsewhere = (key: string): boolean => heldParts.get(deck)?.(key, true) !== undefined
+
+		for (const [owner, byId] of releasedMedia.get(deck) ?? [])
+			for (const [id, media] of byId) {
+				const key = partKey(media.name)
+
+				if (media.external === true || media.bytes !== undefined || !gone.has(key) || opc.entry(key) === undefined) continue
+				if (this.unread.some(each => partKey(each.relationship.target) === key) || elsewhere(key)) continue
+
+				this.unread.push({
+					owner,
+					relationship: { id, type: media.type, target: media.name, external: false },
+					...(media.with === undefined ? {} : { with: media.with })
+				})
+			}
+
+		for (let released = this.unread.pop(); released !== undefined; released = this.unread.pop()) {
+			const key = partKey(released.relationship.target)
+			const entry = this.opc.entry(key)
+
+			if (entry === undefined || !gone.has(key)) {
+				stay.push(released)
+
+				continue
+			}
+
+			let bytes = read.get(key)
+
+			if (bytes === undefined) {
+				bytes = await this.opc.read(entry.name)
+				read.set(key, bytes)
+
+				for (const { id, type, target, external, partName } of (await this.opc.relationships(entry.name)).all)
+					if (external || partName !== undefined)
+						this.hold(deck, {
+							owner: key,
+							relationship: { id, type, target: external ? target : (partName ?? target), external }
+						})
+			}
+
+			this.hold(deck, released, bytes)
+			holdPartBytes(deck, key, bytes, this.typeOf(entry.name))
+		}
+
+		this.unread.push(...stay)
 	}
 
 	patchAfter(name: string, patch: (document: XmlDocument, editor: XmlEditor) => void): void {
@@ -1880,6 +2354,14 @@ export class PackageWriter {
 
 		return { changes: { replace, add, remove }, copies }
 	}
+}
+
+// The mc:Fallback elements of well-formed markup.
+const FALLBACK = /<(?:[\w.-]+:)?Fallback[\s>][\s\S]*?<\/(?:[\w.-]+:)?Fallback\s*>/gu
+
+// Whether markup names relationship `id` (as any attribute's value).
+export function namesId(text: string, id: string): boolean {
+	return text.includes(`"${id}"`) || text.includes(`'${id}'`)
 }
 
 // A part name's stem without its number ("slide12" → "slide"); a loop, where /\d+$/ would try every digit of a long run

@@ -45,7 +45,7 @@ import { presentationRealm } from "../services"
 import { rasterizeSlide } from "../thumbs"
 import { sessionEdits } from "./edit"
 import { pptxParts } from "./open/pptx"
-import { partExtension } from "../../../core/pptx/write/parts"
+import { partExtension, releasedMediaBytes } from "../../../core/pptx/write/parts"
 
 // The SmartArt engine in the presentation worker: a diagram without a usable drawing cache is laid out from its
 // data and its definitions (core/smartart) and drawn as the drawing PowerPoint would cache (emit.ts); the editor
@@ -352,7 +352,7 @@ const KIND_OF_TYPE: ReadonlyMap<string, DefinitionKind> = new Map([
 ])
 
 // A diagram part read once into the package's documents (an op's prepare reads the same way), or one an op held.
-async function diagramPart(session: EngineSession, part: string): Promise<XmlDocument | undefined> {
+export async function diagramPart(session: EngineSession, part: string): Promise<XmlDocument | undefined> {
 	const parts = pptxParts(session.deck)
 
 	if (parts === undefined || part === "") return undefined
@@ -370,9 +370,9 @@ async function diagramPart(session: EngineSession, part: string): Promise<XmlDoc
 	return document
 }
 
-// A diagram part of a slide an undo restored after a save left its parts out: the bytes its delete held (the edit
-// session's, which ops read too), adopted into the package's documents once.
-function restoredPart(session: EngineSession, part: string): XmlDocument | undefined {
+// A diagram part of a slide or a frame an undo restored after a save left its parts out: the bytes its delete held (the
+// edit session's, which ops read too) or the save did, adopted into the package's documents once.
+export function restoredPart(session: EngineSession, part: string): XmlDocument | undefined {
 	const parts = pptxParts(session.deck)
 
 	if (parts === undefined) return undefined
@@ -398,7 +398,16 @@ function restoredPart(session: EngineSession, part: string): XmlDocument | undef
 		return document
 	}
 
-	return undefined
+	const released = releasedMediaBytes(session.deck, part)
+
+	if (released === undefined) return undefined
+	if (released.bytes.length > parts.budgets.xmlPartBytes) throw new PresentationError("tooLarge", part)
+
+	const document = parseXml(released.bytes)
+
+	parts.adopt(part, document)
+
+	return document
 }
 
 // Edited diagrams (a frame whose data an op holds) laid out before a save's snapshot, so the writer saves the drawing

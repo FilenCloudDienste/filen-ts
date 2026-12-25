@@ -6,7 +6,8 @@ import { emitPptx } from "../core/pptx/write/emit"
 import { spliceSnapshot } from "../core/pptx/write/splice"
 import { FinalPackage, verifyFinal } from "../core/pptx/write/verify"
 import type { Paragraph, SlideRef, Xfrm } from "../core/presentation/model"
-import { buildPptx, body, para, sp } from "./pptxFixtures"
+import { reopened } from "./modelVsFile"
+import { NS, R, buildPptx, body, para, sp, tree } from "./pptxFixtures"
 import {
 	Changes,
 	differingParts,
@@ -19,6 +20,7 @@ import {
 	text
 } from "./pptxWriteFixtures"
 import { editHarness, P14, SECTION_EXT } from "./presentationEditFixtures"
+import { image } from "./presentationObjectsFixtures"
 
 // Referential integrity of the splice writer across slide copies, removals and rebases: what a removal takes is
 // judged against every part that stays (copies included), gate 2 refuses a package where a relationship or a markup
@@ -297,5 +299,242 @@ describe("pptx writer referential integrity", () => {
 
 		expect(pptxParts(h.session.deck)?.refOf(part)).toBeUndefined()
 		expect(pptxParts(h.session.deck)?.slideId(second.ref)).toBeUndefined()
+	})
+})
+
+// Two slides, the first `slide`, its relationships `rels` and its own `parts`, duplicated and saved through a session.
+type Rels = readonly (readonly [string, string, string])[]
+const NOTES_TEXT = para("Notes one")
+const relsPart = (rels: Rels): { readonly data: string } => ({
+	data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels
+		.map(([id, type, target]) => `<Relationship Id="${id}" Type="${R}/${type}" Target="${target}"/>`)
+		.join("")}</Relationships>`
+})
+const deckOf = (shapes: string, rels: Rels, parts: Parameters<typeof buildPptx>[0]["parts"] = {}): Uint8Array =>
+	buildPptx({
+		slides: [
+			{ shapes: sp(2, "Title 1", 'type="title"', "", body(para("One"))) + shapes, rels, notes: NOTES_TEXT },
+			{ shapes: sp(2, "Title 1", 'type="title"', "", body(para("Two"))) }
+		],
+		defaults: '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>',
+		parts
+	})
+const targetsOf = (parts: Map<string, Uint8Array>, part: string): string[] =>
+	[...text(parts.get(part.replace(/([^/]+)$/u, "_rels/$1.rels"))).matchAll(/ Id="([^"]*)"[^>]* Target="([^"]*)"/gu)]
+		.map(match => `${match[1] ?? ""} ${match[2] ?? ""}`)
+		.sort()
+
+async function duplicated(bytes: Uint8Array, deleteOriginal = false) {
+	const d = await reopened(bytes, "pptx")
+	const slide = d.session.deck.slides[0] as SlideRef
+
+	expect(await d.command({ family: "slide", kind: "duplicate", slide })).toMatchObject({ ok: true })
+
+	const copy = d.session.deck.nodes.get(d.session.deck.slides[1] as SlideRef)
+
+	if (deleteOriginal) expect(await d.command({ family: "slide", kind: "delete", slides: [slide] })).toMatchObject({ ok: true })
+
+	const saved = await d.save()
+
+	expect(saved.result).toMatchObject({ kind: "written" })
+
+	return { d, copy: copy?.part.slice(1) ?? "", parts: await partsOf(saved.bytes as Uint8Array), bytes: saved.bytes as Uint8Array }
+}
+
+describe("a slide that links to itself duplicated", () => {
+	const JUMP = '<a:hlinkClick r:id="rId7" action="ppaction://hlinksldjump"/>'
+	const linked =
+		`<p:sp><p:nvSpPr><p:cNvPr id="5" name="Tab">${JUMP}</p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/>` +
+		`<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-GB">${JUMP}</a:rPr><a:t>One</a:t></a:r></a:p></p:txBody></p:sp>`
+	const deck = (parts?: Parameters<typeof buildPptx>[0]["parts"]): Uint8Array => deckOf(linked, [["rId7", "slide", "slide1.xml"]], parts)
+	const notesOf = (parts: Map<string, Uint8Array>, slide: string): string =>
+		`ppt/notesSlides/${/notesSlides\/([^" ]+)/u.exec(targetsOf(parts, slide).join(" "))?.[1] ?? ""}`
+
+	it("links to the original, its notes slide to the copy", async () => {
+		const { copy, parts, bytes } = await duplicated(deck())
+
+		expect(targetsOf(parts, copy)).toContain("rId7 slide1.xml")
+		expect(targetsOf(parts, notesOf(parts, copy))).toContain(`rId2 ../slides/${copy.split("/").at(-1) ?? ""}`)
+		expect(targetsOf(parts, "ppt/notesSlides/notesSlide1.xml")).toContain("rId2 ../slides/slide1.xml")
+		expect(await danglingReferences(bytes)).toEqual([])
+
+		const back = await openDeck(bytes)
+		const again = slideNodeAt(back, 1)
+
+		expect(again.shapes.at(-1)?.actions?.click).toEqual({
+			kind: "slide",
+			slide: back.deck.slides[0]
+		})
+	})
+
+	it("saves with the original deleted in the same save", async () => {
+		const { copy, parts, bytes } = await duplicated(deck(), true)
+
+		expect(parts.has("ppt/slides/slide1.xml")).toBe(false)
+		expect(targetsOf(parts, copy).join()).not.toContain("slide1.xml")
+		expect(await danglingReferences(bytes)).toEqual([])
+	})
+
+	// PowerPoint gives a link of the notes to their own slide the relationship back to it.
+	for (const id of ["rId2", "rId7"])
+		it(`notes text that links to its slide by ${id} links to the original, the notes slide to the copy`, async () => {
+			const notes = `<p:notes ${NS}>${tree(
+				sp(
+					3,
+					"Notes Placeholder 2",
+					'type="body" idx="1"',
+					"",
+					body(
+						`<a:p><a:r><a:rPr lang="en-GB"><a:hlinkClick r:id="${id}" action="ppaction://hlinksldjump"/></a:rPr><a:t>Back</a:t></a:r></a:p>`
+					)
+				)
+			)}</p:notes>`
+			const parts = {
+				"ppt/notesSlides/notesSlide1.xml": { data: notes },
+				"ppt/notesSlides/_rels/notesSlide1.xml.rels": relsPart([
+					["rId1", "notesMaster", "../notesMasters/notesMaster1.xml"],
+					["rId2", "slide", "../slides/slide1.xml"],
+					...(id === "rId2" ? [] : ([[id, "slide", "../slides/slide1.xml"]] as const))
+				])
+			}
+			const made = await duplicated(deck(parts))
+			const slides = targetsOf(made.parts, notesOf(made.parts, made.copy)).filter(each => each.includes("../slides/"))
+
+			expect(slides).toHaveLength(2)
+			expect(slides).toContain(`${id} ../slides/slide1.xml`)
+			expect(slides.join()).toContain(made.copy.split("/").at(-1))
+			expect(await danglingReferences(made.bytes)).toEqual([])
+			expect(await danglingReferences((await duplicated(deck(parts), true)).bytes)).toEqual([])
+		})
+})
+
+describe("a duplicated slide whose parts relate one another", () => {
+	const VML = "ppt/drawings/vmlDrawing"
+	const vml = (n: number, rels: Rels): Readonly<Record<string, { readonly data: string }>> => ({
+		[`${VML}${String(n)}.vml`]: { data: "<xml/>" },
+		[`ppt/drawings/_rels/vmlDrawing${String(n)}.vml.rels`]: relsPart(rels)
+	})
+	const drawings = (parts: Map<string, Uint8Array>): string[] => [...parts.keys()].filter(name => name.startsWith(VML)).sort()
+
+	it("copies each part of a cycle once, the cycle kept", async () => {
+		const own = await duplicated(
+			deckOf("", [["rId7", "vmlDrawing", "../drawings/vmlDrawing1.vml"]], vml(1, [["rId1", "vmlDrawing", "vmlDrawing1.vml"]]))
+		)
+
+		expect(drawings(own.parts)).toEqual([`${VML}1.vml`, `${VML}2.vml`])
+		expect(targetsOf(own.parts, `${VML}2.vml`)).toEqual(["rId1 vmlDrawing2.vml"])
+
+		const pair = await duplicated(
+			deckOf("", [["rId7", "vmlDrawing", "../drawings/vmlDrawing1.vml"]], {
+				...vml(1, [["rId1", "vmlDrawing", "vmlDrawing2.vml"]]),
+				...vml(2, [["rId1", "vmlDrawing", "vmlDrawing1.vml"]])
+			})
+		)
+
+		expect(drawings(pair.parts)).toHaveLength(4)
+		expect(targetsOf(pair.parts, `${VML}3.vml`)).toEqual(["rId1 vmlDrawing4.vml"])
+		expect(targetsOf(pair.parts, `${VML}4.vml`)).toEqual(["rId1 vmlDrawing3.vml"])
+	})
+
+	it("copies a part several of one relationship's parts relate once, and one per relationship of the slide", async () => {
+		const layers = 12
+		const parts = Object.assign(
+			{},
+			...Array.from({ length: layers }, (_, k) =>
+				vml(
+					k + 1,
+					k + 1 === layers
+						? []
+						: [
+								["rId1", "vmlDrawing", `vmlDrawing${String(k + 2)}.vml`],
+								["rId2", "vmlDrawing", `vmlDrawing${String(k + 2)}.vml`]
+							]
+				)
+			)
+		) as Readonly<Record<string, { readonly data: string }>>
+		const { parts: written } = await duplicated(
+			deckOf(
+				"",
+				[
+					["rId7", "vmlDrawing", "../drawings/vmlDrawing1.vml"],
+					["rId8", "vmlDrawing", "../drawings/vmlDrawing1.vml"]
+				],
+				parts
+			)
+		)
+
+		expect(drawings(written)).toHaveLength(3 * layers)
+	})
+
+	it("leaves out a copied chart of a cycle when the copy's frame is gone", async () => {
+		const C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+		const frame =
+			'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="6" name="Chart"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="1" y="1"/><a:ext cx="9" cy="9"/></p:xfrm>' +
+			`<a:graphic><a:graphicData uri="${C}"><c:chart xmlns:c="${C}" r:id="rId7"/></a:graphicData></a:graphic></p:graphicFrame>`
+		const d = await reopened(
+			deckOf(frame, [["rId7", "chart", "../charts/chart1.xml"]], {
+				"ppt/charts/chart1.xml": {
+					data: `<c:chartSpace xmlns:c="${C}"><c:chart><c:plotArea/></c:chart></c:chartSpace>`,
+					type: "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
+				},
+				"ppt/charts/_rels/chart1.xml.rels": relsPart([["rId1", "chartUserShapes", "../drawings/drawing1.xml"]]),
+				"ppt/drawings/drawing1.xml": { data: "<x/>", type: "application/xml" },
+				"ppt/drawings/_rels/drawing1.xml.rels": relsPart([["rId1", "chart", "../charts/chart1.xml"]])
+			}),
+			"pptx"
+		)
+
+		expect(await d.command({ family: "slide", kind: "duplicate", slide: d.session.deck.slides[0] as SlideRef })).toMatchObject({
+			ok: true
+		})
+		expect(
+			await d.command({ family: "shape", kind: "delete", slide: d.session.deck.slides[1] as SlideRef, shapes: [6] })
+		).toMatchObject({ ok: true })
+
+		const saved = await d.save()
+
+		expect(saved.result).toMatchObject({ kind: "written" })
+		expect(
+			[...(await partsOf(saved.bytes as Uint8Array)).keys()].filter(name => /charts\/chart|drawings\/drawing/u.test(name)).sort()
+		).toEqual(["ppt/charts/chart1.xml", "ppt/drawings/drawing1.xml"])
+	})
+})
+
+// Bounded input only: a counter that never ends would hang the worker, so the ids are looked at one by one.
+describe("relationship ids past the safe integers", () => {
+	it("gives new pictures of the slide ids of their own", async () => {
+		const huge: Rels = [
+			["rId9007199254740992", "slide", "slide2.xml"],
+			["rId99999999999999999999", "slide", "slide2.xml"]
+		]
+		const d = await reopened(deckOf("", huge), "pptx")
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		for (const [width, height] of [
+			[2, 1],
+			[3, 1]
+		] as const) {
+			const shape = {
+				id: 0,
+				kind: "pic",
+				name: "Picture",
+				hidden: false,
+				xfrm: { x: 0, y: 0, cx: 100, cy: 100, rot: 0, flipH: false, flipV: false }
+			} as const
+
+			expect(await d.command({ family: "picture", kind: "insert", slide, shape, image: image(width, height) })).toMatchObject({
+				ok: true
+			})
+		}
+
+		const saved = await d.save()
+
+		expect(saved.result).toMatchObject({ kind: "written" })
+
+		const ids = targetsOf(await partsOf(saved.bytes as Uint8Array), "ppt/slides/slide1.xml").map(each => each.split(" ")[0])
+
+		expect(ids).toEqual(expect.arrayContaining(huge.map(([id]) => id)))
+		expect(new Set(ids).size).toBe(6)
+		expect(ids).toHaveLength(6)
 	})
 })
