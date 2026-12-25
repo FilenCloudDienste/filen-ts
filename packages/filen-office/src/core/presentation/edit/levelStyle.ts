@@ -260,7 +260,10 @@ export function withLevelStyles(body: TextBody, prior?: ListStyle): TextBody {
 		const out: Paragraph = {
 			...paragraph,
 			pPr: without(paragraph.pPr, own.pPr),
-			runs: paragraph.runs.map(run => (run.kind === "opaque" ? run : { ...run, rPr: without(run.rPr, own.rPr) }))
+			// An equation's run properties are its own XML's (a:rPr), which the list style's take nothing from.
+			runs: paragraph.runs.map(run =>
+				run.kind === "opaque" || run.kind === "math" ? run : { ...run, rPr: without(run.rPr, own.rPr) }
+			)
 		}
 
 		if (paragraph.endRPr !== undefined) out.endRPr = without(paragraph.endRPr, own.rPr)

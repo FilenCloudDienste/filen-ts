@@ -1,9 +1,10 @@
-import { canonicalName, type OdfListStyle, type OdfStyle } from "../../../odf/index"
+import { canonicalName, OdfStyleSheet, type OdfListStyle, type OdfProperties, type OdfStyle } from "../../../odf/index"
 import { parseLength } from "../../../odf/units"
 import {
 	boxesMovedSinceBase,
 	galleryDesigns,
 	heldStyles,
+	odpGalleryMasterName,
 	pageMappingSinceBase,
 	textScaleOf,
 	type GalleryDesign,
@@ -24,8 +25,8 @@ import { formerName, isIssuedName, noteFormerName } from "../../../presentation/
 import { filenTheme } from "../../../templates/themes/catalog"
 import { themeName } from "../../../templates/themes/model"
 import { cm as themeCm, odpGalleryMaster } from "../../../templates/themes/odp"
-import { NodeKind, XmlEditor } from "../../../xml/index"
-import type { Fragment } from "../../read/context"
+import { Namespaces, NodeKind, XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, parseXml } from "../../../xml/index"
+import { Fragment } from "../../read/context"
 import type { OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
 import { resourceFillChanges, resourceLineChanges, type DrawResourceSink } from "../resources"
 import {
@@ -38,11 +39,13 @@ import {
 	declared,
 	hexColor,
 	pt,
+	setChild,
 	setProperty,
 	styleChanges,
 	type StyleChanges
 } from "../styles"
 import { EMU_PER_PT } from "../../read/fills"
+import { masterStyleOf } from "../../read/shapes"
 import { BOXED, LINES, cornerRadiusOn } from "./box"
 import { pictureFillEntry } from "./picture"
 import { IDENTITY, compose, groupAffine, lineEnds, placed, type Affine } from "./shape"
@@ -58,13 +61,58 @@ import { isRefused } from "../../../presentation/refusal"
 
 type ResourceElement = Parameters<DrawResourceSink["named"]>[0]
 
-// The drawing resources a source save adds to styles.xml: named past every name the file has for the element, each
-// distinct one once; a pattern's tile stored once per distinct bytes, under a name no package of the session had. What was written only nearly is kept in
-// `approximations` (the caller refuses it).
+// The drawing resources the saves of a deck's session wrote, by name: a name keeps its meaning for the session, so markup
+// of any of its files (a copied page, one an undo put back) reads the same with any styles.xml that has them, and one
+// that lacks a resource the content names is given it (resourcesFor).
+const SESSION_RESOURCES = new WeakMap<Deck, Map<string, { readonly element: ResourceElement; readonly markup: string }>>()
+
+// The session's resources `content` names that `styles` (the styles.xml it goes with) has not.
+function resourcesFor(deck: Deck, content: Uint8Array, styles: Uint8Array | undefined): string {
+	const made = SESSION_RESOURCES.get(deck)
+
+	if (made === undefined) return ""
+
+	const has = styles === undefined ? "" : decodeUtf8(styles)
+	const missing = [...made].filter(([name]) => !has.includes(` draw:name="${name}"`))
+
+	if (missing.length === 0) return ""
+
+	const text = decodeUtf8(content)
+
+	return missing.map(([name, { markup }]) => (text.includes(`"${name}"`) ? markup : "")).join("")
+}
+
+function missingResources(deck: Deck, sheet: OdfStyleSheet) {
+	return [...(SESSION_RESOURCES.get(deck) ?? [])].filter(([name, { element }]) => sheet.drawResources.get(element)?.has(name) !== true)
+}
+
+// How many of the session's resources a sheet lacks (none is ever taken back).
+export function missingSessionResources(deck: Deck, sheet: OdfStyleSheet): number {
+	return missingResources(deck, sheet).length
+}
+
+// The session's resources given to a sheet of a styles.xml without them: what markup of any of its files means.
+export function addSessionResources(deck: Deck, sheet: OdfStyleSheet): void {
+	const made = missingResources(deck, sheet)
+
+	if (made.length === 0) return
+
+	const markup = `<office:document-styles><office:styles>${made.map(([, each]) => each.markup).join("")}</office:styles></office:document-styles>`
+	const read = new OdfStyleSheet(parseXml(encodeUtf8(declared(markup, new Map()))), undefined)
+
+	for (const [element, resources] of read.drawResources) {
+		const own = sheet.drawResources.get(element)
+
+		if (own === undefined) sheet.drawResources.set(element, resources)
+		else for (const [name, resource] of resources) own.set(name, resource)
+	}
+}
+
+// The drawing resources a source save's pages name: named past every name the file and the session have, each distinct
+// one once; a pattern's tile stored once per distinct bytes, under a name no package of the session had. What was
+// written only nearly is kept in `approximations` (the caller refuses it).
 class SourceDrawResources implements DrawResourceSink {
-	readonly elements: string[] = []
 	approximations: string[] = []
-	private readonly names = new Map<string, string>()
 	private readonly tiles = new Map<string, string>()
 	private readonly styles: OdpStylesApi
 	private readonly deck: Deck
@@ -77,18 +125,20 @@ class SourceDrawResources implements DrawResourceSink {
 	}
 
 	named(element: ResourceElement, attributes: string): string {
-		const key = `${element} ${attributes}`
-		const held = this.names.get(key)
+		const key = `resource ${element} ${attributes}`
+		const held = formerName(this.deck, key)
 
 		if (held !== undefined) return held
 
+		const made = SESSION_RESOURCES.get(this.deck) ?? new Map<string, { element: ResourceElement; markup: string }>()
 		const stem = `Filen${element.slice(5).replace(/(^|-)./gu, part => (part.at(-1) ?? "").toUpperCase())}`
 		let name = ""
 
-		for (let n = this.names.size + 1; name === "" || this.taken(element, name); n++) name = `${stem}${String(n)}`
+		for (let n = made.size + 1; name === "" || made.has(name) || this.taken(element, name); n++) name = `${stem}${String(n)}`
 
-		this.names.set(key, name)
-		this.elements.push(`<${element} draw:name="${name}"${attributes}/>`)
+		SESSION_RESOURCES.set(this.deck, made)
+		made.set(name, { element, markup: `<${element} draw:name="${name}"${attributes}/>` })
+		noteFormerName(this.deck, key, name)
 
 		return name
 	}
@@ -133,10 +183,10 @@ class SourceDrawResources implements DrawResourceSink {
 	}
 }
 
-// One sink per save (its OdpStyles): the slide family's pages and odpDesignStyles share it.
+// One sink per save (its OdpStyles).
 const RESOURCES = new WeakMap<OdpStylesApi, SourceDrawResources>()
 
-// The save's sink for drawing resources a source's styles.xml takes (written by odpDesignStyles).
+// The save's sink for drawing resources a source's styles.xml takes (odpDesignStyles writes those the content names).
 export function sourceDrawResources(styles: OdpStylesApi, deck: Deck): DrawResourceSink {
 	return resourcesOf(styles, deck)
 }
@@ -329,14 +379,19 @@ const SCALED_SIZES = [
 	}
 ] as const
 
-// Indents a scaled change scales with the text, as the model's ContentScaler scales a level's marL and indent: §20.199
-// fo:margin-left, §20.200 fo:margin-right and §20.215 fo:text-indent, in EMU (ST_TextIndent's range).
+// Indents a scaled change scales with the text, as the model's ContentScaler scales a level's marL, marR, indent and
+// defTabSz: §20.199 fo:margin-left, §20.200 fo:margin-right, §20.215 fo:text-indent and style:tab-stop-distance, in
+// EMU (ST_TextIndent's range); and the positions of its tab stops (style:tab-stop).
 const SCALED_INDENTS = {
 	kind: "paragraph",
 	element: "style:paragraph-properties",
-	names: ["fo:margin-left", "fo:margin-right", "fo:text-indent"],
+	names: ["fo:margin-left", "fo:margin-right", "fo:text-indent", "style:tab-stop-distance"],
 	range: [-51_206_400, 51_206_400]
 } as const
+
+const TAB_STOPS = "style:tab-stops"
+const TAB_STOP = "style:tab-stop"
+const TAB_POSITION = "style:position"
 
 const EMU_PER_UNIT: Readonly<Record<string, number>> = { cm: 360_000, mm: 36_000, in: 914_400, pt: 12_700, pc: 152_400 }
 
@@ -447,6 +502,18 @@ function scaleFontSizes(deck: Deck, fragment: Fragment, set: (node: number, cano
 
 			if (value !== undefined) set(node, each, value)
 		}
+
+		for (let stops = document.firstChildElement(node); stops >= 0; stops = document.nextSiblingElement(stops)) {
+			if (fragment.name(stops) !== TAB_STOPS) continue
+
+			for (let stop = document.firstChildElement(stops); stop >= 0; stop = document.nextSiblingElement(stop)) {
+				if (fragment.name(stop) !== TAB_STOP) continue
+
+				const value = scaledIndent(fragment.attributes(stop).get(TAB_POSITION), scale, SCALED_INDENTS.range)
+
+				if (value !== undefined) set(stop, TAB_POSITION, value)
+			}
+		}
 	}
 }
 
@@ -468,7 +535,7 @@ function keptFamily(element: string, attribute: string): KeptFamily | undefined 
 	return attribute === "text:style-name" ? "text" : undefined
 }
 
-// What a kept shape's names map to at the current text scale: family and source name → the scaled copy's name (the
+// What a kept shape's names map to: family, source name and text scale → the scaled copy's name (the
 // source name when the style states nothing the scale changes); the copies' own names, which are never renamed again.
 export interface KeptTextNames {
 	readonly renamed: Map<string, string>
@@ -477,6 +544,18 @@ export interface KeptTextNames {
 
 export function keptTextNames(): KeptTextNames {
 	return { renamed: new Map(), copies: new Set() }
+}
+
+// Set before the style names of text written from the model inside a kept shape (a member's of a kept group), whose
+// sizes are the session's already, while the rest of the shape is scaled: a name XML cannot hold.
+const WRITTEN_NAME = "\u0001"
+
+export function markWrittenText(markup: string): string {
+	return markup.replace(KEPT_NAMES, `$1$2="${WRITTEN_NAME}$3"`)
+}
+
+export function unmarkWrittenText(markup: string): string {
+	return markup.replaceAll(WRITTEN_NAME, "")
 }
 
 // A list level's lengths a scaled change scales (§19.856 text:space-before, §19.835 text:min-label-width, §19.834
@@ -561,23 +640,21 @@ function scaledListLevels(list: OdfListStyle, scale: number): string | undefined
 }
 
 // The markup of a shape kept as written (its text is never written from the model) at the text scale the content took
-// since the base file was read: each automatic paragraph or text style its text names that states a font size,
+// since it was written (OdpWriteEnv.textScale): each automatic paragraph or text style its text names that states a font size,
 // spacing or indent is written again scaled under a new name, and the reference renamed; the rest is the markup as it
-// was. At scale 1 (no change, or an undo back to the base) the markup is returned unchanged.
+// was. At scale 1 (no change, or an undo back to that state) the markup is returned unchanged.
 export function odpKeptTextMarkup(
 	markup: string,
-	deck: Deck,
+	scale: number,
 	styles: Pick<OdpStyles, "style" | "derived" | "list" | "sheet" | "scope">,
 	names: KeptTextNames
 ): string {
-	const scale = textScaleOf(deck)
-
 	if (scale === 1) return markup
 
 	const rename = (family: KeptFamily, name: string): string => {
-		if (names.copies.has(name)) return name
+		if (names.copies.has(name) || name.startsWith(WRITTEN_NAME)) return name
 
-		const key = `${family}\u0000${name}`
+		const key = `${family}\u0000${name}\u0000${String(scale)}`
 		const known = names.renamed.get(key)
 
 		if (known !== undefined) return known
@@ -607,23 +684,13 @@ export function odpKeptTextMarkup(
 				if (copy !== list) named.set("style:list-style-name", copy)
 			}
 
-			for (const sizes of [...SCALED_SIZES, SCALED_INDENTS]) {
-				const attributes = style.properties.get(sizes.kind)?.attributes
-
-				if (attributes === undefined) continue
-
-				for (const each of sizes.names) {
-					const value =
-						sizes === SCALED_INDENTS
-							? scaledIndent(attributes.get(each), scale, sizes.range)
-							: scaledLength(attributes.get(each), scale, sizes.range)
-
-					if (value !== undefined) setProperty(changes, sizes.kind, each, value)
-				}
-			}
+			scaledStyleChanges(changes, style, scale)
 		}
 
-		const next = changes.attributes.size === 0 && named.size === 0 ? name : styles.derived(family, name, changes, "", named)
+		const next =
+			changes.attributes.size === 0 && changes.children.size === 0 && named.size === 0
+				? name
+				: styles.derived(family, name, changes, "", named)
 
 		names.renamed.set(key, next)
 		names.copies.add(next)
@@ -631,6 +698,10 @@ export function odpKeptTextMarkup(
 		return next
 	}
 
+	return renamedReferences(markup, rename)
+}
+
+function renamedReferences(markup: string, rename: (family: KeptFamily, name: string) => string): string {
 	return markup.replace(KEPT_REFERENCES, (tag: string, element: string) =>
 		tag.replace(KEPT_NAMES, (whole: string, space: string, attribute: string, value: string) => {
 			const family = keptFamily(element, attribute)
@@ -640,29 +711,151 @@ export function odpKeptTextMarkup(
 	)
 }
 
-// A source shape's own style as a written shape takes it while the content is at a text scale since the base file was
-// read (a scaled slide size change): its own text sizes scaled, as the reader lays them over every level of the
-// shape's text (the shape's lstStyle, which the change scaled in the model). Each value comes from the base file's
-// style, never from markup a save wrote, so a style is scaled once however often a save asks, and the derived copy
+// The sizes, indents and tab stops of `whole` as the source has them, for a style of its own to state while styles.xml
+// scales them; but for those `kept` says stay as they are.
+function unscaledChanges(whole: (kind: string) => OdfProperties, kept: (kind: string, name: string) => boolean): StyleChanges {
+	const changes = styleChanges()
+
+	for (const { kind, names } of [...SCALED_SIZES, SCALED_INDENTS]) {
+		const { attributes, children } = whole(kind)
+
+		for (const each of names) {
+			const value = attributes.get(each)
+
+			if (value !== undefined && !kept(kind, each) && (parseLength(value) ?? 0) !== 0) setProperty(changes, kind, each, value)
+		}
+
+		const stops = kind === SCALED_INDENTS.kind ? children.find(child => child.name === TAB_STOPS) : undefined
+
+		if (stops !== undefined && !kept(kind, TAB_STOPS)) setChild(changes, kind, TAB_STOPS, elementMarkup(stops))
+	}
+
+	return changes
+}
+
+function states(properties: OdfProperties | undefined, name: string): boolean {
+	return properties !== undefined && (properties.attributes.has(name) || properties.children.some(child => child.name === name))
+}
+
+// What an automatic style states itself: content.xml's, never scaled.
+function ownStates(style: OdfStyle | undefined, kind: string, name: string): boolean {
+	return style?.automatic === true && states(style.properties.get(kind), name)
+}
+
+const isEmpty = (changes: StyleChanges): boolean => changes.attributes.size === 0 && changes.children.size === 0
+
+// The markup of a page's notes at a text scale: a scaled change leaves notes as they are, but scales the styles of
+// styles.xml their text may take a size, indent or tab stop from (scaleFontSizes). Each paragraph or text style that
+// takes one from a common style, and the style of each notes shape that does (or takes one from the default style), is
+// written again under a new name stating it as the source has it. `names`: what this save renamed so far; `master`: the
+// page's master page.
+export function odpNotesTextMarkup(markup: string, styles: OdpStyles, names: Map<string, string>, master: string | undefined): string {
+	const context = styles.env.context
+	const text = renamedReferences(markup, (family, name) => {
+		const key = `${family}\u0000${name}`
+		const known = names.get(key)
+
+		if (known !== undefined) return known
+
+		const style = family === "list" ? undefined : styles.style(family, name)
+		const changes =
+			style === undefined
+				? styleChanges()
+				: unscaledChanges(
+						kind => context.ownProperties(family, name, styles.scope, kind),
+						(kind, each) => ownStates(style, kind, each)
+					)
+		const next = isEmpty(changes) ? name : styles.derived(family, name, changes)
+
+		names.set(key, next)
+
+		return next
+	})
+
+	return text.replace(NOTES_SHAPES, tag => {
+		const attribute = (name: string): string | undefined => new RegExp(`\\s${name}="([^"]*)"`, "u").exec(tag)?.[1]
+		const presentation = attribute("presentation:style-name")
+		const graphic = attribute("draw:style-name")
+		// The notes' own style (a "-notes" one, never scaled): the one named goes over the graphic style, its class's
+		// (without one named) under it.
+		const base = presentation === undefined ? masterStyleOf(context, master, attribute("presentation:class")) : undefined
+		const chainStates = (family: string, name: string | undefined, kind: string, each: string): boolean =>
+			name !== undefined && states(context.ownProperties(family, name, styles.scope, kind), each)
+		const [family, name] = presentation === undefined ? (["graphic", graphic] as const) : (["presentation", presentation] as const)
+		const key = ["shape", presentation ?? "", graphic ?? "", base ?? ""].join("\u0000")
+		let next = names.get(key)
+
+		if (next === undefined) {
+			const style = graphic === undefined ? undefined : styles.style("graphic", graphic)
+
+			// A style this save made holds what the shape needs.
+			if (graphic !== undefined && style === undefined) return tag
+
+			const changes = unscaledChanges(
+				kind => context.shapeProperties(graphic, undefined, styles.scope, kind),
+				(kind, each) =>
+					chainStates("presentation", presentation, kind, each) ||
+					ownStates(style, kind, each) ||
+					(chainStates("presentation", base, kind, each) && !chainStates("graphic", graphic, kind, each))
+			)
+
+			next = isEmpty(changes) ? (name ?? "") : styles.derived(family, name, changes)
+			names.set(key, next)
+		}
+
+		if (next === (name ?? "")) return tag
+
+		const written = presentation === undefined ? "draw:style-name" : "presentation:style-name"
+
+		return name === undefined
+			? tag.replace(/^<[\w:-]+/u, start => `${start} ${written}="${escapeAttribute(next)}"`)
+			: tag.replace(`${written}="${name}"`, () => `${written}="${escapeAttribute(next)}"`)
+	})
+}
+
+// The notes shapes that hold text.
+const NOTES_SHAPES = /<draw:(?:frame|custom-shape)\b[^>]*>/gu
+
+// A source shape's own style as a written shape takes it while the content is at a text scale since the shape's markup
+// was written (OdpWriteEnv.textScale, a scaled slide size change): its own text sizes scaled, as the reader lays them over every level of the
+// shape's text (the shape's lstStyle, which the change scaled in the model). Each value comes from the
+// style that markup names, so a style is scaled once however often a save asks, and the derived copy
 // the shape writer makes of the changes belongs to that shape alone (a notes frame sharing the source style keeps
 // it). A common style is styles.xml's, scaled there (scaleFontSizes); sizes `changes` already sets are the model's.
-export function odpScaledTextChanges(changes: StyleChanges, deck: Deck, style: OdfStyle | undefined): void {
-	const scale = textScaleOf(deck)
+export function odpScaledTextChanges(changes: StyleChanges, scale: number, style: OdfStyle | undefined): void {
+	if (scale !== 1 && style?.automatic === true) scaledStyleChanges(changes, style, scale)
+}
 
-	if (scale === 1 || style?.automatic !== true) return
-
-	for (const sizes of SCALED_SIZES) {
+// What a scale changes in a style's own text and paragraph properties (its sizes, spacing, indents and tab stops), but
+// for what `changes` already sets.
+function scaledStyleChanges(changes: StyleChanges, style: OdfStyle, scale: number): void {
+	for (const sizes of [...SCALED_SIZES, SCALED_INDENTS]) {
 		const attributes = style.properties.get(sizes.kind)?.attributes
-		const held = changes.attributes.get(sizes.kind)
 
 		if (attributes === undefined) continue
 
 		for (const name of sizes.names) {
-			const value = held?.has(name) === true ? undefined : scaledLength(attributes.get(name), scale, sizes.range)
+			if (changes.attributes.get(sizes.kind)?.has(name) === true) continue
+
+			const value =
+				sizes === SCALED_INDENTS
+					? scaledIndent(attributes.get(name), scale, sizes.range)
+					: scaledLength(attributes.get(name), scale, sizes.range)
 
 			if (value !== undefined) setProperty(changes, sizes.kind, name, value)
 		}
 	}
+
+	const stops = style.properties.get(SCALED_INDENTS.kind)?.children.find(child => child.name === TAB_STOPS)
+
+	if (stops === undefined || changes.children.get(SCALED_INDENTS.kind)?.has(TAB_STOPS) === true) return
+
+	const children = stops.children.map(stop => ({
+		...stop,
+		attributes: scaledAttributes(stop.attributes, [TAB_POSITION], value => scaledIndent(value, scale, SCALED_INDENTS.range)).attributes
+	}))
+
+	setChild(changes, SCALED_INDENTS.kind, TAB_STOPS, elementMarkup({ ...stops, children }))
 }
 
 function emuOf(value: string | undefined): number | undefined {
@@ -834,44 +1027,44 @@ const CONTAINERS = ["office:font-face-decls", "office:styles", "office:automatic
 
 type Container = (typeof CONTAINERS)[number]
 
-// styles.xml as a source save writes it (undefined when it stays as it was): the slide size (odpSizedStyles), the
-// drawing resources the save's pages named (gradients, pictures and tiles of backgrounds), and the gallery master
+// styles.xml as a source save writes it (undefined when it stays as it was): the slide size (sizeEdits), the drawing
+// resources the save's `content` names (gradients, pictures and tiles of backgrounds), and the gallery master
 // pages this session made: each one the deck has, written in the deck's master order with its font faces,
 // presentation styles, automatic styles and page layout at the deck's size (written again when the size differs);
 // each one it no longer has, taken out with the styles it brought. The file's own master pages are never removed.
 export function odpDesignStyles(
 	deck: Deck,
 	fragment: Fragment | undefined,
-	styles: OdpStylesApi,
-	sized: boolean
+	sized: boolean,
+	content: Uint8Array
 ): Uint8Array | Refused | undefined {
-	const resources = RESOURCES.get(styles)?.elements ?? []
 	const held = heldStyles(deck)
+	const resources = resourcesFor(deck, content, held ?? fragment?.document.bytes)
 
 	// An undo put styles.xml back in a state the file had before a save since: written as that file had it.
-	if (held !== undefined && resources.length === 0) return held
+	if (held !== undefined) {
+		if (resources === "") return held
+
+		const document = parseXml(held)
+		const editor = new XmlEditor(document)
+		const back = new Fragment(document, new Namespaces(document, { lenient: true }), "styles.xml", -1, "styles", 0)
+
+		addToContainers(back, editor, containersOf(back), new Map([["office:styles", resources]]))
+
+		return editor.serialize()
+	}
 
 	const gallery = [...galleryDesigns(deck).entries()]
 
-	if (!sized && resources.length === 0 && gallery.length === 0) return undefined
+	if (!sized && resources === "" && gallery.length === 0) return undefined
 	if (fragment === undefined)
-		return resources.length === 0 && !sized && gallery.every(([ref]) => !deck.masters.includes(ref))
+		return resources === "" && !sized && gallery.every(([ref]) => !deck.masters.includes(ref))
 			? undefined
 			: refused("unsupported", "a package without styles.xml")
 
 	const document = fragment.document
 	const editor = new XmlEditor(document)
-	const root = document.documentElement()
-	const scope = fragment.namespaces.inScope(root)
-	const containers = new Map<Container, number>()
-
-	for (let child = document.firstChildElement(root); child >= 0; child = document.nextSiblingElement(child)) {
-		const name = fragment.name(child) as Container
-
-		if (CONTAINERS.includes(name) && !containers.has(name)) containers.set(name, child)
-	}
-
-	// New children of a container, last in it (a container the file lacks is made, in its place among the others).
+	const containers = containersOf(fragment)
 	const pending = new Map<Container, string>()
 	const add = (container: Container, markup: string): void => {
 		pending.set(container, (pending.get(container) ?? "") + markup)
@@ -883,11 +1076,39 @@ export function odpDesignStyles(
 		if (refusal !== undefined) return refusal
 	}
 
-	for (const element of resources) add("office:styles", element)
+	if (resources !== "") add("office:styles", resources)
 
 	const galleryRefusal = galleryEdits(deck, fragment, editor, containers, add, gallery)
 
 	if (galleryRefusal !== undefined) return galleryRefusal
+
+	addToContainers(fragment, editor, containers, pending)
+
+	return editor.changed ? editor.serialize() : undefined
+}
+
+function containersOf(fragment: Fragment): Map<Container, number> {
+	const document = fragment.document
+	const out = new Map<Container, number>()
+
+	for (let child = document.firstChildElement(document.documentElement()); child >= 0; child = document.nextSiblingElement(child)) {
+		const name = fragment.name(child) as Container
+
+		if (CONTAINERS.includes(name) && !out.has(name)) out.set(name, child)
+	}
+
+	return out
+}
+
+// New children of each container, last in it (a container the file lacks is made, in its place among the others).
+function addToContainers(
+	fragment: Fragment,
+	editor: XmlEditor,
+	containers: ReadonlyMap<Container, number>,
+	pending: ReadonlyMap<Container, string>
+): void {
+	const root = fragment.document.documentElement()
+	const scope = fragment.namespaces.inScope(root)
 
 	for (const [index, container] of CONTAINERS.entries()) {
 		const markup = pending.get(container)
@@ -910,8 +1131,6 @@ export function odpDesignStyles(
 		if (after === undefined) editor.append(root, made)
 		else editor.insertBefore(after, made)
 	}
-
-	return editor.changed ? editor.serialize() : undefined
 }
 
 // Each top-level element of `markup` with the declarations it needs where it goes.
@@ -987,7 +1206,7 @@ function galleryEdits(
 
 	for (const ref of deck.masters) {
 		const design = designs.get(ref)
-		const name = design?.names.master ?? masterName(deck, ref, fragment)
+		const name = odpMasterName(deck, ref, fragment)
 		const present = name === undefined ? undefined : masters.get(name)
 
 		if (design === undefined) {
@@ -1048,11 +1267,15 @@ function galleryEdits(
 	return undefined
 }
 
-// The style:name of a master the file has (its master page element), or undefined.
-function masterName(deck: Deck, ref: SlideRef, fragment: Fragment): string | undefined {
+// The style:name of a master's master page: a gallery master's is the one it is written under, a master of the file has
+// it in `fragment` (styles.xml). Undefined for a master with no master page.
+export function odpMasterName(deck: Deck, ref: SlideRef, fragment: Fragment | undefined): string | undefined {
+	const gallery = odpGalleryMasterName(deck, ref)
 	const src = deck.nodes.get(ref)?.src
 
-	return src?.format === "odp" && src.part === fragment.part ? fragment.attributes(src.node).get("style:name") : undefined
+	if (gallery !== undefined || src?.format !== "odp" || fragment === undefined || src.part !== fragment.part) return gallery
+
+	return fragment.attributes(src.node).get("style:name")
 }
 
 function pageProperty(fragment: Fragment, layout: number, name: string): string | undefined {

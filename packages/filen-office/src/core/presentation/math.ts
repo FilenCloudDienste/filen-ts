@@ -173,6 +173,18 @@ function drawingRunProperties(root: XElement): XElement | undefined {
 	return firstRunProperties(root, name => name.endsWith(":rPr") && name !== "m:rPr")
 }
 
+// The start tags of the DrawingML run properties in an equation's XML as the model holds it (attribute values quoted with
+// "), wherever they stand (m:r, m:ctrlPr): not Word's (w:rPr) nor math's own (m:rPr).
+const DRAWING_RUN_PROPERTIES = /<(?!m:|w:)[\w.-]+:rPr(?=[\s/>])(?:[^>"]|"[^"]*")*/gu
+
+// `omml` with every DrawingML font size it states (a:rPr sz, hundredths of a point) as `size` gives it; the same string
+// when it states none.
+export function mapEquationSizes(omml: string, size: (value: number) => number): string {
+	return omml.replace(DRAWING_RUN_PROPERTIES, tag =>
+		tag.replace(/(\ssz=")(\d+)"/u, (_, open: string, value: string) => `${open}${String(size(Number(value)))}"`)
+	)
+}
+
 export type EquationRead = { readonly ok: true; readonly run: MathRun } | { readonly ok: false; readonly error: LatexError | null }
 
 // `latex` as an equation run (on a line of its own when `display`). `replacing`: the equation it replaces, whose run

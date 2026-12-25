@@ -6,6 +6,8 @@ import { openPptx } from "../core/pptx/package"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../core/presentation/budget"
 import { insertEquation, selectedEquation } from "../core/presentation/edit/commands/text"
 import { insertEquationOp } from "../core/presentation/edit/commands/insert"
+import { ContentScaler } from "../core/presentation/edit/apply/designScale"
+import { withLevelStyles } from "../core/presentation/edit/levelStyle"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import { bodyEquation, canonicalOmml, declaredOmml, latexEquation, ommlLatex, withEquation, type MathRun } from "../core/presentation/math"
 import type { Deck, ShapeNode, SlideNode, SlideRef, TextBody } from "../core/presentation/model"
@@ -632,5 +634,146 @@ describe("equation markup and formatting", () => {
 		})
 
 		expect(docToBody(state.doc, body, origins).paragraphs[0]?.runs[1]).toEqual(edited)
+	})
+})
+
+// The equation's runs at sizes of their own (x at 40 pt, = at 20 pt, 1 without a size, 2 at 10.01 pt), its fraction's
+// control character at 30 pt.
+const SIZED_RUN = (text: string, sz: string): string => RUN(text).replace('lang="en-US"', `lang="en-US"${sz === "" ? "" : ` sz="${sz}"`}`)
+const SIZED_MATH =
+	`<a14:m><m:oMath xmlns:m="${MATH}">${SIZED_RUN("x", "4000")}${SIZED_RUN("=", "2000")}` +
+	'<m:f><m:fPr><m:ctrlPr><a:rPr lang="en-US" sz="3000"/></m:ctrlPr></m:fPr>' +
+	`<m:num>${SIZED_RUN("1", "")}</m:num><m:den>${SIZED_RUN("2", "1001")}</m:den></m:f></m:oMath></a14:m>`
+const SOURCE_SIZES = [4000, 2000, 3000, 1001]
+const SCALED_SIZES = [3000, 1500, 2250, 751]
+const SIZED_SHAPE = EQUATION_SHAPE.replace(
+	/<a14:m>.*?<\/a14:m>/su,
+	`<a:r><a:rPr lang="en-US" sz="4000"/><a:t>Let </a:t></a:r>${SIZED_MATH}`
+)
+// The shape in a group: PowerPoint's AlternateContent around it is then no equation shape's, and is kept as written.
+const GROUPED_SHAPE = SIZED_SHAPE.replace(
+	/<p:sp>.*?<\/p:sp>/gsu,
+	shape =>
+		'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="39" name="Group 38"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="3000000" cy="800000"/>' +
+		`<a:chOff x="1000000" y="1000000"/><a:chExt cx="3000000" cy="800000"/></a:xfrm></p:grpSpPr>${shape}</p:grpSp>`
+)
+// 16:9 to 4:3.
+const to4x3 = (): DeckOp => ({ family: "design", kind: "setSize", cx: 9_144_000, cy: 6_858_000, type: "screen4x3", scale: "ensureFit" })
+
+function deckWith(shape: string): Promise<Uint8Array> {
+	return zipParts(
+		designDeckParts(["obj"]).map(([name, markup]): [string, string] =>
+			name === "ppt/slides/slide1.xml" ? [name, markup.replace("</p:spTree>", `${shape}</p:spTree>`)] : [name, markup]
+		)
+	)
+}
+
+function sizesOf(omml: string): number[] {
+	return [...omml.matchAll(/\bsz="(\d+)"/gu)].map(match => Number(match[1]))
+}
+
+function sizedRunOf(deck: Deck): MathRun {
+	const shape = slideOf(deck)
+		.shapes.flatMap(each => [each, ...(each.children ?? [])])
+		.find(each => each.name === "TextBox 39")
+
+	return shape?.text?.paragraphs[0]?.runs.find(run => run.kind === "math") as MathRun
+}
+
+describe("a scaled slide size change", () => {
+	it.each([
+		["an equation shape", SIZED_SHAPE, undefined],
+		["a group kept in mc:AlternateContent", GROUPED_SHAPE, "alternateContent"]
+	] as const)(
+		"scales every size of the equation in %s, saved at once, and undo after the save puts them back",
+		async (_, shape, lock) => {
+			const bytes = await deckWith(shape)
+			const d = await driveSession(bytes, "pptx")
+
+			await review(d.context, d.session.deck.slides[0] as SlideRef)
+
+			expect(slideOf(d.session.deck).shapes.at(-1)?.lock).toBe(lock)
+
+			const source = sizedRunOf(d.session.deck)
+
+			expect(source.rPr.sz).toBe(4000)
+			expect(sizesOf(source.omml)).toEqual(SOURCE_SIZES)
+			expect((await d.command(to4x3())).ok).toBe(true)
+			expect(sizedRunOf(d.session.deck).rPr.sz).toBe(3000)
+			expect(sizesOf(sizedRunOf(d.session.deck).omml)).toEqual(SCALED_SIZES)
+
+			const saved = await d.save()
+
+			expect(saved.result.kind).toBe("written")
+			expect(sizesOf(/<m:oMath\b.*<\/m:oMath>/su.exec(await slideXml(saved.bytes))?.[0] ?? "")).toEqual(SCALED_SIZES)
+
+			const read = sizedRunOf(await opened(saved.bytes as Uint8Array))
+
+			expect(read.rPr.sz).toBe(3000)
+			expect(read.omml).toBe(sizedRunOf(d.session.deck).omml)
+
+			expect((await d.undo()).ok).toBe(true)
+			expect(sizedRunOf(d.session.deck).omml).toBe(source.omml)
+			expect(sizedRunOf(d.session.deck).rPr).toEqual(source.rPr)
+
+			const back = await d.save()
+
+			expect(back.result.kind).toBe("written")
+			expect(sizedRunOf(await opened(back.bytes as Uint8Array)).omml).toBe(source.omml)
+		}
+	)
+
+	it("changes only DrawingML sizes, keeps an equation without one as the same string, and restores each run in order", () => {
+		const plain = '<m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>sz=&quot;4000&quot;</m:t></m:r></m:oMath>'
+		const mixed =
+			'<m:oMath xmlns:a="urn:a"><m:r><m:rPr sz="4000"/><w:rPr sz="4000"/><a:rPr sz="4000" spc="4000"/><m:t>x</m:t></m:r>' +
+			'<m:r><a:rPr sz="big"/><m:t>y</m:t></m:r></m:oMath>'
+		const body: TextBody = {
+			bodyPr: {},
+			paragraphs: [
+				{
+					pPr: {},
+					runs: [plain, mixed, plain].map((omml, index) => ({
+						kind: "math",
+						omml,
+						text: "x",
+						rPr: index === 1 ? { sz: 4000 } : {}
+					}))
+				}
+			]
+		}
+		const scaler = new ContentScaler(0.5)
+		const scaled = scaler.body(body)
+		const ommls = (from: TextBody): string[] => (from.paragraphs[0]?.runs ?? []).map(run => (run.kind === "math" ? run.omml : ""))
+
+		expect(ommls(scaled)).toEqual([plain, mixed.replace('<a:rPr sz="4000"', '<a:rPr sz="2000"'), plain])
+		expect(new ContentScaler(undefined, scaler.values).body(scaled)).toEqual(body)
+	})
+})
+
+describe("an equation in a layout's or master's placeholder", () => {
+	it("keeps its own run properties when its level's formatting moves to the list style", async () => {
+		const d = await driveSession(await deckWith(SIZED_SHAPE), "pptx")
+		const deck = d.session.deck
+		const master = deck.masters[0] as SlideRef
+
+		await review(d.context, deck.slides[0] as SlideRef)
+
+		const math = sizedRunOf(deck)
+
+		const body: TextBody = {
+			bodyPr: {},
+			paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "Let ", rPr: { lang: "en-US", sz: 4000 } }, math] }]
+		}
+
+		expect(withLevelStyles(body)).toMatchObject({
+			lstStyle: { levels: [{ defRPr: { sz: 4000 } }] },
+			paragraphs: [{ runs: [{ rPr: { lang: "en-US" } }, math] }]
+		})
+
+		const target = deck.nodes.get(master)?.shapes.find(shape => shape.ph?.type === "title")
+
+		expect((await d.command({ family: "text", kind: "setText", target: { slide: master, id: target?.id ?? 0 }, body })).ok).toBe(true)
+		expect((await d.save()).result.kind).toBe("written")
 	})
 })

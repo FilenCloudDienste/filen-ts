@@ -13,6 +13,7 @@ import { driveSession } from "./odpWriteDrive"
 import { entriesOf, openOdpDeck } from "./odpWriteFixtures"
 import { editHarness } from "./presentationEditFixtures"
 import { image, png } from "./presentationObjectsFixtures"
+import { body, buildPptx, para, sp } from "./pptxFixtures"
 import { partsOf, rebaseSession, saveEdits, text } from "./pptxWriteFixtures"
 
 // Slide size changes that scale the content (Ensure fit, Maximize) and picture backgrounds, end to end through the
@@ -75,6 +76,17 @@ const INDENTED =
 	'<p:sp><p:nvSpPr><p:cNvPr id="7" name="Indented"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="6000000" cy="2000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>' +
 	'<p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr marL="914400" indent="-457200"><a:defRPr sz="2800"/></a:lvl1pPr></a:lstStyle>' +
 	'<a:p><a:pPr marL="685800" indent="-342900"/><a:r><a:rPr lang="en-US" sz="2400"/><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>'
+
+// Tab stops, a default tab size and a right margin, in a list level and in a paragraph's own properties; a gradient text
+// fill, whose stops have positions too.
+const TAB_TEXT = (own: string): string =>
+	'<p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr marL="914400" marR="457200" defTabSz="914400"><a:tabLst><a:tab pos="1828800" algn="l"/></a:tabLst><a:defRPr sz="2800"/></a:lvl1pPr></a:lstStyle>' +
+	`<a:p>${own}<a:r><a:rPr lang="en-US" sz="2400"><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst></a:gradFill></a:rPr><a:t>x</a:t></a:r></a:p></p:txBody>`
+const OWN_TABS =
+	'<a:pPr marR="914400" defTabSz="457200"><a:tabLst><a:tab pos="-400" algn="l"/><a:tab pos="4572000" algn="ctr"/><a:tab pos="10058400" algn="r"/></a:tabLst></a:pPr>'
+const TABBED = INDENTED.replace("Indented", "Tabbed").replace(/<p:txBody>.*<\/p:txBody>/su, TAB_TEXT(OWN_TABS))
+// A kept shape whose fallback states tabs, a default tab size and a right margin its Choice does not.
+const KNOWN_FALLBACK_TABS = KNOWN(TAB_TEXT("<a:pPr/>")).replace(/(<mc:Fallback>.*?)<a:pPr\/>/su, (_, head: string) => head + OWN_TABS)
 
 function slide(content: string): string {
 	return (
@@ -200,6 +212,68 @@ describe("a scaled slide size change", () => {
 		h.close()
 	})
 
+	it("scales tab stops, the default tab size and the right margin with the text, and undo puts them back exactly", async () => {
+		const bytes = await deck(TABBED)
+		const h = await editHarness(bytes)
+		const saved = await saveEdits(h, revisionOf(await h.command(TO_4X3)))
+		const parts = await partsOf(saved)
+		const markup = text(parts.get("ppt/slides/slide2.xml"))
+
+		expect(markup).toMatch(
+			/<a:lvl1pPr marL="685800" marR="342900" defTabSz="685800"><a:tabLst><a:tab pos="1371600" algn="l"\/><\/a:tabLst>/u
+		)
+		expect(markup).toMatch(
+			/<a:pPr marR="685800" defTabSz="342900"><a:tabLst><a:tab pos="-300" algn="l"\/><a:tab pos="3429000" algn="ctr"\/><a:tab pos="7543800" algn="r"\/><\/a:tabLst><\/a:pPr>/u
+		)
+		expect(numbers(markup, /<a:gs pos="(\d+)"/gu)).toEqual([0, 100_000])
+
+		const tabs = (markup: string): number[] => numbers(markup, /\bdefTabSz="(\d+)"/gu)
+		const source = await partsOf(bytes)
+		const master = tabs(text(source.get("ppt/slideMasters/slideMaster1.xml")))
+
+		expect(master.length).toBeGreaterThan(0)
+		expect(tabs(text(parts.get("ppt/slideMasters/slideMaster1.xml")))).toEqual(master.map(value => value * 0.75))
+
+		await rebaseSession(h, bytes, saved)
+
+		const back = await partsOf(await saveEdits(h, revisionOf(await h.undo())))
+
+		expect(text(back.get("ppt/slides/slide2.xml"))).toBe(text(source.get("ppt/slides/slide2.xml")))
+		expect(tabs(text(back.get("ppt/slideMasters/slideMaster1.xml")))).toEqual(master)
+		h.close()
+	})
+
+	it("scales a kept shape's tab stops, default tab size and right margin in both branches, and undo puts them back", async () => {
+		const bytes = await deck(KNOWN(TAB_TEXT(OWN_TABS)) + PLAIN)
+		const h = await editHarness(bytes)
+		const saved = await saveEdits(h, revisionOf(await h.command(TO_4X3)))
+		const markup = text((await partsOf(saved)).get("ppt/slides/slide2.xml"))
+
+		expect(
+			markup.match(
+				/<a:pPr marR="685800" defTabSz="342900"><a:tabLst><a:tab pos="-300" algn="l"\/><a:tab pos="3429000" algn="ctr"\/><a:tab pos="7543800" algn="r"\/><\/a:tabLst><\/a:pPr>/gu
+			)
+		).toHaveLength(2)
+		expect(markup.match(/marR="342900" defTabSz="685800"><a:tabLst><a:tab pos="1371600" algn="l"\/>/gu)).toHaveLength(2)
+		expect(numbers(markup, /<a:gs pos="(\d+)"/gu)).toEqual([0, 100_000, 0, 100_000])
+
+		await rebaseSession(h, bytes, saved)
+
+		const back = await partsOf(await saveEdits(h, revisionOf(await h.undo())))
+
+		expect(text(back.get("ppt/slides/slide2.xml"))).toBe(text((await partsOf(bytes)).get("ppt/slides/slide2.xml")))
+		h.close()
+	})
+
+	it("scales a kept shape whose other branch alone states tab stops, those left as written", async () => {
+		const h = await editHarness(await deck(KNOWN_FALLBACK_TABS + PLAIN))
+		const markup = text((await partsOf(await saveEdits(h, revisionOf(await h.command(TO_4X3))))).get("ppt/slides/slide2.xml"))
+
+		expect(markup).toContain(OWN_TABS)
+		expect(markup.match(/<a:lvl1pPr marL="685800" marR="342900" defTabSz="685800">/gu)).toHaveLength(2)
+		h.close()
+	})
+
 	it("leaves the text sizes alone when the content keeps its scale", async () => {
 		const bytes = await designDeck(["title", "obj"], {})
 		const h = await editHarness(bytes)
@@ -311,6 +385,37 @@ describe("a scaled slide size change", () => {
 		// Without scaling the content, nothing moves: the change applies.
 		expect((await h.command({ ...TO_4X3, scale: "none" })).ok).toBe(true)
 		h.close()
+	})
+
+	it("scales the list levels of a layout's placeholder whose text body has no paragraph", async () => {
+		const d = await driveSession(
+			buildPptx({
+				layouts: [
+					{
+						name: "Title",
+						type: "titleOnly",
+						shapes: sp(
+							2,
+							"Title 1",
+							'type="title"',
+							"",
+							'<a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="2000"/></a:lvl1pPr></a:lstStyle>'
+						)
+					}
+				],
+				slides: [{ shapes: sp(2, "Title 1", 'type="title"', "", body(para("Title"))) }]
+			}),
+			"pptx"
+		)
+
+		expect(await d.command({ ...TO_4X3, cx: Math.round(d.session.deck.size.cx * 0.75) })).toMatchObject({ ok: true })
+
+		const { result, bytes } = await d.save()
+
+		expect(result.kind).toBe("written")
+		expect(text((await partsOf(bytes as Uint8Array)).get("ppt/slideLayouts/slideLayout1.xml"))).toMatch(
+			/<a:defRPr sz="1500"\/>.*<a:p\b/su
+		)
 	})
 })
 
