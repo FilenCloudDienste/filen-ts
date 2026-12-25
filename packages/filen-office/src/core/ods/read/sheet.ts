@@ -169,6 +169,8 @@ export interface OdsBuiltSheet {
 	readonly cols: XlsxColRange[]
 	readonly merges: Uint32Array
 	readonly styleRuns: StyleRuns | undefined
+	// Empty cells naming the style their column has by default, from each row's first to its last.
+	readonly named: StyleRuns | undefined
 	// Rows of properties alone (a height, hidden), as runs: the store holds none of them.
 	readonly rowRuns: XlsxRowRun[]
 	readonly defaultRowHeight: number
@@ -230,7 +232,13 @@ export class OdsSheetBuilder {
 	private readonly issues: OdsIssues
 	private readonly builder = new StoreBuilder()
 	private readonly runs = new StyleRunsBuilder()
+	private readonly named = new StyleRunsBuilder()
+	// Of the row under way (OdsBuiltSheet.named).
+	private namedFirst = 0
+	private namedEnd = 0
 	private readonly columns: OdsColumnRun[] = []
+	// By column run, past the last column of its format from it on (alikeTo).
+	private alikeEnds: readonly number[] = []
 	private nextColumn = 0
 	private row = 0
 	private readonly merges: number[] = []
@@ -248,9 +256,6 @@ export class OdsSheetBuilder {
 	private readonly setHeights = new Map<number, number>()
 	private readonly rowBreaks: number[] = []
 	private readonly rowProps = new OdsSourceRows()
-	// Of the row under way (OdsSourceRowProps).
-	private namedFirst = 0
-	private namedEnd = 0
 	// Per open table:table-row-group, its first row, -1 for one not collapsed.
 	private readonly rowGroups: number[] = []
 	private readonly colBreaks: number[] = []
@@ -261,6 +266,8 @@ export class OdsSheetBuilder {
 	private readonly pool: OdsCellInput[] = []
 	// Each pool entry's rich text as a shared string, -1 until placed: every copy of a repeated row shares the one.
 	private readonly poolRich: number[] = []
+	// The last column each entry's note and link are on: past it where a repeated cell is several entries.
+	private readonly poolEnds: number[] = []
 	private cellsInRow = 0
 	private rowCol = 0
 	cellCount = 0
@@ -371,6 +378,35 @@ export class OdsSheetBuilder {
 		return high >= 0 && col < (this.columns[high]?.end ?? 0) ? high : -1
 	}
 
+	// Past the last of the columns from `col` on that give their cells the format it does.
+	private alikeTo(col: number): number {
+		const index = this.columnAt(col)
+
+		if (index < 0) return SHEET_MAX_COLS
+
+		if (this.alikeEnds.length !== this.columns.length) {
+			const ends = new Array<number>(this.columns.length)
+			// The columns past those declared have the default format.
+			let xf = 0
+			let end = SHEET_MAX_COLS
+
+			for (let k = ends.length - 1; k >= 0; k--) {
+				const run = this.columns[k] as OdsColumnRun
+
+				if (run.defaultXf !== xf) {
+					xf = run.defaultXf
+					end = run.end
+				}
+
+				ends[k] = end
+			}
+
+			this.alikeEnds = ends
+		}
+
+		return this.alikeEnds[index] ?? SHEET_MAX_COLS
+	}
+
 	columnXf(col: number): number {
 		return this.columns[this.columnAt(col)]?.defaultXf ?? 0
 	}
@@ -380,7 +416,6 @@ export class OdsSheetBuilder {
 	beginRow(): void {
 		this.cellsInRow = 0
 		this.rowCol = 0
-		this.namedFirst = 0
 		this.namedEnd = 0
 	}
 
@@ -417,7 +452,20 @@ export class OdsSheetBuilder {
 				this.issues.add("repeat", this.name, "cell copies", repeat - copies)
 			}
 
-			this.take(input, col, copies)
+			// Naming no style, each copy shows its column's.
+			for (let at = col, stop = col + copies; at < stop;) {
+				const end = input.style === undefined && copies > 1 ? Math.min(stop, this.alikeTo(at)) : stop
+
+				const cell = this.take(input, at, end - at)
+
+				if (at === col) this.poolEnds[this.cellsInRow - 1] = stop - 1
+				else {
+					cell.note = undefined
+					cell.link = undefined
+				}
+
+				at = end
+			}
 
 			return
 		}
@@ -434,12 +482,7 @@ export class OdsSheetBuilder {
 			const columnXf = this.columns[index]?.defaultXf ?? 0
 			const own = xf < 0 ? columnXf : xf
 
-			if (own === columnXf) {
-				if (xf >= 0) {
-					if (this.namedEnd === 0) this.namedFirst = at
-					this.namedEnd = end
-				}
-			} else {
+			if (own !== columnXf) {
 				if (rowInput.repeat === 1 && end - at <= SHORT_RUN) {
 					const cell = this.take(input, at, end - at)
 
@@ -449,6 +492,10 @@ export class OdsSheetBuilder {
 				} else {
 					this.runs.add(at, end, own)
 				}
+			} else if (xf >= 0) {
+				if (this.namedEnd === 0) this.namedFirst = at
+
+				this.namedEnd = end
 			}
 
 			at = end
@@ -469,6 +516,7 @@ export class OdsSheetBuilder {
 		cell.col = col
 		cell.repeat = repeat
 		this.poolRich[this.cellsInRow] = -1
+		this.poolEnds[this.cellsInRow] = col + repeat - 1
 		this.cellsInRow++
 
 		return cell
@@ -529,9 +577,7 @@ export class OdsSheetBuilder {
 			pageBreak: style.pageBreak,
 			hidden: input.hidden,
 			outline: Math.min(7, input.outline),
-			defaultCellStyle: input.defaultCellStyle,
-			namedFirst: this.namedFirst,
-			namedEnd: this.namedEnd
+			defaultCellStyle: input.defaultCellStyle
 		})
 
 		// A row whose style gives no height has LibreOffice's default (ODF 1.3 Part 3 §17.17.2 leaves it to the
@@ -548,6 +594,11 @@ export class OdsSheetBuilder {
 		if (!Number.isNaN(height) && style.custom) this.setHeights.set(height, (this.setHeights.get(height) ?? 0) + repeat)
 
 		if (this.runs.pending) this.runs.endRows(first, first + repeat)
+
+		if (this.namedEnd > 0) {
+			this.named.add(this.namedFirst, this.namedEnd, 0)
+			this.named.endRows(first, first + repeat)
+		}
 
 		if (this.cellsInRow === 0) {
 			const implicit = Number.isNaN(style.heightPt)
@@ -772,7 +823,7 @@ export class OdsSheetBuilder {
 			if (cell.recalculate && formula >= 0) this.recalculate.add(cellKeyOf(row, col))
 		}
 
-		const endCol = cell.col + cell.repeat - 1
+		const endCol = this.poolEnds[slot] ?? cell.col
 
 		if (cell.note !== undefined) {
 			const last = this.noteAt.get(cell.col)
@@ -891,6 +942,7 @@ export class OdsSheetBuilder {
 			cols,
 			merges: Uint32Array.from(this.merges),
 			styleRuns: this.runs.finish(),
+			named: this.named.finish(),
 			rowRuns,
 			defaultRowHeight: defaultHeight,
 			defaultRowSet: (this.setHeights.get(defaultHeight) ?? 0) * 2 > (this.heights.get(defaultHeight) ?? 0),

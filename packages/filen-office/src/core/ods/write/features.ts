@@ -1,11 +1,14 @@
 import { partKey, resolvePartName } from "../../opc/partNames"
 import type { Relationship } from "../../opc/relationships"
+import { MAX_SHEET_LINKS } from "../../xlsx/hyperlinks/edit"
+import { MAX_READ_LINKS } from "../../xlsx/read/limits"
 import { cellsForm, externalTarget, placeSheetName, resolvePlace, resolveReference, sheetAlone } from "../../xlsx/hyperlinks/location"
 import { placeOf } from "../../xlsx/hyperlinks/target"
 import { parseCellRef, parseRangeRef, rangeRef } from "../../xlsx/write/text"
 import { CellKind, type XlsxSection, type XlsxSheetModel, type XlsxWorkbookModel } from "../../xlsx/model/types"
 import type { SheetStore } from "../../xlsx/model/store"
-import type { SheetId, SheetRange } from "../../sheet/protocol"
+import { RangeIndex } from "../../sheet/cf/ranges"
+import { SHEET_MAX_ROWS, type SheetId, type SheetRange } from "../../sheet/protocol"
 import { decodeUtf8, encodeUtf8, escapeText, NodeKind, parseXml, type XmlDocument } from "../../xml/index"
 import type { OdsSource, OdsTableSource } from "../source"
 import { SourceAxis } from "./axis"
@@ -26,10 +29,21 @@ export interface NoteState {
 	readonly author: string
 }
 
+// A sheet's links by cell ("row,col"), as text:a's xlink:href.
+export interface SheetLinks {
+	// The cells a save puts a link on: each one with text under it, and of a link over none the first, or all of them
+	// where they are few.
+	readonly cells: ReadonlyMap<string, string>
+	// Those of them without text.
+	readonly empty: readonly string[]
+	// The link over a cell, also over one without text that no save puts it on. The source may hold it there.
+	at(cell: string): string | undefined
+}
+
 export interface SheetFeatures {
 	// Null: as the source has them.
 	readonly notes: ReadonlyMap<string, NoteState> | null
-	readonly links: ReadonlyMap<string, string> | null
+	readonly links: SheetLinks | null
 	readonly validations: SheetValidations | null
 	// Cells whose shapes a drawing edit changed, by target "row,col" (drawings/write.ts).
 	readonly shapes?: ReadonlyMap<string, CellShapeEdit>
@@ -104,8 +118,6 @@ function readNotes(bytes: Uint8Array | undefined): Map<string, NoteState> {
 	return out
 }
 
-// The cells of a range a link can be on, as the save has them: each one holding text (an OpenDocument link is a
-// text:a of its cell's text), never the whole rectangle, which a whole-column or whole-sheet link makes millions.
 // Overlapping links visit a cell once each, so the visits of a sheet's links are bounded by its cells and this much
 // over them: far above any real sheet's overlaps, it stops thousands of whole-sheet links over the same cells.
 const MAX_LINK_OVERLAP = 1_048_576
@@ -121,58 +133,37 @@ export function linkVisits(store: SheetStore): () => void {
 	}
 }
 
-type LinkCells = (range: SheetRange, visit: (row: number, col: number) => void) => void
+// A link's cells without text are gone through one by one up to this many of a link, and of a sheet's links together
+// (fewer where each, read back as a link of its own, would leave the sheet with more than an edit may, or than it opens
+// with where it holds more already).
+const MAX_LINK_EMPTY = 1024
+const MAX_SHEET_EMPTY = 16_384
 
-// The store's cells with text in a range.
-function textCells(store: SheetStore): LinkCells {
-	return (range, visit) =>
-		store.forEachCell(range, (row, col, slot) => {
-			if (store.kind(slot) !== CellKind.EMPTY) visit(row, col)
-		})
+interface Link {
+	readonly range: SheetRange
+	readonly href: string
 }
 
-// The cells with text now of a range of source cells (deleted rows and columns left out, inserted ones not in it), at
-// where they are now. The axes keep order, so the range now runs from its first kept cell to its last.
-function movedTextCells(store: SheetStore, rows: SourceAxis, cols: SourceAxis): LinkCells {
-	const cells = textCells(store)
-
-	return (range, visit) => {
-		const startRow = rows.target(rows.nextKept(range.startRow))
-		const endRow = rows.target(rows.previousKept(range.endRow))
-		const startCol = cols.target(cols.nextKept(range.startCol))
-		const endCol = cols.target(cols.previousKept(range.endCol))
-
-		if (startRow < 0 || endRow < startRow || startCol < 0 || endCol < startCol) return
-
-		cells({ startRow, startCol, endRow, endCol }, (row, col) => {
-			if (rows.source(row) >= 0 && cols.source(col) >= 0) visit(row, col)
-		})
-	}
-}
-
-// A hyperlinks section's links by cell, as text:a's xlink:href (a place in the workbook as "#Sheet.A1"), on the
-// cells `cells` gives; a link on none of them keeps its first cell (where it is now, `first`), so that a link the
-// save cannot write still differs from what it reads back. `readBack` false: a name stays written as it is where it
-// would now read as cells (asRead), as the source has it.
+// A hyperlinks section's links, as text:a's xlink:href (a place in the workbook as "#Sheet.A1"). `readBack` false: a
+// name stays written as it is where it would now read as cells (asRead), as the source has it.
 function readLinks(
 	workbook: XlsxWorkbookModel,
 	own: SheetId,
 	markup: string,
-	relationships: ReadonlyMap<string, string>,
-	store: SheetStore,
-	cells: LinkCells,
-	first: (row: number, col: number) => readonly [number, number] | null,
+	relationships: readonly Relationship[],
 	readBack = true
-): Map<string, string> {
-	const out = new Map<string, string>()
+): Link[] {
+	const out: Link[] = []
 
 	if (markup.trim() === "") return out
 
-	const document = parseXml(encodeUtf8(markup))
-	const root = document.documentElement()
-	const visited = linkVisits(store)
+	const external = new Map<string, string>()
 
-	for (const link of children(document, root, "hyperlink")) {
+	for (const relationship of relationships) if (relationship.type === HYPERLINK_TYPE) external.set(relationship.id, relationship.target)
+
+	const document = parseXml(encodeUtf8(markup))
+
+	for (const link of children(document, document.documentElement(), "hyperlink")) {
 		const range = parseRangeRef(document.attribute(link, "ref") ?? "")
 
 		if (range === null || range === undefined) continue
@@ -181,31 +172,118 @@ function readLinks(
 
 		for (const { name, value } of document.attributes(link)) if (name.endsWith(":id")) id = value
 
-		const target = id === undefined ? undefined : relationships.get(id)
+		const target = id === undefined ? undefined : external.get(id)
 		const location = placeOf(target, document.attribute(link, "location"))
 		const href =
 			externalTarget(target, location ?? null) ??
 			(location === undefined ? target : `#${placeHref(workbook, own, location, readBack)}`)
 
-		if (href === undefined) continue
-
-		let any = false
-
-		cells(range, (row, col) => {
-			visited()
-			any = true
-			out.set(key(row, col), href)
-		})
-
-		const at = any ? null : first(range.startRow, range.startCol)
-
-		if (at !== null) out.set(key(at[0], at[1]), href)
+		if (href !== undefined) out.push({ range, href })
 	}
 
 	return out
 }
 
-const IN_PLACE = (row: number, col: number): readonly [number, number] => [row, col]
+function areaOf(range: SheetRange): number {
+	return (range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1)
+}
+
+// Links by cell. A link's cells with text are found in the store, never by its whole rectangle, which a whole-column
+// or whole-sheet link makes millions.
+function linksByCell(links: readonly Link[], store: SheetStore): SheetLinks {
+	const cells = new Map<string, string>()
+	const empty: string[] = []
+	// Under a link that has text elsewhere.
+	const beside = new Map<string, string>()
+	const large: Link[] = []
+	const visited = linkVisits(store)
+	const texted = links.map(({ range, href }) => {
+		let texts = 0
+
+		store.forEachCell(range, (row, col, slot) => {
+			if (store.kind(slot) === CellKind.EMPTY) return
+
+			visited()
+			texts++
+			cells.set(key(row, col), href)
+		})
+
+		return texts
+	})
+	// Those over no text count one each: their first cell is written whatever is left.
+	const held = cells.size + texted.filter(texts => texts === 0).length
+	let left = Math.min(MAX_SHEET_EMPTY, (held > MAX_SHEET_LINKS ? MAX_READ_LINKS : MAX_SHEET_LINKS) - held)
+
+	for (const [k, link] of links.entries()) {
+		const { range, href } = link
+		const area = areaOf(range)
+		const texts = texted[k] ?? 0
+
+		if (texts === area) continue
+
+		const few = area === 1 || (area <= MAX_LINK_EMPTY && area <= left)
+
+		if (few) left -= area
+		else large.push(link)
+
+		if (!few && texts > 0) continue
+
+		const { endRow, endCol } = few ? range : { endRow: range.startRow, endCol: range.startCol }
+
+		for (let row = range.startRow; row <= endRow; row++)
+			for (let col = range.startCol; col <= endCol; col++) {
+				const cell = key(row, col)
+
+				if (texts === 0) {
+					empty.push(cell)
+					cells.set(cell, href)
+				} else if (!cells.has(cell)) beside.set(cell, href)
+			}
+	}
+
+	// Where the large ones are, and each one's place among them: of two on a cell the later one is its link.
+	const areas = new RangeIndex(large.map(link => link.range))
+	const places = new Map(large.map((link, place) => [link.range, place]))
+
+	return {
+		cells,
+		empty,
+		at: cell => {
+			const found = cells.get(cell) ?? beside.get(cell)
+
+			if (found !== undefined || large.length === 0) return found
+
+			const [row = 0, col = 0] = cell.split(",").map(Number)
+			let last = -1
+
+			areas.each({ startRow: row, startCol: col, endRow: row, endCol: col }, range => {
+				last = Math.max(last, places.get(range) ?? -1)
+			})
+
+			return large[last]?.href
+		}
+	}
+}
+
+// Every cell a table's links are on, where it is now (without the deleted ones). Each is an element of its own or a
+// copy of one, so they are no more than the cells read.
+function tableLinks(links: readonly Link[], rows: SourceAxis, cols: SourceAxis): Map<string, string> {
+	const out = new Map<string, string>()
+
+	for (const { range, href } of links)
+		for (let row = rows.nextKept(range.startRow); row >= 0 && row <= range.endRow; row = rows.nextKept(row + 1))
+			for (let col = cols.nextKept(range.startCol); col >= 0 && col <= range.endCol; col = cols.nextKept(col + 1))
+				out.set(key(rows.target(row), cols.target(col)), href)
+
+	return out
+}
+
+// The cells of a table with `links` that lack a link a save puts on them, or have one the sheet does not. By cell, as
+// the same links are cut into ranges by how a table repeats its cells.
+function* linkDifferences(now: SheetLinks, links: ReadonlyMap<string, string>): Generator<string, void> {
+	for (const [cell, href] of now.cells) if (links.get(cell) !== href) yield cell
+	for (const [cell, href] of links) if (now.at(cell) !== href) yield cell
+}
 
 // A place in the workbook ("Sheet 2!A1", a name) as LibreOffice writes it after "#" ("Sheet 2.A1"), its cells in the
 // one form the reader gives them, whatever case the place names them in.
@@ -356,24 +434,30 @@ export async function currentNotes(workbook: XlsxWorkbookModel, source: OdsSourc
 	return readNotes(part === undefined ? undefined : await partBytes(workbook, source, part))
 }
 
-// A sheet's links as the save has them, by cell (as text:a's xlink:href).
-export function currentLinks(workbook: XlsxWorkbookModel, model: XlsxSheetModel): Map<string, string> {
-	const external = new Map<string, string>()
+function linksOf(workbook: XlsxWorkbookModel, model: XlsxSheetModel): Link[] {
+	const markup = currentSection(workbook, model, "hyperlinks") ?? sectionText(model.sections, "hyperlinks")
 
-	for (const relationship of relationshipsOf(workbook, model))
-		if (relationship.type === HYPERLINK_TYPE) external.set(relationship.id, relationship.target)
+	return readLinks(workbook, model.id, markup, relationshipsOf(workbook, model))
+}
 
-	const store = model.store as SheetStore
+// A sheet's links as the save has them.
+export function currentLinks(workbook: XlsxWorkbookModel, model: XlsxSheetModel): SheetLinks {
+	return linksByCell(linksOf(workbook, model), model.store as SheetStore)
+}
 
-	return readLinks(
-		workbook,
-		model.id,
-		currentSection(workbook, model, "hyperlinks") ?? sectionText(model.sections, "hyperlinks"),
-		external,
-		store,
-		textCells(store),
-		IN_PLACE
-	)
+// The first cell whose link a written sheet, read back as `again`, has otherwise than the sheet; null for none.
+export function linksDiffer(
+	workbook: XlsxWorkbookModel,
+	model: XlsxSheetModel,
+	againWorkbook: XlsxWorkbookModel,
+	again: XlsxSheetModel
+): string | null {
+	const identity = SourceAxis.identity(SHEET_MAX_ROWS)
+
+	for (const cell of linkDifferences(currentLinks(workbook, model), tableLinks(linksOf(againWorkbook, again), identity, identity)))
+		return cell
+
+	return null
 }
 
 // Whether a sheet has a name no table of the source has.
@@ -399,7 +483,7 @@ export async function sheetFeatures(
 	const rows = new Set<number>()
 	const relationships = relationshipsOf(workbook, model)
 	let notes: Map<string, NoteState> | null = null
-	let links: Map<string, string> | null = null
+	let links: SheetLinks | null = null
 
 	// Notes: the comments part the sheet relates to now, against the source's.
 	const comments = relationships.find(relationship => relationship.type === COMMENTS_TYPE)
@@ -432,53 +516,25 @@ export async function sheetFeatures(
 		!colAxis.identity ||
 		(model.sections.some(section => section.name === "hyperlinks") && namesNewSheet(workbook, source))
 	) {
-		const external = new Map<string, string>()
-
-		for (const relationship of relationships)
-			if (relationship.type === HYPERLINK_TYPE) external.set(relationship.id, relationship.target)
-
-		const sourceExternal = new Map<string, string>()
-
-		for (const relationship of table?.relationships ?? [])
-			if (relationship.type === HYPERLINK_TYPE) sourceExternal.set(relationship.id, relationship.target)
-
-		const store = model.store as SheetStore
-		const now = readLinks(
-			workbook,
-			model.id,
-			linkMarkup ?? sectionText(model.sections, "hyperlinks"),
-			external,
-			store,
-			textCells(store),
-			IN_PLACE
+		const now = linksByCell(
+			readLinks(workbook, model.id, linkMarkup ?? sectionText(model.sections, "hyperlinks"), relationships),
+			model.store as SheetStore
 		)
 		// The source's, on its cells where they are now.
 		const before =
 			table === null
 				? new Map<string, string>()
-				: readLinks(
-						workbook,
-						model.id,
-						sectionText(table.sections, "hyperlinks"),
-						sourceExternal,
-						store,
-						movedTextCells(store, rowAxis, colAxis),
-						(row, col) => {
-							const targetRow = rowAxis.target(row)
-							const targetCol = colAxis.target(col)
-
-							return targetRow < 0 || targetCol < 0 ? null : [targetRow, targetCol]
-						},
-						false
+				: tableLinks(
+						readLinks(workbook, model.id, sectionText(table.sections, "hyperlinks"), table.relationships, false),
+						rowAxis,
+						colAxis
 					)
-		const linkRows = new Set<number>()
 
-		differing(now, before, (a, b) => a === b, linkRows)
+		if (table === null) links = now
 
-		if (linkRows.size > 0 || table === null) {
+		for (const cell of linkDifferences(now, before)) {
 			links = now
-
-			for (const row of linkRows) rows.add(row)
+			rows.add(Number(cell.split(",")[0]))
 		}
 	}
 

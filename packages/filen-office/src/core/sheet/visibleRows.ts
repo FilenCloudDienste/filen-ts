@@ -26,9 +26,35 @@ export function spanFrom(hidden: readonly RowSpan[], row: number): number {
 }
 
 export function rowHidden(hidden: readonly RowSpan[], row: number): boolean {
-	const span = hidden[spanFrom(hidden, row)]
+	return rowInSpans(hidden, row)
+}
+
+export function rowInSpans(spans: readonly RowSpan[], row: number): boolean {
+	const span = spans[spanFrom(spans, row)]
 
 	return span !== undefined && span.first <= row
+}
+
+// The rows in either of two lists of spans, as one.
+export function joinedSpans(a: readonly RowSpan[], b: readonly RowSpan[]): readonly RowSpan[] {
+	if (b.length === 0) return a
+
+	// The common case, one edit's rows after another's.
+	if ((a[a.length - 1]?.last ?? Infinity) + 1 < (b[0]?.first ?? 0)) return a.concat(b)
+
+	const out: { readonly first: number; last: number }[] = []
+	let i = 0
+	let k = 0
+
+	while (i < a.length || k < b.length) {
+		const span = (k >= b.length || (a[i]?.first ?? Infinity) <= (b[k]?.first ?? 0) ? a[i++] : b[k++]) as RowSpan
+		const previous = out[out.length - 1]
+
+		if (previous !== undefined && span.first <= previous.last + 1) previous.last = Math.max(previous.last, span.last)
+		else out.push({ first: span.first, last: span.last })
+	}
+
+	return out
 }
 
 // Each range as the runs of its rows no span hides, in order. Without spans, or crossing none, the ranges as given.

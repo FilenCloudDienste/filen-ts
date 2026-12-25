@@ -11,7 +11,7 @@ import { openOds } from "./open"
 import { sameContent, Value } from "./write/cells"
 import { sameShown } from "./write/dataStyle"
 import { SheetView } from "./write/sheet"
-import { currentLinks, currentNotes, currentSection, currentValidations, sectionText } from "./write/features"
+import { linksDiffer, currentNotes, currentSection, currentValidations, sectionText } from "./write/features"
 import { filterRange } from "./write/filters"
 import { sameRects } from "./write/validations"
 import { currentConditions, sameConditions } from "./write/conditions"
@@ -320,7 +320,7 @@ export async function verifyOds(
 
 			if (notes !== null) return { ok: false, message: `${entryA.name} ${notes}: note` }
 
-			const links = sameMaps(currentLinks(document.workbook, modelA), currentLinks(again.workbook, modelB), (x, y) => x === y)
+			const links = linksDiffer(document.workbook, modelA, again.workbook, modelB)
 
 			if (links !== null) return { ok: false, message: `${entryA.name} ${links}: link` }
 			if (!sameRects(currentValidations(document.workbook, modelA), currentValidations(again.workbook, modelB)))

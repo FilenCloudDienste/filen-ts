@@ -1,12 +1,14 @@
 import { Relationships } from "../opc/relationships"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetProtectedAction, type SheetRange } from "../sheet/protocol"
-import type { AxisShift } from "../xlsx/refs/axis"
+import { spanFrom, type RowSpan } from "../sheet/visibleRows"
+import { shiftAxisSpan, type AxisShift } from "../xlsx/refs/axis"
 import { shiftRowRuns } from "../xlsx/refs/views"
 import { columnName } from "../sheet/refs/cellRef"
 import { SourceAxis } from "./write/axis"
 import { DEFAULT_FORMAT, DEFAULT_VIEW, XlsxSheet } from "../xlsx/read/worksheet"
 import { SheetStore } from "../xlsx/model/store"
 import { SheetStrings } from "../xlsx/model/strings"
+import type { StyleRuns } from "./read/runs"
 import { FormulaTable } from "../xlsx/model/formulas"
 import {
 	rowRunAt,
@@ -68,11 +70,14 @@ export class OdsSheet extends XlsxSheet {
 	constructor(
 		init: ConstructorParameters<typeof XlsxSheet>[0] & {
 			readonly styleRuns: XlsxStyleRuns | undefined
+			readonly named: StyleRuns | undefined
 			readonly rowRuns: readonly XlsxRowRun[]
 			readonly recalculate: ReadonlySet<number>
 		}
 	) {
 		super(init)
+
+		this.named = init.named
 
 		if (init.styleRuns !== undefined) this.styleRuns = init.styleRuns
 		if (init.rowRuns.length > 0) this.rowRuns = init.rowRuns
@@ -87,9 +92,45 @@ export class OdsSheet extends XlsxSheet {
 	// Rows from here on hold cells an edit moved between rows or within them (cells shifted in a band), which the
 	// writer writes again whatever their source.
 	movedFrom = SHEET_MAX_ROWS
+	restyledRows: readonly RowSpan[] = []
+	// Where the source has empty cells naming their column's own format, which the model leaves to the column: from a
+	// row's first to its last, in its rows and columns.
+	private readonly named: StyleRuns | undefined
+
+	rowsNaming(cols: readonly RowSpan[]): readonly RowSpan[] {
+		if (this.named === undefined) return []
+
+		const sources = this.colAxis.sourcesOf(cols)
+		const first = sources[0]
+		const last = sources[sources.length - 1]
+
+		if (first === undefined || last === undefined) return []
+
+		const rows: { readonly first: number; last: number }[] = []
+
+		this.named.forEach(
+			{ startRow: 0, startCol: first.first, endRow: SHEET_MAX_ROWS - 1, endCol: last.last },
+			(startRow, startCol, endRow, endCol) => {
+				if ((sources[spanFrom(sources, startCol)]?.first ?? SHEET_MAX_COLS) > endCol) return
+
+				const previous = rows[rows.length - 1]
+
+				if (previous !== undefined && previous.last + 1 === startRow) previous.last = endRow
+				else rows.push({ first: startRow, last: endRow })
+			}
+		)
+
+		return this.rowAxis.targetsOf(rows)
+	}
 
 	shiftSource(shift: AxisShift): { readonly apply: () => void; readonly revert: () => void } | null {
-		const before = { rowAxis: this.rowAxis, colAxis: this.colAxis, movedFrom: this.movedFrom, runs: this.ownRuns }
+		const before = {
+			rowAxis: this.rowAxis,
+			colAxis: this.colAxis,
+			movedFrom: this.movedFrom,
+			restyledRows: this.restyledRows,
+			runs: this.ownRuns
+		}
 		const band = shift.band
 		let moved = this.movedFrom
 
@@ -102,6 +143,15 @@ export class OdsSheet extends XlsxSheet {
 			rowAxis: this.rowAxis.shifted(shift, "rows", SHEET_MAX_ROWS),
 			colAxis: this.colAxis.shifted(shift, "cols", SHEET_MAX_COLS),
 			movedFrom: moved,
+			// Cells shifted in a band: the rows from movedFrom on are written again anyway.
+			restyledRows:
+				shift.axis === "rows" && band === undefined && this.restyledRows.length > 0
+					? this.restyledRows.flatMap(({ first, last }) => {
+							const span = shiftAxisSpan(first, last, shift)
+
+							return span === null ? [] : [{ first: span[0], last: span[1] }]
+						})
+					: this.restyledRows,
 			// Moved rows take the runs along without the rows the store holds: such a row holds its properties itself, and
 			// takes them with it when it is deleted.
 			runs: shift.axis === "rows" && band === undefined ? shiftRowRuns(this.rowRuns ?? [], shift) : this.ownRuns
@@ -111,6 +161,7 @@ export class OdsSheet extends XlsxSheet {
 			after.rowAxis === before.rowAxis &&
 			after.colAxis === before.colAxis &&
 			after.movedFrom === before.movedFrom &&
+			after.restyledRows === before.restyledRows &&
 			after.runs === before.runs
 		)
 			return null
@@ -119,6 +170,7 @@ export class OdsSheet extends XlsxSheet {
 			this.rowAxis = values.rowAxis
 			this.colAxis = values.colAxis
 			this.movedFrom = values.movedFrom
+			this.restyledRows = values.restyledRows
 			this.rowRuns = values.runs
 		}
 
@@ -303,6 +355,7 @@ export function* buildSheetsSteps(
 			prefix: "",
 			utf16: false,
 			styleRuns: built.styleRuns,
+			named: built.named,
 			rowRuns: built.rowRuns,
 			recalculate: built.recalculate
 		})

@@ -1,6 +1,6 @@
 import { strFromU8, unzipSync } from "fflate"
 import { odsProof } from "../core/ods/write/save"
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeEach, describe, expect, it } from "vitest"
 import { bytesSource } from "../core/opc/index"
 import { openOds } from "../core/ods/open"
 import { Shifter } from "../core/ods/unheld"
@@ -75,7 +75,7 @@ const GRID =
 	`<table:table-row>${cell("x")}<table:table-cell table:formula="of:=SUM([.A2:.A4])" office:value-type="float" office:value="3"><text:p>3</text:p></table:table-cell><table:table-cell table:number-columns-repeated="2"/></table:table-row>`
 
 // Every save proved by the whole file too where the rows it wrote proved it: the two never disagree.
-beforeAll(() => {
+beforeEach(() => {
 	odsProof.whole = true
 })
 afterAll(() => {
@@ -374,6 +374,29 @@ describe("ODS notes and links", () => {
 		session.close()
 	})
 
+	it.each([false, true])("keeps a note past the declared columns once its row is cleared (the whole file proved: %s)", async whole => {
+		odsProof.whole = whole
+
+		const noted =
+			'<table:table-cell office:value-type="string"><office:annotation><text:p>kept</text:p></office:annotation><text:p>x</text:p></table:table-cell>'
+		const plain = '<table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell>'
+
+		for (const what of ["contents", "all"] as const) {
+			const { session, sheets } = await open({
+				body: table("S", `<table:table-row>${plain.repeat(4)}${noted}</table:table-row>`, "<table:table-column/>")
+			})
+			const sheet = sheets[0] ?? 0
+
+			await run(session, { type: "cells.clear", sheet, ranges: [{ startRow: 0, startCol: 0, endRow: 1048575, endCol: 16383 }], what })
+
+			const written = await saved(session)
+
+			expect(odsContent(written)).toContain("<text:p>kept</text:p>")
+			expect(odsContent(written)).not.toContain("<text:p>x</text:p>")
+			session.close()
+		}
+	})
+
 	it("writes a link on a cell's text and keeps it when the text changes", async () => {
 		const { session, sheets } = await open({ body: table("S", "", GRID) })
 		const sheet = sheets[0] ?? 0
@@ -389,6 +412,362 @@ describe("ODS notes and links", () => {
 		const written = await saved(session)
 
 		expect(odsContent(written)).toContain('<text:a xlink:href="https://example.com/a" xlink:type="simple">renamed</text:a>')
+		session.close()
+	})
+
+	const linkedCell = (url: string, text: string): string =>
+		`<table:table-cell office:value-type="string"><text:p><text:a xlink:href="${url}">${text}</text:a></text:p></table:table-cell>`
+	const emptyLinked = (url: string): string =>
+		`<table:table-cell><text:p><text:a xlink:href="${url}" xlink:type="simple"/></text:p></table:table-cell>`
+	const tableRow = (cells: string): string => `<table:table-row>${cells}</table:table-row>`
+	const at = (row: number, col: number) => ({ startRow: row, startCol: col, endRow: row, endCol: col })
+	const clear = (sheet: number, row: number, col: number, what: "contents" | "all" = "contents"): SheetCommand => ({
+		type: "cells.clear",
+		sheet,
+		ranges: [at(row, col)],
+		what
+	})
+	const link = (sheet: number, row: number, col: number, url: string, text?: string): SheetCommand => ({
+		type: "link.set",
+		sheet,
+		ranges: [at(row, col)],
+		target: { url },
+		...(text !== undefined && { text })
+	})
+
+	// The links of the sheet's first cells, by "row,col".
+	async function linksOf(session: Session, sheet: number): Promise<Record<string, string>> {
+		const out: Record<string, string> = {}
+
+		for (let row = 0; row < 6; row++)
+			for (let col = 0; col < 6; col++) {
+				const found = await session.query("link.get", { sheet, row, col })
+
+				if (found !== null) out[`${row},${col}`] = found.url ?? ""
+			}
+
+		return out
+	}
+
+	// What a save has of the links, which is what the session shows.
+	async function savedLinks(session: Session, sheet: number): Promise<Record<string, string>> {
+		const back = await openBytes(await saved(session))
+		const links = await linksOf(back.session, back.sheets[0] ?? 0)
+
+		back.session.close()
+		expect(links).toEqual(await linksOf(session, sheet))
+
+		return links
+	}
+
+	it.each([false, true])("keeps the link of a cell whose text is cleared (the whole file proved: %s)", async whole => {
+		odsProof.whole = whole
+
+		const there = linkedCell("https://example.com/a", "there")
+
+		for (const columns of ["", "<table:table-column/>"])
+			for (const [what, inserted] of [
+				["contents", 0],
+				["contents", 1],
+				["all", 0],
+				["typed", 1]
+			] as const) {
+				const { session, sheets } = await open({
+					body: table("S", tableRow(there) + tableRow(`<table:table-cell/>${there}`), columns)
+				})
+				const sheet = sheets[0] ?? 0
+				const row = 1 + inserted
+				const first = `${inserted},0`
+
+				if (inserted > 0) await run(session, { type: "axis.insert", sheet, axis: "rows", at: 0, count: 1 })
+				await run(session, what === "typed" ? set(sheet, row, 1, "") : clear(sheet, row, 1, what))
+				expect(await savedLinks(session, sheet)).toEqual({
+					[first]: "https://example.com/a",
+					[`${row},1`]: "https://example.com/a"
+				})
+				// Moved since.
+				await run(session, { type: "cells.shift", edit: "insert", axis: "rows", sheet, range: at(row, 1) })
+				expect(await savedLinks(session, sheet)).toEqual({
+					[first]: "https://example.com/a",
+					[`${row + 1},1`]: "https://example.com/a"
+				})
+				session.close()
+			}
+	})
+
+	it.each([false, true])("saves the links set on cells without text (the whole file proved: %s)", async whole => {
+		odsProof.whole = whole
+
+		const url = "https://example.com/new"
+		const source = { "1,1": "https://example.com/a" }
+
+		for (const [edits, expected] of [
+			[(sheet: number) => [link(sheet, 0, 3, url)], { ...source, "0,3": url }],
+			[(sheet: number) => [link(sheet, 0, 3, url, "text"), clear(sheet, 0, 3)], { ...source, "0,3": url }],
+			[(sheet: number) => [link(sheet, 0, 0, url), clear(sheet, 0, 0)], { ...source, "0,0": url }],
+			[(sheet: number) => [link(sheet, 0, 0, url), clear(sheet, 0, 0, "all")], { ...source, "0,0": url }],
+			// On the source's linked cell, before and after its text is cleared.
+			[(sheet: number) => [clear(sheet, 1, 1), link(sheet, 1, 1, url)], { "1,1": url }],
+			[(sheet: number) => [link(sheet, 1, 1, url), clear(sheet, 1, 1)], { "1,1": url }],
+			[(sheet: number) => [clear(sheet, 1, 1), link(sheet, 0, 3, "https://example.com/a")], { ...source, "0,3": source["1,1"] }],
+			// Covered by a merge.
+			[
+				(sheet: number): SheetCommand[] => [
+					link(sheet, 0, 1, url, "text"),
+					{
+						type: "merge.cells",
+						sheet,
+						ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 2 }],
+						mode: "merge",
+						discard: true
+					}
+				],
+				{ ...source, "0,1": url }
+			]
+		] as const) {
+			const { session, sheets } = await open({
+				body: table("S", tableRow(cell("1") + cell("2")) + tableRow(cell("3") + linkedCell("https://example.com/a", "there")))
+			})
+			const sheet = sheets[0] ?? 0
+
+			for (const command of edits(sheet)) {
+				await run(session, command)
+				await saved(session)
+			}
+
+			expect(await savedLinks(session, sheet)).toEqual(expected)
+			session.close()
+		}
+	})
+
+	it.each([false, true])("edits a cell the file links without a text (the whole file proved: %s)", async whole => {
+		odsProof.whole = whole
+
+		const url = "https://example.com/a"
+
+		for (const [edit, expected] of [
+			[(sheet: number): SheetCommand => ({ type: "format.apply", sheet, ranges: [at(1, 1)], patch: { bold: true } }), { "1,1": url }],
+			[(sheet: number) => set(sheet, 1, 1, "typed"), { "1,1": url }],
+			[(sheet: number) => link(sheet, 1, 1, "https://example.com/b"), { "1,1": "https://example.com/b" }],
+			[(sheet: number): SheetCommand => ({ type: "link.remove", sheet, ranges: [at(1, 1)] }), {}],
+			[
+				(sheet: number): SheetCommand => ({ type: "cells.shift", edit: "insert", axis: "rows", sheet, range: at(1, 1) }),
+				{ "2,1": url }
+			]
+		] as const) {
+			const { session, sheets } = await open({
+				body: table("S", tableRow(cell("1")) + tableRow(cell("3") + emptyLinked(url) + cell("4")))
+			})
+			const sheet = sheets[0] ?? 0
+
+			await run(session, edit(sheet))
+			expect(await savedLinks(session, sheet)).toEqual(expected)
+			session.close()
+		}
+	})
+
+	it("keeps a repeated linked cell without text whole where its row is written again", async () => {
+		const repeated = emptyLinked("https://example.com/a").replace(
+			"<table:table-cell>",
+			'<table:table-cell table:number-columns-repeated="3">'
+		)
+		const { session, sheets } = await open({ body: table("S", tableRow(cell("3") + repeated)) })
+		const sheet = sheets[0] ?? 0
+
+		await run(session, set(sheet, 0, 0, "4"))
+		expect(odsContent(await saved(session))).toContain(repeated)
+		session.close()
+	})
+
+	const LINKED = "https://example.com/a"
+	const COLUMNS = '<table:table-column table:number-columns-repeated="16384"/>'
+	const area = (startRow: number, startCol: number, endRow: number, endCol: number) => ({ startRow, startCol, endRow, endCol })
+	const repeat = (markup: string, count: number): string =>
+		markup.replace(
+			/^<table:table-(cell|row)/,
+			`<table:table-$1 table:number-${markup.startsWith("<table:table-row") ? "rows" : "columns"}-repeated="${count}"`
+		)
+	const cells = (...at: (readonly [number, number])[]): Record<string, string> =>
+		Object.fromEntries(at.map(([row, col]) => [`${row},${col}`, LINKED]))
+	const remove = (sheet: number, row: number, col: number): SheetCommand => ({ type: "link.remove", sheet, ranges: [at(row, col)] })
+	const shift = (sheet: number, edit: "insert" | "delete", axis: "rows" | "cols", row: number, col: number): SheetCommand => ({
+		type: "cells.shift",
+		edit,
+		axis,
+		sheet,
+		range: at(row, col)
+	})
+	const oneLink = tableRow(cell("1") + emptyLinked(LINKED))
+
+	// Each: the columns, the rows, the edits, and the links then, saved after every edit.
+	it.each<[string, string, string, (sheet: number) => SheetCommand[], Record<string, string>]>([
+		["the last of two below each other removed", "", oneLink.repeat(2), sheet => [remove(sheet, 1, 1)], cells([0, 1])],
+		["the last of three below each other removed", "", oneLink.repeat(3), sheet => [remove(sheet, 2, 1)], cells([0, 1], [1, 1])],
+		["the middle one of a repeated row removed", "", repeat(oneLink, 3), sheet => [remove(sheet, 1, 1)], cells([0, 1], [2, 1])],
+		[
+			"one removed and the rows repeating them merged over",
+			"",
+			repeat(tableRow(cell("1") + repeat(emptyLinked(LINKED), 3)), 4),
+			sheet => [remove(sheet, 3, 2), { type: "merge.cells", sheet, ranges: [area(0, 1, 2, 4)], mode: "merge", discard: true }],
+			cells([0, 1], [0, 2], [0, 3], [1, 1], [1, 2], [1, 3], [2, 1], [2, 2], [2, 3], [3, 1], [3, 3])
+		],
+		["cells put in above two of them", "", oneLink.repeat(2), sheet => [shift(sheet, "insert", "rows", 0, 1)], cells([1, 1], [2, 1])],
+		[
+			"a repeated one crossed by a column formatted from below the first row",
+			"",
+			tableRow(cell("1") + repeat(emptyLinked(LINKED), 3) + cell("2")),
+			sheet => [{ type: "format.apply", sheet, ranges: [area(2, 2, 1048575, 2)], patch: { bold: true } }],
+			cells([0, 1], [0, 2], [0, 3])
+		],
+		[
+			"a repeated text without a style cleared with its columns' formats",
+			'<table:table-column table:default-cell-style-name="red" table:number-columns-repeated="2"/><table:table-column table:default-cell-style-name="green" table:number-columns-repeated="16382"/>',
+			tableRow(cell("1") + repeat(linkedCell(LINKED, "there"), 2) + cell("2")),
+			sheet => [{ type: "cells.clear", sheet, ranges: [area(0, 0, 1048575, 16383)], what: "all" }],
+			cells([0, 1], [0, 2])
+		],
+		[
+			"repeated texts cleared after columns are put in before them",
+			COLUMNS,
+			tableRow(cell("1")) + tableRow(repeat(linkedCell(LINKED, "there"), 3) + cell("2")).repeat(3),
+			sheet => [
+				{ type: "axis.insert", sheet, axis: "cols", at: 0, count: 2 },
+				{ type: "cells.clear", sheet, ranges: [area(1, 4, 2, 4)], what: "contents" }
+			],
+			cells([1, 2], [1, 3], [1, 4], [2, 2], [2, 3], [2, 4], [3, 2], [3, 3], [3, 4])
+		],
+		[
+			"a repeated text moved left over a deleted one",
+			"",
+			tableRow(cell("1") + repeat(linkedCell(LINKED, "there"), 4)),
+			sheet => [shift(sheet, "delete", "cols", 0, 2), set(sheet, 0, 0, "2")],
+			cells([0, 1], [0, 2], [0, 3])
+		],
+		[
+			"a repeated row's text moved up over a deleted one",
+			"",
+			repeat(tableRow(cell("1") + linkedCell(LINKED, "there")), 4),
+			sheet => [shift(sheet, "delete", "rows", 2, 1)],
+			cells([0, 1], [1, 1], [2, 1])
+		],
+		[
+			"one of a repeated text cleared and removed",
+			"",
+			tableRow(cell("1") + repeat(linkedCell(LINKED, "there"), 3)),
+			sheet => [clear(sheet, 0, 2), remove(sheet, 0, 2)],
+			cells([0, 1], [0, 3])
+		]
+	])("saves the links it shows: %s", async (_name, columns, rows, edits, expected) => {
+		for (const whole of [false, true]) {
+			odsProof.whole = whole
+
+			const { session, sheets } = await open({
+				automatic: ["red", "green"]
+					.map(
+						name =>
+							`<style:style style:name="${name}" style:family="table-cell" style:parent-style-name="Default"><style:table-cell-properties fo:background-color="#${name === "red" ? "ff0000" : "00ff00"}"/></style:style>`
+					)
+					.join(""),
+				body: table("S", rows, columns)
+			})
+			const sheet = sheets[0] ?? 0
+
+			for (const command of edits(sheet)) {
+				await run(session, command)
+				await savedLinks(session, sheet)
+			}
+
+			expect(await savedLinks(session, sheet)).toEqual(expected)
+			session.close()
+		}
+	})
+
+	it("leaves a link removed from a cell whose text was cleared and saved before", async () => {
+		const first = await open({ body: table("S", tableRow(cell("1") + linkedCell(LINKED, "there")).repeat(3)) })
+		const sheet = first.sheets[0] ?? 0
+
+		await run(first.session, { type: "cells.clear", sheet, ranges: [area(0, 1, 2, 1)], what: "contents" })
+
+		const again = await openBytes(await saved(first.session))
+
+		first.session.close()
+		await run(again.session, remove(again.sheets[0] ?? 0, 2, 1))
+		expect(await savedLinks(again.session, again.sheets[0] ?? 0)).toEqual(cells([0, 1], [1, 1]))
+		again.session.close()
+	})
+
+	it("moves every link of cut cells without text", async () => {
+		const { session, sheets } = await open({ body: table("S", oneLink.repeat(2) + tableRow(cell("2")).repeat(2)) })
+		const sheet = sheets[0] ?? 0
+		const copy = await session.query("copy", { sheet, range: area(0, 1, 1, 1), cut: true })
+
+		if (copy === null || "refused" in copy) throw new Error("not copied")
+
+		await run(session, { type: "clipboard.paste", sheet, at: { row: 2, col: 3 }, text: copy.text, clip: copy.clip })
+		expect(await savedLinks(session, sheet)).toEqual(cells([2, 3], [3, 3]))
+		session.close()
+	})
+
+	it.each([
+		["a note", (sheet: number): SheetCommand => ({ type: "note.set", sheet, row: 0, col: 1, text: "note" })],
+		["a link", (sheet: number): SheetCommand => link(sheet, 0, 1, LINKED)]
+	])("writes a formatted row's empty cells as one where the sheet's cells hold %s", async (_name, edit) => {
+		const { session, sheets } = await open({ body: table("S", tableRow(cell("1") + cell("2")).repeat(3)) })
+		const sheet = sheets[0] ?? 0
+
+		await run(session, edit(sheet))
+		await run(session, { type: "format.apply", sheet, ranges: [area(0, 0, 1048575, 16383)], patch: { bold: true } })
+
+		for (const [row] of odsContent(await saved(session)).matchAll(/<table:table-row.*?<\/table:table-row>/gsu))
+			expect(row.match(/<table:table-cell/g)?.length).toBeLessThanOrEqual(3)
+
+		session.close()
+	})
+
+	it("moves a link over cells without text whole where the sheet holds more links than an edit may leave", async () => {
+		// 66,000 links, past the 65,530 an edit may leave.
+		const held = [LINKED, "https://example.com/b"].map(href => tableRow(linkedCell(href, "x").repeat(200))).join("")
+		const { session, sheets } = await open({
+			body: table("S", held.repeat(165) + tableRow(cell("1") + repeat(emptyLinked("https://example.com/new"), 3)))
+		})
+		const sheet = sheets[0] ?? 0
+		const copy = await session.query("copy", { sheet, range: area(330, 1, 330, 3), cut: true })
+
+		if (copy === null || "refused" in copy) throw new Error("not copied")
+
+		await run(session, { type: "clipboard.paste", sheet, at: { row: 331, col: 5 }, text: copy.text, clip: copy.clip })
+
+		const back = await openBytes(await saved(session))
+
+		for (const col of [5, 6, 7])
+			expect(await back.session.query("link.get", { sheet: back.sheets[0] ?? 0, row: 331, col })).toMatchObject({
+				url: "https://example.com/new"
+			})
+
+		back.session.close()
+		session.close()
+	})
+
+	it("links the first of a new link's cells without text where one for each would pass a sheet's limit", async () => {
+		const held = 64_900
+		const rows = Array.from({ length: held }, (_, k) => tableRow(linkedCell(`https://example.com/${String(k)}`, "x")))
+		const { session, sheets } = await open({ body: table("S", rows.join("")) })
+		const sheet = sheets[0] ?? 0
+		const url = "https://example.com/new"
+
+		// 64,900 and 996 are more than the 65,530 a sheet holds.
+		await run(session, { type: "link.set", sheet, ranges: [area(0, 3, 0, 998)], target: { url } })
+		expect(odsContent(await saved(session)).split(`"${url}"`)).toHaveLength(2)
+		session.close()
+	})
+
+	it("duplicates a sheet whose linked cell was cleared", async () => {
+		const { session, sheets } = await open({ body: table("S", tableRow(cell("1") + linkedCell("https://example.com/a", "there"))) })
+		const sheet = sheets[0] ?? 0
+
+		await run(session, clear(sheet, 0, 1))
+		await run(session, { type: "sheet.duplicate", sheet })
+		expect(odsContent(await saved(session)).split("https://example.com/a")).toHaveLength(3)
 		session.close()
 	})
 })

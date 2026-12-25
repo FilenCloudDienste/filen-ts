@@ -1,5 +1,5 @@
-import type { SheetRange } from "../../sheet/protocol"
-import type { XlsxStyleRuns } from "../../xlsx/model/types"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRange } from "../../sheet/protocol"
+import type { XlsxRestyledRuns, XlsxStyleRuns, XlsxStyleSpan } from "../../xlsx/model/types"
 import { crossInBand, shiftAxisSpan, type AxisShift } from "../../xlsx/refs/axis"
 
 // Formats of empty cells kept as runs (XlsxStyleRuns): runs of rows, each with ascending runs of columns. A run of
@@ -22,7 +22,9 @@ export class StyleRuns implements XlsxStyleRuns {
 		firstRun: Uint32Array,
 		colStarts: Uint32Array,
 		colEnds: Uint32Array,
-		styles: Uint32Array
+		styles: Uint32Array,
+		// Where known.
+		colExtent?: number
 	) {
 		this.rowStarts = rowStarts
 		this.rowEnds = rowEnds
@@ -32,11 +34,11 @@ export class StyleRuns implements XlsxStyleRuns {
 		this.styles = styles
 		this.rowExtent = rowEnds.length === 0 ? 0 : (rowEnds[rowEnds.length - 1] ?? 0)
 
-		let colExtent = 0
+		let extent = colExtent ?? 0
 
-		for (let k = 0; k < colEnds.length; k++) colExtent = Math.max(colExtent, colEnds[k] ?? 0)
+		if (colExtent === undefined) for (let k = 0; k < colEnds.length; k++) extent = Math.max(extent, colEnds[k] ?? 0)
 
-		this.colExtent = colExtent
+		this.colExtent = extent
 	}
 
 	get rowRuns(): number {
@@ -60,6 +62,12 @@ export class StyleRuns implements XlsxStyleRuns {
 		}
 
 		return high >= 0 && row < (this.rowEnds[high] ?? 0) ? high : -1
+	}
+
+	lastAlike(row: number): number {
+		const run = this.rowRun(row)
+
+		return run < 0 ? -1 : (this.rowEnds[run] ?? 0) - 1
 	}
 
 	styleAt(row: number, col: number): number {
@@ -115,47 +123,6 @@ export class StyleRuns implements XlsxStyleRuns {
 		return 4 * (this.rowStarts.length * 3 + 1 + this.colStarts.length * 3)
 	}
 
-	restyled(range: SheetRange, restyle: (xf: number, row: number, col: number) => number): StyleRuns {
-		const builder = new StyleRunsBuilder()
-		let changed = false
-
-		for (let run = 0; run < this.rowStarts.length; run++) {
-			const rows = cutsOf(this.rowStarts[run] ?? 0, this.rowEnds[run] ?? 0, range.startRow, range.endRow)
-
-			for (let r = 0; r + 1 < rows.length; r++) {
-				const row = rows[r] ?? 0
-				const inRows = row >= range.startRow && row <= range.endRow
-
-				for (let k = this.firstRun[run] ?? 0; k < (this.firstRun[run + 1] ?? 0); k++) {
-					const start = this.colStarts[k] ?? 0
-					const end = this.colEnds[k] ?? 0
-					const style = this.styles[k] ?? 0
-
-					if (!inRows || end <= range.startCol || start > range.endCol) {
-						builder.add(start, end, style)
-
-						continue
-					}
-
-					const cols = cutsOf(start, end, range.startCol, range.endCol)
-
-					for (let c = 0; c + 1 < cols.length; c++) {
-						const col = cols[c] ?? 0
-						const next = col >= range.startCol && col <= range.endCol ? restyle(style, row, col) : style
-
-						if (next !== style) changed = true
-
-						builder.add(col, cols[c + 1] ?? 0, next)
-					}
-				}
-
-				builder.endRows(row, rows[r + 1] ?? 0)
-			}
-		}
-
-		return changed ? (builder.finish() ?? this) : this
-	}
-
 	// Each run as a rectangle [startRow, endRow), [startCol, endCol).
 	private rectangles(): Rectangle[] {
 		const out: Rectangle[] = []
@@ -202,17 +169,160 @@ export class StyleRuns implements XlsxStyleRuns {
 
 		return fromRectangles(moved)
 	}
+
+	restyled(spans: readonly XlsxStyleSpan[], style: (xf: number, row: number, col: number) => number): XlsxRestyledRuns | null {
+		const top = spans[0]
+		const bottom = spans[spans.length - 1]
+
+		if (top === undefined || bottom === undefined) return null
+
+		const builder = new StyleRunsBuilder()
+		const rows = new RowSpans()
+		// The runs of rows the spans reach, with those beside them, which the changed ones may join.
+		const runFrom = Math.max(0, this.firstPastRow(top.first) - 1)
+		const runTo = Math.min(this.rowStarts.length, this.firstPastRow(bottom.last + 1) + 1)
+		let next = 0
+
+		for (let run = runFrom; run < runTo; run++) {
+			const end = this.rowEnds[run] ?? 0
+			const from = this.firstRun[run] ?? 0
+			const to = this.firstRun[run + 1] ?? 0
+			let row = this.rowStarts[run] ?? 0
+
+			while (row < end) {
+				while (next < spans.length && (spans[next]?.last ?? 0) < row) next++
+
+				const span = spans[next]
+				const inside = span !== undefined && span.first <= row
+				const stop = span === undefined ? end : Math.min(end, inside ? span.last + 1 : span.first)
+				let changed = false
+
+				for (let k = from; k < to; k++) {
+					const last = this.colEnds[k] ?? 0
+					const xf = this.styles[k] ?? 0
+					let col = this.colStarts[k] ?? 0
+
+					if (inside) {
+						for (let cut = firstPast(span.cuts, col); col < last; cut++) {
+							const until = Math.min(last, span.cuts[cut] ?? last)
+							const now = style(xf, row, col)
+
+							changed ||= now !== xf
+							builder.add(col, until, now)
+							col = until
+						}
+					} else builder.add(col, last, xf)
+				}
+
+				builder.endRows(row, stop)
+				if (changed) rows.add(row, stop)
+				row = stop
+			}
+		}
+
+		const runs = rows.spans.length === 0 ? undefined : builder.finish()
+
+		return runs === undefined ? null : { runs: this.replaced(runFrom, runTo, runs), rows: rows.spans }
+	}
+
+	// The first run of rows ending past `row`.
+	private firstPastRow(row: number): number {
+		let low = 0
+		let high = this.rowEnds.length
+
+		while (low < high) {
+			const mid = (low + high) >>> 1
+
+			if ((this.rowEnds[mid] ?? 0) <= row) low = mid + 1
+			else high = mid
+		}
+
+		return low
+	}
+
+	// These with the runs of rows [from, to) as `by`, which holds the same rows and columns.
+	private replaced(from: number, to: number, by: StyleRuns): StyleRuns {
+		if (from === 0 && to === this.rowStarts.length) return by
+
+		const start = this.firstRun[from] ?? 0
+		const end = this.firstRun[to] ?? 0
+		const joined = (own: Uint32Array, first: number, middle: Uint32Array, last: number): Uint32Array => {
+			const out = new Uint32Array(first + middle.length + own.length - last)
+
+			out.set(own.subarray(0, first))
+			out.set(middle, first)
+			out.set(own.subarray(last), first + middle.length)
+
+			return out
+		}
+		const firstRun = joined(this.firstRun, from, by.firstRun, to + 1)
+		const grown = by.colStarts.length - (end - start)
+
+		for (let k = from; k < from + by.firstRun.length; k++) firstRun[k] = (firstRun[k] ?? 0) + start
+		if (grown !== 0) for (let k = from + by.firstRun.length; k < firstRun.length; k++) firstRun[k] = (firstRun[k] ?? 0) + grown
+
+		return new StyleRuns(
+			joined(this.rowStarts, from, by.rowStarts, to),
+			joined(this.rowEnds, from, by.rowEnds, to),
+			firstRun,
+			joined(this.colStarts, start, by.colStarts, end),
+			joined(this.colEnds, start, by.colEnds, end),
+			joined(this.styles, start, by.styles, end),
+			this.colExtent
+		)
+	}
+
+	placed(range: SheetRange, cols: readonly number[], over: XlsxStyleRuns | undefined): XlsxRestyledRuns | null {
+		const top: Rectangle[] = []
+		const under: Rectangle[] = []
+
+		this.forEach(range, (startRow, startCol, endRow, endCol, style) => {
+			for (const col of cols) {
+				const shift = col - range.startCol
+
+				top.push({ startRow, startCol: startCol + shift, endRow: endRow + 1, endCol: endCol + shift + 1, style })
+			}
+		})
+
+		if (top.length === 0) return null
+
+		over?.forEach(
+			{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 },
+			(startRow, startCol, endRow, endCol, style) => under.push({ startRow, startCol, endRow: endRow + 1, endCol: endCol + 1, style })
+		)
+
+		const rows = new RowSpans()
+		const runs = fromRectangles(under, top, rows)
+
+		return runs === undefined || rows.spans.length === 0 ? null : { runs, rows: rows.spans }
+	}
 }
 
-// Where [start, end) is cut so `first`, `last`, the indices between them and those outside are apart, ascending.
-function cutsOf(start: number, end: number, first: number, last: number): number[] {
-	const out = [start]
+// Rows [from, to) added ascending, as spans.
+class RowSpans {
+	readonly spans: { readonly first: number; last: number }[] = []
 
-	for (const cut of [first, first + 1, last, last + 1]) if (cut > (out[out.length - 1] ?? 0) && cut < end) out.push(cut)
+	add(from: number, to: number): void {
+		const last = this.spans[this.spans.length - 1]
 
-	out.push(end)
+		if (last !== undefined && last.last + 1 === from) last.last = to - 1
+		else this.spans.push({ first: from, last: to - 1 })
+	}
+}
 
-	return out
+// Where the first of the ascending `values` past `value` is.
+function firstPast(values: readonly number[], value: number): number {
+	let low = 0
+	let high = values.length
+
+	while (low < high) {
+		const mid = (low + high) >>> 1
+
+		if ((values[mid] ?? 0) <= value) low = mid + 1
+		else high = mid
+	}
+
+	return low
 }
 
 interface Rectangle {
@@ -245,34 +355,82 @@ function splitAtBand(rectangle: Rectangle, shift: AxisShift): Rectangle[] {
 	return out
 }
 
-// Rectangles that do not overlap, as runs: swept row boundary by row boundary.
-function fromRectangles(rectangles: readonly Rectangle[]): StyleRuns | undefined {
-	if (rectangles.length === 0) return undefined
+// The rectangles across the rows from one on, taken for rows ascending, by column.
+class Crossing {
+	private readonly byStart: readonly Rectangle[]
+	private active: Rectangle[] = []
+	private next = 0
 
-	const bounds = [...new Set(rectangles.flatMap(rectangle => [rectangle.startRow, rectangle.endRow]))].sort((a, b) => a - b)
-	const byStart = [...rectangles].sort((a, b) => a.startRow - b.startRow)
+	constructor(rectangles: readonly Rectangle[]) {
+		this.byStart = [...rectangles].sort((a, b) => a.startRow - b.startRow)
+	}
+
+	at(row: number): readonly Rectangle[] {
+		const { byStart } = this
+		const before = this.active.length
+
+		this.active = this.active.filter(rectangle => rectangle.endRow > row)
+
+		let changed = this.active.length !== before
+
+		while (this.next < byStart.length && (byStart[this.next]?.startRow ?? 0) <= row) {
+			const rectangle = byStart[this.next++]
+
+			if (rectangle !== undefined && rectangle.endRow > row) {
+				this.active.push(rectangle)
+				changed = true
+			}
+		}
+
+		if (changed) this.active.sort((a, b) => a.startCol - b.startCol)
+
+		return this.active
+	}
+}
+
+// Rectangles that do not overlap, as runs: swept row boundary by row boundary. Those of `over`, which do not overlap
+// either, hide what is under them; `changed` takes the rows where that shows.
+function fromRectangles(
+	rectangles: readonly Rectangle[],
+	over: readonly Rectangle[] = [],
+	changed: RowSpans | null = null
+): StyleRuns | undefined {
+	const edges = new Set<number>()
+
+	for (const list of [rectangles, over]) for (const { startRow, endRow } of list) edges.add(startRow).add(endRow)
+
+	const bounds = Uint32Array.from(edges).sort()
+	const under = new Crossing(rectangles)
+	const above = new Crossing(over)
 	const builder = new StyleRunsBuilder()
-	let active: Rectangle[] = []
-	let next = 0
 
 	for (let k = 0; k + 1 < bounds.length; k++) {
 		const from = bounds[k] ?? 0
 		const to = bounds[k + 1] ?? 0
+		const lower = under.at(from)
+		const upper = above.at(from)
+		let next = 0
+		// The part of `lower` before `col` no `upper` one hides, then on from `past`.
+		let at = 0
+		const reach = (col: number, past: number): void => {
+			for (; next < lower.length; next++) {
+				const { startCol, endCol, style } = lower[next] as Rectangle
 
-		active = active.filter(rectangle => rectangle.endRow > from)
+				if (startCol >= col) break
+				if (Math.min(endCol, col) > Math.max(startCol, at)) builder.add(Math.max(startCol, at), Math.min(endCol, col), style)
+				if (endCol > past) break
+			}
 
-		while (next < byStart.length && (byStart[next]?.startRow ?? 0) <= from) {
-			const rectangle = byStart[next++]
-
-			if (rectangle !== undefined && rectangle.endRow > from) active.push(rectangle)
+			at = past
 		}
 
-		if (active.length === 0) continue
+		for (const { startCol, endCol, style } of upper) {
+			reach(startCol, endCol)
+			builder.add(startCol, endCol, style)
+		}
 
-		active.sort((a, b) => a.startCol - b.startCol)
-
-		for (const rectangle of active) builder.add(rectangle.startCol, rectangle.endCol, rectangle.style)
-
+		reach(SHEET_MAX_COLS, SHEET_MAX_COLS)
+		if (changed !== null && !builder.holds(lower)) changed.add(from, to)
 		builder.endRows(from, to)
 	}
 
@@ -309,6 +467,17 @@ export class StyleRunsBuilder {
 
 	get pending(): boolean {
 		return this.pendingStarts.length > 0
+	}
+
+	// Whether the runs added for the row under way are these: those beside each other of one format are one run in both.
+	holds(runs: readonly { readonly startCol: number; readonly endCol: number; readonly style: number }[]): boolean {
+		return (
+			runs.length === this.pendingStarts.length &&
+			runs.every(
+				(run, k) =>
+					run.startCol === this.pendingStarts[k] && run.endCol === this.pendingEnds[k] && run.style === this.pendingStyles[k]
+			)
+		)
 	}
 
 	// Ends the runs added since the last call: they hold for rows [startRow, endRow).

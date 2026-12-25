@@ -3,6 +3,7 @@ import { OdfNs } from "../../odf/namespaces"
 import { declaresCalcext } from "./cells"
 import { runSliced, type SliceClock } from "../../slicing"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetProtectedAction } from "../../sheet/protocol"
+import { rowInSpans, spanFrom } from "../../sheet/visibleRows"
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import {
 	RowFlag,
@@ -388,6 +389,7 @@ export class ContentWriter implements StreamHandler {
 			const sheet = model instanceof OdsSheet ? model : null
 			const rowAxis = source === null || sheet === null ? null : sheet.rowAxis
 			const movedFrom = sheet?.movedFrom ?? SHEET_MAX_ROWS
+			const restyled = model.restyledRows ?? []
 			const allRows = source === null || sheet?.colAxis.identity === false
 			const sourceRows = source?.rows ?? 0
 			const fresh = (row: number): boolean => {
@@ -417,7 +419,13 @@ export class ContentWriter implements StreamHandler {
 					const row = block.firstRow + (block.rows[i] ?? 0)
 
 					// A row whose cells only moved along (columns inserted or deleted) names the styles it did.
-					if ((allRows && (source === null || markedRows.has(row))) || fresh(row) || row >= movedFrom) rows.add(row)
+					if (
+						(allRows && (source === null || markedRows.has(row))) ||
+						fresh(row) ||
+						row >= movedFrom ||
+						rowInSpans(restyled, row)
+					)
+						rows.add(row)
 				}
 			}
 
@@ -430,13 +438,12 @@ export class ContentWriter implements StreamHandler {
 				if (row >= 0) rows.add(row)
 			}
 
-			// Runs a format edit restyled are written again (TableWriter.restyled).
-			const restyled = source !== null && model.styleRuns !== source.styleRuns
-
 			model.styleRuns?.forEach(
 				{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 },
 				(startRow, _c, endRow, _e, xf) => {
-					if (restyled || allRows || freshIn(startRow, endRow) >= 0 || endRow >= movedFrom) styles.cell(xf)
+					const again = endRow >= movedFrom || (restyled[spanFrom(restyled, startRow)]?.first ?? SHEET_MAX_ROWS) <= endRow
+
+					if (allRows || again || freshIn(startRow, endRow) >= 0) styles.cell(xf)
 				}
 			)
 
@@ -501,9 +508,6 @@ export class ContentWriter implements StreamHandler {
 
 					if (range.style > 0) styles.cell(range.style)
 				}
-
-				// The formats the columns had: cells that kept them name them now.
-				for (const range of source?.cols ?? []) if (range.style > 0) styles.cell(range.style)
 
 				styles.column(view.defaultColumnPx(), false)
 				styles.cell(0)

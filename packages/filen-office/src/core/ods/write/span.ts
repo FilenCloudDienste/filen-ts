@@ -15,7 +15,7 @@ import type { OdsSource } from "../source"
 import { OdsCellStyles } from "../styles/cell"
 import { sameContent } from "./cells"
 import { decodeRows, type DecodedRows } from "./decode"
-import { currentLinks, currentNotes } from "./features"
+import { currentLinks, currentNotes, type SheetLinks } from "./features"
 import { SheetView } from "./sheet"
 import { replaceAttribute } from "./stream"
 import { rowsOf, type SpanRow, type TableWriter } from "./table"
@@ -106,6 +106,16 @@ export async function proveSpan(
 	for (const { view, rows, decoded, model } of reads) {
 		const notes = await currentNotes(document.workbook, source, model)
 		const links = currentLinks(document.workbook, model)
+		const linked = new Map<number, number[]>()
+
+		for (const cell of links.empty) {
+			const [at = 0, col = 0] = cell.split(",").map(Number)
+			const cols = linked.get(at)
+
+			if (cols === undefined) linked.set(at, [col])
+			else cols.push(col)
+		}
+
 		// A row of no height of its own reads at the table's commonest: the model's where the rows after the last
 		// written (most of the grid) are at it.
 		const last = rows.findIndex(row => row.count > SHEET_MAX_ROWS / 2)
@@ -120,7 +130,7 @@ export async function proveSpan(
 			if (read === undefined || rowsOf(row.markup) !== row.count) return false
 
 			for (const target of targetRows(view, row)) {
-				if (!sameRow(view, read, index, target, compare, notes, links, fallback)) return false
+				if (!sameRow(view, read, index, target, compare, notes, links, linked.get(target) ?? [], fallback)) return false
 
 				if (clock?.due === true) await clock.pause()
 			}
@@ -255,7 +265,9 @@ function sameRow(
 	target: number,
 	styles: Styles,
 	notes: ReadonlyMap<string, { readonly text: string; readonly author: string }>,
-	links: ReadonlyMap<string, string>,
+	links: SheetLinks,
+	// The columns of the row's cells without text that a save puts a link on.
+	linked: readonly number[],
 	fallback: number | undefined
 ): boolean {
 	const propsA = view.rowProps(target)
@@ -264,7 +276,7 @@ function sameRow(
 
 	if (heightB === undefined || (propsA.flags & MASK) !== (propsB.flags & MASK) || view.height(propsA) !== heightB) return false
 
-	const cols = new Set<number>([0])
+	const cols = new Set<number>([0, ...linked])
 
 	for (const col of view.cellCols(target)) {
 		cols.add(col)
@@ -303,7 +315,10 @@ function sameRow(
 
 		if ((noteA === undefined) !== (noteB === undefined)) return false
 		if (noteA !== undefined && noteB !== undefined && (noteA.text !== noteB.text || noteA.author !== noteB.author)) return false
-		if (links.get(`${target},${col}`) !== read.link(index, col)) return false
+
+		const link = read.link(index, col)
+
+		if (link === undefined ? links.cells.has(`${target},${col}`) : links.at(`${target},${col}`) !== link) return false
 	}
 
 	return true

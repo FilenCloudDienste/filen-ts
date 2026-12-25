@@ -1,3 +1,4 @@
+import type { RowSpan } from "../../sheet/visibleRows"
 import type { AxisShift } from "../../xlsx/refs/axis"
 
 // Where each row (or column) of a sheet came from in its source table: runs of consecutive positions now that were
@@ -133,6 +134,37 @@ export class SourceAxis {
 	// Each run as [target, source, length].
 	forEach(visit: (target: number, source: number, length: number) => void): void {
 		for (let k = 0; k < this.targets.length; k++) visit(this.targets[k] ?? 0, this.sources[k] ?? 0, this.lengths[k] ?? 0)
+	}
+
+	// Where the positions of `spans` (ascending, apart) now came from in the source, without the new ones.
+	sourcesOf(spans: readonly RowSpan[]): readonly RowSpan[] {
+		return this.mapped(spans, this.targets, this.sources)
+	}
+
+	// Where the source positions of `spans` are now, without the deleted ones.
+	targetsOf(spans: readonly RowSpan[]): readonly RowSpan[] {
+		return this.mapped(spans, this.sources, this.targets)
+	}
+
+	private mapped(spans: readonly RowSpan[], from: Int32Array, to: Int32Array): readonly RowSpan[] {
+		const out: RowSpan[] = []
+		let run = 0
+
+		for (const span of spans) {
+			while (run < from.length && (from[run] ?? 0) + (this.lengths[run] ?? 0) <= span.first) run++
+
+			for (let k = run; k < from.length && (from[k] ?? 0) <= span.last; k++) {
+				const start = from[k] ?? 0
+				const by = (to[k] ?? 0) - start
+
+				out.push({
+					first: Math.max(span.first, start) + by,
+					last: Math.min(span.last, start + (this.lengths[k] ?? 0) - 1) + by
+				})
+			}
+		}
+
+		return out
 	}
 
 	// After rows or columns inserted or deleted on this axis (a shift on the other axis, or confined to a band of
