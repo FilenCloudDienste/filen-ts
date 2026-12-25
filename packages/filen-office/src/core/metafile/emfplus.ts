@@ -34,7 +34,18 @@ import {
 	MAX_TEXT_CHARS,
 	MetafileLimit
 } from "./limits"
-import { PathBuilder, finiteMatrix, mul, scaleOf, transformX, transformY, type EmbeddedImage, type Matrix, type Output } from "./output"
+import {
+	PathBuilder,
+	finiteMatrix,
+	invert,
+	mul,
+	scaleOf,
+	transformX,
+	transformY,
+	type EmbeddedImage,
+	type Matrix,
+	type Output
+} from "./output"
 import { displayFace, drawnCodePoint, metafileFont, type MetafileFont } from "./text"
 import type { MetafileConversion } from "./types"
 
@@ -142,6 +153,7 @@ type BrushObject =
 			readonly ramp: Ramp | null
 			readonly blend: Blend | null
 			readonly focus: number
+			readonly wrap: number
 	  }
 	| { readonly kind: "texture"; readonly image: ImageObject; readonly transform: readonly number[]; readonly wrap: number }
 
@@ -150,6 +162,8 @@ interface CapShape {
 	readonly fill: PathObject | null
 	readonly line: PathObject | null
 	readonly widthScale: number
+	// How far short of its end the line stops under the cap, in pen widths.
+	readonly inset: number
 }
 
 interface PenObject {
@@ -176,6 +190,8 @@ interface PathObject {
 	readonly kind: "path"
 	readonly points: Float64Array
 	readonly types: Uint8Array
+	// Filled (and clipped to) by the non-zero rule instead of the even-odd one.
+	readonly winding: boolean
 }
 
 type RegionNode =
@@ -231,8 +247,20 @@ interface PlusState {
 	readonly world: number[]
 	readonly base: number[]
 	readonly clip: ClipNode | null
+	readonly outerClip: ClipNode | null
+	readonly shownClip: ClipNode | null
 	readonly pageUnit: number
 	readonly pageScale: number
+}
+
+interface GradientEntry {
+	readonly key: string
+	readonly paint: Paint
+	// The brush's ellipse as clip geometry, and the last clip it was intersected with (undefined before the
+	// first use) with the result.
+	ellipse: ClipGeometry | null
+	under: ClipNode | null | undefined
+	clip: ClipNode | null
 }
 
 export class EmfPlus {
@@ -258,10 +286,14 @@ export class EmfPlus {
 	private dpiX = 96
 	private dpiY = 96
 	private video = true
+	// The clip the records set (null is the whole plane), the one in force where the container was opened,
+	// which they cannot change, and the two intersected (made on first use).
 	private clip: ClipNode | null = null
+	private outerClip: ClipNode | null = null
+	private shownClip: ClipNode | null | undefined = null
 	private readonly states = new Map<number, PlusState>()
 	// Path-gradient paints per brush and the transform they were made under.
-	private readonly gradients = new WeakMap<object, { key: string; paint: Paint }>()
+	private readonly gradients = new WeakMap<object, GradientEntry>()
 	// Clip geometry built from path objects, per path and the transform it was built under.
 	private readonly pathGeometries = new WeakMap<PathObject, { key: string; geometry: ClipGeometry | null }>()
 	private readonly scratch = new PathBuilder()
@@ -355,7 +387,7 @@ export class EmfPlus {
 
 				builder.setMatrix(IDENTITY)
 				builder.rect(0, 0, this.out.list.width, this.out.list.height)
-				this.out.path(builder, this.out.solid(argb(b.u32(d))), -1, false, this.clip)
+				this.out.path(builder, this.out.solid(argb(b.u32(d))), -1, false, this.drawClip())
 				break
 			}
 			case 0x400a:
@@ -385,7 +417,7 @@ export class EmfPlus {
 				const builder = this.builder(this.matrix())
 
 				this.polygon(builder, points, true)
-				this.fill(builder, flags, b.u32(d), false)
+				this.fill(builder, flags, b.u32(d), true)
 				break
 			}
 			case 0x400d: {
@@ -417,19 +449,21 @@ export class EmfPlus {
 			case 0x4012: {
 				const fill = type === 0x4010
 				const base = d + (fill ? 4 : 0)
-				const start = (b.f32(base) * Math.PI) / 180
+				const angle = (b.f32(base) * Math.PI) / 180
 				const sweep = (b.f32(base + 4) * Math.PI) / 180
 				const r = this.rect(base + 8, (flags & 0x4000) !== 0)
 
 				if (r === undefined) break
 
+				const start = parametricAngle(angle, r[2], r[3])
+				const stop = parametricAngle(angle + sweep, r[2], r[3])
 				const builder = this.builder(this.matrix())
 				const cx = r[0] + r[2] / 2
 				const cy = r[1] + r[3] / 2
 
 				if (type !== 0x4012) builder.moveTo(cx, cy)
 
-				builder.arc(cx, cy, r[2] / 2, r[3] / 2, start, sweep, type !== 0x4012)
+				builder.arc(cx, cy, r[2] / 2, r[3] / 2, start, stop - start, type !== 0x4012)
 
 				if (type !== 0x4012) builder.close()
 
@@ -442,7 +476,7 @@ export class EmfPlus {
 				const region = this.objects.get(flags & 0xff)
 
 				if (region?.kind === "region") {
-					const node = intersectClips(this.clip, this.region(region.node, 0), this.out.env)
+					const node = intersectClips(this.drawClip(), this.region(region.node, 0), this.out.env)
 					const builder = this.builder(IDENTITY)
 
 					const extent = this.extent()
@@ -463,7 +497,7 @@ export class EmfPlus {
 
 				this.addPath(builder, path)
 
-				if (type === 0x4014) this.fill(builder, flags, b.u32(d), false)
+				if (type === 0x4014) this.fill(builder, flags, b.u32(d), !path.winding)
 				else this.strokeWith(builder, b.u32(d))
 
 				break
@@ -516,8 +550,10 @@ export class EmfPlus {
 				this.drawString(flags, d, size)
 				break
 			case 0x4025:
-			case 0x4028:
 				this.save(b.u32(d))
+				break
+			case 0x4028:
+				this.container(b.u32(d), IDENTITY)
 				break
 			case 0x4026:
 			case 0x4029:
@@ -527,7 +563,7 @@ export class EmfPlus {
 				const dest = this.rect(d, false)
 				const src = this.rect(d + 16, false)
 
-				this.save(b.u32(d + 32))
+				let placement: Matrix = IDENTITY
 
 				if (dest !== undefined && src !== undefined && src[2] !== 0 && src[3] !== 0) {
 					const unit = (flags >>> 8) & 0xff
@@ -535,10 +571,10 @@ export class EmfPlus {
 					const sx = (dest[2] / src[2]) * scale
 					const sy = (dest[3] / src[3]) * scale
 
-					this.base = mul(mul(this.base, this.world), [sx, 0, 0, sy, dest[0] - src[0] * sx, dest[1] - src[1] * sy])
-					this.setWorld(IDENTITY.slice())
+					placement = [sx, 0, 0, sy, dest[0] - src[0] * sx, dest[1] - src[1] * sy]
 				}
 
+				this.container(b.u32(d + 32), placement)
 				break
 			}
 			case 0x402a:
@@ -568,7 +604,7 @@ export class EmfPlus {
 				this.cached = null
 				break
 			case 0x4031:
-				this.clip = null
+				this.setClip(null)
 				break
 			case 0x4032: {
 				const r = this.rect(d, false)
@@ -597,7 +633,7 @@ export class EmfPlus {
 				const dx = b.f32(d)
 				const dy = b.f32(d + 4)
 
-				this.clip = offsetClip(this.clip, (m[0] ?? 1) * dx + (m[2] ?? 0) * dy, (m[1] ?? 0) * dx + (m[3] ?? 1) * dy, this.out.env)
+				this.setClip(offsetClip(this.clip, (m[0] ?? 1) * dx + (m[2] ?? 0) * dy, (m[1] ?? 0) * dx + (m[3] ?? 1) * dy, this.out.env))
 				break
 			}
 			case 0x4036:
@@ -651,7 +687,25 @@ export class EmfPlus {
 	private save(index: number): void {
 		if (this.states.size >= MAX_SAVE_DEPTH && !this.states.has(index)) throw new MetafileLimit("saved states")
 
-		this.states.set(index, { world: this.world, base: this.base, clip: this.clip, pageUnit: this.pageUnit, pageScale: this.pageScale })
+		this.states.set(index, {
+			world: this.world,
+			base: this.base,
+			clip: this.clip,
+			outerClip: this.outerClip,
+			// Made before the copy, so that every restore draws with the same clip.
+			shownClip: this.drawClip(),
+			pageUnit: this.pageUnit,
+			pageScale: this.pageScale
+		})
+	}
+
+	// Saves the state and opens a container: its own transform and clip start afresh, within the ones in force.
+	private container(index: number, placement: Matrix): void {
+		this.save(index)
+		this.outerClip = this.drawClip()
+		this.setClip(null)
+		this.base = mul(mul(this.base, this.world), placement)
+		this.setWorld(IDENTITY.slice())
 	}
 
 	private restore(index: number): void {
@@ -663,6 +717,8 @@ export class EmfPlus {
 		this.world = state.world
 		this.base = state.base
 		this.clip = state.clip
+		this.outerClip = state.outerClip
+		this.shownClip = state.shownClip
 		this.pageUnit = state.pageUnit
 		this.pageScale = state.pageScale
 		this.cached = null
@@ -672,11 +728,23 @@ export class EmfPlus {
 		return this.out.env.extent
 	}
 
+	private setClip(clip: ClipNode | null): void {
+		this.clip = clip
+		this.shownClip = undefined
+	}
+
+	// What drawing is clipped to.
+	private drawClip(): ClipNode | null {
+		if (this.shownClip === undefined) this.shownClip = intersectClips(this.outerClip, this.clip, this.out.env)
+
+		return this.shownClip
+	}
+
 	// CombineMode (2.1.1.4): Replace, Intersect, Union, XOR, Exclude, Complement.
 	private combine(region: ClipNode | null, mode: number): void {
 		const modes = [ClipCombine.COPY, ClipCombine.AND, ClipCombine.OR, ClipCombine.XOR, ClipCombine.DIFF, ClipCombine.COMPLEMENT]
 
-		this.clip = combineClips(this.clip, region, modes[mode] ?? ClipCombine.COPY, this.out.env)
+		this.setClip(combineClips(this.clip, region, modes[mode] ?? ClipCombine.COPY, this.out.env))
 	}
 
 	// A path object's region under the current transform; the geometry is built once per path and transform,
@@ -688,7 +756,8 @@ export class EmfPlus {
 		const key = m.join(",")
 		const cached = this.pathGeometries.get(path)
 
-		if (cached !== undefined && cached.key === key) return cached.geometry === null ? emptyClip() : geometryClip(cached.geometry, true)
+		if (cached !== undefined && cached.key === key)
+			return cached.geometry === null ? emptyClip() : geometryClip(cached.geometry, !path.winding)
 
 		const builder = this.builder(m)
 
@@ -706,7 +775,7 @@ export class EmfPlus {
 
 		this.pathGeometries.set(path, { key, geometry })
 
-		return geometryClip(geometry, true)
+		return geometryClip(geometry, !path.winding)
 	}
 
 	// A region tree as a clip (null is the whole plane); each node visited is charged.
@@ -878,7 +947,7 @@ export class EmfPlus {
 				}
 			}
 			case "pathGradient":
-				return this.pathGradient(object)
+				return this.pathGradient(object).paint
 			case "texture":
 				return this.texture(object)
 			default:
@@ -887,18 +956,49 @@ export class EmfPlus {
 	}
 
 	// A path gradient's paint, made once per brush and transform (a shaded tile is costly).
-	private pathGradient(brush: Extract<BrushObject, { kind: "pathGradient" }>): Paint {
+	private pathGradient(brush: Extract<BrushObject, { kind: "pathGradient" }>): GradientEntry {
 		const m = mul(this.matrix(), brush.transform)
 		const key = m.join(",")
 		const cached = this.gradients.get(brush)
 
-		if (cached !== undefined && cached.key === key) return cached.paint
+		if (cached !== undefined && cached.key === key) return cached
 
-		const paint = this.makePathGradient(brush, m)
+		const entry: GradientEntry = { key, paint: this.makePathGradient(brush, m), ellipse: null, under: undefined, clip: null }
 
-		this.gradients.set(brush, { key, paint })
+		this.gradients.set(brush, entry)
 
-		return paint
+		return entry
+	}
+
+	// The clip a shape is filled under with a path gradient: a clamped brush paints nothing outside its
+	// boundary, but a radial gradient pads its edge colour. Shapes inside the ellipse keep their own edge.
+	private gradientClip(
+		brush: Extract<BrushObject, { kind: "pathGradient" }>,
+		shape: PathBuilder,
+		clip: ClipNode | null
+	): ClipNode | null {
+		if (brush.wrap !== 4) return clip
+
+		const entry = this.pathGradient(brush)
+		const paint = entry.paint
+
+		if (paint.kind !== "gradient" || ((paint.stops.colors.at(-1) ?? 0) & 255) === 0) return clip
+		if (insideUnitCircle(shape, paint.matrix)) return clip
+
+		if (entry.ellipse === null) {
+			const builder = new PathBuilder()
+
+			builder.setMatrix(paint.matrix)
+			builder.ellipse(0, 0, 1, 1)
+			entry.ellipse = new ClipGeometry(builder.commands, builder.coords)
+		}
+
+		if (entry.under !== clip) {
+			entry.clip = intersectClips(clip, geometryClip(entry.ellipse, false), this.out.env)
+			entry.under = clip
+		}
+
+		return entry.clip
 	}
 
 	// An elliptical path gradient as a radial gradient focused on its centre point; any other boundary (or
@@ -1050,10 +1150,14 @@ export class EmfPlus {
 		}
 	}
 
-	private fill(builder: PathBuilder, flags: number, brush: number, evenOdd: boolean, clip: ClipNode | null = this.clip): void {
+	private fill(builder: PathBuilder, flags: number, brush: number, evenOdd: boolean, clip: ClipNode | null = this.drawClip()): void {
 		const paint = this.brushPaint(flags, brush)
 
-		if (paint >= 0) this.out.path(builder, paint, -1, evenOdd, clip)
+		if (paint < 0) return
+
+		const object = (flags & 0x8000) !== 0 ? undefined : this.objects.get(brush)
+
+		this.out.path(builder, paint, -1, evenOdd, object?.kind === "pathGradient" ? this.gradientClip(object, builder, clip) : clip)
 	}
 
 	private strokeWith(builder: PathBuilder, penId: number): void {
@@ -1095,24 +1199,32 @@ export class EmfPlus {
 			inset: pen.inset
 		}
 
-		this.out.path(builder, -1, this.out.stroke(stroke), false, this.clip)
+		const clip = this.drawClip()
 
-		if (strokeCaps && !dashed) return
+		if (strokeCaps && !dashed) {
+			this.out.path(builder, -1, this.out.stroke(stroke), false, clip)
+
+			return
+		}
 
 		const fills = new PathBuilder()
 		const lines = new PathBuilder()
 
+		// The caps go to the path's ends, then the line is stroked without what they stand over.
 		forEachEnd(builder, (x, y, ux, uy, atStart) => {
 			const kind = atStart ? pen.startCap : pen.endCap
 			const custom = atStart ? pen.customStart : pen.customEnd
 
 			capGeometry(kind, custom, x, y, ux, uy, width, fills, lines)
+
+			return kind === 0x14 ? width : kind === 0xff && custom !== null ? custom.inset * width : 0
 		})
 
-		this.out.path(fills, paint, -1, false, this.clip)
+		this.out.path(builder, -1, this.out.stroke(stroke), false, clip)
+		this.out.path(fills, paint, -1, false, clip)
 
 		if (!lines.empty)
-			this.out.path(lines, -1, this.out.stroke({ ...stroke, dash: "solid", customDash: null, cap: "flat" }), false, this.clip)
+			this.out.path(lines, -1, this.out.stroke({ ...stroke, dash: "solid", customDash: null, cap: "flat" }), false, clip)
 	}
 
 	// --- Objects ---
@@ -1243,7 +1355,7 @@ export class EmfPlus {
 			const [fx, fy, fw, fh] = conversion.frame
 
 			if (fw > 0 && fh > 0)
-				appendConversion(this.out, conversion, mul(placement, [1 / fw, 0, 0, 1 / fh, -fx / fw, -fy / fh]), this.clip)
+				appendConversion(this.out, conversion, mul(placement, [1 / fw, 0, 0, 1 / fh, -fx / fw, -fy / fh]), this.drawClip())
 
 			return
 		}
@@ -1289,16 +1401,16 @@ export class EmfPlus {
 					}
 				})
 
-				this.out.path(unit, paint, -1, false, this.clip)
+				this.out.path(unit, paint, -1, false, this.drawClip())
 
 				return
 			}
 
 			// Clamped: the clamp colour where the source leaves the image, then the image.
-			if ((attributes.clamp & 255) !== 0) this.out.path(unit, this.out.solid(attributes.clamp), -1, false, this.clip)
+			if ((attributes.clamp & 255) !== 0) this.out.path(unit, this.out.solid(attributes.clamp), -1, false, this.drawClip())
 		}
 
-		this.out.image(this.out.recrop(index, crop, 1), placement, 1, 1, this.clip)
+		this.out.image(this.out.recrop(index, crop, 1), placement, 1, 1, this.drawClip())
 	}
 
 	// --- Text ---
@@ -1378,7 +1490,7 @@ export class EmfPlus {
 			-metafile.ascent * size,
 			width,
 			(metafile.ascent + metafile.descent) * size,
-			this.clip,
+			this.drawClip(),
 			brush.fill
 		)
 	}
@@ -1407,7 +1519,8 @@ export class EmfPlus {
 
 		for (const char of b.utf16(d + 28, length, false).replace(/\r\n|\r/g, "\n")) {
 			const code = char.codePointAt(0) ?? 0
-			const drawn = code === 0x0a ? code : drawnCodePoint(font.font, code)
+			// A tab shows as a space: the format's tab stops are not laid out.
+			const drawn = code === 0x0a ? code : drawnCodePoint(font.font, code === 0x09 ? 0x20 : code)
 
 			if (drawn !== 0) codes.push(drawn)
 		}
@@ -1467,7 +1580,7 @@ export class EmfPlus {
 			0,
 			inner,
 			height,
-			outer ? intersectClips(this.clip, rectClip(x, y, x + w, y + h, m, this.out.env), this.out.env) : this.clip,
+			outer ? intersectClips(this.drawClip(), rectClip(x, y, x + w, y + h, m, this.out.env), this.out.env) : this.drawClip(),
 			brush.fill
 		)
 	}
@@ -1505,7 +1618,8 @@ export class EmfPlus {
 		let start = 0
 
 		// Glyphs on one baseline become one run; a change of baseline starts another. Each glyph is centred in
-		// the cell up to the next glyph, so a substitute face of other widths stays where the original drew.
+		// the cell up to the next glyph, so a substitute face of other widths stays where the original drew; the
+		// baseline's last one has no cell and starts at its own origin.
 		const em = this.fontSize(font)
 		const xAt = (k: number): number => b.f32(positionsAt + k * 8)
 
@@ -1518,19 +1632,21 @@ export class EmfPlus {
 
 			if (realized) end = count
 
+			const unit = (k: number): number => b.u16(glyphsAt + k * 2)
+			const paired = end - start >= 2 && (unit(end - 1) & 0xfc00) === 0xdc00 && (unit(end - 2) & 0xfc00) === 0xd800
+			const last = realized ? end : end - (paired ? 2 : 1)
 			const codes: number[] = []
 			const offsets: number[] = []
-			let step = em * 0.5
 
-			for (let k = start; k < end; k++) {
-				if (!realized && k + 1 < end) step = xAt(k + 1) - xAt(k)
+			for (let k = start; k < last; k++) {
+				const drawn = drawnCodePoint(font.font, unit(k))
 
-				const drawn = drawnCodePoint(font.font, b.u16(glyphsAt + k * 2))
-
-				if (drawn === 0 || drawn === 0x20) continue
+				// Spaces only advance when positions are known.
+				if (drawn === 0 || (drawn === 0x20 && !realized)) continue
 
 				codes.push(drawn)
-				offsets.push(realized ? 0 : xAt(k) - x0 + step / 2)
+
+				if (!realized) offsets.push((xAt(k) + xAt(k + 1)) / 2 - x0)
 			}
 
 			this.glyphs(
@@ -1541,6 +1657,19 @@ export class EmfPlus {
 				realized ? "start" : "middle",
 				mul(m, [1, 0, 0, 1, x0, y0])
 			)
+
+			if (last < end) {
+				const tail: number[] = []
+
+				for (let k = last; k < end; k++) {
+					const drawn = drawnCodePoint(font.font, unit(k))
+
+					if (drawn !== 0 && drawn !== 0x20) tail.push(drawn)
+				}
+
+				this.glyphs(font, brush, tail, null, "start", mul(m, [1, 0, 0, 1, xAt(last), y0]))
+			}
+
 			start = end
 		}
 	}
@@ -1652,7 +1781,22 @@ function parsePath(b: Bytes, at: number, size: number): PathObject | undefined {
 		types.set(b.sub(p, count))
 	}
 
-	return { kind: "path", points, types }
+	// Flag 0x2000 is undocumented: GDI+ sets it on a path of FillModeWinding, which Office's pictures use.
+	return { kind: "path", points, types, winding: (flags & 0x2000) !== 0 }
+}
+
+// A record's angle, measured at the centre, as the parametric angle of the ellipse's point in that direction
+// (both lie in the same quadrant, so whole turns carry over).
+function parametricAngle(angle: number, width: number, height: number): number {
+	const rx = Math.abs(width)
+	const ry = Math.abs(height)
+
+	if (rx === ry || !(rx > 0) || !(ry > 0)) return angle
+
+	const sin = Math.sin(angle)
+	const cos = Math.cos(angle)
+
+	return angle + Math.atan2(sin * rx, cos * ry) - Math.atan2(sin, cos)
 }
 
 // WrapMode as an SVG spread: tiling repeats, flipped tiling reflects, clamping pads.
@@ -1878,7 +2022,8 @@ function parseBrush(b: Bytes, at: number, end: number): BrushObject | undefined 
 				transform,
 				ramp,
 				blend,
-				focus
+				focus,
+				wrap: b.u32(d + 4)
 			}
 		}
 		case 4: {
@@ -1938,9 +2083,17 @@ function parseCap(b: Bytes, at: number, end: number): CapShape | null {
 		const inset = b.f32(d + 8)
 		const filled = b.u32(d + 12) !== 0
 		const points = Float64Array.of(0, 0, -width / 2, -height, 0, -height + inset, width / 2, -height)
-		const path: PathObject = { kind: "path", points, types: Uint8Array.of(0, 1, 1, 0x81) }
+		const path: PathObject = { kind: "path", points, types: Uint8Array.of(0, 1, 1, 0x81), winding: true }
 
-		return { fill: filled ? path : null, line: filled ? null : path, widthScale: b.f32(d + 32) || 1 }
+		const widthScale = b.f32(d + 32) || 1
+
+		// The line stops where the arrow is as wide as it is, or at the arrow's notch before that.
+		return {
+			fill: filled ? path : null,
+			line: filled ? null : path,
+			widthScale,
+			inset: width > 0 ? positive(Math.min(height / width, (height - Math.max(0, inset)) * widthScale)) : 0
+		}
 	}
 
 	if (type !== 0) return null
@@ -1963,7 +2116,7 @@ function parseCap(b: Bytes, at: number, end: number): CapShape | null {
 		line = parsePath(b, p + 4, Math.min(length, end - p - 4)) ?? null
 	}
 
-	return { fill, line, widthScale: b.f32(d + 28) || 1 }
+	return { fill, line, widthScale: b.f32(d + 28) || 1, inset: positive(b.f32(d + 8)) }
 }
 
 function parsePen(b: Bytes, at: number, end: number): PenObject | undefined {
@@ -2281,8 +2434,8 @@ function parseObject(b: Bytes, at: number, size: number, type: number, owner: { 
 				align: b.u32(at + 12),
 				lineAlign: b.u32(at + 16),
 				trimming: b.u32(at + 48),
-				leadingMargin: margin(b.f32(at + 36)),
-				trailingMargin: margin(b.f32(at + 40))
+				leadingMargin: positive(b.f32(at + 36)),
+				trailingMargin: positive(b.f32(at + 40))
 			}
 		case 8:
 			return { kind: "attributes", wrap: b.u32(at + 8), clamp: argb(b.u32(at + 12)) }
@@ -2291,7 +2444,7 @@ function parseObject(b: Bytes, at: number, size: number, type: number, owner: { 
 	}
 }
 
-function margin(value: number): number {
+function positive(value: number): number {
 	return Number.isFinite(value) && value > 0 ? value : 0
 }
 
@@ -2333,50 +2486,120 @@ function curve(
 	if (closed) builder.close()
 }
 
-// Each open subpath's ends with their outward unit directions, in output space.
-function forEachEnd(path: PathBuilder, visit: (x: number, y: number, ux: number, uy: number, atStart: boolean) => void): void {
+// Whether a path, its curves flattened, lies inside the ellipse `matrix` maps the unit circle to.
+function insideUnitCircle(path: PathBuilder, matrix: Matrix): boolean {
+	const inverse = invert(matrix)
+
+	if (inverse === undefined) return false
+
 	const { commands, coords } = path
+	// The boundary's own curves lie up to 3e-4 of a radius outside.
+	const inside = (x: number, y: number): boolean => Math.hypot(transformX(inverse, x, y), transformY(inverse, x, y)) <= 1 + 1e-3
 	let at = 0
-	let figure: number[] = []
-	const flush = (closed: boolean): void => {
-		if (!closed && figure.length >= 4) {
-			const end = (from: number, step: number, atStart: boolean): void => {
-				const x = figure[from] ?? 0
-				const y = figure[from + 1] ?? 0
-
-				for (let k = from + step; k >= 0 && k + 1 < figure.length; k += step) {
-					const dx = x - (figure[k] ?? 0)
-					const dy = y - (figure[k + 1] ?? 0)
-					const length = Math.hypot(dx, dy)
-
-					if (length > 1e-9) {
-						visit(x, y, dx / length, dy / length, atStart)
-
-						return
-					}
-				}
-			}
-
-			end(0, 2, true)
-			end(figure.length - 2, -2, false)
-		}
-
-		figure = []
-	}
+	let x0 = 0
+	let y0 = 0
 
 	for (const command of commands) {
-		const needed = command === PathCommand.CUBIC ? 6 : command === PathCommand.QUAD ? 4 : command === PathCommand.CLOSE ? 0 : 2
+		if (command === PathCommand.CLOSE) continue
 
-		if (command === PathCommand.MOVE) flush(false)
+		if (command === PathCommand.CUBIC) {
+			const [x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0] = coords.slice(at, at + 6)
 
-		for (let k = 0; k < needed; k++) figure.push(coords[at + k] ?? 0)
+			for (let s = 1; s < 8; s++) {
+				const t = s / 8
+				const u = 1 - t
 
-		if (command === PathCommand.CLOSE) flush(true)
+				if (
+					!inside(
+						u * u * u * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x3,
+						u * u * u * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y3
+					)
+				)
+					return false
+			}
 
-		at += needed
+			at += 4
+		}
+
+		x0 = coords[at] ?? 0
+		y0 = coords[at + 1] ?? 0
+		at += 2
+
+		if (!inside(x0, y0)) return false
 	}
 
-	flush(false)
+	return true
+}
+
+// Each open subpath's ends with their outward unit directions, in output space. `visit` returns how far that
+// end is pulled back once both are visited, so that a thick line does not stick out of an arrow's tip.
+function forEachEnd(path: PathBuilder, visit: (x: number, y: number, ux: number, uy: number, atStart: boolean) => number): void {
+	const { commands, coords } = path
+	// The next point apart from the one at `from`, which gives that end its direction; -1 without one.
+	const neighbour = (from: number, step: number, first: number, last: number): number => {
+		for (let k = from + step; k >= first && k <= last; k += step) {
+			if (distance(coords, from, k) > 1e-9) return k
+		}
+
+		return -1
+	}
+	const flush = (first: number, last: number, startCurved: boolean, endCurved: boolean): void => {
+		const startNext = neighbour(first, 2, first, last)
+		const endNext = neighbour(last, -2, first, last)
+
+		if (startNext < 0 || endNext < 0) return
+
+		const end = (at: number, next: number, atStart: boolean): { ux: number; uy: number; length: number; cut: number } => {
+			const x = coords[at] ?? 0
+			const y = coords[at + 1] ?? 0
+			const length = distance(coords, at, next)
+			const ux = (x - (coords[next] ?? 0)) / length
+			const uy = (y - (coords[next + 1] ?? 0)) / length
+			const cut = visit(x, y, ux, uy, atStart)
+
+			return { ux, uy, length, cut: cut > 0 ? Math.min(cut, length) : 0 }
+		}
+		const start = end(first, startNext, true)
+		const stop = end(last, endNext, false)
+		// One straight segment gives both ends no more than its length: the line collapses instead of crossing over.
+		const scale = startNext > endNext ? Math.min(1, start.length / (start.cut + stop.cut)) : 1
+
+		if (start.cut > 0) pullBack(coords, first, startNext, startCurved, start.ux * start.cut * scale, start.uy * start.cut * scale)
+		if (stop.cut > 0) pullBack(coords, last, endNext, endCurved, stop.ux * stop.cut * scale, stop.uy * stop.cut * scale)
+	}
+	let at = 0
+	let first = 0
+	let startCurved = false
+	let previous = -1
+
+	for (const command of commands) {
+		if (command === PathCommand.MOVE) {
+			if (previous >= 0 && previous !== PathCommand.CLOSE) flush(first, at - 2, startCurved, previous === PathCommand.CUBIC)
+
+			first = at
+		} else if (previous === PathCommand.MOVE) startCurved = command === PathCommand.CUBIC
+
+		at += command === PathCommand.CUBIC ? 6 : command === PathCommand.CLOSE ? 0 : 2
+		previous = command
+	}
+
+	if (previous >= 0 && previous !== PathCommand.CLOSE) flush(first, at - 2, startCurved, previous === PathCommand.CUBIC)
+}
+
+function distance(coords: readonly number[], a: number, b: number): number {
+	return Math.hypot((coords[a] ?? 0) - (coords[b] ?? 0), (coords[a + 1] ?? 0) - (coords[b + 1] ?? 0))
+}
+
+// Moves an end point by (-x, -y), with the points on the same spot before `next` and, on a curve, the control
+// point beside it.
+function pullBack(coords: number[], at: number, next: number, curved: boolean, x: number, y: number): void {
+	const step = next > at ? 2 : -2
+	const stop = curved && next === at + step ? next + step : next
+
+	for (let k = at; k !== stop; k += step) {
+		coords[k] = (coords[k] ?? 0) - x
+		coords[k + 1] = (coords[k + 1] ?? 0) - y
+	}
 }
 
 // One line end's cap (LineCap 2.1.1.18) as geometry: `fills` takes filled shapes, `lines` outlines.

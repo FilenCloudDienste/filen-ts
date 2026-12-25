@@ -429,10 +429,15 @@ describe("EMF+", () => {
 				.plus([font, text])
 				.build()
 		).list
-		const [run] = glyphs(list)
+		const [first, last] = glyphs(list)
 
-		expect(run?.run.text).toBe("αβ")
-		close(run?.positions ?? [], [4, 12])
+		// Centred in the cell up to the next glyph; the last one, which has no cell, starts at its own origin.
+		expect(first?.run.text).toBe("α")
+		close(first?.positions ?? [], [4])
+		expect(last?.run.text).toBe("β")
+		expect(last?.positions).toBeNull()
+		expect(last?.anchor).toBe("start")
+		expect(list.itemFloat(1, ItemFloat.E)).toBeCloseTo(18)
 	})
 })
 
