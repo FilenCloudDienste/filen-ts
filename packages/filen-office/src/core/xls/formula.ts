@@ -1,3 +1,4 @@
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../sheet/protocol"
 import { columnName } from "../sheet/refs/cellRef"
 import { biffFunction, USER_DEFINED } from "./ftab"
 import { f64, i16, i32, u16, u32, u8 } from "./biff"
@@ -35,6 +36,10 @@ export interface FormulaBase {
 	readonly row: number
 	readonly col: number
 }
+
+// A defined name's: SpreadsheetML writes them as read from A1, wrapped at the edges of its own grid.
+export const NAME_BASE = "name"
+const A1: FormulaBase = { row: 0, col: 0 }
 
 const ERRORS: Readonly<Record<number, string>> = {
 	0x00: "#NULL!",
@@ -137,10 +142,43 @@ function cellText(at: Loc): string {
 	return colText(at.col, at.colRel) + rowText(at.row, at.rowRel)
 }
 
+// A relative offset of a name, wrapped at `span`, wrapped at `size` instead: its upper half points up or left.
+function widen(offset: number, relative: boolean, span: number, size: number): number {
+	return relative && offset >= span / 2 ? size - span + offset : offset
+}
+
+// A name's reference resolved against A1, in SpreadsheetML's grid.
+function nameLoc(at: Loc, dialect: FormulaDialect): Loc {
+	return {
+		...at,
+		row: widen(at.row, at.rowRel, dialect.lastRow + 1, SHEET_MAX_ROWS),
+		col: widen(at.col, at.colRel, dialect.lastCol + 1, SHEET_MAX_COLS)
+	}
+}
+
+// A name's area. One from the first row down to a relative row (A$1 to the cell above) is no whole column.
+function nameAreaText(first: Loc, last: Loc, dialect: FormulaDialect): string {
+	const from = nameLoc(first, dialect)
+	const to = nameLoc(last, dialect)
+
+	if (first.row === 0 && last.row === dialect.lastRow && first.rowRel === last.rowRel) return columnsText(from, to)
+	if (first.col === 0 && last.col === dialect.lastCol && first.colRel === last.colRel) return rowsText(from, to)
+
+	return `${cellText(from)}:${cellText(to)}`
+}
+
+function columnsText(first: Loc, last: Loc): string {
+	return `${colText(first.col, first.colRel)}:${colText(last.col, last.colRel)}`
+}
+
+function rowsText(first: Loc, last: Loc): string {
+	return `${rowText(first.row, first.rowRel)}:${rowText(last.row, last.rowRel)}`
+}
+
 function areaText(first: Loc, last: Loc, dialect: FormulaDialect): string {
 	// Whole columns and rows, however their relative flags are set; either stays one in a larger grid.
-	if (first.row === 0 && last.row === dialect.lastRow) return `${colText(first.col, first.colRel)}:${colText(last.col, last.colRel)}`
-	if (first.col === 0 && last.col === dialect.lastCol) return `${rowText(first.row, first.rowRel)}:${rowText(last.row, last.rowRel)}`
+	if (first.row === 0 && last.row === dialect.lastRow) return columnsText(first, last)
+	if (first.col === 0 && last.col === dialect.lastCol) return rowsText(first, last)
 
 	return `${cellText(first)}:${cellText(last)}`
 }
@@ -319,12 +357,13 @@ function wrap(operand: Operand, below: Prec, inclusive: boolean): string {
 	return operand.prec < below || (inclusive && operand.prec === below) ? `(${operand.text})` : operand.text
 }
 
-// `tokens` (an Rgce) and `extra` (its RgbExtra) as formula text; `base` for a shared formula's relative references.
+// `tokens` (an Rgce) and `extra` (its RgbExtra) as formula text; `base` for the relative references of a shared formula
+// or a defined name (NAME_BASE).
 export function decompileFormula(
 	tokens: Uint8Array,
 	extra: Uint8Array,
 	names: FormulaNames,
-	base: FormulaBase | null = null,
+	base: FormulaBase | typeof NAME_BASE | null = null,
 	dialect: FormulaDialect = BIFF8
 ): string | undefined {
 	const stack: Operand[] = []
@@ -332,10 +371,20 @@ export function decompileFormula(
 	// A RgceLoc's size, and where its column is after its row.
 	const locSize = dialect.biff12 ? 6 : 4
 	const rowSize = dialect.biff12 ? 4 : 2
-	const cell = (at: number, from: FormulaBase | null): string => cellText(loc(tokens, at, at + rowSize, from, dialect))
+	const inName = base === NAME_BASE
+	const origin = inName ? A1 : base
+	const cell = (at: number, from: FormulaBase | null): string => {
+		const read = loc(tokens, at, at + rowSize, from, dialect)
+
+		return cellText(inName && from !== null ? nameLoc(read, dialect) : read)
+	}
 	// A RgceArea: both rows, then both columns.
-	const area = (at: number, from: FormulaBase | null): string =>
-		areaText(loc(tokens, at, at + 2 * rowSize, from, dialect), loc(tokens, at + rowSize, at + 2 * rowSize + 2, from, dialect), dialect)
+	const area = (at: number, from: FormulaBase | null): string => {
+		const first = loc(tokens, at, at + 2 * rowSize, from, dialect)
+		const last = loc(tokens, at + rowSize, at + 2 * rowSize + 2, from, dialect)
+
+		return inName && from !== null ? nameAreaText(first, last, dialect) : areaText(first, last, dialect)
+	}
 	const atom = (text: string): void => {
 		stack.push({ text, prec: Prec.Atom })
 	}
@@ -465,7 +514,7 @@ export function decompileFormula(
 			}
 			case 0x01: {
 				// PtgFunc: a fixed argument count.
-				const fn = biffFunction(u16(tokens, at + 1))
+				const fn = biffFunction(u16(tokens, at + 1), dialect.biff12)
 
 				if (fn === undefined || fn.argc < 0 || stack.length < fn.argc) return undefined
 
@@ -489,7 +538,7 @@ export function decompileFormula(
 
 					atom(call(fn.text, args))
 				} else {
-					const fn = biffFunction(tab)
+					const fn = biffFunction(tab, dialect.biff12)
 
 					if (fn === undefined) return undefined
 
@@ -537,11 +586,11 @@ export function decompileFormula(
 				at += 1 + 2 * locSize
 				break
 			case 0x0c:
-				atom(cell(at + 1, base ?? { row: 0, col: 0 }))
+				atom(cell(at + 1, origin ?? A1))
 				at += 1 + locSize
 				break
 			case 0x0d:
-				atom(area(at + 1, base ?? { row: 0, col: 0 }))
+				atom(area(at + 1, origin ?? A1))
 				at += 1 + 2 * locSize
 				break
 			case 0x0e:
@@ -557,7 +606,7 @@ export function decompileFormula(
 				at += 7
 				break
 			}
-			// PtgRef3d, PtgArea3d: `base` is given only for a shared formula or a BIFF12 name. The specifications name a
+			// PtgRef3d, PtgArea3d: `base` is given only for a shared formula or a name. The specifications name a
 			// RgceLocRel only inside a NameParsedFormula, but a shared formula's 3-D reference is filled down like its
 			// PtgRefN, its relative parts offsets from the shared formula's first cell (as LibreOffice and Apache POI read
 			// them), else every cell sharing it would name the same cell. A plain cell formula passes no base: a RgceLoc.
@@ -567,7 +616,7 @@ export function decompileFormula(
 
 				if (sheet === undefined) return undefined
 
-				atom(sheetArea(sheet, (ptg & 0x1f) === 0x1c ? null : cell(at + 3, base)))
+				atom(sheetArea(sheet, (ptg & 0x1f) === 0x1c ? null : cell(at + 3, origin)))
 				at += 3 + locSize
 				break
 			}
@@ -577,7 +626,7 @@ export function decompileFormula(
 
 				if (sheet === undefined) return undefined
 
-				atom(sheetArea(sheet, (ptg & 0x1f) === 0x1d ? null : area(at + 3, base)))
+				atom(sheetArea(sheet, (ptg & 0x1f) === 0x1d ? null : area(at + 3, origin)))
 				at += 3 + 2 * locSize
 				break
 			}

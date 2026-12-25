@@ -1,7 +1,8 @@
 import { BiffCursor, biffRecords, i16, richString, u16, u32, u8, type BiffRecord, type BiffRichString } from "./biff"
 import { sheetNameNeedsQuotes } from "../sheet/refs/formulaRefs"
+import { XlsxReadError } from "../xlsx/read/errors"
 import { XlsReadError } from "./errors"
-import { BIFF8 as BIFF8_DIALECT, decompileFormula, type FormulaDialect, type FormulaNames } from "./formula"
+import { BIFF8 as BIFF8_DIALECT, decompileFormula, NAME_BASE, type FormulaDialect, type FormulaNames } from "./formula"
 
 // The workbook globals substream of a BIFF8 Workbook stream ([MS-XLS] §2.1.7.20.1): sheets, shared strings, number
 // formats, fonts, cell formats, the palette, defined names and the links 3-D references go through.
@@ -163,7 +164,11 @@ const FIXED_COLORS = [0x000000, 0xffffff, 0xff0000, 0x00ff00, 0x0000ff, 0xffff00
 // in XlsGlobals.extendedColors.
 export const EXTENDED_COLOR = 0x10000
 
-export class XlsGlobals implements FormulaNames {
+// Characters the names and sheets written into the formulas of one workbook may take together: a reference to one is a
+// few bytes, and BIFF12 gives a name no length limit.
+const MAX_FORMULA_NAMES_TEXT = 256 * 1024 * 1024
+
+export class XlsGlobals {
 	readonly dialect: FormulaDialect
 	// Columns per row in a cell key (row * columns + column).
 	readonly columns: number
@@ -186,6 +191,7 @@ export class XlsGlobals implements FormulaNames {
 	// A <color>'s attributes for each extended color, and the index each was given.
 	readonly extendedColors: string[] = []
 	private readonly extendedIndex = new Map<string, number>()
+	private namesText = 0
 
 	constructor(dialect: FormulaDialect = BIFF8_DIALECT) {
 		this.dialect = dialect
@@ -218,8 +224,7 @@ export class XlsGlobals implements FormulaNames {
 		return undefined
 	}
 
-	// FormulaNames
-	sheet(ixti: number): string | undefined {
+	private sheet(ixti: number): string | undefined {
 		const xti = this.xtis[ixti]
 		const book = xti === undefined ? undefined : this.supBooks[xti.book]
 
@@ -232,28 +237,60 @@ export class XlsGlobals implements FormulaNames {
 		return sheetPrefix(first, xti.first === xti.last ? first : last)
 	}
 
-	name(index: number): string | undefined {
+	private name(index: number): string | undefined {
 		return (this.rawNames[index - 1] ?? this.names[index - 1])?.name
 	}
 
-	externName(ixti: number, index: number): string | undefined {
+	// A name as a formula of the sheet `from` writes it: with its sheet when it is local to another one. The scope is the
+	// name's own, the link's XTI may give none.
+	private qualifiedName(index: number, from: XlsBoundSheet | undefined): string | undefined {
+		const entry = this.rawNames[index - 1] ?? this.names[index - 1]
+
+		if (entry === undefined) return undefined
+
+		const sheet = this.sheets[entry.sheet]
+
+		return sheet === undefined || sheet === from ? entry.name : sheetPrefix(sheet.name, sheet.name) + entry.name
+	}
+
+	private externName(ixti: number, index: number, from: XlsBoundSheet | undefined): string | undefined {
 		const xti = this.xtis[ixti]
 		const book = xti === undefined ? undefined : this.supBooks[xti.book]
 
 		if (book === undefined) return undefined
-		if (book.kind === "self") return this.name(index)
+		if (book.kind === "self") return this.qualifiedName(index, from)
 		if (book.kind === "addIn") return book.names[index - 1]
 
 		return undefined
+	}
+
+	// The names as the formulas of `sheet` write them, its own local ones without their sheet: the engine holds a
+	// sheet-qualified name at its stored result.
+	namesFrom(sheet: XlsBoundSheet | undefined): FormulaNames {
+		return {
+			sheet: ixti => this.written(this.sheet(ixti)),
+			name: index => this.written(this.name(index)),
+			externName: (ixti, index) => this.written(this.externName(ixti, index, sheet))
+		}
+	}
+
+	private written(text: string | undefined): string | undefined {
+		this.namesText += text?.length ?? 0
+
+		if (this.namesText > MAX_FORMULA_NAMES_TEXT) throw new XlsxReadError("tooLarge", "The formulas' names take too much text")
+
+		return text
 	}
 
 	resolveNames(): void {
 		for (const raw of this.rawNames) {
 			const tokens = raw.record.data.subarray(raw.at, raw.at + raw.size)
 			const extra = raw.record.data.subarray(raw.extra ?? raw.at + raw.size)
-			// A BIFF12 name's 3-D references are relative to the cell that evaluates it (NameParsedFormula).
-			const base = this.dialect.biff12 ? { row: 0, col: 0 } : null
-			const formula = raw.size === 0 ? undefined : decompileFormula(tokens, extra, this, base, this.dialect)
+			// A built-in name (a print area, a filter's range) is a fixed range, never one up or left of a cell: a BIFF8
+			// writer that sets its relative flags still stores its position.
+			const base = !this.dialect.biff12 && raw.name.startsWith("_xlnm.") ? null : NAME_BASE
+			const names = this.namesFrom(this.sheets[raw.sheet])
+			const formula = raw.size === 0 ? undefined : decompileFormula(tokens, extra, names, base, this.dialect)
 
 			this.names.push({ name: raw.name, sheet: raw.sheet, hidden: raw.hidden, formula })
 		}

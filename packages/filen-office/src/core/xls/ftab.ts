@@ -42,6 +42,20 @@ const TABLE =
 	"PHONETIC/1,AVERAGEA,MAXA,MINA,STDEVPA,VARPA,STDEVA,VARA,BAHTTEXT/1,THAIDAYOFWEEK/1," +
 	"THAIDIGIT/1,THAIMONTHOFYEAR/1,THAINUMSOUND/1,THAINUMSTRING/1,THAISTRINGLENGTH/1,ISTHAIDIGIT/1,ROUNDBAHTDOWN/1,ROUNDBAHTUP/1,THAIYEAR/1,RTD"
 
+// The functions BIFF12 adds after the last BIFF8 index (Ftab, [MS-XLSB] §2.5.98.10), from FIRST_BIFF12 on.
+const TABLE12 =
+	"CUBEVALUE,CUBEMEMBER,CUBEMEMBERPROPERTY/3,CUBERANKEDMEMBER,HEX2BIN,HEX2DEC/1,HEX2OCT,DEC2BIN,DEC2HEX,DEC2OCT," +
+	"OCT2BIN,OCT2HEX,OCT2DEC/1,BIN2DEC/1,BIN2OCT,BIN2HEX,IMSUB/2,IMDIV/2,IMPOWER/2,IMABS/1," +
+	"IMSQRT/1,IMLN/1,IMLOG2/1,IMLOG10/1,IMSIN/1,IMCOS/1,IMEXP/1,IMARGUMENT/1,IMCONJUGATE/1,IMAGINARY/1," +
+	"IMREAL/1,COMPLEX,IMSUM,IMPRODUCT,SERIESSUM/4,FACTDOUBLE/1,SQRTPI/1,QUOTIENT/2,DELTA,GESTEP," +
+	"ISEVEN/1,ISODD/1,MROUND/2,ERF,ERFC/1,BESSELJ/2,BESSELK/2,BESSELY/2,BESSELI/2,XIRR," +
+	"XNPV/3,PRICEMAT,YIELDMAT,INTRATE,RECEIVED,DISC,PRICEDISC,YIELDDISC,TBILLEQ/3,TBILLPRICE/3," +
+	"TBILLYIELD/3,PRICE,YIELD,DOLLARDE/2,DOLLARFR/2,NOMINAL/2,EFFECT/2,CUMPRINC/6,CUMIPMT/6,EDATE/2," +
+	"EOMONTH/2,YEARFRAC,COUPDAYBS,COUPDAYS,COUPDAYSNC,COUPNCD,COUPNUM,COUPPCD,DURATION,MDURATION," +
+	"ODDLPRICE,ODDLYIELD,ODDFPRICE,ODDFYIELD,RANDBETWEEN/2,WEEKNUM,AMORDEGRC,AMORLINC,CONVERT/3,ACCRINT," +
+	"ACCRINTM,WORKDAY,NETWORKDAYS,GCD,MULTINOMIAL,LCM,FVSCHEDULE/2,CUBEKPIMEMBER,CUBESET,CUBESETCOUNT/1," +
+	"IFERROR/2,COUNTIFS,SUMIFS,AVERAGEIF,AVERAGEIFS"
+
 export interface BiffFunction {
 	readonly name: string
 	// The argument count PtgFunc implies; -1 for a function that names its own count.
@@ -51,14 +65,20 @@ export interface BiffFunction {
 // The index of a call whose function is named by its first argument (a PtgName or PtgNameX).
 export const USER_DEFINED = 255
 
-const FUNCTIONS: readonly (BiffFunction | undefined)[] = TABLE.split(",").map(entry => {
-	if (entry === "") return undefined
+function functionsOf(table: string): readonly (BiffFunction | undefined)[] {
+	return table.split(",").map(entry => {
+		if (entry === "") return undefined
 
-	const slash = entry.indexOf("/")
+		const slash = entry.indexOf("/")
 
-	return slash < 0 ? { name: entry, argc: -1 } : { name: entry.slice(0, slash), argc: Number(entry.slice(slash + 1)) }
-})
+		return slash < 0 ? { name: entry, argc: -1 } : { name: entry.slice(0, slash), argc: Number(entry.slice(slash + 1)) }
+	})
+}
 
-export function biffFunction(index: number): BiffFunction | undefined {
-	return FUNCTIONS[index]
+const FUNCTIONS = functionsOf(TABLE)
+const FUNCTIONS12 = functionsOf(TABLE12)
+const FIRST_BIFF12 = FUNCTIONS.length
+
+export function biffFunction(index: number, biff12: boolean): BiffFunction | undefined {
+	return biff12 && index >= FIRST_BIFF12 ? FUNCTIONS12[index - FIRST_BIFF12] : FUNCTIONS[index]
 }
