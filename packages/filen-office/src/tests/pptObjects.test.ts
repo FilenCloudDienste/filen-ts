@@ -4,7 +4,7 @@ import { CommentAuthors, commentsXml, slideComments } from "../core/ppt/comments
 import type { PptFile } from "../core/ppt/document"
 import { pathUri, PptMedia } from "../core/ppt/media"
 import { PptOle } from "../core/ppt/ole"
-import { children, RecordCounter } from "../core/ppt/records"
+import { children, RecordCounter, utf16Text } from "../core/ppt/records"
 import { PptReport } from "../core/ppt/report"
 import { concat, container, cString, record, u16, u32 } from "./pptFixtures"
 
@@ -284,10 +284,72 @@ describe("ppt embedded objects", () => {
 		expect(damagedOverrides.size).toBe(0)
 	})
 
+	// Newer PowerPoint versions write these: no final block and no Adler-32.
+	describe("a storage that ends in a sync flush", () => {
+		const flushed = (bytes: Uint8Array): Uint8Array => new Uint8Array(deflateSync(bytes, { finishFlush: constants.Z_SYNC_FLUSH }))
+		// Compresses to several inflate steps.
+		let seed = 1
+		const large = Uint8Array.from({ length: 20_000 }, () => (seed = (seed * 48_271) % 0x7fffffff) & 0x3f)
+		const open = (body: Uint8Array, size: number, report: PptReport): PptOle => {
+			const file = concat(list, record(0x1011, concat(u32(size), body), 1))
+
+			return new PptOle(fileOf(file, new Map([[10, list.length]])), documentOf(list), report)
+		}
+		const partOf = async (ole: PptOle, name: string): Promise<Uint8Array | undefined> => {
+			const parts = new Map<string, Uint8Array | { size: number; read(): Promise<Uint8Array> }>()
+
+			ole.finish(parts, new Map(), new Map())
+
+			const part = parts.get(name)
+
+			return part === undefined || part instanceof Uint8Array ? undefined : part.read()
+		}
+
+		it.each([
+			["one inflate step", storage],
+			["several inflate steps", large]
+		])("is written whole: %s", async (_, bytes) => {
+			const body = flushed(bytes)
+			const report = new PptReport()
+			const ole = open(body, bytes.length, report)
+
+			expect([...body.subarray(-4)]).toEqual([0, 0, 0xff, 0xff])
+			expect(ole.frameXml(1, frame, () => "rId1", 1)).toContain("<p:embed/>")
+			expect(ole.keepVbaProject(10)).toBe(true)
+			expect(await partOf(ole, "ppt/embeddings/oleObject1.bin")).toEqual(bytes)
+			expect(await partOf(ole, "ppt/vbaProject.bin")).toEqual(bytes)
+			expect(report.losses()).toEqual([])
+		})
+
+		it("is padded and reported when it is cut short", async () => {
+			const report = new PptReport()
+			const ole = open(flushed(large).subarray(0, 10_000), large.length, report)
+
+			expect(ole.frameXml(1, frame, () => "rId1", 1)).toContain("<p:embed/>")
+			expect(ole.keepVbaProject(10)).toBe(false)
+
+			const bytes = await partOf(ole, "ppt/embeddings/oleObject1.bin")
+
+			expect(bytes?.length).toBe(large.length)
+			expect(bytes?.subarray(0, 9_000)).toEqual(large.subarray(0, 9_000))
+			expect(bytes?.subarray(-5_000).every(byte => byte === 0)).toBe(true)
+			expect(report.losses()).toEqual([{ kind: "oleObject", count: 1, slides: [1] }])
+		})
+	})
+
 	it("places the frame as the shape is placed, with its placeholder", () => {
 		const ole = new PptOle(fileOf(stream, offsets), documentOf(list), new PptReport())
 		const xml = ole.frameXml(1, { ...frame, xfrm: '<p:xfrm rot="60000" flipV="1"/>', ph: '<p:ph type="obj" idx="1"/>' }, () => "rId1")
 
 		expect(xml).toContain('<p:nvPr><p:ph type="obj" idx="1"/></p:nvPr></p:nvGraphicFramePr><p:xfrm rot="60000" flipV="1"/><a:graphic>')
+	})
+})
+
+describe("ppt text", () => {
+	it("reads long text with a surrogate pair across a chunk's end", () => {
+		const text = `${"a".repeat(4095)}\u{1f600}${"b".repeat(200_000)}`
+		const data = new Uint8Array(Buffer.from(text, "utf16le"))
+
+		expect(utf16Text(data, 0, data.length) === text).toBe(true)
 	})
 })

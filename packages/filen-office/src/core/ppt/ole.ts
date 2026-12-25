@@ -102,6 +102,7 @@ class CompressedStorage implements LinkedPart, ByteChunks {
 		for (let at = 0; at < body.length && !broken; at += INFLATE_STEP) {
 			const end = Math.min(body.length, at + INFLATE_STEP)
 
+			// Not final after a sync flush: without a final block fflate would drop the step.
 			try {
 				stream.push(body.subarray(at, end), end === body.length && !flushed)
 			} catch {

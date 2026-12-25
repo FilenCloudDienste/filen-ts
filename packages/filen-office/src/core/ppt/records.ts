@@ -267,7 +267,7 @@ export function utf16Text(data: Uint8Array, start: number, end: number, whole = 
 
 		chunk.push(unit)
 
-		if (chunk.length === 4096) {
+		if (chunk.length >= 4096) {
 			parts.push(String.fromCharCode(...chunk))
 			chunk = []
 		}

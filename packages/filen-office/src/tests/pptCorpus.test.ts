@@ -30,6 +30,13 @@ const EMPTY_DECKS = new Set(["ppt/poi__empty.ppt"])
 const LO_DROPS_GROUP: Readonly<Record<string, readonly number[]>> = { "ppt/poi__62d2ecd89aeb715b07072d4f8a8734f4dbeb5c10.ppt": [12, 13] }
 // The files a linear record walk derails on (incremental saves): read through the persist directory, they are whole.
 const DERAILING = ["ppt/govuk__dh_134012.ppt", "ppt/govuk__mtpas-update.ppt", "ppt/poi__bug45124.ppt"]
+// The decks whose compressed storages end in a sync flush: their embedded objects, and whether they hold a VBA project.
+const SYNC_FLUSHED = [
+	["ppt/govuk__Subcoutech_Presentation_-_R_D_project_-_effects_of_noise_on_the_marine_environment.ppt", 6, false],
+	["ppt/tika__testPPT_EmbeddedPDF.ppt", 2, false],
+	["ppt/poi__59302.ppt", 0, true],
+	["ppt/tika__testPPT_macros.ppt", 0, true]
+] as const
 
 interface Opened {
 	readonly path: string
@@ -220,6 +227,37 @@ describe.skipIf(PRESENT.length === 0)("ppt corpus", () => {
 					`${path} slide ${String(index + 1)}`
 				).toBe(true)
 			})
+		}
+	})
+
+	it("keeps the storages that end in a sync flush whole", { timeout: 300_000 }, async () => {
+		for (const [path, objects, macros] of SYNC_FLUSHED) {
+			if (!existsSync(join(CORPUS_DIR, path))) continue
+
+			const converted = await pptToPptx(bytesSource(new Uint8Array(readFileSync(join(CORPUS_DIR, path)))))
+
+			if (converted.kind === "refused") throw new Error(`${path} ${converted.reason}`)
+
+			const deck = await openPptxPackage(converted.pptx)
+
+			if (deck.kind === "refused") throw new Error(`${path} ${deck.reason}`)
+
+			const opc = deck.parts.opc
+			const names = Array.from({ length: objects }, (_, k) => `ppt/embeddings/oleObject${String(k + 1)}.bin`)
+
+			expect(opc.has("ppt/vbaProject.bin"), path).toBe(macros)
+
+			for (const name of macros ? [...names, "ppt/vbaProject.bin"] : names) {
+				const bytes = await opc.read(name)
+
+				expect([...bytes.subarray(0, 8)], `${path} ${name}`).toEqual([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+			}
+
+			// Read after the parts: a damaged object is counted as it is read.
+			expect(
+				converted.losses.filter(loss => loss.kind === "oleObject" || loss.kind === "macros"),
+				path
+			).toEqual([])
 		}
 	})
 
