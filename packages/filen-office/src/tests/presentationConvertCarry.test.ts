@@ -10,7 +10,7 @@ import { openOdp } from "../core/odp/read/document"
 import { openPptx } from "../core/pptx/package"
 import { CORPUS_DIR } from "./corpusDir"
 import { odpBytes, page } from "./odpFixtures"
-import { body, buildPptx, para, sp } from "./pptxFixtures"
+import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 
 // What a conversion carries over between PresentationML and OpenDocument beyond the slides: comments (pptx comments
 // as officeooo:annotation and back), the document's properties (docProps core and custom ↔ meta.xml), and what it
@@ -21,6 +21,7 @@ const P188 =
 	'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p188="http://schemas.microsoft.com/office/powerpoint/2018/8/main"'
 const PKG = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
 const CUSTOM = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties"
+const STRICT_CUSTOM = "http://purl.oclc.org/ooxml/officeDocument/relationships/customProperties"
 const MODERN_REL = "http://schemas.microsoft.com/office/2018/10/relationships/comments"
 const AUTHORS_REL = "http://schemas.microsoft.com/office/2018/10/relationships/authors"
 const ANN = "{11111111-1111-4111-8111-111111111111}"
@@ -71,7 +72,7 @@ function countOf(losses: readonly ConversionLoss[], kind: string): number {
 	return losses.find(loss => loss.kind === kind)?.count ?? 0
 }
 
-function commentedDeck(): Uint8Array {
+function commentedDeck(customType = CUSTOM): Uint8Array {
 	const legacy = `<p:cmLst ${P}><p:cm authorId="0" dt="2024-03-01T09:00:00.000" idx="1"><p:pos x="80" y="160"/><p:text>Legacy note &amp; more</p:text></p:cm></p:cmLst>`
 	const modern =
 		`<p188:cmLst ${P188}><p188:cm id="{AAAAAAAA-0000-4000-8000-000000000001}" authorId="${ANN}" created="2024-03-02T10:00:00.000" status="resolved">` +
@@ -89,7 +90,7 @@ function commentedDeck(): Uint8Array {
 		],
 		packageRels: [
 			["rId2", PKG, "docProps/core.xml"],
-			["rId3", CUSTOM, "docProps/custom.xml"]
+			["rId3", customType, "docProps/custom.xml"]
 		],
 		parts: {
 			"ppt/comments/comment1.xml": {
@@ -124,7 +125,92 @@ function commentedDeck(): Uint8Array {
 	})
 }
 
+// A slide of one offset shape (3), a placeholder placed by its layout (4) and a group (6) twice the size of its child
+// space holding a shape (7), with a modern comment per anchor: its moniker list, then its p188:pos.
+function anchoredDeck(anchors: readonly { readonly list: string; readonly pos?: readonly [number, number] }[]): Uint8Array {
+	const comments = anchors
+		.map(
+			({ list, pos }, index) =>
+				`<p188:cm id="{AAAAAAAA-0000-4000-8000-00000000000${String(index)}}" authorId="${ANN}" created="2024-03-02T10:00:00.000">${list}` +
+				`${pos === undefined ? "" : `<p188:pos x="${String(pos[0])}" y="${String(pos[1])}"/>`}<p188:txBody><a:bodyPr/><a:p><a:r><a:t>Note ${String(index)}</a:t></a:r></a:p></p188:txBody></p188:cm>`
+		)
+		.join("")
+
+	return buildPptx({
+		layouts: [
+			{
+				name: "Placed",
+				type: "obj",
+				shapes: sp(2, "Content", 'idx="1"', xfrm(1_080_000, 1_440_000, 3_600_000, 1_800_000), body(""))
+			}
+		],
+		slides: [
+			{
+				shapes:
+					sp(3, "Box", undefined, xfrm(720_000, 3_600_000, 3_600_000, 1_800_000), body(para("Box"))) +
+					sp(4, "Body", 'idx="1"', "", body(para("Body"))) +
+					'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="6" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="3600000" y="720000"/><a:ext cx="7200000" cy="3600000"/><a:chOff x="0" y="0"/><a:chExt cx="3600000" cy="1800000"/></a:xfrm></p:grpSpPr>' +
+					`${sp(7, "Member", undefined, xfrm(360_000, 720_000, 720_000, 360_000), body(para("Member")))}</p:grpSp>`,
+				rels: [["rIdM", MODERN_REL, "../comments/modernComment_1.xml"]]
+			}
+		],
+		presentationRels: [["rId82", AUTHORS_REL, "authors.xml"]],
+		parts: {
+			"ppt/comments/modernComment_1.xml": {
+				type: "application/vnd.ms-powerpoint.comments+xml",
+				data: `<p188:cmLst ${P188} xmlns:ac="http://schemas.microsoft.com/office/drawing/2013/main/command" xmlns:pc="http://schemas.microsoft.com/office/powerpoint/2013/main/command">${comments}</p188:cmLst>`
+			},
+			"ppt/authors.xml": {
+				type: "application/vnd.ms-powerpoint.authors+xml",
+				data: `<p188:authorLst ${P188}><p188:author id="${ANN}" name="Ann Modern" initials="AM" userId="Ann Modern" providerId="None"/></p188:authorLst>`
+			}
+		}
+	})
+}
+
+const SLIDE_MONIKERS = '<pc:docMk/><pc:sldMk cId="1" sldId="256"/>'
+const textAnchor = (monikers: string) =>
+	`<ac:txMkLst>${SLIDE_MONIKERS}${monikers}<ac:txMk cp="0" len="3"><ac:context len="4" hash="1"/></ac:txMk></ac:txMkLst>`
+const shapeAnchor = (monikers: string) => `<ac:deMkLst>${SLIDE_MONIKERS}${monikers}</ac:deMkLst>`
+
 describe("a .pptx converted to .odp", () => {
+	it("places a comment by the shape or text it is anchored to, any other by the slide", { timeout: 60_000 }, async () => {
+		const { out } = await pptxToOdp(
+			anchoredDeck([
+				{ list: textAnchor('<ac:spMk id="3"/>'), pos: [360_000, 180_000] },
+				{ list: shapeAnchor('<ac:spMk id="3"/>'), pos: [360_000, 180_000] },
+				{ list: shapeAnchor('<ac:spMk id="3"/>') },
+				{ list: textAnchor('<ac:spMk id="4"/>'), pos: [360_000, 180_000] },
+				{ list: shapeAnchor('<ac:spMk id="4"/>') },
+				{ list: textAnchor('<ac:grpSpMk id="6"/><ac:spMk id="7"/>'), pos: [360_000, 180_000] },
+				{ list: textAnchor('<ac:graphicFrameMk id="3"/><ac:tcMk id="7"/>'), pos: [360_000, 180_000] },
+				{ list: shapeAnchor('<ac:spMk id="3"/>') + shapeAnchor('<ac:spMk id="4"/>'), pos: [360_000, 180_000] },
+				{ list: textAnchor('<ac:spMk id="99"/>'), pos: [360_000, 180_000] },
+				{ list: `<pc:sldMkLst>${SLIDE_MONIKERS}</pc:sldMkLst>`, pos: [360_000, 180_000] }
+			])
+		)
+		const content = (await entryText(out, "content.xml")) ?? ""
+		const places = [...content.matchAll(/<officeooo:annotation\b[^>]*svg:x="([^"]+)" svg:y="([^"]+)"/gu)].map(([, x, y]) => [x, y])
+
+		expect(places).toEqual([
+			["3cm", "10.5cm"],
+			["3cm", "10.5cm"],
+			["2cm", "10cm"],
+			// The placeholder's box is its layout's.
+			["4cm", "4.5cm"],
+			["3cm", "4cm"],
+			// The member's box is shown through its group.
+			["13cm", "6.5cm"],
+			// A table cell's moniker is no shape's.
+			["3cm", "10.5cm"],
+			// Of several objects, the first is the one the position is from.
+			["3cm", "10.5cm"],
+			// No such shape, and the slide itself.
+			["1cm", "0.5cm"],
+			["1cm", "0.5cm"]
+		])
+	})
+
 	it("writes its comments as annotations, naming replies and resolved state it cannot keep", { timeout: 60_000 }, async () => {
 		const { out, losses } = await pptxToOdp(commentedDeck())
 		const content = (await entryText(out, "content.xml")) ?? ""
@@ -156,6 +242,15 @@ describe("a .pptx converted to .odp", () => {
 		expect(meta).toContain('<meta:user-defined meta:name="Budget" meta:value-type="float">12.5</meta:user-defined>')
 		expect(manifest).toContain('manifest:full-path="meta.xml"')
 		// The category and the binary custom property have no form in meta.xml.
+		expect(countOf(losses, "properties")).toBe(2)
+	})
+
+	it("writes a Strict package's custom properties into meta.xml too", { timeout: 60_000 }, async () => {
+		const { out, losses } = await pptxToOdp(commentedDeck(STRICT_CUSTOM))
+		const meta = (await entryText(out, "meta.xml")) ?? ""
+
+		expect(meta).toContain('<meta:user-defined meta:name="Project">Delta</meta:user-defined>')
+		expect(meta).toContain('<meta:user-defined meta:name="Budget" meta:value-type="float">12.5</meta:user-defined>')
 		expect(countOf(losses, "properties")).toBe(2)
 	})
 
@@ -243,6 +338,44 @@ describe("an .odp converted to .pptx", () => {
 		expect(custom).toContain('name="Project"><vt:lpwstr>Delta</vt:lpwstr>')
 		expect(custom).toContain('name="Budget"><vt:r8>12.5</vt:r8>')
 		expect(countOf(losses, "macros")).toBe(1)
+	})
+
+	it("writes a date property as the date and time vt:filetime takes, any other value as text", { timeout: 60_000 }, async () => {
+		const dates = {
+			Due: "2026-01-31",
+			Padded: "\n 2026-01-31 ",
+			Local: "2026-01-31T10:20:30.123456789",
+			Zoned: "2026-01-31T10:20:30+01:00",
+			Zulu: "2026-01-31T10:20:30Z",
+			Unreal: "2026-02-30",
+			Loose: "31 January",
+			Empty: ""
+		}
+		const properties = Object.entries(dates)
+			.map(([name, value]) => `<meta:user-defined meta:name="${name}" meta:value-type="date">${value}</meta:user-defined>`)
+			.join("")
+		const { out } = await odpToPptx(
+			odpBytes({
+				body: page(frame),
+				extra: [
+					{
+						name: "meta.xml",
+						data: new TextEncoder().encode(meta.replace("</office:meta>", `${properties}</office:meta>`)),
+						mediaType: "text/xml"
+					}
+				]
+			})
+		)
+		const custom = (await entryText(out, "docProps/custom.xml")) ?? ""
+
+		expect(custom).toContain('name="Due"><vt:filetime>2026-01-31T00:00:00Z</vt:filetime>')
+		expect(custom).toContain('name="Padded"><vt:filetime>2026-01-31T00:00:00Z</vt:filetime>')
+		expect(custom).toContain('name="Local"><vt:filetime>2026-01-31T10:20:30.123456789</vt:filetime>')
+		expect(custom).toContain('name="Zoned"><vt:filetime>2026-01-31T10:20:30+01:00</vt:filetime>')
+		expect(custom).toContain('name="Zulu"><vt:filetime>2026-01-31T10:20:30Z</vt:filetime>')
+		expect(custom).toContain('name="Unreal"><vt:lpwstr>2026-02-30</vt:lpwstr>')
+		expect(custom).toContain('name="Loose"><vt:lpwstr>31 January</vt:lpwstr>')
+		expect(custom).toContain('name="Empty"><vt:lpwstr></vt:lpwstr>')
 	})
 })
 

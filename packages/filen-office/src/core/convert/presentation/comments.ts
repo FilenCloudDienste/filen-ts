@@ -20,7 +20,9 @@ import {
 	threadOrder,
 	type CommentEntry
 } from "../../presentation/comments"
-import type { Deck, SlideNode, SlideRef } from "../../presentation/model"
+import { holdingGroups, shownThrough } from "../../presentation/groupSpace"
+import { resolveShape } from "../../presentation/inherit"
+import type { Deck, ShapeNode, SlideNode, SlideRef, Xfrm } from "../../presentation/model"
 import { shapeById } from "../../presentation/shapes"
 import type { Slicing } from "../../slicing"
 import { escapeAttribute, escapeText } from "../../xml/index"
@@ -84,9 +86,30 @@ function cm(emu: number): string {
 	return `${String(Math.round((emu / EMU_PER_CM) * 1000) / 1000)}cm`
 }
 
-// Where a comment is placed (EMU): its own place, else the top left of the shape it is anchored to, else its
-// thread's, else the slide's top left.
+// A shape's box on its slide, through the groups holding it (ids can repeat on a slide, so those are followed by
+// membership).
+function shownBox(deck: Deck, slide: SlideNode, shape: ShapeNode): Xfrm | undefined {
+	const own = resolveShape(deck, slide.ref, shape).xfrm
+
+	if (own === undefined) return undefined
+
+	const chain: Xfrm[] = []
+	let member = shape
+
+	for (const group of holdingGroups(slide.shapes, new Set([shape.id]))) {
+		if (group.children?.includes(member) !== true) continue
+		if (group.xfrm !== undefined) chain.unshift(group.xfrm)
+
+		member = group
+	}
+
+	return shownThrough(chain, own)
+}
+
+// Where a comment is placed on its slide (EMU): its own place, from the top left of the shape it is anchored to when
+// the slide has that shape; without one, that top left, else its thread's, else the slide's.
 function placeOf(
+	deck: Deck,
 	entry: CommentEntry,
 	slide: SlideNode,
 	places: ReadonlyMap<string, { readonly x: number; readonly y: number }>
@@ -96,11 +119,11 @@ function placeOf(
 } {
 	const anchor = entry.anchor
 
-	if (anchor?.x !== undefined && anchor.y !== undefined) return { x: anchor.x, y: anchor.y }
+	const shape = anchor?.shape === undefined ? undefined : shapeById(slide.shapes, anchor.shape)
+	const box = shape === undefined ? undefined : shownBox(deck, slide, shape)
 
-	const shape = anchor?.shape === undefined ? undefined : shapeById(slide.shapes, anchor.shape)?.xfrm
-
-	if (shape !== undefined) return { x: shape.x, y: shape.y }
+	if (anchor?.x !== undefined && anchor.y !== undefined) return { x: (box?.x ?? 0) + anchor.x, y: (box?.y ?? 0) + anchor.y }
+	if (box !== undefined) return { x: box.x, y: box.y }
 
 	return (entry.parent === undefined ? undefined : places.get(entry.parent)) ?? { x: 0, y: 0 }
 }
@@ -113,7 +136,7 @@ export function odpAnnotations(deck: Deck, slide: SlideNode, entries: readonly C
 	let out = ""
 
 	for (const entry of entries) {
-		const place = placeOf(entry, slide, places)
+		const place = placeOf(deck, entry, slide, places)
 		const author = authorOf(deck, entry)
 		const name = entry.format === "odf" ? entry.author : (author?.name ?? "")
 		const initials = entry.format === "odf" ? "" : (author?.initials ?? initialsOf(name))

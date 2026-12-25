@@ -226,21 +226,28 @@ function modernComments(document: XmlDocument, before: number, room: number, ent
 	return { comments, characters: used }
 }
 
-// The cNvPr id of the shape a comment is anchored to (the last drawing-element moniker of ac:deMkLst names it).
+// The cNvPr id of the first shape a comment is anchored to (p188:pos is measured from it): the last drawing-element
+// moniker of its ac:deMkLst, or of its ac:txMkLst (a comment on its text), names it. Nothing below a graphic frame's
+// moniker (a table's cells) is a shape.
 function anchoredShape(r: PartReader, cm: number): number | undefined {
-	let id: number | undefined
-
 	for (let child = r.first(cm); child >= 0; child = r.next(child)) {
-		if (r.local(child) !== "deMkLst") continue
+		const list = r.local(child)
+
+		if (list !== "deMkLst" && list !== "txMkLst") continue
+
+		let id: number | undefined
 
 		for (let moniker = r.first(child); moniker >= 0; moniker = r.next(moniker)) {
 			const local = r.local(moniker)
 
 			if (local !== "docMk" && local !== "sldMk") id = r.int(moniker, "id") ?? id
+			if (local === "graphicFrameMk") break
 		}
+
+		if (id !== undefined) return id
 	}
 
-	return id
+	return undefined
 }
 
 const PLAIN_BODY: ReadonlySet<string> = new Set(["bodyPr", "lstStyle", "p"])

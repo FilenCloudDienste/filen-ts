@@ -1,5 +1,5 @@
 import type { FreshForeignParts } from "../../pptx/write/fresh"
-import type { Action, Deck, Paragraph, Run, RunProps, ShapeNode, SlideNode, TextBody } from "../../presentation/model"
+import type { Action, Deck, Paragraph, Run, RunProps, ShapeNode, SlideNode, TableModel, TextBody } from "../../presentation/model"
 import type { ConversionReport } from "./report"
 
 // An ODF deck as PresentationML holds it: what the ODF reader modelled is written by the fresh PresentationML writer
@@ -166,6 +166,24 @@ class Adapter {
 		return paragraphs.every((paragraph, index) => paragraph === body.paragraphs[index]) ? body : { ...body, paragraphs }
 	}
 
+	private table(table: TableModel): TableModel {
+		let changed = false
+		const rows = table.rows.map(row => ({
+			...row,
+			cells: row.cells.map(cell => {
+				const text = this.text(cell.text)
+
+				if (text === cell.text) return cell
+
+				changed = true
+
+				return { ...cell, text }
+			})
+		}))
+
+		return changed ? { ...table, rows } : table
+	}
+
 	// A picture the package holds in a form PresentationML shows.
 	private showable(part: string | undefined): boolean {
 		return part !== undefined && this.parts?.has(part) === true && PRESENTATION_IMAGES.test(this.parts.contentType(part) ?? "")
@@ -205,7 +223,7 @@ class Adapter {
 
 			const { frame: _frame, children: _children, ...own } = shape
 
-			return { ...own, kind: "pic", props: { fill: { kind: "picture", part: preview } } }
+			return this.shape({ ...own, kind: "pic", props: { fill: { kind: "picture", part: preview } } }, depth)
 		}
 
 		if (shape.kind === "frame" && shape.frame?.kind === "unknown") {
@@ -244,6 +262,12 @@ class Adapter {
 			const text = this.text(next.text)
 
 			if (text !== next.text) next = { ...next, text }
+		}
+
+		if (next.frame?.kind === "table") {
+			const table = this.table(next.frame.table)
+
+			if (table !== next.frame.table) next = { ...next, frame: { ...next.frame, table } }
 		}
 
 		if (next.children !== undefined && depth < MAX_DEPTH) {

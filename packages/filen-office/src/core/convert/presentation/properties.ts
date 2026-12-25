@@ -34,6 +34,7 @@ export interface DocumentProperties {
 
 const CORE_PROPERTIES = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
 const CUSTOM_PROPERTIES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties"
+const STRICT_CUSTOM_PROPERTIES = "http://purl.oclc.org/ooxml/officeDocument/relationships/customProperties"
 
 // An attribute by its local name, whatever its prefix.
 function attributeNamed(document: XmlDocument, node: number, local: string): string | undefined {
@@ -54,8 +55,10 @@ function childText(document: XmlDocument, parent: number, local: string): string
 	return undefined
 }
 
-async function packageXml(opc: OpcPackage, type: string): Promise<XmlDocument | undefined> {
-	const name = (await opc.relationships("")).all.find(relationship => relationship.type === type && !relationship.external)?.partName
+async function packageXml(opc: OpcPackage, ...types: readonly string[]): Promise<XmlDocument | undefined> {
+	const name = (await opc.relationships("")).all.find(
+		relationship => types.includes(relationship.type) && !relationship.external
+	)?.partName
 
 	if (name === undefined || !opc.has(name)) return undefined
 
@@ -74,7 +77,7 @@ const CORE_ONLY = ["category", "contentStatus", "identifier", "version"]
 // The core and custom properties of a PresentationML package.
 export async function pptxProperties(opc: OpcPackage, report: ConversionReport): Promise<DocumentProperties | undefined> {
 	const core = await packageXml(opc, CORE_PROPERTIES)
-	const customs = await packageXml(opc, CUSTOM_PROPERTIES)
+	const customs = await packageXml(opc, CUSTOM_PROPERTIES, STRICT_CUSTOM_PROPERTIES)
 
 	if (core === undefined && customs === undefined) return undefined
 
@@ -244,16 +247,34 @@ export function coreXml(properties: DocumentProperties): string {
 	)
 }
 
+const DATE_TIME =
+	/^((\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]))(T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))?)?$/u
+
+// An ODF date value (a date, or a date and time) as vt:filetime takes it (an xsd:dateTime, ECMA-376 Part 1 §22.4): a
+// plain date is its midnight UTC; undefined when it is no date.
+function fileTime(value: string): string | undefined {
+	const match = DATE_TIME.exec(value.trim())
+
+	if (match === null) return undefined
+
+	const [dateTime, date = "", year, month, day, time] = match
+	const daysInMonth = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate()
+
+	if (Number(day) > daysInMonth) return undefined
+
+	return time === undefined ? `${date}T00:00:00Z` : dateTime
+}
+
 // docProps/custom.xml (ECMA-376 Part 1 §22.3), or undefined without custom properties.
 export function customXml(properties: DocumentProperties): string | undefined {
 	if (properties.custom.length === 0) return undefined
 
 	const list = properties.custom
 		.map((property, index) => {
-			const vt =
-				property.type === "float" ? "r8" : property.type === "boolean" ? "bool" : property.type === "date" ? "filetime" : "lpwstr"
+			const time = property.type === "date" ? fileTime(property.value) : undefined
+			const vt = property.type === "float" ? "r8" : property.type === "boolean" ? "bool" : time === undefined ? "lpwstr" : "filetime"
 
-			return `<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="${String(index + 2)}" name="${escapeAttribute(property.name)}"><vt:${vt}>${escapeText(property.value)}</vt:${vt}></property>`
+			return `<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="${String(index + 2)}" name="${escapeAttribute(property.name)}"><vt:${vt}>${escapeText(time ?? property.value)}</vt:${vt}></property>`
 		})
 		.join("")
 

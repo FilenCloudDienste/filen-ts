@@ -159,6 +159,87 @@ describe("presentation conversions", () => {
 		)
 	})
 
+	const tableDeck = (cell: string) =>
+		odpBytes({
+			body: page(
+				`<draw:frame draw:name="Grid" svg:x="1cm" svg:y="1cm" svg:width="8cm" svg:height="2cm"><table:table><table:table-column/><table:table-row><table:table-cell>${cell}</table:table-cell></table:table-row></table:table></draw:frame>`
+			)
+		})
+
+	it("writes a table cell's text as a text box's: a link and a field PresentationML cannot hold as their text", async () => {
+		const { bytes, losses } = await convert(
+			await odp(
+				tableDeck(
+					'<text:p><text:a xlink:href="../report.pdf">Report</text:a> <text:page-count>3</text:page-count>/<text:page-number>1</text:page-number></text:p>'
+				)
+			),
+			"pptx"
+		)
+		const slide = text((await entriesOf(bytes)).get("ppt/slides/slide1.xml"))
+		const fields = [...slide.matchAll(/<a:fld [^>]*>/gu)].map(match => match[0])
+
+		expect(slide).toContain("<a:t>Report</a:t>")
+		expect(slide).not.toContain("a:hlinkClick")
+		expect(fields).toHaveLength(1)
+		expect(fields[0]).toContain('type="slidenum"')
+		expect(fields[0]).toMatch(/ id="\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}"/u)
+		expect(losses).toEqual([
+			{ kind: "action", count: 1, slides: [1] },
+			{ kind: "field", count: 1, slides: [1] }
+		])
+	})
+
+	it("converts a table of plain text and web links without a loss", async () => {
+		const { bytes, losses } = await convert(
+			await odp(tableDeck('<text:p>Plain <text:a xlink:href="https://example.com/">site</text:a></text:p>')),
+			"pptx"
+		)
+		const slide = text((await entriesOf(bytes)).get("ppt/slides/slide1.xml"))
+
+		expect(slide).toContain("a:hlinkClick")
+		expect(losses).toEqual([])
+	})
+
+	it("shows an embedded object by its picture, without an action PresentationML cannot hold", async () => {
+		const converted = async (listener: string) => {
+			const { bytes, losses } = await convert(
+				await odp(
+					odpBytes({
+						body: page(
+							`<draw:frame draw:name="Sheet" svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="4cm"><draw:object xlink:href="./Object 1" xlink:type="simple"/><draw:image xlink:href="./ObjectReplacements/Object 1" xlink:type="simple"/><office:event-listeners><presentation:event-listener script:event-name="dom:click" ${listener}/></office:event-listeners></draw:frame>`
+						),
+						extra: [{ name: "ObjectReplacements/Object 1", data: FIXTURE_PNG, mediaType: "image/png" }],
+						manifestEntries:
+							'<manifest:file-entry manifest:full-path="Object 1/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>'
+					})
+				),
+				"pptx"
+			)
+
+			return { slide: text((await entriesOf(bytes)).get("ppt/slides/slide1.xml")), losses }
+		}
+
+		for (const listener of [
+			'presentation:action="verb"',
+			'presentation:action="show" xlink:href="../a.ods" xlink:type="simple" xlink:show="embed" xlink:actuate="onRequest"'
+		]) {
+			const { slide, losses } = await converted(listener)
+
+			expect(slide).toContain("<p:pic>")
+			expect(slide).not.toContain("a:hlinkClick")
+			expect(losses).toEqual([
+				{ kind: "action", count: 1, slides: [1] },
+				{ kind: "oleObject", count: 1, slides: [1] }
+			])
+		}
+
+		const { slide, losses } = await converted('presentation:action="next-page"')
+
+		expect(slide).toContain("<p:pic>")
+		expect(slide).toContain("ppaction://hlinkshowjump?jump=nextslide")
+		expect(losses).toEqual([{ kind: "oleObject", count: 1, slides: [1] }])
+	})
+
 	it("shows an SVG picture by a PNG beside it, the SVG in the blip's extension, as PowerPoint writes one", async () => {
 		const svg = new TextEncoder().encode(
 			'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>'
