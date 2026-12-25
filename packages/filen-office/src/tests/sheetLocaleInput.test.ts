@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { csvCellView } from "../core/sheet/csv/csvView"
 import { parseCellInput } from "../core/sheet/input/cellInput"
 import { ISO_1900 } from "../core/sheet/numfmt/date"
 import { typedSerial } from "../core/xlsx/edit/document"
@@ -106,8 +107,53 @@ describe("numbers typed with an Arabic decimal separator locale", () => {
 		expect(textNumber("3٫5", AR)).toBe(3.5)
 	})
 
+	it("store a formula's decimal point as the file writes it", () => {
+		expect(delocalizeFormula("A1*1٫5", AR)).toBe("A1*1.5")
+		expect(delocalizeFormula("A1*1.5", AR)).toBe("A1*1.5")
+		expect(delocalizeFormula("IF(A1=\"1٫5\",'1٫5'!A1,1٫5)", AR)).toBe("IF(A1=\"1٫5\",'1٫5'!A1,1.5)")
+		expect(parseCellInput("=A1*1٫5", AR)).toEqual({ type: "formula", formula: "A1*1.5" })
+	})
+
+	it("read a formula back as it showed", () => {
+		for (const formula of [
+			"A1*1.5",
+			"ROUND(A1*1.5,2)",
+			".5+A1",
+			"{1.5,2;3,4.25}",
+			"1.5E+3",
+			"LOG10.2+Q1.2024!A1*2.5",
+			"مجموع*1.5",
+			"IF(A1=\"1.5\",'Q1.5'!A1,1.5)"
+		])
+			expect(delocalizeFormula(localizeFormula(formula, AR), AR), formula).toBe(formula)
+	})
+
 	it("keep '.' as no decimal point where the locale's is a comma", () => {
 		expect(localizedNumber("3.5", DE)).toBeNull()
+	})
+})
+
+describe("numbers in a locale that groups by lakhs and crores", () => {
+	const IN: SheetLocale = { ...GB, indianGrouping: true }
+
+	it("read as typed and as text in a formula, apart from a locale with the same separators", () => {
+		expect(localizedNumber("1,23,456", GB)).toBeNull()
+		expect(textNumber("1,23,456", GB)).toBeUndefined()
+		expect(localizedNumber("1,23,456", IN)).toEqual({ value: 123456, impliedFormat: "#,##0" })
+		expect(localizedNumber("12,34,567.50", IN)).toEqual({ value: 1234567.5, impliedFormat: "#,##0.00" })
+		expect(textNumber("1,23,456", IN)).toBe(123456)
+		expect(textNumber("(12,34,567.5)", IN)).toBe(-1234567.5)
+		expect(textNumber("1,234,567", IN)).toBe(1234567)
+		expect(textNumber("1,23,45", IN)).toBeUndefined()
+		expect(textNumber("1,23,456", GB)).toBeUndefined()
+	})
+
+	it("show as numbers in a text file", () => {
+		expect(csvCellView("12,34,567.50", IN)).toEqual({ text: "12,34,567.50", numeric: true })
+		expect(csvCellView("1,234,567", IN)).toEqual({ text: "1,234,567", numeric: true })
+		expect(csvCellView("1,23,45", IN)).toEqual({ text: "1,23,45" })
+		expect(csvCellView("1,23,456", GB)).toEqual({ text: "1,23,456" })
+		expect(csvCellView("1,23,456")).toEqual({ text: "1,23,456" })
 	})
 })
 

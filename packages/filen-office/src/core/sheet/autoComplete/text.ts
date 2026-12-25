@@ -18,7 +18,7 @@ export const textAutoCompleteFeature = defineSheetFeature<TextSheetDocument>({
 						entry: (row, col) => {
 							const text = field(row, col)
 
-							return text === "" ? undefined : csvCellView(text)?.numeric === true ? null : text
+							return text === "" ? undefined : csvCellView(text, context.doc.settings.locale)?.numeric === true ? null : text
 						}
 					},
 					cell.row,

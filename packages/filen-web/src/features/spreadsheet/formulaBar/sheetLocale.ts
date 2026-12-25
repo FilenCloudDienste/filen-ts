@@ -1,4 +1,4 @@
-import { territoryCurrency, type SheetLocale } from "@filen/office/core/sheet"
+import { currencyLiteral, territoryCurrency, type SheetLocale } from "@filen/office/core/sheet"
 import type { SheetShortcut } from "@filen/office/react/sheet"
 import { numFmtLocaleOf, quotedText, shortcutDateTimeCodes } from "@/features/spreadsheet/formulaBar/numFmtLocale"
 
@@ -25,12 +25,19 @@ function buildSheetLocale(language: string): SheetLocale {
 	let decimal = "."
 	let group = ","
 	let dateOrder: SheetLocale["dateOrder"] = "mdy"
+	let indianGrouping = false
 
 	try {
-		for (const part of new Intl.NumberFormat(language).formatToParts(12345.6)) {
+		const integers: string[] = []
+
+		for (const part of new Intl.NumberFormat(language).formatToParts(1_234_567.5)) {
 			if (part.type === "decimal") decimal = part.value
 			else if (part.type === "group") group = part.value
+			else if (part.type === "integer") integers.push(part.value)
 		}
+
+		// 12,34,567, in the locale's own digits (bn's are Bengali).
+		indianGrouping = integers.length === 3 && Array.from(integers[1] ?? "").length === 2
 
 		const order = new Intl.DateTimeFormat(language, { year: "numeric", month: "2-digit", day: "2-digit" })
 			.formatToParts(new Date(2000, 10, 22))
@@ -52,6 +59,7 @@ function buildSheetLocale(language: string): SheetLocale {
 		argument: decimal === "," ? ";" : ",",
 		dateOrder,
 		...(currencies.length > 0 && { currencies }),
+		...(indianGrouping && { indianGrouping }),
 		numFmt: numFmtLocaleOf(language, decimal, group)
 	}
 }
@@ -90,7 +98,8 @@ function currencySymbols(language: string): string[] {
 }
 
 // One section of a currency code from how the locale writes an amount: the number as `number`, the symbol and the
-// text around it quoted, the minus sign and an accounting negative's parentheses as they are.
+// text around it quoted (a symbol in letters in its [$...] bracket, which reads as a currency), the minus sign and an
+// accounting negative's parentheses as they are.
 function currencySection(parts: readonly Intl.NumberFormatPart[], number: string): string {
 	let code = ""
 	let text = ""
@@ -127,6 +136,18 @@ function currencySection(parts: readonly Intl.NumberFormatPart[], number: string
 				}
 
 				break
+			case "currency": {
+				const literal = currencyLiteral(part.value)
+
+				if (literal.startsWith("[")) {
+					flush()
+					code += literal
+				} else {
+					text += part.value
+				}
+
+				break
+			}
 			default:
 				text += part.value
 		}

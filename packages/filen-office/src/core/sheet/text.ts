@@ -256,7 +256,7 @@ export class TextSheetDocument implements SheetSessionDocument {
 
 				if (text === "") continue
 
-				const flags = csvCellView(text)?.numeric === true ? CellFlag.NUMBER : 0
+				const flags = csvCellView(text, this.settings.locale)?.numeric === true ? CellFlag.NUMBER : 0
 
 				// No tile carries more of a field than a cell paints: the cell query gives the whole input.
 				if (text.length > SHEET_TILE_TEXT) sink.add(row, col, tileText(text), null, 0, flags | CellFlag.CLIPPED)
@@ -268,7 +268,12 @@ export class TextSheetDocument implements SheetSessionDocument {
 	cellDetail(cell: SheetCell): Omit<SheetCellDetail, "details"> {
 		const text = this.text(cell.row, cell.col)
 
-		return { input: text, numFmt: "@", style: 0, flags: csvCellView(text)?.numeric === true ? CellFlag.NUMBER : 0 }
+		return {
+			input: text,
+			numFmt: "@",
+			style: 0,
+			flags: csvCellView(text, this.settings.locale)?.numeric === true ? CellFlag.NUMBER : 0
+		}
 	}
 
 	protects(): SheetRefusal | null {

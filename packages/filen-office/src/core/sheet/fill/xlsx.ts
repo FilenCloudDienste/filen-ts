@@ -316,7 +316,7 @@ export const xlsxFillFeature = defineSheetFeature<XlsxDocument>({
 				const stop =
 					command.options.stop === null
 						? null
-						: readEntry(command.options.stop.trim(), false, document.date1904, document.settings.locale, entryYear(document))
+						: readEntry(command.options.stop.trim(), false, document.dateBase, document.settings.locale, entryYear(document))
 
 				if (stop !== null && stop.type !== "number") return { refused: { reason: "unsupported", detail: "stop" } }
 

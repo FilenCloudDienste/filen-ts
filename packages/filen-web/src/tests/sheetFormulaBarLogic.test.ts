@@ -16,6 +16,16 @@ describe("the locale entries are typed in", () => {
 		expect(sheetLocaleOf("not a tag")).toEqual({ decimal: ".", group: ",", argument: ",", dateOrder: "mdy", numFmt })
 	})
 
+	it("groups by lakhs and crores where Intl does, whatever its digits", () => {
+		for (const language of ["en-IN", "hi", "hi-IN", "bn", "bn-BD"]) {
+			expect(sheetLocaleOf(language), language).toMatchObject({ decimal: ".", group: ",", indianGrouping: true })
+			expect(textNumber("12,34,567.50", sheetLocaleOf(language)), language).toBe(1234567.5)
+		}
+
+		for (const language of ["en-US", "es", "pl", "fa-IR", "ja-JP"])
+			expect(sheetLocaleOf(language), language).not.toHaveProperty("indianGrouping")
+	})
+
 	it("reads text with the region's currency symbol as a number", () => {
 		const read = (language: string, text: string) => textNumber(text, sheetLocaleOf(language))
 

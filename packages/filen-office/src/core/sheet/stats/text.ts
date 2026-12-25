@@ -37,7 +37,7 @@ export async function textSelectionStats(
 				if (text === "") continue
 
 				const trimmed = text.trim()
-				const number = trimmedFieldNumeric(trimmed) ? localizedNumber(trimmed, locale) : null
+				const number = trimmedFieldNumeric(trimmed, locale) ? localizedNumber(trimmed, locale) : null
 
 				if (number !== null && Number.isFinite(number.value)) walk.number(number.value, true)
 				// Every error text starts with "#": no other field is looked up.

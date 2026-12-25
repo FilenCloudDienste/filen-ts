@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { formatValue, NUMFMT_EN_US, SYSTEM_DATE_TIME, SYSTEM_SHORT_DATE, type NumFmtLocale } from "@filen/office/core/sheet"
+import { formatValue, numFmtCategory, NUMFMT_EN_US, SYSTEM_DATE_TIME, SYSTEM_SHORT_DATE, type NumFmtLocale } from "@filen/office/core/sheet"
 import { numFmtLocaleOf, quotedText, shortcutDateTimeCodes } from "@/features/spreadsheet/formulaBar/numFmtLocale"
 import { sheetLocaleOf, sheetShortcutFormats } from "@/features/spreadsheet/formulaBar/sheetLocale"
 
@@ -111,5 +111,20 @@ describe("the format shortcuts' locale formats", () => {
 		expect(formatValue(EVENING, formats.formatTime ?? "", { locale }).text).toBe("18:00")
 		// A currency without decimals keeps none.
 		expect(sheetShortcutFormats("ja-JP").formatCurrency).not.toContain(".0")
+	})
+
+	it("writes a currency in letters so that it reads as one, apart from the space beside it", () => {
+		for (const [language, symbol, text] of [
+			["sv-SE", "kr", "1,234.50 kr"],
+			["pl-PL", "zł", "1,234.50 zł"],
+			["de-CH", "CHF", "CHF 1,234.50"]
+		] as const) {
+			const code = sheetShortcutFormats(language).formatCurrency ?? ""
+
+			expect(code, language).toContain(`[$${symbol}]`)
+			expect(numFmtCategory(code), language).toBe("currency")
+			// Room for the parenthesis of a negative may follow.
+			expect(formatValue(1234.5, code).text.trimEnd(), language).toBe(text)
+		}
 	})
 })

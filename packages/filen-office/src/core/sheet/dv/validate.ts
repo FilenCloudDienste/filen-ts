@@ -1,4 +1,5 @@
 import { minOf } from "../../arrays"
+import type { DateBase } from "../numfmt/date"
 import type { SheetId } from "../protocol"
 import { FormulaEvaluator, ruleTruth, type FormulaHost, type FormulaPosition } from "../cf/formula/evaluate"
 import { storedFormula } from "../refs/formulaRefs"
@@ -53,7 +54,7 @@ class EntryHost implements FormulaHost {
 		this.numberOfText = base.numberOfText === undefined ? undefined : text => base.numberOfText?.(text) ?? null
 	}
 
-	get date1904(): boolean {
+	get date1904(): DateBase {
 		return this.base.date1904
 	}
 

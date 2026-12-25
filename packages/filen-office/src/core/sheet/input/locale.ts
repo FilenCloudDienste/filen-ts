@@ -1,3 +1,4 @@
+import { currencyLiteral } from "../numfmt/edit"
 import type { NumFmtLocale } from "../numfmt/locale"
 import type { SheetLocale } from "../protocol"
 import { TERRITORY_CURRENCIES } from "./currencies.generated"
@@ -15,6 +16,8 @@ const QUOTE = 34
 const APOSTROPHE = 39
 const BRACKET_OPEN = 91
 const BRACKET_CLOSE = 93
+export const ARABIC_DECIMAL = "\u066b"
+const ARABIC_DECIMAL_CODE = 0x066b
 
 export const EN_US_LOCALE: SheetLocale = { decimal: ".", group: ",", argument: ",", dateOrder: "mdy" }
 
@@ -40,8 +43,15 @@ function isDigit(code: number): boolean {
 	return code >= 48 && code <= 57
 }
 
+// U+066B is a decimal point, never part of a name.
 function isWordChar(code: number): boolean {
-	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36 || code > 127
+	return (
+		(code >= 65 && code <= 90) ||
+		(code >= 97 && code <= 122) ||
+		code === 95 ||
+		code === 36 ||
+		(code > 127 && code !== ARABIC_DECIMAL_CODE)
+	)
 }
 
 // Rewrites a formula's separators outside strings, quoted sheet names and structured references: `argument` for the
@@ -142,8 +152,6 @@ function escaped(text: string): string {
 	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
-export const ARABIC_DECIMAL = "\u066b"
-
 // The locale's decimal point as a pattern: where it is U+066B (Intl's ar-EG, ar-SA, fa-IR, ps-AF), "." too, as a
 // keyboard there types it and LibreOffice 7.5 reads it in ar-EG and fa-IR.
 function decimalPattern(decimal: string): string {
@@ -153,6 +161,14 @@ function decimalPattern(decimal: string): string {
 // Digits with the locale's decimal point as JavaScript reads them.
 function withPoint(text: string, decimal: string): string {
 	return decimal === ARABIC_DECIMAL ? text.replace(ARABIC_DECIMAL, ".") : decimal === "." ? text : text.replace(decimal, ".")
+}
+
+// The whole digits of a grouped number: groups of three, and where the locale groups by lakhs and crores (12,34,567)
+// its own too.
+function groupedDigits(group: string, locale: SheetLocale): string {
+	const thousands = `\\d{1,3}(?:${group}\\d{3})+`
+
+	return locale.indianGrouping === true ? `(?:${thousands}|\\d{1,2}(?:${group}\\d{2})*${group}\\d{3})` : thousands
 }
 
 interface NumberReader {
@@ -167,7 +183,7 @@ interface NumberReader {
 const readers = new Map<string, NumberReader>()
 
 function numberReader(locale: SheetLocale): NumberReader {
-	const key = `${locale.decimal}\u0000${locale.group}`
+	const key = `${locale.decimal}\u0000${locale.group}\u0000${String(locale.indianGrouping === true)}`
 	let reader = readers.get(key)
 
 	if (reader === undefined) {
@@ -178,7 +194,7 @@ function numberReader(locale: SheetLocale): NumberReader {
 		reader = {
 			// The whole and fraction digits cannot share a run of digits (linear on a long run that fails).
 			plain: new RegExp(`^[-+]?(\\d+(?:${point}\\d*)?|${point}\\d+)(e[-+]?\\d+)?$`, "i"),
-			grouped: new RegExp(`^[-+]?\\d{1,3}(${group}\\d{3})+(${point}\\d+)?$`),
+			grouped: new RegExp(`^[-+]?${groupedDigits(group, locale)}(${point}\\d+)?$`),
 			percent: new RegExp(`^[-+]?(\\d+(?:${point}\\d*)?|${point}\\d+)%$`),
 			point: new RegExp(point),
 			decimal: locale.decimal,
@@ -258,7 +274,7 @@ function textNumberReader(locale: SheetLocale): TextNumberReader {
 	const currencies = (locale.currencies ?? (locale.decimal === "." ? ["$"] : []))
 		.filter(symbol => symbol !== "")
 		.sort((a, z) => z.length - a.length)
-	const key = `${locale.decimal}\u0000${locale.group}\u0000${currencies.join("\u0000")}`
+	const key = `${locale.decimal}\u0000${locale.group}\u0000${String(locale.indianGrouping === true)}\u0000${currencies.join("\u0000")}`
 	let reader = textReaders.get(key)
 
 	if (reader === undefined) {
@@ -267,7 +283,7 @@ function textNumberReader(locale: SheetLocale): TextNumberReader {
 
 		reader = {
 			number: new RegExp(`^(\\d+(${point}\\d*)?|${point}\\d+)(e[-+]?\\d+)?$`, "i"),
-			grouped: new RegExp(`^\\d{1,3}(${group}\\d{3})+(${point}\\d*)?$`),
+			grouped: new RegExp(`^${groupedDigits(group, locale)}(${point}\\d*)?$`),
 			decimal: locale.decimal,
 			decimalCode: locale.decimal.charCodeAt(0),
 			group: new RegExp(group, "g"),
@@ -536,7 +552,7 @@ export function entryNumber(text: string, locale: SheetLocale): { value: number;
 	}
 
 	if (symbol !== "") {
-		const literal = symbol === "$" ? "$" : `"${symbol}"`
+		const literal = symbol === "$" ? "$" : currencyLiteral(symbol)
 		const space = spaced ? "\\ " : ""
 		const number = `#,##0${decimals}`
 

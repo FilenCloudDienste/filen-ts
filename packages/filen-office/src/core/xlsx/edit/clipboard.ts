@@ -1480,7 +1480,7 @@ function pastedXf(
 
 	const implied =
 		cell.format?.numFmt === undefined && cell.formula === null
-			? readEntry(input, false, document.date1904, canonicalInput(cell) ? undefined : document.settings.locale, year)
+			? readEntry(input, false, document.dateBase, canonicalInput(cell) ? undefined : document.settings.locale, year)
 			: null
 	const format =
 		implied?.type === "number" && implied.format !== undefined ? { ...cell.format, numFmt: implied.format } : (cell.format ?? {})

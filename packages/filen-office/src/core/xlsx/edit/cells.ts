@@ -32,7 +32,7 @@ import type { SheetStore } from "../model/store"
 import { CellKind, FormulaKind, type XlsxFormulaTable, type XlsxRichRun, type XlsxSheetModel } from "../model/types"
 import { decodeXstring } from "../model/strings"
 import { liveRelationships } from "../refs/state"
-import { dateSerial, type DateBase } from "../../sheet/numfmt/date"
+import { dateSerial, ISO_1900, type DateBase } from "../../sheet/numfmt/date"
 import { showsPercent } from "../../sheet/numfmt/format"
 import type { NumFmt } from "../../sheet/numfmt/parse"
 import { encodeXstring, type XlsxDocument } from "./document"
@@ -74,13 +74,18 @@ export function entryYear(document: XlsxDocument): number {
 	return new Date((document.settings.clock ?? Date.now)()).getFullYear()
 }
 
+// ISO_1900's days 0 and 1 as typedSerial writes a day, which a locale's own reading takes for text.
+const ISO_1900_FIRST_DAYS = /^\s*1899-12-3[01]\s*$/
+
 // What is typed into a cell, read as Excel reads it there: into a Text ("@") cell, as text, a formula too. With the
 // session's locale, as typed in it (cellInput.ts); without one, in the file's own (en-US) syntax. `year` is the
-// clock's (entryYear), for a date typed without one.
+// clock's (entryYear), for a date typed without one. A date before the first one the workbook counts is text, as in
+// Excel; ISO_1900's is its day 0 (1899-12-30), that of a time alone.
 export function readEntry(input: string, textFormat: boolean, date1904: DateBase, locale?: SheetLocale, year?: number): Entry {
 	if (textFormat && input !== "" && !input.startsWith("'")) return { type: "text", text: input }
 
-	const parsed = parseCellInput(input, locale, year)
+	const canonical = date1904 === ISO_1900 && ISO_1900_FIRST_DAYS.test(input)
+	const parsed = parseCellInput(input, canonical ? undefined : locale, year)
 
 	switch (parsed.type) {
 		case "empty":
@@ -100,11 +105,15 @@ export function readEntry(input: string, textFormat: boolean, date1904: DateBase
 	if (typeof value === "number")
 		return parsed.impliedFormat === undefined ? { type: "number", value } : { type: "number", value, format: parsed.impliedFormat }
 
+	const day = dateSerial(value.getUTCFullYear(), value.getUTCMonth() + 1, value.getUTCDate(), date1904)
+
+	if (day < (date1904 === false ? 1 : 0)) return { type: "text", text: input }
+
 	const ofDay = (value.getUTCHours() * 3600 + value.getUTCMinutes() * 60 + value.getUTCSeconds()) / 86_400
 
 	return {
 		type: "number",
-		value: dateSerial(value.getUTCFullYear(), value.getUTCMonth() + 1, value.getUTCDate(), date1904) + ofDay,
+		value: day + ofDay,
 		...(parsed.impliedFormat !== undefined && { format: parsed.impliedFormat })
 	}
 }
@@ -887,6 +896,10 @@ function ordinaryFormula(document: XlsxDocument, model: XlsxSheetModel, typed: s
 	return document.shownFormulaText(model, id, row, col) === typed ? id : -1
 }
 
+// The calls of OFFSET and INDIRECT, which make the range they read as they calculate, and of ROW and COLUMN numbering a
+// LET or LAMBDA name, which may stand for a defined name's range.
+const READS_RANGE = /\b(?:OFFSET|INDIRECT)\s*\(|\b(?:ROW|COLUMN)\s*\([\s(]*_xlpm\./i
+
 // Whether a formula written at `row`, `col` may give an array: a dynamic array then, as Excel stores it, spilling from
 // its cell. A defined name of a range counts as the range.
 function mayGiveArray(document: XlsxDocument, model: XlsxSheetModel, formula: string, row: number, col: number): boolean {
@@ -899,9 +912,9 @@ function mayGiveArray(document: XlsxDocument, model: XlsxSheetModel, formula: st
 	const ranges = formula.includes(":") || holdsBracket(formula)
 
 	// The engine calculates the formula to tell, over a named range as slowly as the cell will.
-	if (!ranges && (named === null || (named.cells && readsWhole(formula)))) return false
+	if (!ranges && !READS_RANGE.test(formula) && (named === null || (named.cells && readsWhole(formula)))) return false
 
-	return document.givesArray(model.id, formula, row, col)
+	return document.givesArray(model.id, formula, row, col, ranges || named !== null)
 }
 
 const WHOLE_READERS: ReadonlySet<string> = new Set(["AVERAGE", "COUNT", "COUNTA", "MAX", "MEDIAN", "MIN", "PRODUCT", "SUM"])

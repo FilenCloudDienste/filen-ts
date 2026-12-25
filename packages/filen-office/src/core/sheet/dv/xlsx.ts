@@ -1,5 +1,6 @@
 import { CellFlag, type SheetCell, type SheetId, type SheetLocale, type SheetRange } from "../protocol"
 import { localizedInput, localizeFormula } from "../input/locale"
+import type { DateBase } from "../numfmt/date"
 import { defineSheetFeature, type SheetReadContext } from "../registry"
 import { typedSerial, type XlsxDocument } from "../../xlsx/edit/document"
 import { entryYear, readEntry } from "../../xlsx/edit/cells"
@@ -182,7 +183,7 @@ function layoutOf(rules: readonly DvRule[]): SheetValidationLayout | undefined {
 
 // A bound or source as the dialog shows it, in the session's locale (a formula's separators, a number's decimal, a
 // typed list's separator).
-function typedOf(rule: DvRule, formula: string | null, date1904: boolean, locale: SheetLocale | undefined): string {
+function typedOf(rule: DvRule, formula: string | null, dateBase: DateBase, locale: SheetLocale | undefined): string {
 	if (formula === null) return ""
 
 	if (rule.type === "list") {
@@ -201,9 +202,9 @@ function typedOf(rule: DvRule, formula: string | null, date1904: boolean, locale
 	const number = textNumber(formula)
 
 	if (number === null || /%/u.test(formula)) return `=${localizeFormula(formula, locale)}`
-	if (rule.type === "date") return typedSerial(number, date1904)
+	if (rule.type === "date") return localizedInput(typedSerial(number, dateBase), locale)
 	// A time of day in every date system, midnight too.
-	if (rule.type === "time") return typedSerial(number % 1, false)
+	if (rule.type === "time") return localizedInput(typedSerial(number % 1, false), locale)
 
 	return localizedInput(formula.trim(), locale)
 }
@@ -213,11 +214,11 @@ function typedOf(rule: DvRule, formula: string | null, date1904: boolean, locale
 export function ruleForDialog(
 	rule: DvRule,
 	at: { readonly row: number; readonly col: number },
-	date1904: boolean,
+	dateBase: DateBase,
 	locale?: SheetLocale
 ): SheetValidationRule {
 	const anchor = anchorOf(rule.ranges)
-	const typed = (formula: string | null): string => typedOf(rule, formula === null ? null : moved(formula, anchor, at), date1904, locale)
+	const typed = (formula: string | null): string => typedOf(rule, formula === null ? null : moved(formula, anchor, at), dateBase, locale)
 
 	return {
 		type: rule.type,
@@ -251,7 +252,7 @@ function entryValue(
 	const entry = readEntry(
 		input,
 		view !== null && (view.flags & CellFlag.TEXT_FORMAT) !== 0,
-		document.date1904,
+		document.dateBase,
 		document.settings.locale,
 		entryYear(document)
 	)
@@ -657,7 +658,7 @@ export const dataValidationFeature = defineSheetFeature<XlsxDocument>({
 			run: (context, cell) => {
 				const rule = validationAt(validations(context, cell.sheet), cell.row, cell.col)
 
-				return rule === null ? null : ruleForDialog(rule, cell, context.doc.date1904, context.settings.locale)
+				return rule === null ? null : ruleForDialog(rule, cell, context.doc.dateBase, context.settings.locale)
 			}
 		}
 	},

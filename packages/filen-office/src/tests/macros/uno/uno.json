@@ -764,24 +764,6 @@
 	],
 	"deviations": [
 		{
-			"id": "cell.setString.numberLike",
-			"filen": {
-				"output": [
-					"'12",
-					"'1.5",
-					"'-3",
-					"'1e3",
-					"'50%",
-					"'TRUE",
-					"'1,000",
-					"abc",
-					"=1",
-					"'12a"
-				]
-			},
-			"reason": "The page reads the entry 12a as a time (12:00 AM), so getFormula shows the text after an apostrophe to keep it text when written back; LibreOffice reads 12a as text."
-		},
-		{
 			"id": "member.outside.subset",
 			"filen": {
 				"output": [],

@@ -44,7 +44,7 @@ function valueOf(text: string, caseSensitive: boolean, locale: SheetLocale, into
 
 	const trimmed = text.trim()
 
-	if (csvCellView(text)?.numeric === true) {
+	if (csvCellView(text, locale)?.numeric === true) {
 		const number = localizedNumber(trimmed, locale)
 
 		if (number !== null && Number.isFinite(number.value)) return fillSortValue(into, SortType.NUMBER, number.value, "")

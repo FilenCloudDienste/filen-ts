@@ -27,8 +27,8 @@ const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/
 const ISO_DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})[ T](.+)$/
 // 13:30, 25:00 (hours past a day), 9:05:30.
 const TIME = /^(\d{1,4}):(\d{2})(?::(\d{2}))?$/
-// 2:30 PM, 9:30am, 2 p.
-const HALF_DAY_TIME = /^(\d{1,2})(?::(\d{2})(?::(\d{2}))?)? ?([ap])m?$/i
+// 2:30 PM, 9:30am, 9:30p, 5pm, 2 p. A letter alone right after the hour (10A, 7P) is a label, not a time.
+const HALF_DAY_TIME = /^(\d{1,2})(?![ap]$)(?::(\d{2})(?::(\d{2}))?)? ?([ap])m?$/i
 // Numbers and words, a word in any script ("März", "जनवरी") as the month-name patterns read one.
 const DATE_TOKENS = /\d+|[\p{L}\p{M}]+/gu
 const SECONDS_PER_DAY = 86_400
@@ -85,10 +85,11 @@ function utcDate(date: LocalizedDate, seconds = 0): Date {
 	return new Date(Date.UTC(date.year, date.month - 1, date.day) + seconds * 1000)
 }
 
+// Whether a day exists. Years Date.UTC reads as 19xx (0-99) give none.
 function validIsoDate(year: number, month: number, day: number): LocalizedDate | null {
 	const value = new Date(Date.UTC(year, month - 1, day))
 
-	return value.getUTCMonth() === month - 1 && value.getUTCDate() === day ? { year, month, day } : null
+	return year >= 100 && value.getUTCMonth() === month - 1 && value.getUTCDate() === day ? { year, month, day } : null
 }
 
 // A time alone (on the epoch day), or an ISO date with a time after it ("2024-03-05 14:30"), as editing a time or

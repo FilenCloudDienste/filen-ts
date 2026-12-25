@@ -31,7 +31,7 @@ function fieldValue(text: string, locale: SheetLocale | undefined): ClipValue {
 	const number = localizedNumber(text.trim(), locale ?? EN_US_LOCALE)
 
 	if (number === null) return { kind: "typed", text }
-	if (csvCellView(text)?.numeric !== true) return { kind: "text", text }
+	if (csvCellView(text, locale)?.numeric !== true) return { kind: "text", text }
 
 	return number.impliedFormat === undefined && String(number.value) === text.trim()
 		? { kind: "number", value: number.value }

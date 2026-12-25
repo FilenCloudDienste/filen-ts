@@ -248,15 +248,18 @@ export function serializeCsv(rows: readonly (readonly string[])[], format: CsvFo
 }
 
 const NUMERIC = /^[-+]?(\d+([.,]\d+)?|\d{1,3}([.,]\d{3})+([.,]\d+)?)%?$/
+// A number grouped by lakhs and crores (12,34,567.50).
+const INDIAN_NUMERIC = /^[-+]?\d{1,2}(,\d{2})*,\d{3}(\.\d+)?%?$/
 
-// A CSV cell shows its text as is; one that reads as a number sits on the right, as a number does.
-export function csvCellView(text: string): CellView | null {
-	return text === "" ? null : trimmedFieldNumeric(text.trim()) ? { text, numeric: true } : { text }
+// A CSV cell shows its text as is; one that reads as a number (in either grouping where the session's locale has the
+// Indian one) sits on the right, as a number does.
+export function csvCellView(text: string, locale?: SheetLocale): CellView | null {
+	return text === "" ? null : trimmedFieldNumeric(text.trim(), locale) ? { text, numeric: true } : { text }
 }
 
 // Whether a field without the spaces around it shows as a number (csvCellView), for a walk over many fields.
-export function trimmedFieldNumeric(trimmed: string): boolean {
-	return NUMERIC.test(trimmed)
+export function trimmedFieldNumeric(trimmed: string, locale?: SheetLocale): boolean {
+	return NUMERIC.test(trimmed) || (locale?.indianGrouping === true && INDIAN_NUMERIC.test(trimmed))
 }
 
 // A field that reads as a plain number in the session's locale (en-US without one), as a text session computes with

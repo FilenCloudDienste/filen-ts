@@ -129,7 +129,7 @@ function valueOf(typed: string, writing: Writing): Bound {
 	if (text.startsWith("=")) return formulaOf(text, writing)
 	if (text === "") return { refused: "formula" }
 
-	const entry = readEntry(text, false, writing.document.date1904, writing.locale, entryYear(writing.document))
+	const entry = readEntry(text, false, writing.document.dateBase, writing.locale, entryYear(writing.document))
 
 	if (entry.type === "number") return { formula: numberText(entry.value) }
 	if (entry.type === "boolean") return { formula: entry.value ? "TRUE" : "FALSE" }
@@ -146,7 +146,7 @@ function thresholdValue(threshold: SheetCfThreshold, writing: Writing): Bound | 
 
 	if (threshold.kind === "formula" || text.startsWith("=")) return formulaOf(text, writing)
 
-	const entry = readEntry(text, false, writing.document.date1904, writing.locale, entryYear(writing.document))
+	const entry = readEntry(text, false, writing.document.dateBase, writing.locale, entryYear(writing.document))
 
 	if (entry.type !== "number") return { refused: "formula" }
 	if ((threshold.kind === "percent" || threshold.kind === "percentile") && (entry.value < 0 || entry.value > 100))
