@@ -1,5 +1,5 @@
 import { type PartBytes } from "../../opc/index"
-import { parseXml, type XmlDocument } from "../../xml/index"
+import { decodeUtf8, encodeUtf8, NodeKind, parseXml, type XmlDocument } from "../../xml/index"
 import { capBefore, isAttachedCap } from "../dropCap"
 import { OdtWriteRefusal } from "./emit"
 import {
@@ -10,10 +10,12 @@ import {
 	noteNumberingOf,
 	notesKey,
 	sectionNotes,
+	StyleChains,
+	unwrittenCarrier,
 	type NoteNumbering,
 	type NotesNumbering
 } from "./meaning"
-import { BODY_PART, OdtPlan, type Segment } from "./plan"
+import { BODY_PART, indexOf, OdtPlan, type Segment } from "./plan"
 
 // The edited WordprocessingML package as the docx writer wrote it, read against the translation it was made from.
 
@@ -32,6 +34,7 @@ export const IGNORED_PARTS = new Set([
 // Header and footer parts: written into styles.xml's master pages (OdtWrite.writeStories).
 const STORY_PART = /^word\/(header|footer)\d+\.xml$|^word\/_rels\/(header|footer)\d+\.xml\.rels$/u
 const MEDIA_FOLDER = "word/media/"
+const BOOKMARK_START = encodeUtf8("bookmarkStart")
 const NOTE_PARTS = new Set(["word/footnotes.xml", "word/endnotes.xml", "word/comments.xml"])
 // Their links and pictures: read with them (partRelationships).
 const NOTE_RELS = new Set([...NOTE_PARTS].map(relsPartOf))
@@ -62,6 +65,21 @@ export function sameBlock(tDoc: XmlDocument, t: number, eDoc: XmlDocument, e: nu
 	const eCap = capBefore(eDoc, e)
 
 	return tCap < 0 || eCap < 0 ? tCap === eCap : equalBytes(tDoc.raw(tCap), eDoc.raw(eCap))
+}
+
+const SECTION_BREAK = /<w:sectPr(?:\s[^>]*)?(?:\/>|>.*?<\/w:sectPr>)/su
+export const NO_PROPERTIES = /<w:pPr(?:\/>|><\/w:pPr>)/u
+
+// Whether an edited paragraph is a translated one but for the section break it ends with, of which its element says nothing.
+export function sameButBreak(tDoc: XmlDocument, t: number, eDoc: XmlDocument, e: number): boolean {
+	if (sameBlock(tDoc, t, eDoc, e)) return true
+	if (t < 0 || e < 0 || tDoc.localName(t) !== "p" || eDoc.localName(e) !== "p") return false
+	if ((!endsSection(tDoc, t) && !endsSection(eDoc, e)) || capBefore(tDoc, t) >= 0 || capBefore(eDoc, e) >= 0) return false
+
+	const bare = (document: XmlDocument, block: number): string =>
+		decodeUtf8(document.raw(block)).replace(SECTION_BREAK, "").replace(NO_PROPERTIES, "")
+
+	return bare(tDoc, t) === bare(eDoc, e)
 }
 
 export function bodyOf(document: XmlDocument): number {
@@ -211,7 +229,7 @@ export function settingsOf(document: XmlDocument): DocumentSettings {
 }
 
 // Notes, comments and others by w:id, as the bytes of their elements.
-function byId(document: XmlDocument | undefined): Map<string, { node: number; bytes: Uint8Array }> {
+export function byId(document: XmlDocument | undefined): Map<string, { node: number; bytes: Uint8Array }> {
 	const out = new Map<string, { node: number; bytes: Uint8Array }>()
 
 	if (document === undefined) return out
@@ -319,6 +337,11 @@ export interface WriteMode {
 	// The page style every section starts at named anew, whatever break of the source each of its own was: for a save
 	// that did not go through pairing them.
 	readonly eachSection: boolean
+	// Headers and footers the edit left are written anew too, where they can be: for a save whose sections read back
+	// otherwise, the styles of their paragraphs having changed.
+	readonly stories?: boolean
+	// The save is made without what may be written anew of an edit but need not: for one that was refused with it.
+	readonly plain?: boolean
 }
 
 export interface WriteResult {
@@ -362,8 +385,8 @@ export class EditedDocument {
 	readonly changedStyles = new Map<string, { before: number; after: number }>()
 	// Edited blocks written though their bytes are as they were (a paragraph a section now starts at).
 	readonly forced = new Set<number>()
-	// Those of them a bookmark started before them starts at now.
-	readonly bookmarked = new Set<number>()
+	// Those of them written whole, not their start tag alone: a bookmark started before them starts at them now.
+	readonly rewritten = new Set<number>()
 	// Edited paragraphs that start a page style (a new section): the master page to name, "" for none.
 	readonly masters = new Map<number, string>()
 	// Those that restart the page numbering there (style:page-number): the number, or "auto" for none.
@@ -426,21 +449,25 @@ export class EditedDocument {
 		this.eBlocks = e.blocks
 		this.tSection = t.section
 		this.eSection = e.section
-		// A bookmark started between blocks (the paragraph holding its start was deleted) starts at the next block,
-		// which is written with it.
-		let started = false
+		// A bookmark started between blocks (the paragraph holding its start was deleted) starts at the next paragraph,
+		// which is written with it, and so is what holds that one.
+		if (indexOf(eBody.bytes, BOOKMARK_START, 0) >= 0) {
+			let started = false
 
-		for (let child = eBody.firstChildElement(bodyOf(eBody)); child >= 0; child = eBody.nextSiblingElement(child)) {
-			const local = eBody.localName(child)
+			for (let node = 0; node < eBody.count; node++) {
+				if (eBody.kinds[node] !== NodeKind.Element) continue
 
-			if (local === "bookmarkStart") started = true
-			else if (local === "p" || local === "tbl") {
-				if (started) {
-					this.forced.add(child)
-					this.bookmarked.add(child)
+				const local = eBody.localName(node)
+
+				if (local === "bookmarkStart") started ||= ["body", "tc"].includes(eBody.localName(eBody.parent(node)))
+				else if (started && local === "p" && !unwrittenCarrier(eBody, node)) {
+					for (let block = node; block > 0 && eBody.localName(block) !== "body"; block = eBody.parent(block)) {
+						this.forced.add(block)
+						this.rewritten.add(block)
+					}
+
+					started = false
 				}
-
-				started = false
 			}
 		}
 
@@ -449,6 +476,7 @@ export class EditedDocument {
 		this.ePartRels = partRelationships(this.eRels, name => plan.editedPart(name))
 		this.checkParts()
 		this.checkNotes()
+		this.checkRestyled()
 
 		for (const kind of ["footnote", "endnote"] as const) {
 			const name = `word/${kind}s.xml`
@@ -563,6 +591,30 @@ export class EditedDocument {
 
 				this.changedStyles.set(after.attribute(child, "w:styleId") ?? "", { before: was, after: child })
 			}
+		}
+	}
+
+	// The paragraph styles that break the page before them, by themselves or by one they are based on, and did not.
+	readonly restarted = new Set<string>()
+
+	private checkRestyled(): void {
+		const before = this.plan.translatedXml("word/styles.xml")
+		const after = this.plan.editedXml("word/styles.xml")
+
+		if (this.changedStyles.size === 0 || before === undefined || after === undefined) return
+
+		const was = new StyleChains(before)
+		const now = new StyleChains(after)
+
+		for (let style = after.firstChildElement(after.documentElement()); style >= 0; style = after.nextSiblingElement(style)) {
+			const id = after.attribute(style, "w:styleId") ?? ""
+
+			if (after.attribute(style, "w:type") !== "paragraph" || !was.has(id)) continue
+
+			const starts = now.paragraph(id).pPr.get("pageBreakBefore")
+			const started = was.paragraph(id).pPr.get("pageBreakBefore")
+
+			if (starts?.attributes.has("val") === false && started?.attributes.has("val") !== false) this.restarted.add(id)
 		}
 	}
 
@@ -691,11 +743,8 @@ export class EditedDocument {
 
 			if (edited && (this.touchesDirty(document, block) || (cap >= 0 && this.touchesDirty(document, cap)) || this.forced.has(block)))
 				return `dirty${index}`
-			if (cap < 0) return `${fnv(bytes)}:${bytes.length}`
 
-			const capBytes = document.raw(cap)
-
-			return `${fnv(capBytes)}:${capBytes.length}+${fnv(bytes)}:${bytes.length}`
+			return cap < 0 ? rawKey(bytes) : `${rawKey(document.raw(cap))}+${rawKey(bytes)}`
 		})
 	}
 
@@ -718,6 +767,10 @@ export class EditedDocument {
 
 		return false
 	}
+}
+
+function rawKey(bytes: Uint8Array): string {
+	return `${fnv(bytes)}:${bytes.length}`
 }
 
 function styleKey(document: XmlDocument, node: number): string {

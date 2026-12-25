@@ -6,6 +6,7 @@ import {
 	enhancedOutline,
 	GeometryError,
 	HMM_PER_PT,
+	numbersOf,
 	pointsPath,
 	viewBoxOf,
 	type SubPath,
@@ -31,6 +32,9 @@ import { NodeKind, type XmlDocument } from "../xml/index"
 // With optimal wrapping (style:wrap="dynamic"), LibreOffice flows text beside a frame only into a gap at least
 // this wide (2 cm; measured over UNO: 1.99 cm stays empty, 2.01 cm takes text). Parallel wrapping fills any gap.
 export const MIN_WRAP_WIDTH = (2 / 2.54) * 72
+
+// What a drawing's wp:anchor relativeHeight is above its draw:z-index.
+export const Z_ORDER_OFFSET = 2
 
 const DRAWINGML_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 const RELATIONSHIPS_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -271,24 +275,21 @@ export class Frames {
 
 					if (name === "draw:g" && this.members === undefined) {
 						const attributes = translator.attributes(node)
+						const placed = placedBy(placing?.attributes, attributes)
 
-						if (attributes.get("text:anchor-type") === "as-char") return this.apart(() => this.group(node))
+						if (drawsAsOne(translator, node, own => this.graphicOf(own).attributes, context === "paragraph" && !placed))
+							return this.apart(() => this.group(node))
 
-						if (placing === undefined || (!placing.attributes.has("text:anchor-type") && attributes.has("text:anchor-type"))) {
+						if (!placed) {
 							let properties = this.graphicOf(attributes).attributes
 
-							// An aligned group is placed by its bounds: as one drawing, which the writer keeps as the source has it but
-							// refuses changed. One among the page's blocks (the writer counts a drawing for each member) or one whose
-							// text could not be saved stays its members, at the positions they state.
-							if (isAligned(properties)) {
-								if (context === "paragraph" && this.savesText(node)) return this.apart(() => this.group(node))
-
+							// An aligned group that is not one drawing: its members are at the positions they state.
+							if (isAligned(properties))
 								properties = new Map([
 									...properties,
 									["style:horizontal-pos", "from-left"],
 									["style:vertical-pos", "from-top"]
 								])
-							}
 
 							// The side optimal wrapping takes follows the page's width, and where that changes the writer states the
 							// side shown for a source element of one drawing only: members leave both sides to the text.
@@ -354,47 +355,6 @@ export class Frames {
 			this.members = members
 			this.placing = placing
 		}
-	}
-
-	// Whether text typed in group `node`, read as one drawing, can be saved: the writer writes only the text of a text box
-	// that no other member's text is beside. A group whose members are shapes with empty text counts as one without text:
-	// those then have none to type in (shape).
-	private savesText(node: number): boolean {
-		const translator = this.translator
-		const document = translator.document
-		const stack = [node]
-		let boxes = 0
-		let shapes = 0
-		let filled = false
-
-		for (let at = stack.pop(); at !== undefined; at = stack.pop()) {
-			for (let child = document.firstChildElement(at); child >= 0; child = document.nextSiblingElement(child)) {
-				const name = translator.name(child)
-
-				if (name === "draw:text-box") {
-					boxes++
-				} else if (name === "text:p" || name === "text:h" || name === "text:list") {
-					shapes++
-					filled ||= !this.blank(child)
-				} else if (name.startsWith("draw:")) {
-					stack.push(child)
-				}
-			}
-		}
-
-		return boxes === 0 ? !filled : boxes === 1 && shapes === 0
-	}
-
-	// Whether element `node` of a shape's text holds neither text nor a drawing.
-	private blank(node: number): boolean {
-		const { document } = this.translator
-
-		if (document.textContent(node).trim() !== "") return false
-
-		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
-			if (this.translator.name(child).startsWith("draw:") || !this.blank(child)) return false
-
-		return true
 	}
 
 	private graphicOf(attributes: ReadonlyMap<string, string>): OdfProperties {
@@ -667,7 +627,7 @@ export class Frames {
 		const vertical = this.vertical(placement)
 		const wrap = this.wrap(placement, wrapMode)
 
-		return `<w:r><w:drawing><wp:anchor distT="${margin("top")}" distB="${margin("bottom")}" distL="${margin("left")}" distR="${margin("right")}" simplePos="0" relativeHeight="${Math.max(0, placement.zIndex) + 2}" behindDoc="${wrapMode === "run-through" && background ? 1 : 0}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/>${horizontal}${vertical}<wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>${wrap}${docPr}${graphic}</wp:anchor></w:drawing></w:r>`
+		return `<w:r><w:drawing><wp:anchor distT="${margin("top")}" distB="${margin("bottom")}" distL="${margin("left")}" distR="${margin("right")}" simplePos="0" relativeHeight="${Math.max(0, placement.zIndex) + Z_ORDER_OFFSET}" behindDoc="${wrapMode === "run-through" && background ? 1 : 0}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/>${horizontal}${vertical}<wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>${wrap}${docPr}${graphic}</wp:anchor></w:drawing></w:r>`
 	}
 
 	private horizontal(placement: Placement): string {
@@ -837,7 +797,7 @@ export class Frames {
 			return this.drawing(placement, this.shapeGraphic(placement, '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>', textBox, true))
 		}
 
-		if (image !== undefined) return this.drawing(placement, this.picture(placement, image))
+		if (image !== undefined) return this.drawing(placement, this.picture(placement, image, object !== undefined))
 
 		if (unsupported && object === undefined) translator.lossy("unsupportedImage")
 
@@ -875,7 +835,8 @@ export class Frames {
 		return part
 	}
 
-	private picture(placement: Placement, source: string): string {
+	// `object`: the picture shows an embedded object, which ODF can neither turn nor crop (locked so, a:picLocks).
+	private picture(placement: Placement, source: string, object: boolean): string {
 		const translator = this.translator
 		const properties = placement.graphic.attributes
 		const part = this.partOf(source)
@@ -903,7 +864,7 @@ export class Frames {
 
 		const id = translator.id()
 
-		return `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${id}" name="${esc(placement.name || `Image ${id}`)}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"${alpha === "" ? "/>" : `>${alpha}</a:blip>`}${crop ?? ""}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm${rot}${flipH}${flipV}><a:off x="0" y="0"/><a:ext cx="${emu(placement.width)}" cy="${emu(placement.height)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${this.pictureLine(placement)}</pic:spPr></pic:pic></a:graphicData></a:graphic>`
+		return `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${id}" name="${esc(placement.name || `Image ${id}`)}"/>${object ? '<pic:cNvPicPr><a:picLocks noRot="1" noCrop="1"/></pic:cNvPicPr>' : "<pic:cNvPicPr/>"}</pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"${alpha === "" ? "/>" : `>${alpha}</a:blip>`}${crop ?? ""}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm${rot}${flipH}${flipV}><a:off x="0" y="0"/><a:ext cx="${emu(placement.width)}" cy="${emu(placement.height)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${this.pictureLine(placement)}</pic:spPr></pic:pic></a:graphicData></a:graphic>`
 	}
 
 	// A wps:wsp: geometry, fill and line from the graphic style, text from `textNode`'s blocks.
@@ -1095,41 +1056,31 @@ export class Frames {
 
 	private shape(node: number, name: string, context: "paragraph" | "page"): string {
 		const translator = this.translator
-		const document = translator.document
 		const attributes = translator.attributes(node)
 		let placement = this.placement(node, attributes, context)
 		let geometry = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
-		let paths: SubPath[] | undefined
-		let viewBox: ViewBox = viewBoxOf(attributes.get("svg:viewBox"), placement.width * HMM_PER_PT, placement.height * HMM_PER_PT, true)
-		let mirrorX = false
-		let mirrorY = false
 		let textPath = false
 		let flips: { readonly h: boolean; readonly v: boolean } | undefined
-		// An outline that does not evaluate (undefined) leaves the shape its box, with its text.
-		const outlined = <T>(read: () => T): T | undefined => {
-			try {
-				return read()
-			} catch (error) {
-				if (!(error instanceof GeometryError)) throw error
+		let own: OwnOutline | undefined
+		let unread = false
 
-				translator.lossy("shapeApproximated")
+		try {
+			own = ownOutline(translator, node, placement)
+		} catch (error) {
+			if (!(error instanceof GeometryError)) throw error
 
-				return undefined
-			}
+			// The shape shows its box, with its text.
+			translator.lossy("shapeApproximated")
+			unread = true
 		}
 
 		switch (name) {
 			case "draw:custom-shape": {
-				let enhanced = -1
-
-				for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
-					if (translator.name(child) === "draw:enhanced-geometry") enhanced = child
-				}
+				const enhanced = enhancedOf(translator, node)
 
 				if (enhanced < 0) break
 
 				const geometryAttributes = translator.attributes(enhanced)
-				const path = geometryAttributes.get("draw:enhanced-path") ?? geometryAttributes.get("drawooo:enhanced-path")
 
 				// Fontwork: the path is what the text follows, not a drawn outline. The text shows plainly.
 				if (geometryAttributes.get("draw:text-path") === "true") {
@@ -1139,48 +1090,29 @@ export class Frames {
 					break
 				}
 
-				mirrorX = geometryAttributes.get("draw:mirror-horizontal") === "true"
-				mirrorY = geometryAttributes.get("draw:mirror-vertical") === "true"
+				if (own !== undefined) break
 
-				const type = geometryAttributes.get("draw:type") ?? ""
-				const typeModifiers = (geometryAttributes.get("draw:modifiers") ?? "")
-					.trim()
-					.split(/\s+/u)
-					.filter(item => item !== "")
-					.map(item => Number(item) || 0)
-				// A DrawingML preset by its own name (LibreOffice's "ooxml-" types): the preset it is, its outline the
-				// preset's (the path it carries is that outline evaluated).
-				const named = type.startsWith("ooxml-")
-					? presetOfOdfType(type, typeModifiers, placement.width, placement.height)
-					: undefined
+				const mirrorX = geometryAttributes.get("draw:mirror-horizontal") === "true"
+				const mirrorY = geometryAttributes.get("draw:mirror-vertical") === "true"
 
-				if (path !== undefined && named === undefined) {
-					const equations = new Map<string, string>()
+				if (unread) {
+					flips = { h: mirrorX, v: mirrorY }
 
-					for (let child = document.firstChildElement(enhanced); child >= 0; child = document.nextSiblingElement(child)) {
-						if (translator.name(child) !== "draw:equation") continue
-
-						const equation = translator.attributes(child)
-						const equationName = equation.get("draw:name")
-						const formula = equation.get("draw:formula")
-
-						if (equationName !== undefined && formula !== undefined) equations.set(equationName, formula)
-					}
-
-					const { width, height } = placement
-					const outline = outlined(() => enhancedOutline(geometryAttributes, equations, width, height))
-
-					if (outline === undefined) flips = { h: mirrorX, v: mirrorY }
-					else ({ paths, viewBox } = outline)
-				} else {
-					// The outline the type draws (§19.145), as the DrawingML preset it is, mirrored as the shape says.
-					const preset = named ?? presetOfOdfType(type, typeModifiers, placement.width, placement.height)
-
-					if (preset === undefined) translator.lossy("shapeApproximated")
-
-					geometry = presetGeometry(preset?.preset ?? "rect", preset?.guides ?? [])
-					flips = { h: mirrorX, v: preset?.invertsV === true ? !mirrorY : mirrorY }
+					break
 				}
+
+				// The outline the type draws (§19.145), as the DrawingML preset it is, mirrored as the shape says.
+				const preset = presetOfOdfType(
+					geometryAttributes.get("draw:type") ?? "",
+					modifiersOf(geometryAttributes),
+					placement.width,
+					placement.height
+				)
+
+				if (preset === undefined) translator.lossy("shapeApproximated")
+
+				geometry = presetGeometry(preset?.preset ?? "rect", preset?.guides ?? [])
+				flips = { h: mirrorX, v: preset?.invertsV === true ? !mirrorY : mirrorY }
 
 				break
 			}
@@ -1203,36 +1135,14 @@ export class Frames {
 			case "draw:measure": {
 				if (name !== "draw:line") translator.lossy("shapeApproximated")
 
-				const x1 = parseLength(attributes.get("svg:x1")) ?? 0
-				const y1 = parseLength(attributes.get("svg:y1")) ?? 0
-				const x2 = parseLength(attributes.get("svg:x2")) ?? 0
-				const y2 = parseLength(attributes.get("svg:y2")) ?? 0
+				const { x1, y1, x2, y2 } = lineEnds(attributes)
 
 				placement = { ...placement, x: Math.min(x1, x2), y: Math.min(y1, y2), width: Math.abs(x2 - x1), height: Math.abs(y2 - y1) }
-				viewBox = {
-					left: Math.min(x1, x2),
-					top: Math.min(y1, y2),
-					width: Math.max(Math.abs(x2 - x1), 1e-6),
-					height: Math.max(Math.abs(y2 - y1), 1e-6)
-				}
-				paths = [
-					{
-						segments: [
-							{ kind: "M", x: x1, y: y1 },
-							{ kind: "L", x: x2, y: y2 }
-						],
-						fill: false,
-						stroke: true
-					}
-				]
 				break
 			}
 			case "draw:polyline":
 			case "draw:polygon":
-				paths = outlined(() => pointsPath(attributes.get("draw:points") ?? "", name === "draw:polygon"))
-				break
 			case "draw:path":
-				paths = outlined(() => drawingPath(attributes.get("svg:d") ?? ""))
 				break
 			default:
 				translator.lossy("shapeApproximated")
@@ -1240,29 +1150,20 @@ export class Frames {
 
 		// LibreOffice mirrors a custom shape (draw:mirror-*) after its draw:transform turns it, DrawingML before:
 		// under one mirror the turn reads the other way.
-		if (mirrorX !== mirrorY && placement.rotation !== 0) placement = { ...placement, rotation: 360 - placement.rotation }
+		if (placement.rotation !== 0 && turnsBackwards(translator, node)) placement = { ...placement, rotation: 360 - placement.rotation }
 
-		// Text inside the shape (text:p, text:list children).
-		let hasText = false
-		let filled = false
-
-		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
-			const childName = translator.name(child)
-
-			if (childName !== "text:p" && childName !== "text:h" && childName !== "text:list") continue
-
-			hasText = true
-			filled ||= !this.blank(child)
-		}
-
+		const text = textIn(translator, node)
 		// What is typed in a shape of a group read as one drawing cannot be saved (savesText): an empty one offers no text.
-		const textNode = hasText && (filled || this.members === undefined) ? node : -1
+		const textNode = text.length > 0 && (this.members === undefined || text.some(child => !blank(translator, child))) ? node : -1
 
-		if (paths !== undefined) {
+		if (own !== undefined) {
+			const { paths, mirrorX, mirrorY } = own
+			let { viewBox } = own
+
 			// LibreOffice wraps text around what a shape draws, its path and stroke, not its frame (measured): an
 			// anchored shape without text or rotation is placed as its path's bounds.
 			const drawn =
-				hasText || placement.rotation !== 0 || placement.anchorType === "as-char"
+				text.length > 0 || placement.rotation !== 0 || placement.anchorType === "as-char"
 					? undefined
 					: drawnBounds(paths, viewBox, placement, mirrorX, mirrorY !== placement.flipV)
 
@@ -1271,8 +1172,7 @@ export class Frames {
 				viewBox = drawn.viewBox
 			}
 
-			if (placement.graphic.attributes.get("draw:stroke") !== "none" && placement.anchorType !== "as-char")
-				placement = { ...placement, reach: (parseLength(placement.graphic.attributes.get("svg:stroke-width")) ?? 0) / 2 }
+			if (placement.anchorType !== "as-char") placement = { ...placement, reach: strokeReach(placement.graphic.attributes) }
 
 			geometry = customGeometry({ ...viewBox, paths }, mirrorX, mirrorY)
 		}
@@ -1296,9 +1196,286 @@ function borderSide(value = "none"): { readonly width: number; readonly hex: str
 	return { width, hex: color(parts.find(part => part.startsWith("#"))) ?? "000000", solid: parts.includes("solid") }
 }
 
+// Whether the group a drawing is in places it: `outer`, the attributes of the outermost anchored group around it.
+export function placedBy(outer: ReadonlyMap<string, string> | undefined, attributes: ReadonlyMap<string, string>): boolean {
+	return outer !== undefined && (outer.has("text:anchor-type") || !attributes.has("text:anchor-type"))
+}
+
 // Whether style:horizontal-pos or style:vertical-pos aligns to the reference area (not at svg:x, svg:y).
-function isAligned(properties: ReadonlyMap<string, string>): boolean {
+export function isAligned(properties: ReadonlyMap<string, string>): boolean {
 	return ALIGNED.has(properties.get("style:horizontal-pos") ?? "") || ALIGNED.has(properties.get("style:vertical-pos") ?? "")
+}
+
+// A shape's element and those in it: the translator's, or a source element the writer changes.
+export interface ShapeReader {
+	readonly document: XmlDocument
+	name(node: number): string
+	attributes(node: number): ReadonlyMap<string, string>
+}
+
+interface Size {
+	readonly width: number
+	readonly height: number
+}
+
+export interface Placed extends Size {
+	readonly x: number
+	readonly y: number
+}
+
+interface OwnOutline {
+	readonly paths: readonly SubPath[]
+	readonly viewBox: ViewBox
+	readonly mirrorX: boolean
+	readonly mirrorY: boolean
+}
+
+// The draw:enhanced-geometry of a custom shape, or -1.
+function enhancedOf(reader: ShapeReader, node: number): number {
+	const document = reader.document
+	let enhanced = -1
+
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
+		if (reader.name(child) === "draw:enhanced-geometry") enhanced = child
+
+	return enhanced
+}
+
+function modifiersOf(geometry: ReadonlyMap<string, string>): number[] {
+	return (geometry.get("draw:modifiers") ?? "")
+		.trim()
+		.split(/\s+/u)
+		.filter(item => item !== "")
+		.map(item => Number(item) || 0)
+}
+
+// The text of a shape: its text:p, text:h and text:list children.
+function textIn(reader: ShapeReader, node: number): number[] {
+	const { document } = reader
+	const out: number[] = []
+
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+		const name = reader.name(child)
+
+		if (name === "text:p" || name === "text:h" || name === "text:list") out.push(child)
+	}
+
+	return out
+}
+
+export function holdsText(reader: ShapeReader, node: number): boolean {
+	return textIn(reader, node).length > 0
+}
+
+// Whether element `node` of a shape's text holds neither text nor a drawing.
+function blank(reader: ShapeReader, node: number): boolean {
+	const { document } = reader
+
+	if (document.textContent(node).trim() !== "") return false
+
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
+		if (reader.name(child).startsWith("draw:") || !blank(reader, child)) return false
+
+	return true
+}
+
+// Whether text typed in group `node`, read as one drawing, can be saved: the writer writes only the text of a text box
+// that no other member's text is beside. A group whose members are shapes with empty text counts as one without text:
+// those then have none to type in (Frames.shape).
+function savesText(reader: ShapeReader, node: number): boolean {
+	const { document } = reader
+	const stack = [node]
+	let boxes = 0
+	let shapes = 0
+	let filled = false
+
+	for (let at = stack.pop(); at !== undefined; at = stack.pop()) {
+		const text = textIn(reader, at)
+
+		shapes += text.length
+		filled ||= text.some(child => !blank(reader, child))
+
+		for (let child = document.firstChildElement(at); child >= 0; child = document.nextSiblingElement(child)) {
+			const name = reader.name(child)
+
+			if (name === "draw:text-box") boxes++
+			else if (name.startsWith("draw:")) stack.push(child)
+		}
+	}
+
+	return boxes === 0 ? !filled : boxes === 1 && shapes === 0
+}
+
+// Whether group `node` is read as one drawing, not as its members: anchored as a character, or aligned, which places it
+// by its bounds. An aligned one among the page's blocks, in a group that places it (both not `inText`) or whose text could
+// not be saved stays its members. `graphicOf`: the graphic properties of an element of these attributes.
+export function drawsAsOne(
+	reader: ShapeReader,
+	node: number,
+	graphicOf: (attributes: ReadonlyMap<string, string>) => ReadonlyMap<string, string>,
+	inText: boolean
+): boolean {
+	const attributes = reader.attributes(node)
+
+	return attributes.get("text:anchor-type") === "as-char" || (inText && isAligned(graphicOf(attributes)) && savesText(reader, node))
+}
+
+// The ends of a draw:line, draw:connector or draw:measure, in points.
+export function lineEnds(attributes: ReadonlyMap<string, string>): Record<"x1" | "y1" | "x2" | "y2", number> {
+	const at = (name: string): number => parseLength(attributes.get(name)) ?? 0
+
+	return { x1: at("svg:x1"), y1: at("svg:y1"), x2: at("svg:x2"), y2: at("svg:y2") }
+}
+
+// The outline of its own a shape of this size draws; undefined for one drawn as a preset (its named type, a rectangle,
+// an ellipse) or not at all. Throws a GeometryError for one that does not evaluate.
+function ownOutline(reader: ShapeReader, node: number, size: Size): OwnOutline | undefined {
+	const { document } = reader
+	const attributes = reader.attributes(node)
+	const drawn = (paths: readonly SubPath[]): OwnOutline => ({
+		paths,
+		viewBox: viewBoxOf(attributes.get("svg:viewBox"), size.width * HMM_PER_PT, size.height * HMM_PER_PT, true),
+		mirrorX: false,
+		mirrorY: false
+	})
+
+	switch (reader.name(node)) {
+		case "draw:custom-shape": {
+			const enhanced = enhancedOf(reader, node)
+
+			if (enhanced < 0) return undefined
+
+			const geometry = reader.attributes(enhanced)
+			const path = geometry.get("draw:enhanced-path") ?? geometry.get("drawooo:enhanced-path")
+			const type = geometry.get("draw:type") ?? ""
+
+			if (path === undefined || geometry.get("draw:text-path") === "true") return undefined
+			// A DrawingML preset by its own name (LibreOffice's "ooxml-" types): the preset it is, its outline the
+			// preset's (the path it carries is that outline evaluated).
+			if (type.startsWith("ooxml-") && presetOfOdfType(type, modifiersOf(geometry), size.width, size.height) !== undefined)
+				return undefined
+
+			const equations = new Map<string, string>()
+
+			for (let child = document.firstChildElement(enhanced); child >= 0; child = document.nextSiblingElement(child)) {
+				if (reader.name(child) !== "draw:equation") continue
+
+				const equation = reader.attributes(child)
+				const name = equation.get("draw:name")
+				const formula = equation.get("draw:formula")
+
+				if (name !== undefined && formula !== undefined) equations.set(name, formula)
+			}
+
+			const { paths, viewBox } = enhancedOutline(geometry, equations, size.width, size.height)
+
+			return {
+				paths,
+				viewBox,
+				mirrorX: geometry.get("draw:mirror-horizontal") === "true",
+				mirrorY: geometry.get("draw:mirror-vertical") === "true"
+			}
+		}
+		case "draw:line":
+		case "draw:connector":
+		case "draw:measure": {
+			const { x1, y1, x2, y2 } = lineEnds(attributes)
+
+			return {
+				paths: [
+					{
+						segments: [
+							{ kind: "M", x: x1, y: y1 },
+							{ kind: "L", x: x2, y: y2 }
+						],
+						fill: false,
+						stroke: true
+					}
+				],
+				viewBox: {
+					left: Math.min(x1, x2),
+					top: Math.min(y1, y2),
+					width: Math.max(Math.abs(x2 - x1), 1e-6),
+					height: Math.max(Math.abs(y2 - y1), 1e-6)
+				},
+				mirrorX: false,
+				mirrorY: false
+			}
+		}
+		case "draw:polyline":
+		case "draw:polygon":
+			return drawn(pointsPath(attributes.get("draw:points") ?? "", reader.name(node) === "draw:polygon"))
+		case "draw:path":
+			return drawn(drawingPath(attributes.get("svg:d") ?? ""))
+		default:
+			return undefined
+	}
+}
+
+// The share of its frame what a shape of an outline of its own draws takes at a size: such a shape, floating, unturned and
+// without text, is placed as that. The whole frame for any other.
+export function drawnShare(reader: ShapeReader, node: number, size: Size, flipV: boolean): Placed {
+	const whole = { x: 0, y: 0, width: 1, height: 1 }
+
+	try {
+		const own = ownOutline(reader, node, size)
+
+		return own === undefined
+			? whole
+			: (drawnBounds(own.paths, own.viewBox, whole, own.mirrorX, own.mirrorY !== flipV)?.placement ?? whole)
+	} catch (error) {
+		if (!(error instanceof GeometryError)) throw error
+
+		return whole
+	}
+}
+
+// The svg:viewBox that holds only what a shape of an outline of its own draws, for a frame of the size it draws, and the
+// element that has it. Undefined where there is none (a flat outline, sub-paths of several sizes).
+export function drawnViewBox(
+	reader: ShapeReader,
+	node: number,
+	size: Size
+): { readonly node: number; readonly viewBox: string } | undefined {
+	const own = ownOutline(reader, node, size)
+	const drawn = own === undefined ? undefined : drawnBounds(own.paths, own.viewBox, { x: 0, y: 0, width: 1, height: 1 }, false, false)
+
+	if (own === undefined || drawn === undefined) return undefined
+
+	const enhanced = reader.name(node) === "draw:custom-shape" ? enhancedOf(reader, node) : -1
+	// In an empty view box the path's numbers count in the size of each sub-path, where it has one (enhancedOutline).
+	const sizes = enhanced < 0 ? [] : numbersOf(reader.attributes(enhanced).get("drawooo:sub-view-size"))
+	const [width = own.viewBox.width, height = own.viewBox.height] = sizes
+
+	if (sizes.some((value, k) => value !== (k % 2 === 0 ? width : height))) return undefined
+
+	const across = width / own.viewBox.width
+	const down = height / own.viewBox.height
+	const box = [
+		(drawn.viewBox.left - own.viewBox.left) * across + own.viewBox.left,
+		(drawn.viewBox.top - own.viewBox.top) * down + own.viewBox.top,
+		drawn.viewBox.width * across,
+		drawn.viewBox.height * down
+	].map(Math.round)
+
+	return (box[2] ?? 0) > 0 && (box[3] ?? 0) > 0 ? { node: enhanced < 0 ? node : enhanced, viewBox: box.join(" ") } : undefined
+}
+
+// How far the stroke of an outline of its own reaches past it: what text wrapping around it keeps off too. One not
+// stated is drawn (Frames.line).
+export function strokeReach(graphic: ReadonlyMap<string, string>): number {
+	return graphic.get("draw:stroke") === "none" ? 0 : (parseLength(graphic.get("svg:stroke-width")) ?? 0) / 2
+}
+
+// Whether a custom shape is mirrored on one axis alone (draw:mirror-*), where its turn reads the other way.
+export function turnsBackwards(reader: ShapeReader, node: number): boolean {
+	const enhanced = reader.name(node) === "draw:custom-shape" ? enhancedOf(reader, node) : -1
+	const geometry = enhanced < 0 ? undefined : reader.attributes(enhanced)
+
+	return (
+		geometry?.get("draw:text-path") !== "true" &&
+		(geometry?.get("draw:mirror-horizontal") === "true") !== (geometry?.get("draw:mirror-vertical") === "true")
+	)
 }
 
 // A line end (draw:marker-start/-end, Part 3 §20.164) as the DrawingML arrowhead (§20.1.10.33 ST_LineEndType) its
@@ -1380,12 +1557,12 @@ function srcRect(clip: string | undefined, size: PictureSize | undefined): strin
 function drawnBounds(
 	paths: readonly SubPath[],
 	viewBox: ViewBox,
-	placement: Placement,
+	placement: Placed,
 	mirrorX: boolean,
 	mirrorY: boolean
 ):
 	| {
-			readonly placement: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+			readonly placement: Placed
 			readonly viewBox: ViewBox
 	  }
 	| undefined {

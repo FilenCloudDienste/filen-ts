@@ -9,7 +9,7 @@ import { decodeUtf8, encodeUtf8 } from "@filen/office/core/xml"
 import { bytesSource, ZipArchive } from "@filen/office/core/opc"
 import { odtBytes } from "./odtFixtures"
 import { editOdt, paragraphAt, saveOdt } from "./odtWriteFixtures"
-import { paragraphs } from "./rtfWriteFixtures"
+import { PNG, paragraphs } from "./rtfWriteFixtures"
 import { budget, cpuMs } from "./timing"
 
 // The largest corpus ODT (14 MB, pictures mostly) read, proved and saved where the web runs it (the docx worker):
@@ -25,6 +25,10 @@ const LISTED = 10_000
 const LIST_MS = 2500
 // Rows of four cells in one table.
 const ROWS = 3000
+// Pictures, their bound (three times what they take), and automatic styles of each of two families.
+const PICTURES = 2000
+const PICTURES_MS = 1200
+const STYLES = 4000
 
 function turns(): {
 	turns: { signal: { aborted: boolean }; slicing: { sliceMs: number; now: () => number; pause: () => Promise<void> } }
@@ -190,6 +194,47 @@ describe("ODT writer on many blocks", () => {
 		expect(content.match(/<table:table-row>/gu)).toHaveLength(ROWS + 1)
 		expect(proveMs).toBeLessThan(budget(3000))
 		expect(saveMs).toBeLessThan(budget(3000))
+	})
+
+	it("writes grouped and moved pictures without reading the automatic styles for each", { timeout: 120_000 }, async () => {
+		const styles = Array.from(
+			{ length: STYLES },
+			(_unused, k) =>
+				`<style:style style:name="T${k}" style:family="text"><style:text-properties fo:font-size="${8 + (k % 40)}pt"/></style:style><style:style style:name="fr${k}" style:family="graphic"><style:graphic-properties style:wrap="parallel" style:horizontal-pos="from-left" style:horizontal-rel="paragraph" style:vertical-pos="from-top" style:vertical-rel="paragraph"/></style:style>`
+		).join("")
+		const frame = (k: number, place: string): string =>
+			`<draw:frame draw:style-name="fr${k % STYLES}" draw:name="Image${k}" ${place} svg:y="0cm" svg:width="1cm" svg:height="1cm"><draw:image xlink:href="Pictures/a.png"/></draw:frame>`
+		const grouped = Array.from(
+			{ length: PICTURES / 2 },
+			(_unused, k) =>
+				`<text:p>One <draw:g text:anchor-type="paragraph" draw:style-name="fr${k}">${frame(k * 2, 'svg:x="0cm"')}${frame(k * 2 + 1, 'svg:x="2cm"')}</draw:g></text:p>`
+		).join("")
+		const plain = Array.from(
+			{ length: PICTURES },
+			(_unused, k) => `<text:p>One ${frame(k, 'text:anchor-type="paragraph" svg:x="0cm"')}</text:p>`
+		).join("")
+		const open = (body: string): ReturnType<typeof editOdt> =>
+			editOdt(odtBytes({ automatic: styles, body, extra: [{ name: "Pictures/a.png", data: PNG }] }), { prove: false })
+		const proved = await open(grouped)
+		let started = cpuMs()
+		const proof = await proveOdt(proved.source)
+		const proveMs = cpuMs() - started
+
+		expect(proof.locked).toHaveLength(0)
+
+		const { source } = await open(plain)
+		const translated = decodeUtf8(source.translation.parts.get("word/document.xml") as Uint8Array)
+		const moved = translated.replace(/(<wp:positionH [^>]*><wp:posOffset>)-?\d+/gu, "$1254000")
+
+		started = cpuMs()
+
+		const content = await contentOf((await writeOdt(source, { parts: new Map([["word/document.xml", encodeUtf8(moved)]]) })).bytes)
+		const saveMs = cpuMs() - started
+
+		console.log(`prove ${proveMs.toFixed(0)} ms, save ${saveMs.toFixed(0)} ms`)
+		expect(content.match(/svg:x="20pt"/gu)).toHaveLength(PICTURES)
+		expect(proveMs).toBeLessThan(budget(PICTURES_MS))
+		expect(saveMs).toBeLessThan(budget(PICTURES_MS))
 	})
 
 	it("puts a column in a long table with double lines about as fast as in one with single lines", { timeout: 240_000 }, async () => {
