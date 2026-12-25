@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { bytesSource, ZipArchive } from "@filen/office/core/opc"
 import type { DeckOp, InsertedImage } from "../core/presentation/edit/ops"
-import type { Effect, FillProps, LineProps, ShapeNode, SlideRef } from "../core/presentation/model"
+import type { Effect, FillProps, Geometry, LineProps, ShapeNode, SlideRef } from "../core/presentation/model"
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { review } from "../dom/presentation/engine/review"
 import { modelVsFile, reopened } from "./modelVsFile"
@@ -224,7 +224,7 @@ describe("Format Shape effects", () => {
 
 		await command(d, { family: "shape", kind: "patchEffects", target, kinds: ["glow"], effects: [GLOW] })
 
-		expect((await shapeOf(d, "Shadowed")).shape.props?.effects?.effects).toEqual([SHADOW, GLOW])
+		expect((await shapeOf(d, "Shadowed")).shape.props?.effects?.effects).toEqual([GLOW, SHADOW])
 
 		await command(d, { family: "shape", kind: "patchEffects", target, kinds: ["outerShdw", "innerShdw", "prstShdw"], effects: [] })
 
@@ -237,6 +237,40 @@ describe("Format Shape effects", () => {
 		expect(await d.undo()).toMatchObject({ ok: true })
 		expect((await shapeOf(d, "Shadowed")).shape.props?.effects).toBeUndefined()
 	})
+
+	const FAMILIES: readonly Effect[] = [
+		SHADOW,
+		GLOW,
+		{ kind: "softEdge", rad: 31_750 },
+		{ kind: "reflection", blurRad: 6350, stA: 50_000, endA: 300, endPos: 35_000, dist: 0, dir: 5_400_000, sy: -100_000 }
+	]
+	const PAIRS = FAMILIES.flatMap(first => FAMILIES.filter(second => second !== first).map(second => [first, second] as const))
+
+	it.each(PAIRS.map(([first, second]) => [first.kind, second.kind, first, second] as const))(
+		"pptx: %s then %s, picked one after the other or set together, save and stay",
+		async (_first, _second, first, second) => {
+			const d = await reopened(pptxDeck(), "pptx")
+			const { slide, shape } = await shapeOf(d, "Plain")
+			const target = { slide, id: shape.id }
+			const kinds = (each: ShapeNode | undefined): string[] => (each?.props?.effects?.effects ?? []).map(effect => effect.kind)
+			const expected = [first.kind, second.kind].sort()
+
+			for (const effect of [first, second])
+				await command(d, { family: "shape", kind: "patchEffects", target, kinds: [effect.kind], effects: [effect] })
+
+			await command(d, {
+				family: "shape",
+				kind: "setProps",
+				target: { slide, id: (await shapeOf(d, "Shadowed")).shape.id },
+				props: { effects: { effects: [first, second] } }
+			})
+
+			const xml = await text(await saved(d, "pptx"), "ppt/slides/slide1.xml")
+
+			for (const kind of expected) expect(xml.split(`<a:${kind} `)).toHaveLength(3)
+			for (const name of ["Plain", "Shadowed"]) expect(kinds((await shapeOf(d, name)).shape).sort()).toEqual(expected)
+		}
+	)
 
 	it("an effect of a kind the op does not replace is refused", async () => {
 		const d = await reopened(pptxDeck(), "pptx")
@@ -343,7 +377,7 @@ describe("Format Shape effects over a theme style", () => {
 
 		await command(d, { family: "shape", kind: "patchEffects", target, kinds: ["glow"], effects: [GLOW] })
 
-		expect((await shapeOf(d, "Styled")).shape.props?.effects?.effects).toEqual([themed, GLOW])
+		expect((await shapeOf(d, "Styled")).shape.props?.effects?.effects).toEqual([GLOW, themed])
 
 		await command(d, { family: "shape", kind: "patchEffects", target, kinds: ["glow"], effects: [] })
 
@@ -584,5 +618,112 @@ describe("Format Shape on ODF shapes", () => {
 
 		expect((await shapeOf(d, "Box")).shape.props?.effects?.effects).toEqual([SHADOW])
 		await saved(d, "odp")
+	})
+})
+
+describe("What an ODP shape cannot hold", () => {
+	const ROUNDED: Geometry = { kind: "preset", preset: "roundRect", guides: [] }
+	const at = (y: number): string => `svg:x="3cm" svg:y="${String(y)}cm" svg:width="4cm" svg:height="2cm"`
+	const deck = (): Uint8Array =>
+		odpBytes({
+			automatic: `${ODP_AUTOMATIC}<style:style style:name="P1" style:family="paragraph"/>`,
+			body:
+				page(
+					`<draw:frame draw:name="Title" presentation:class="title" ${at(0)}><draw:text-box><text:p>Title</text:p></draw:text-box></draw:frame>` +
+						`<draw:frame draw:name="Text" draw:text-style-name="P1" ${at(2)}><draw:text-box><text:p>Text</text:p></draw:text-box></draw:frame>` +
+						`<draw:rect draw:name="Rect" draw:style-name="gr1" ${at(4)}/>` +
+						`<draw:ellipse draw:name="Ellipse" draw:style-name="gr1" ${at(6)}/>` +
+						`<draw:custom-shape draw:name="Box" draw:style-name="gr1" ${at(8)}><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/></draw:custom-shape>` +
+						`<draw:custom-shape draw:name="Script" draw:style-name="gr1" ${at(10)}><office:event-listeners><presentation:event-listener script:event-name="dom:click" presentation:action="execute" xlink:href="file:///bin/true"/></office:event-listeners><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/></draw:custom-shape>`
+				) + page("")
+		})
+
+	it.each(["Title", "Text", "Rect", "Ellipse"])(
+		"a new outline is refused on %s, whose element has none, and the deck still saves",
+		async name => {
+			const d = await reopened(deck(), "odp")
+			const { slide, shape } = await shapeOf(d, name)
+			const target = { slide, id: shape.id }
+
+			expect(await d.command({ family: "shape", kind: "setProps", target, props: { geometry: ROUNDED } })).toMatchObject({
+				ok: false,
+				refusal: "unsupported"
+			})
+			// The outline it has is no change.
+			await command(d, { family: "shape", kind: "setProps", target, props: { geometry: shape.props?.geometry ?? ROUNDED } })
+			await command(d, { family: "slide", kind: "hide", slides: [d.session.deck.slides[1] as SlideRef], hidden: true })
+			await saved(d, "odp")
+		}
+	)
+
+	it("a new outline is written on a custom shape and on a text box made here, and refused on a new page's placeholder", async () => {
+		const d = await reopened(deck(), "odp")
+		const { slide, shape } = await shapeOf(d, "Box")
+		const made = (id: number, ph: boolean): DeckOp => ({
+			family: "shape",
+			kind: "insert",
+			slide,
+			shape: {
+				id,
+				name: ph ? "Made placeholder" : "Made",
+				hidden: false,
+				kind: "sp",
+				...(ph ? { ph: { type: "body", idx: 9, idxWritten: true } } : { txBox: true }),
+				xfrm: { x: 360_000, y: 360_000 * id, cx: 720_000, cy: 720_000, rot: 0, flipH: false, flipV: false },
+				text: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "Made", rPr: {} }] }] }
+			}
+		})
+		const outline = async (id: number): Promise<unknown> =>
+			d.command({ family: "shape", kind: "setProps", target: { slide, id }, props: { geometry: ROUNDED } })
+
+		await command(d, made(40, false))
+		await command(d, made(41, true))
+		expect(await outline(shape.id)).toMatchObject({ ok: true })
+		expect(await outline(40)).toMatchObject({ ok: true })
+		expect(await outline(41)).toMatchObject({ ok: false, refusal: "unsupported" })
+
+		const again = await reopened(await saved(d, "odp"), "odp")
+
+		for (const name of ["Box", "Made"])
+			expect((await shapeOf(again, name)).shape.props?.geometry).toMatchObject({ kind: "preset", preset: "roundRect" })
+	})
+
+	it("an action ODF has no form for is refused; a jump and a link are written, and an undo gives a script its action back", async () => {
+		const d = await reopened(deck(), "odp")
+		const { slide, shape } = await shapeOf(d, "Box")
+		const target = { slide, id: shape.id }
+		const refusals: readonly Extract<DeckOp, { kind: "setAction" }>[] = [
+			{ family: "shape", kind: "setAction", target, trigger: "hover", action: { kind: "internal", jump: "next" } },
+			{ family: "shape", kind: "setAction", target, trigger: "click", action: { kind: "customShow", id: 0, returnAfter: false } },
+			{ family: "shape", kind: "setAction", target, trigger: "click", action: { kind: "media" } }
+		]
+
+		for (const op of refusals) expect(await d.command(op)).toMatchObject({ ok: false, refusal: "unsupported" })
+
+		expect((await d.save()).result.kind).toBe("unchanged")
+
+		const scripted = await shapeOf(d, "Script")
+		const held = structuredClone(scripted.shape.actions)
+		const script = { slide, id: scripted.shape.id }
+
+		expect(held?.click?.kind).toBe("refused")
+		await command(d, {
+			family: "shape",
+			kind: "setAction",
+			target: script,
+			trigger: "click",
+			action: { kind: "url", href: "https://filen.io" }
+		})
+		await command(d, { family: "shape", kind: "setAction", target, trigger: "click", action: { kind: "internal", jump: "next" } })
+		await command(d, { family: "shape", kind: "setAction", target, trigger: "hover", action: undefined })
+
+		const again = await reopened(await saved(d, "odp"), "odp")
+
+		expect((await shapeOf(again, "Box")).shape.actions).toEqual({ click: { kind: "internal", jump: "next" } })
+		expect((await shapeOf(again, "Script")).shape.actions?.click).toMatchObject({ kind: "url" })
+
+		while ((await shapeOf(d, "Script")).shape.actions?.click?.kind !== "refused") expect(await d.undo()).toMatchObject({ ok: true })
+
+		expect((await shapeOf(d, "Script")).shape.actions).toEqual(held)
 	})
 })

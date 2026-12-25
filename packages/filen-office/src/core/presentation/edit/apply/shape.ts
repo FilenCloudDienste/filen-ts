@@ -1,12 +1,14 @@
 import { refitGroups } from "../../groupBounds"
-import { FULL_TURN, childInParent, fittedGroupXfrm, fromParent, holdingGroups, toParent } from "../../groupSpace"
+import { FULL_TURN, childInParent, fittedGroupXfrm, fromParent, holdingGroups, toParent, withChildSpace } from "../../groupSpace"
 import type { TimeNode } from "../../../anim/model"
 import { holdMarkup, holdsEffects, timingTargets, withoutShapes } from "../../../anim/prune"
 import { matchShapes } from "./match"
+import { sameMarkup, visitSources } from "../../../pptx/sourcePath"
 import { restoreCharts } from "./chart"
 import { regluedCopies, validConnection, withGluedEnds, withoutDanglingEnds } from "./connectors"
 import { applyMotionPath, lockedPathOps } from "./motionPath"
 import { classifyHref } from "../../actions"
+import { partKey } from "../../../opc/index"
 import { motionBehaviors } from "../../../anim/motionEdit"
 import { inheritLevels, nearestGroup, resolveShape } from "../../inherit"
 import { themeOf } from "../../theme"
@@ -35,12 +37,13 @@ import { cloneModel, findShape, sameDigest } from "../changes"
 import { heldBytes, type CarriedRelationship, type DeckOp, type DuplicateCarry, type OpOf, type PastedShape, type ShapeOp } from "../ops"
 import { xmlCarries } from "../xmlText"
 import { isRefused } from "../../refusal"
+import { effectsInSchemaOrder } from "../../render/markup"
+import { landJumps, odpActionRefusal } from "../portable"
 import { checkImage, namesLostImage, registerInsertedImage, reinstateInsertedImage } from "./picture"
-import { withoutStyles } from "./design"
+import { scaleCopiedText, withoutStyles } from "./design"
 import { odpEffectsRefusal } from "../../../odp/write/styles"
 import { odpHeldLine } from "../../../odp/write/resources"
 import { sameBytes } from "../../../docx/write/bytes"
-import { sameDocument, visitSources } from "../../../pptx/sourcePath"
 import { decodeUtf8, parseXml, type XmlDocument } from "../../../xml/index"
 
 // The shape ops on the model, in place. Inverses follow ops.ts: typed values where the prior state was an edit
@@ -55,8 +58,6 @@ export interface SourceReading extends ApplyContext {
 	// `raw` (one shape element, as an inverse holds it) read as a shape of `slide`; its src names a document the
 	// session keeps for it.
 	readShape(slide: SlideNode, raw: Uint8Array): ShapeNode | Refused
-	// Pptx: the mc:AlternateContent whose branch holds a shape and no other (undefined: it is in none).
-	wrapperSource?(shape: ShapeNode): Uint8Array | undefined
 	// Whether a shape locked by proof gate 1 still moves (its xfrm proves on its own).
 	movable(shape: ShapeNode): boolean
 	// A pptx shape's own a:ln (its spPr's) as the source holds it, read as the model's type; undefined when it has none.
@@ -176,36 +177,36 @@ function rawOf(shape: ShapeNode, context: ApplyContext): Uint8Array | Refused | 
 	return heldBytes(context, shape.src)
 }
 
-// What an inverse putting a shape back holds of it: its mc:AlternateContent whole (its other branches go back with it).
-function heldSource(shape: ShapeNode, context: ApplyContext): Uint8Array | Refused | undefined {
-	return reading(context)?.wrapperSource?.(shape) ?? rawOf(shape, context)
+function sourced(shape: ShapeNode): boolean {
+	return shape.src !== undefined || (shape.children ?? []).some(sourced)
 }
 
 // The ops that put `shape` back as it is now at (parent, index): its typed state, and its source bytes when it has
-// any. Applied after the shape was removed. A group an op made has no bytes to hold its members' sources: it goes back
-// first, then each member into it with its own; a member whose source no longer reads goes back with the group, typed.
+// any. Applied after the shape was removed. A group an op made has no bytes of its own: its members with a source are
+// put back into it one by one, each with its bytes, so they outlive a save's rebase too; one whose source no longer reads
+// goes back with the group, typed.
 function reinsert(slide: SlideRef, shape: ShapeNode, parent: number, index: number, context: ApplyContext): DeckOp[] | Refused {
-	const raw = heldSource(shape, context)
+	const raw = rawOf(shape, context)
 
 	if (isRefused(raw)) return raw
 
+	const apart = raw === undefined && (shape.children ?? []).some(sourced)
 	const typed: ShapeNode[] = []
 	const members: DeckOp[] = []
 
-	if (raw === undefined && shape.kind === "grpSp")
-		for (const [k, member] of (shape.children ?? []).entries()) {
-			const put = reinsert(slide, member, shape.id, k, context)
+	for (const [k, child] of apart ? (shape.children ?? []).entries() : []) {
+		const put = reinsert(slide, child, shape.id, k, context)
 
-			if (isRefused(put)) typed.push(member)
-			else for (const op of put) members.push(op)
-		}
+		if (isRefused(put)) typed.push(child)
+		else members.push(...put)
+	}
 
 	return [
 		{
 			family: "shape",
 			kind: "insert",
 			slide,
-			shape: clone(members.length === 0 ? shape : { ...shape, children: typed }),
+			shape: clone(apart ? { ...shape, children: typed } : shape),
 			index,
 			...(parent === 0 ? {} : { parent }),
 			...(raw === undefined ? {} : { raw })
@@ -238,7 +239,7 @@ function inverseOf(ops: readonly DeckOp[]): Inverse {
 }
 
 // The inverse of a content op on one shape: replace it by its prior state.
-function replaceInverse(slide: SlideRef, at: At, context: ApplyContext): Inverse | Refused {
+export function replaceInverse(slide: SlideRef, at: At, context: ApplyContext): Inverse | Refused {
 	const back = reinsert(slide, at.shape, at.parent, at.index, context)
 
 	if (isRefused(back)) return back
@@ -259,70 +260,116 @@ export function imageInverse(
 	return at === undefined ? undefined : replaceInverse(node.ref, at, context)
 }
 
-// The shape of a re-read `read` that a shape under `typed` was read as: `read` is the same markup, so an element is as
-// far below its shape's as it was. Undefined for one read from other markup.
-function rereadOf(typed: ShapeNode, read: ShapeNode): (shape: ShapeNode) => ShapeNode | undefined {
+// Where the elements a typed shape was read from stand in a fresh read of its markup: held whole, they keep their distance
+// from the shape's own element.
+interface Moved {
+	readonly from: SourceRef
+	readonly to: SourceRef
+	// The read shapes by their element.
+	readonly shapes: ReadonlyMap<number, ShapeNode>
+	// The elements the typed shapes name themselves, never another's match.
+	readonly claimed: ReadonlySet<number>
+}
+
+function movedFrom(typed: ShapeNode, read: ShapeNode): Moved | undefined {
+	if (typed.src === undefined || read.src === undefined) return undefined
+
 	const from = typed.src
 	const to = read.src
-
-	if (from === undefined || to === undefined) return () => undefined
-
-	const byNode = new Map<number, ShapeNode>()
+	const shapes = new Map<number, ShapeNode>()
+	const claimed = new Set<number>()
 
 	eachShape([read], shape => {
-		if (shape.src !== undefined) byNode.set(shape.src.node - to.node, shape)
+		if (shape.src !== undefined && sameMarkup(shape.src, to)) shapes.set(shape.src.node, shape)
+	})
+	eachShape([typed], ({ src }) => {
+		if (src !== undefined && sameMarkup(src, from)) claimed.add(movedNode({ from, to }, src))
 	})
 
-	return ({ kind, src }) => {
-		if (src === undefined || !sameDocument(src, from)) return undefined
-
-		const found = byNode.get(src.node - from.node)
-
-		return found?.kind === kind ? found : undefined
-	}
+	return { from, to, shapes, claimed }
 }
 
-// Members a group holds now, each over the shape the group's bytes read it as: found by its element wherever in the
-// group it was (grouped or ungrouped there since), else among `read` by matchShapes.
-function overlayMembers(
-	typed: readonly ShapeNode[],
-	read: readonly ShapeNode[],
-	reread: (shape: ShapeNode) => ShapeNode | undefined
-): ShapeNode[] {
-	const exact = typed.map(reread)
-	const taken = new Set(exact)
-	const matches = matchShapes(typed, read)
-
-	return typed.map((child, k) => {
-		const matched = matches[k]
-		const match = exact[k] ?? (taken.has(matched) ? undefined : matched)
-
-		if (match !== undefined) return overlay(child, match, reread)
-
-		return child.children === undefined ? child : { ...child, children: overlayMembers(child.children, [], reread) }
-	})
+function movedNode({ from, to }: Pick<Moved, "from" | "to">, src: SourceRef): number {
+	return src.node - from.node + to.node
 }
 
-// A re-read shape takes the typed state it had; the source backing comes from the bytes. Text and frames equal to what
-// the bytes read keep the fresh read (its source refs are live), others name the same elements in the bytes.
-function overlay(typed: ShapeNode, read: ShapeNode, reread = rereadOf(typed, read)): ShapeNode {
+// Whether a shape is an ODP medium inserted since the file was read: it is written anew, what a save wrote it as (`read`)
+// names a part the session does not.
+export function insertedSince(typed: ShapeNode, read: ShapeNode | undefined): boolean {
+	return typed.src === undefined && read?.src?.format === "odp" && !sameDigest(typed.media, read.media)
+}
+
+// A re-read shape takes the typed state it had; the source backing comes from the bytes. A child is the shape its own
+// element reads as, wherever in the shape an edit left it (matchShapes where the typed shape had no source); one read
+// from other markup keeps its source. Text and frames equal to what the bytes read keep the fresh read (its source refs
+// are live), any other the elements it was read from.
+function overlay(typed: ShapeNode, read: ShapeNode, moved = movedFrom(typed, read)): ShapeNode {
 	const out: ShapeNode = { ...typed }
 
-	if (read.src === undefined) delete out.src
+	if (read.src === undefined || insertedSince(typed, read)) delete out.src
 	else out.src = read.src
-
-	const from = typed.src
-	const to = reread(typed) === read ? read.src : undefined
-
-	if (from !== undefined && to !== undefined)
-		visitSources([typed.text, typed.frame], src => (sameDocument(src, from) ? { ...to, node: to.node + src.node - from.node } : src))
 
 	if (typed.text !== undefined && read.text !== undefined && sameDigest(typed.text, read.text)) out.text = read.text
 	if (typed.frame !== undefined && read.frame !== undefined && sameDigest(typed.frame, read.frame)) out.frame = read.frame
 
-	if (typed.children !== undefined) out.children = overlayMembers(typed.children, read.children ?? [], reread)
+	if (moved !== undefined)
+		for (const kept of [out.text === typed.text ? out.text : undefined, out.frame === typed.frame ? out.frame : undefined])
+			visitSources(kept, src => (sameMarkup(src, moved.from) ? { ...moved.to, node: movedNode(moved, src) } : src))
+
+	if (typed.children !== undefined) out.children = overlayMembers(typed.children, read.children ?? [], moved)
 
 	return out
+}
+
+function overlayMembers(typed: readonly ShapeNode[], read: readonly ShapeNode[], moved: Moved | undefined): ShapeNode[] {
+	const matches = matchShapes(typed, read)
+
+	return typed.map((child, k) => {
+		const src = child.src
+
+		if (moved !== undefined && src !== undefined) {
+			if (!sameMarkup(src, moved.from)) return child
+
+			const own = moved.shapes.get(movedNode(moved, src))
+
+			if (own?.kind === child.kind) return overlay(child, own, moved)
+		}
+
+		const match = matches[k]
+
+		if (match !== undefined && (src !== undefined || match.src === undefined || moved?.claimed.has(match.src.node) !== true))
+			return overlay(child, match, moved)
+
+		// A group made in the shape since: its members' elements are the shape's still.
+		return child.children === undefined ? child : { ...child, children: overlayMembers(child.children, [], moved) }
+	})
+}
+
+// A shape read from a copy of its own element, apart from the markup of its page; as it is where that does not read.
+export function onOwnMarkup(slide: SlideNode, shape: ShapeNode, context: ApplyContext): ShapeNode {
+	const raw = shape.src === undefined ? undefined : heldBytes(context, shape.src)
+	const read = raw instanceof Uint8Array ? reading(context)?.readShape(slide, raw) : undefined
+
+	return read === undefined || isRefused(read) ? shape : overlay(shape, read)
+}
+
+// A copy's members that read from other markup than the copy's own (one an undo put back, those of a group no save wrote
+// yet), each on a copy of its element: one source never stands for two shapes.
+function withOwnMembers(slide: SlideNode, copy: ShapeNode, context: ApplyContext): ShapeNode {
+	if (copy.children === undefined) return copy
+
+	return {
+		...copy,
+		children: copy.children.map(child =>
+			withOwnMembers(
+				slide,
+				child.src === undefined || (copy.src !== undefined && sameMarkup(child.src, copy.src))
+					? child
+					: onOwnMarkup(slide, child, context),
+				context
+			)
+		)
+	}
 }
 
 // The shape an insert puts in: a copy of the op's, its source backing checked against `raw`.
@@ -340,9 +387,11 @@ function insertedShape(node: SlideNode, op: OpOf<"shape"> & { kind: "insert" }, 
 		return shape
 	}
 
-	const live = heldSource(op.shape, context)
+	if (op.shape.src !== undefined) {
+		const live = context.sourceBytes(op.shape.src)
 
-	if (live !== undefined && !isRefused(live) && sameBytes(live, op.raw)) return shape
+		if (!isRefused(live) && sameBytes(live, op.raw)) return shape
+	}
 
 	const reader = reading(context)
 
@@ -368,6 +417,11 @@ function rotatedBounds(xfrm: Xfrm): { x: number; y: number; cx: number; cy: numb
 
 function boxOf(deck: Deck, slide: SlideRef, shape: ShapeNode): Xfrm | undefined {
 	return shape.xfrm ?? resolveShape(deck, slide, shape).xfrm
+}
+
+// The box a placeholder without its own takes from its layout's or master's.
+function inheritedBox(deck: Deck, node: SlideNode, shape: ShapeNode): Xfrm | undefined {
+	return inheritLevels(deck, node, shape).levels.find(level => level.shape.xfrm !== undefined)?.shape.xfrm
 }
 
 interface Placed extends At {
@@ -408,23 +462,18 @@ function placedSiblings(
 	return out
 }
 
-// Moves to new boxes in place; the inverse sets each prior xfrm back (undefined for an inherited box).
+// Moves to new boxes in place; the inverse sets the prior ones back in one step (undefined for an inherited box).
 function moveAll(node: SlideNode, moves: readonly { shape: ShapeNode; xfrm: Xfrm }[]): Inverse {
-	const ops: DeckOp[] = []
+	const xfrms: { id: number; xfrm: Xfrm | undefined }[] = []
 
 	for (const { shape, xfrm } of moves) {
-		ops.push({
-			family: "shape",
-			kind: "setXfrm",
-			target: { slide: node.ref, id: shape.id },
-			xfrm: shape.xfrm === undefined ? undefined : { ...shape.xfrm }
-		})
-		shape.xfrm = { ...xfrm }
+		xfrms.push({ id: shape.id, xfrm: shape.xfrm === undefined ? undefined : { ...shape.xfrm } })
+		shape.xfrm = shape.kind === "grpSp" ? withChildSpace(xfrm, shape.xfrm) : { ...xfrm }
 	}
 
 	bump(node)
 
-	return { ops: ops.reverse(), bytes: 0 }
+	return { ops: [{ family: "shape", kind: "setXfrms", slide: node.ref, xfrms }], bytes: 0 }
 }
 
 const NOTHING: Inverse = { ops: [], bytes: 0 }
@@ -604,7 +653,7 @@ function group(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "group" 
 
 		if (isRefused(put)) return put
 
-		for (const each of put) back.push(each)
+		back.push(...put)
 	}
 
 	const at = (ordered[0] as Placed).index
@@ -680,33 +729,48 @@ function groupFillUses(shape: ShapeNode, context: ApplyContext): GroupFillUses |
 
 		return false
 	}
-	const root = document.documentElement()
-	const group = document.localName(root) === "grpSp"
 	const uses = { fill: false, line: false, members: false, other: false }
 
-	for (let part = document.firstChildElement(root); part >= 0; part = document.nextSiblingElement(part)) {
-		const local = document.localName(part)
+	// A shape kept in an mc:AlternateContent comes as the whole of it: the shape of each branch.
+	for (const element of document.localName(document.documentElement()) === "AlternateContent"
+		? branchElements(document, document.documentElement())
+		: [document.documentElement()]) {
+		const group = document.localName(element) === "grpSp"
 
-		if (!PROPERTIES.has(local)) {
-			if (!holds(part)) continue
-			if (group && MEMBERS.has(local)) uses.members = true
-			else uses.other = true
+		for (let part = document.firstChildElement(element); part >= 0; part = document.nextSiblingElement(part)) {
+			const local = document.localName(part)
 
-			continue
-		}
+			if (!PROPERTIES.has(local)) {
+				if (!holds(part)) continue
+				if (group && MEMBERS.has(local)) uses.members = true
+				else uses.other = true
 
-		for (let child = document.firstChildElement(part); child >= 0; child = document.nextSiblingElement(child)) {
-			const name = document.localName(child)
+				continue
+			}
 
-			if (name === "grpFill") uses.fill = true
-			else if (name === "ln") {
-				for (let fill = document.firstChildElement(child); fill >= 0; fill = document.nextSiblingElement(fill))
-					if (document.localName(fill) === "grpFill") uses.line = true
-			} else if (holds(child)) uses.other = true
+			for (let child = document.firstChildElement(part); child >= 0; child = document.nextSiblingElement(child)) {
+				const name = document.localName(child)
+
+				if (name === "grpFill") uses.fill = true
+				else if (name === "ln") {
+					for (let fill = document.firstChildElement(child); fill >= 0; fill = document.nextSiblingElement(fill))
+						if (document.localName(fill) === "grpFill") uses.line = true
+				} else if (holds(child)) uses.other = true
+			}
 		}
 	}
 
 	return uses
+}
+
+// The elements in the branches (mc:Choice, mc:Fallback) of an mc:AlternateContent.
+function branchElements(document: XmlDocument, alternate: number): number[] {
+	const out: number[] = []
+
+	for (let branch = document.firstChildElement(alternate); branch >= 0; branch = document.nextSiblingElement(branch))
+		for (let child = document.firstChildElement(branch); child >= 0; child = document.nextSiblingElement(child)) out.push(child)
+
+	return out
 }
 
 function isGroupFill(fill: FillProps | "none" | undefined): boolean {
@@ -845,7 +909,13 @@ function ungroup(node: SlideNode, op: OpOf<"shape"> & { kind: "ungroup" }, conte
 
 	if (isRefused(put)) return put
 
-	for (const each of put) back.push(each)
+	back.push(...put)
+
+	// The effects on the group itself go with it; its members' stay.
+	const effects = withoutEffects(node, new Set([op.group]), context)
+
+	if (effects !== undefined) back.unshift(effects.back)
+
 	for (const { child, props } of takes) child.props = { ...child.props, ...props }
 
 	// A child group without a child space keeps the one its own children were placed in (its box) as it scales.
@@ -856,12 +926,6 @@ function ungroup(node: SlideNode, op: OpOf<"shape"> & { kind: "ungroup" }, conte
 	}
 
 	siblings.splice(at.index, 1, ...children)
-
-	// The group's own effects go with it, as in PowerPoint; its members keep theirs.
-	const effects = withoutEffects(node, new Set([at.shape.id]), context)
-
-	if (effects !== undefined) back.unshift(effects.back)
-
 	bump(node)
 
 	const inverse = inverseOf(back)
@@ -940,7 +1004,7 @@ function zOrder(node: SlideNode, op: OpOf<"shape"> & { kind: "zOrder" }, context
 
 		if (isRefused(put)) return put
 
-		for (const each of put) back.push(each)
+		back.push(...put)
 	}
 
 	siblings.splice(0, siblings.length, ...order)
@@ -1013,8 +1077,8 @@ const BLACK: FillProps = { kind: "solid", color: BLACK_COLOR }
 
 // The line as drawn now with the op's fields replaced, set as one setProps: the nearest level's line (an edit's value,
 // else its pptx source a:ln, stopping at a level with its own p:style, which then gives the rest). A line turned on
-// over none (a "none" line, a line with no fill as PowerPoint writes No Outline, or no line at any level and no
-// p:style) without a colour is drawn solid black.
+// over none (a "none" line, a line with no fill as PowerPoint writes No Outline, or one that names no fill where no
+// level has a p:style to give one) without a colour is drawn solid black.
 function patchLine(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "patchLine" }, context: ApplyContext): ApplyResult<typeof op> {
 	const at = findShape(node.shapes, op.target.id)
 
@@ -1042,7 +1106,9 @@ function patchLine(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "pat
 	const { dash: _dash, custDash: _custDash, ...undashed } = base
 	const line: LineProps = { ...(op.line.dash !== undefined || op.line.custDash !== undefined ? undashed : base), ...op.line }
 	const off =
-		current === "none" || current?.fill === "none" || (current === undefined && !levels.some(level => level.shape.style !== undefined))
+		current === "none" ||
+		current?.fill === "none" ||
+		(current?.fill === undefined && !levels.some(level => level.shape.style !== undefined))
 	const filled = op.line.fill === undefined && off ? { ...line, fill: BLACK } : line
 	const drawn = op.alpha === undefined || op.line.fill !== undefined ? filled : alphaLine(deck, node, levels, filled, op.alpha, source)
 
@@ -1097,7 +1163,7 @@ function patchEffects(
 
 	// CT_EffectList holds each kind once.
 	const kept = (current?.effects ?? []).filter(effect => !op.kinds.includes(effect.kind))
-	const effects: EffectList = { effects: [...kept, ...op.effects.map(effect => cloneModel(effect))] }
+	const effects: EffectList = { effects: effectsInSchemaOrder([...kept, ...op.effects.map(effect => cloneModel(effect))]) }
 	const held = deck.format === "odp" ? odpEffects(effects) : effects
 
 	if (isRefused(held)) return held
@@ -1234,13 +1300,52 @@ function heldBevel(bevel: Bevel | "none"): Bevel | "none" | Refused {
 	return { prst: bevel.prst, w, h }
 }
 
-// The setProps an inverse makes to put property groups back as they were (and the setName putting a name back): applied as
-// given, since what the shape held is what its file holds (a fill or line setPropsOf would refuse or rewrite as new).
-// Known by the op object, as replacingDelete.
+// The elements of an ODF drawing that a new outline is written on: a custom shape, and the lines (a route of their own).
+const ODP_OUTLINED: ReadonlySet<string> = new Set(["custom-shape", "line", "connector", "measure"])
+
+// The local name of the element `markup` starts with.
+function elementName(markup: Uint8Array): string {
+	const tag = /^<(?:[^\s:/>]+:)?([^\s:/>]+)/u.exec(decodeUtf8(markup, 0, Math.min(markup.length, 256)))
+
+	return tag?.[1] ?? ""
+}
+
+// Why an ODP shape cannot take the outline `geometry`: its element has none but its own (a text frame, a picture, a
+// draw:rect), or it is a placeholder yet to be written (a text frame then). The outline it has (its box when it names
+// none) is no change; a drawing shape an op made is written as a custom shape.
+function odpOutlineRefusal(node: SlideNode, id: number, geometry: Geometry, context: ApplyContext): Refused | undefined {
+	const shape = findShape(node.shapes, id)?.shape
+
+	if (shape === undefined || sameDigest(shape.props?.geometry ?? { kind: "preset", preset: "rect", guides: [] }, geometry))
+		return undefined
+	if (shape.kind === "pic") return refused("unsupported", "an outline for an ODF picture")
+	if (shape.src === undefined) return shape.ph === undefined ? undefined : refused("unsupported", "an outline for an ODF placeholder")
+
+	const markup = context.sourceBytes(shape.src)
+
+	if (isRefused(markup)) return markup
+
+	const name = elementName(markup)
+
+	return ODP_OUTLINED.has(name) ? undefined : refused("unsupported", `an outline for an ODF ${name}`)
+}
+
+// The ops an inverse makes to put a shape back as it was, applied as given: a setProps or a setName (what the shape
+// held is what its file holds: a fill or line setPropsOf would refuse or rewrite as new, a name no page may give), and
+// the delete of what an op made. Known by the op object, as replacingDelete.
 const RESTORING = new WeakSet<object>()
 
 export function restoringProps(target: ShapeRef, props: ShapePropsEdit): OpOf<"shape"> & { kind: "setProps" } {
 	const op = { family: "shape", kind: "setProps", target, props } as const
+
+	RESTORING.add(op)
+
+	return op
+}
+
+// The delete of shapes an op made.
+function restoringDelete(slide: SlideRef, shapes: readonly number[]): DeckOp {
+	const op: DeckOp = { family: "shape", kind: "delete", slide, shapes }
 
 	RESTORING.add(op)
 
@@ -1274,10 +1379,18 @@ function setPropsOf(
 		if (!sameDigest(held, bevel)) return setPropsOf(deck, node, { ...op, props: { ...op.props, bevel: held } }, context)
 	}
 
+	// Held in the order the file lists them (CT_EffectList is a sequence), as they read back.
+	if (effects !== undefined) {
+		const ordered = effectsInSchemaOrder(effects.effects)
+
+		if (ordered.some((effect, k) => effect !== effects.effects[k]))
+			return setPropsOf(deck, node, { ...op, props: { ...op.props, effects: { ...effects, effects: ordered } } }, context)
+	}
+
 	if (deck.format === "odp") {
-		// An ODF picture is a draw:frame, which has no outline but its box.
-		if (op.props.geometry !== undefined && findShape(node.shapes, op.target.id)?.shape.kind === "pic")
-			return refused("unsupported", "an outline for an ODF picture")
+		const outline = op.props.geometry === undefined ? undefined : odpOutlineRefusal(node, op.target.id, op.props.geometry, context)
+
+		if (outline !== undefined) return outline
 
 		// An ODF line as its style holds it (a preset dash as lengths, ends as long as wide).
 		if (ln !== undefined && ln !== "none") {
@@ -1433,7 +1546,7 @@ function insert(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "insert
 
 	return {
 		kind: "applied",
-		inverse: { ops: [{ family: "shape", kind: "delete", slide: node.ref, shapes: [shape.id] }], bytes: 0 },
+		inverse: { ops: [restoringDelete(node.ref, [shape.id])], bytes: 0 },
 		op: applied
 	}
 }
@@ -1461,72 +1574,19 @@ function synthetic(shape: ShapeNode): boolean {
 	return shape.synthetic === true || (shape.children ?? []).some(synthetic)
 }
 
+// `box` of `shape` moved by (dx, dy), a group's members with it.
+function shiftedBox(shape: ShapeNode, box: Xfrm, dx: number, dy: number): Xfrm {
+	const next = { ...box, x: Math.round(box.x + dx), y: Math.round(box.y + dy) }
+
+	return shape.kind === "grpSp" ? withChildSpace(next, box) : next
+}
+
 // The box a copy of `shape` takes, moved by (dx, dy): its own, else (a placeholder in its layout's place) the box it
 // inherits, which the copy then holds as its own.
 function movedBox(deck: Deck, node: SlideNode, shape: ShapeNode, dx: number, dy: number): Xfrm | undefined {
-	const box = shape.xfrm ?? inheritLevels(deck, node, shape).levels.find(level => level.shape.xfrm !== undefined)?.shape.xfrm
+	const box = shape.xfrm ?? inheritedBox(deck, node, shape)
 
-	return box === undefined ? undefined : { ...box, x: Math.round(box.x + dx), y: Math.round(box.y + dy) }
-}
-
-// The markup of a group's members read from another place than the group (PastedShape members), outer ones first; one
-// whose source no longer reads has none.
-export function memberSources(
-	group: ShapeNode,
-	sourceBytes: (src: SourceRef) => Uint8Array | Refused,
-	within: SourceRef | undefined = group.src
-): NonNullable<PastedShape["members"]> {
-	return (group.children ?? []).flatMap((member, k) => {
-		const own = member.src !== undefined && (within === undefined || !sameDocument(member.src, within)) ? member.src : undefined
-		const raw = own === undefined ? undefined : sourceBytes(own)
-		const inner = memberSources(member, sourceBytes, own ?? within).map(({ at, raw }) => ({ at: [k, ...at], raw }))
-
-		return raw === undefined || isRefused(raw) ? inner : [{ at: [k], raw }, ...inner]
-	})
-}
-
-// A shape's typed state over its markup read again (`raw`: undefined for one without), and each of its `members` over
-// theirs.
-function readCopy(
-	node: SlideNode,
-	typed: ShapeNode,
-	raw: Uint8Array | undefined,
-	members: PastedShape["members"],
-	context: ApplyContext
-): ShapeNode | Refused {
-	if (raw === undefined && (members ?? []).length === 0) return typed
-
-	const reader = reading(context)
-
-	if (reader === undefined) return refused("unsupported", "source markup cannot be read here")
-
-	const read = raw === undefined ? undefined : reader.readShape(node, raw)
-
-	if (isRefused(read)) return read
-
-	const copy = read === undefined ? clone(typed) : overlay(typed, read)
-
-	for (const { at, raw } of members ?? []) {
-		const read = reader.readShape(node, raw)
-
-		if (isRefused(read)) return read
-
-		let from: ShapeNode | undefined = typed
-		let to: ShapeNode[] | undefined = copy.children
-
-		for (const [depth, k] of at.entries()) {
-			from = from?.children?.[k]
-			if (depth < at.length - 1) to = to?.[k]?.children
-		}
-
-		const last = at.at(-1) ?? -1
-
-		if (from === undefined || to?.[last] === undefined) return refused("malformed", "a pasted group's member")
-
-		to[last] = overlay(from, read)
-	}
-
-	return copy
+	return box === undefined ? undefined : shiftedBox(shape, box, dx, dy)
 }
 
 function withoutSourceIds(shape: ShapeNode): void {
@@ -1536,22 +1596,29 @@ function withoutSourceIds(shape: ShapeNode): void {
 }
 
 // The copy of a shape: its typed state over its source markup read again as a new element of the slide (a source
-// of its own, so the original's stays the original's). A group an op made has none: each member's is read.
+// of its own, so the original's stays the original's).
 function copyOf(node: SlideNode, shape: ShapeNode, context: ApplyContext): ShapeNode | Refused {
 	const raw = rawOf(shape, context)
 
 	if (isRefused(raw)) return raw
 
-	const copy = readCopy(
-		node,
-		clone(shape),
-		raw,
-		memberSources(shape, src => heldBytes(context, src)),
-		context
-	)
+	let copy: ShapeNode
 
-	if (isRefused(copy)) return copy
+	if (raw === undefined) {
+		copy = clone(shape)
+	} else {
+		const reader = reading(context)
 
+		if (reader === undefined) return refused("unsupported", "source markup cannot be read here")
+
+		const read = reader.readShape(node, raw)
+
+		if (isRefused(read)) return read
+
+		copy = overlay(clone(shape), read)
+	}
+
+	copy = withOwnMembers(node, copy, context)
 	withoutSourceIds(copy)
 
 	return copy
@@ -1653,7 +1720,7 @@ function duplicate(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "dup
 
 	return {
 		kind: "applied",
-		inverse: { ops: [{ family: "shape", kind: "delete", slide: node.ref, shapes: ids }], bytes: 0 },
+		inverse: { ops: [restoringDelete(node.ref, ids)], bytes: 0 },
 		op:
 			op.carried === undefined || read === undefined
 				? { ...op, ids }
@@ -1680,13 +1747,25 @@ function carriedAsApplied(
 	}
 }
 
+// The drawing a copied diagram brought along named by its frame, as the reader links a file's: an edit undone puts it back.
+function linkDrawing(shape: ShapeNode, relationships: readonly CarriedRelationship[]): void {
+	const { frame } = shape
+
+	if (frame?.kind !== "smartart" || frame.drawing !== undefined) return
+
+	const data = relationships.find(({ target, external }) => external !== true && partKey(target) === partKey(frame.data))
+	const drawing = relationships.find(each => data !== undefined && each.with === data.id)
+
+	if (drawing !== undefined) shape.frame = { ...frame, drawing: `/${drawing.target.replace(/^\//u, "")}` }
+}
+
 // Copied elements read as new elements of the slide: their relationships given to it first (the markup renamed to
 // match), each read from its markup with its typed state over it where it has one, the images the copy took along
 // back under their own ids (the registry, or a later save, let go of them).
 function readCopies(
 	deck: Deck,
 	node: SlideNode,
-	carry: DuplicateCarry,
+	carry: DuplicateCarry & { readonly textScale?: number },
 	context: ApplyContext
 ):
 	| { readonly copies: ShapeNode[]; readonly raws: readonly Uint8Array[]; readonly relationships: readonly CarriedRelationship[] }
@@ -1720,26 +1799,52 @@ function readCopies(
 		relationships = carried.relationships
 	}
 
+	const copyOf = ({ shape: typed, members }: PastedShape, raw: Uint8Array): ShapeNode | Refused => {
+		const read = raw.length === 0 ? undefined : reader.readShape(node, raw)
+
+		if (isRefused(read)) return read
+
+		const copy = typed === undefined ? read : read === undefined ? clone(typed) : overlay(clone(typed), read)
+
+		if (copy === undefined) return refused("malformed", "an empty pasted shape")
+		if (members === undefined) return copy
+
+		const children: ShapeNode[] = []
+
+		for (const member of members) {
+			const child = copyOf(member, member.raw ?? empty)
+
+			if (isRefused(child)) return child
+
+			children.push(child)
+		}
+
+		return { ...copy, children }
+	}
 	const copies: ShapeNode[] = []
 
 	for (const [k, raw] of raws.entries()) {
-		const typed = carry.shapes[k]?.shape
-		const copy =
-			typed === undefined
-				? reader.readShape(node, raw)
-				: readCopy(node, clone(typed), raw.length === 0 ? undefined : raw, carry.shapes[k]?.members, context)
+		const pasted = carry.shapes[k] ?? {}
+		const copy = copyOf(pasted, raw)
 
 		if (isRefused(copy)) return copy
+		if (pasted.shape !== undefined && carry.textScale !== undefined) scaleCopiedText(deck, [copy], carry.textScale)
 
 		withoutSourceIds(copy)
 		copies.push(copy)
 	}
+
+	eachShape(copies, copy => {
+		linkDrawing(copy, relationships)
+	})
 
 	const images = carry.images === undefined ? undefined : new Set(carry.images.map(image => image.id))
 
 	if (namesLostImage(deck, copies, images)) return refused("notFound", "an image no longer held")
 
 	for (const { id, image } of carry.images ?? []) reinstateInsertedImage(deck, id, image)
+
+	landJumps(copies, new Set(deck.slides))
 
 	return { copies, raws, relationships }
 }
@@ -1756,8 +1861,7 @@ function paste(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "paste" 
 
 	const { copies, raws, relationships } = read
 
-	for (const copy of copies)
-		if (copy.xfrm !== undefined) copy.xfrm = { ...copy.xfrm, x: Math.round(copy.xfrm.x + op.dx), y: Math.round(copy.xfrm.y + op.dy) }
+	for (const copy of copies) if (copy.xfrm !== undefined) copy.xfrm = shiftedBox(copy, copy.xfrm, op.dx, op.dy)
 
 	const used = idsOf(node.shapes)
 	let next = context.newShapeId(node.ref)
@@ -1800,7 +1904,7 @@ function paste(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "paste" 
 
 	return {
 		kind: "applied",
-		inverse: { ops: [{ family: "shape", kind: "delete", slide: node.ref, shapes: ids }], bytes: 0 },
+		inverse: { ops: [restoringDelete(node.ref, ids)], bytes: 0 },
 		op: {
 			...op,
 			shapes: op.shapes.map((shape, k) => (shape.raw === undefined ? shape : { ...shape, raw: raws[k] ?? shape.raw })),
@@ -1842,7 +1946,7 @@ function remove(node: SlideNode, op: OpOf<"shape"> & { kind: "delete" }, context
 
 		if (isRefused(put)) return put
 
-		for (const each of put) back.push(each)
+		back.push(...put)
 	}
 
 	// The effects that animate the removed shapes (or that a click on one of them triggers) go with them, as in
@@ -1998,23 +2102,6 @@ function restore(node: SlideNode, op: OpOf<"shape"> & { kind: "restore" }, conte
 	return { kind: "applied", inverse: back, op }
 }
 
-// A group's box without a child space (no a:chOff/a:chExt) maps its children one to one (ECMA-376 §20.1.7.5): a new
-// box takes the child space the children were placed in, the old box (or the new one when it had none), so they
-// move and scale with the group.
-function withChildSpace(xfrm: Xfrm, prior: Xfrm | undefined): Xfrm {
-	if (xfrm.chX !== undefined || xfrm.chY !== undefined || xfrm.chCx !== undefined || xfrm.chCy !== undefined) return { ...xfrm }
-
-	const space = prior ?? xfrm
-
-	return {
-		...xfrm,
-		chX: space.chX ?? space.x,
-		chY: space.chY ?? space.y,
-		chCx: space.chCx ?? space.cx,
-		chCy: space.chCy ?? space.cy
-	}
-}
-
 // ST_Coordinate's range (§20.1.10.16); a size is ST_PositiveCoordinate (§20.1.10.42).
 const MAX_COORDINATE = 27_273_042_316_900
 
@@ -2133,7 +2220,7 @@ function setXfrms(node: SlideNode, op: OpOf<"shape"> & { kind: "setXfrms" }, con
 		})
 
 		if (xfrm === undefined) delete shape.xfrm
-		else shape.xfrm = shape.kind === "grpSp" ? withChildSpace(xfrm, prior) : { ...xfrm }
+		else shape.xfrm = shape.kind === "grpSp" && op.exact !== true ? withChildSpace(xfrm, prior) : { ...xfrm }
 
 		// A connector's route set with its box (an end dragged, a re-route undone).
 		if (route !== undefined && geometry !== undefined) shape.props = { ...shape.props, geometry }
@@ -2156,7 +2243,7 @@ function slideCentres(deck: Deck, node: SlideNode, ids: ReadonlySet<number>): Ma
 			if (out.size === ids.size) return
 
 			if (ids.has(shape.id)) {
-				const box = shape.xfrm ?? inheritLevels(deck, node, shape).levels.find(level => level.shape.xfrm !== undefined)?.shape.xfrm
+				const box = shape.xfrm ?? inheritedBox(deck, node, shape)
 				let centre = box === undefined ? { x: 0, y: 0 } : { x: box.x + box.cx / 2, y: box.y + box.cy / 2 }
 
 				for (let k = groups.length - 1; k >= 0; k--) centre = toParent(groups[k] as Xfrm, centre.x, centre.y)
@@ -2174,10 +2261,19 @@ function slideCentres(deck: Deck, node: SlideNode, ids: ReadonlySet<number>): Ma
 	return out
 }
 
+// How far (EMU) fitting a group's box may shift its members on the slide (rounding): no move of theirs.
+const FIT_SLACK = 4
+
 // A move of shapes with locked motion paths shifts those paths back by how far their shapes' centres moved on the
-// slide (a shape inside a moved or resized group included), in the same step. The inverse puts the boxes back first
-// (which shifts the paths back by the same rule), then the paths as they were.
-function withLockedPaths(deck: Deck, node: SlideNode, move: () => ApplyResult<ShapeOp>, context: ApplyContext): ApplyResult<ShapeOp> {
+// slide (a shape inside a moved or resized group, that group itself and a re-routed connector included), in the same
+// step. The inverse puts the boxes back first (which shifts the paths back by the same rule), then the paths as they
+// were.
+function withLockedPaths<O extends ShapeOp>(
+	deck: Deck,
+	node: SlideNode,
+	context: ApplyContext,
+	move: () => ApplyResult<O>
+): ApplyResult<O> {
 	const locked = new Set(
 		motionBehaviors(node.timing)
 			.filter(motion => motion.pathEditMode === "fixed")
@@ -2197,7 +2293,8 @@ function withLockedPaths(deck: Deck, node: SlideNode, move: () => ApplyResult<Sh
 	for (const [id, prior] of before) {
 		const now = after.get(id)
 
-		if (now !== undefined) moves.push({ id, dx: now.x - prior.x, dy: now.y - prior.y })
+		if (now !== undefined && Math.hypot(now.x - prior.x, now.y - prior.y) > FIT_SLACK)
+			moves.push({ id, dx: now.x - prior.x, dy: now.y - prior.y })
 	}
 
 	const inverses: DeckOp[] = []
@@ -2240,23 +2337,23 @@ function fitted<O extends ShapeOp>(
 
 	if (holders.length === 0) return run()
 
+	// Read before the run, which may fit some of them itself (those of the connectors it re-routes).
+	const before = holders.map(group => ({ group, prior: group.xfrm }))
 	const result = run()
 
 	if (isRefused(result)) return result
 
 	const priors: { id: number; xfrm: Xfrm }[] = []
 
-	for (const group of holders) {
-		const prior = group.xfrm
-
+	for (const { group, prior } of before) {
 		if (prior === undefined || moveLock(group, context) !== undefined || findShape(node.shapes, group.id)?.shape !== group) continue
+
+		// Also of one the run leaves as it is: the inverse's own move fits it again, from boxes rounded otherwise.
+		priors.push({ id: group.id, xfrm: { ...prior } })
 
 		const next = fittedGroupXfrm(group)
 
-		if (next === undefined) continue
-
-		priors.push({ id: group.id, xfrm: { ...prior } })
-		group.xfrm = next
+		if (next !== undefined) group.xfrm = next
 	}
 
 	if (priors.length === 0) return result
@@ -2272,9 +2369,168 @@ function fitted<O extends ShapeOp>(
 	}
 }
 
+interface PriorBox {
+	readonly group: ShapeNode
+	readonly prior: Xfrm | undefined
+}
+
+// The groups holding a shape of `ids` that can be given a box, with the one each has.
+function heldBoxes(node: SlideNode, ids: readonly number[], context: ApplyContext): PriorBox[] {
+	return holdingGroups(node.shapes, new Set(ids))
+		.filter(group => moveLock(group, context) === undefined)
+		.map(group => ({ group, prior: group.xfrm }))
+}
+
+// `result` with an inverse that ends by setting the boxes of `before` that changed back exactly.
+function withBoxesBack<O extends ShapeOp>(
+	node: SlideNode,
+	before: readonly PriorBox[],
+	result: Extract<ApplyResult<O>, { kind: "applied" }>
+): ApplyResult<O> {
+	const priors: { id: number; xfrm: Xfrm }[] = []
+
+	for (const { group, prior } of before)
+		if (prior !== undefined && !sameDigest(prior, group.xfrm) && findShape(node.shapes, group.id)?.shape === group)
+			priors.push({ id: group.id, xfrm: { ...prior } })
+
+	if (priors.length === 0) return result
+
+	return {
+		...result,
+		inverse: {
+			ops: [...result.inverse.ops, { family: "shape", kind: "setXfrms", slide: node.ref, xfrms: priors, exact: true }],
+			bytes: result.inverse.bytes
+		}
+	}
+}
+
+// Runs a move in an ODP deck, whose groups are then refitted. A group whose members the move left no extent on an axis
+// has no scale to be fitted by again, so the inverse then sets the boxes back exactly.
+function refittedMove<O extends ShapeOp>(
+	deck: Deck,
+	node: SlideNode,
+	ids: readonly number[],
+	context: ApplyContext,
+	run: () => ApplyResult<O>
+): ApplyResult<O> {
+	if (deck.format !== "odp") return run()
+
+	const before = heldBoxes(node, ids, context)
+	const result = refitted(deck, node, ids, run())
+
+	if (isRefused(result) || !before.some(({ group }) => group.xfrm?.chCx === 0 || group.xfrm?.chCy === 0)) return result
+
+	return withBoxesBack(node, before, result)
+}
+
+// Runs a delete in an ODP deck, whose groups then take the bounds of the members left (one left empty keeps its box).
+// The inverse sets their boxes back exactly, after the members.
+function refittedDelete<O extends ShapeOp>(
+	node: SlideNode,
+	ids: readonly number[],
+	context: ApplyContext,
+	run: () => ApplyResult<O>
+): ApplyResult<O> {
+	const before = heldBoxes(node, ids, context)
+	const result = run()
+
+	if (before.length === 0 || isRefused(result)) return result
+
+	refitGroups(
+		node.shapes,
+		new Set(before.flatMap(({ group }) => (group.children ?? []).map(child => child.id))),
+		group => moveLock(group, context) === undefined
+	)
+
+	return withBoxesBack(node, before, result)
+}
+
+// Whether a delete takes from the placeholders of a master's layouts and slides a box they show (withKeptBoxes): not the
+// deletes an inverse makes, and an ODF page holds its own boxes.
+export function keepsMasterBoxes(deck: Deck, node: SlideNode, op: DeckOp): boolean {
+	return (
+		op.family === "shape" &&
+		op.kind === "delete" &&
+		node.kind === "master" &&
+		deck.format !== "odp" &&
+		!REPLACING.has(op) &&
+		!RESTORING.has(op)
+	)
+}
+
+// Runs a delete on a master, then gives the placeholders that took a box from what went (its layouts', then those of the
+// parsed slides that match the master directly) that box as their own, as they show no other level's. A slide not parsed
+// is not touched. The inverse takes those boxes off again.
+function withKeptBoxes<O extends ShapeOp>(deck: Deck, master: SlideNode, context: ApplyContext, run: () => ApplyResult<O>): ApplyResult<O> {
+	const layouts: SlideNode[] = []
+	const slides: SlideNode[] = []
+
+	for (const each of deck.nodes.values()) if (each.kind === "layout" && each.parent === master.ref) layouts.push(each)
+
+	const refs = new Set(layouts.map(layout => layout.ref))
+
+	for (const each of deck.nodes.values())
+		if (each.kind === "slide" && each.parent !== undefined && refs.has(each.parent)) slides.push(each)
+
+	const inherited: { readonly node: SlideNode; readonly held: { readonly shape: ShapeNode; readonly box: Xfrm }[] }[] = []
+
+	for (const node of [...layouts, ...slides]) {
+		const held: { shape: ShapeNode; box: Xfrm }[] = []
+
+		eachShape(node.shapes, shape => {
+			if (shape.ph === undefined || shape.xfrm !== undefined || moveLock(shape, context) !== undefined) return
+
+			const box = inheritedBox(deck, node, shape)
+
+			if (box !== undefined) held.push({ shape, box })
+		})
+
+		if (held.length > 0) inherited.push({ node, held })
+	}
+
+	const result = run()
+
+	if (isRefused(result)) return result
+
+	const back: DeckOp[] = []
+
+	for (const { node, held } of inherited) {
+		const lost = held.filter(({ shape, box }) => !sameDigest(inheritedBox(deck, node, shape), box))
+
+		if (lost.length === 0) continue
+
+		for (const { shape, box } of lost) shape.xfrm = { ...box }
+
+		back.push({
+			family: "shape",
+			kind: "setXfrms",
+			slide: node.ref,
+			xfrms: lost.map(({ shape }) => ({ id: shape.id, xfrm: undefined })),
+			exact: true
+		})
+		bump(node)
+	}
+
+	return back.length === 0 ? result : { ...result, inverse: { ops: [...result.inverse.ops, ...back], bytes: result.inverse.bytes } }
+}
+
 // A move that carries the connectors glued to what it moves along (connectors.ts).
 function glued<O extends ShapeOp>(deck: Deck, node: SlideNode, context: ApplyContext, run: () => ApplyResult<O>): ApplyResult<O> {
 	return withGluedEnds(deck, node, context, (shape, at) => moveLock(shape, at) === undefined, run)
+}
+
+// A move with all it brings along. The glued connectors go first: they are told from what the op moved by their boxes,
+// which fitting a group shifts by its rounding.
+function moved<O extends ShapeOp>(
+	deck: Deck,
+	node: SlideNode,
+	ids: readonly number[],
+	context: ApplyContext,
+	run: () => ApplyResult<O>
+): ApplyResult<O> {
+	return withLockedPaths(deck, node, context, () =>
+		refittedMove(deck, node, ids, context, () => fitted(deck, node, ids, context, () => glued(deck, node, context, run)))
+	)
 }
 
 // A connector's glued ends. Ends the slide cannot hold (validConnection) are dropped; the op as applied carries what
@@ -2319,33 +2575,26 @@ function applyOne(deck: Deck, op: ShapeOp, context: ApplyContext): ApplyResult<S
 		case "insert":
 			return namesLostImage(deck, op.shape) ? refused("notFound", "an image no longer held") : insert(deck, node, op, context)
 		case "delete": {
-			const run = (): ApplyResult<ShapeOp> => remove(node, op, context)
+			// An inverse's delete is followed by the insert of the same ids: the ends glued to them and the boxes of the
+			// groups holding them stay.
+			if (REPLACING.has(op)) return remove(node, op, context)
 
-			// An inverse's delete is followed by the insert of the same ids: the ends glued to them stay, and so do the boxes
-			// of the groups holding them (fitted to what is left meanwhile, a group would come back smaller than it was).
-			return REPLACING.has(op) ? run() : withoutDanglingEnds(node, () => fitted(deck, node, op.shapes, context, run))
+			const gone = (): ApplyResult<ShapeOp> => remove(node, op, context)
+			const run = (): ApplyResult<ShapeOp> =>
+				withoutDanglingEnds(node, () =>
+					deck.format === "odp" ? refittedDelete(node, op.shapes, context, gone) : fitted(deck, node, op.shapes, context, gone)
+				)
+
+			return keepsMasterBoxes(deck, node, op) ? withKeptBoxes(deck, node, context, run) : run()
 		}
 		case "setXfrm":
-			return refitted(
-				deck,
-				node,
-				[op.target.id],
-				glued(deck, node, context, () =>
-					fitted(deck, node, [op.target.id], context, () =>
-						withLockedPaths(deck, node, () => setXfrm(node, op, context), context)
-					)
-				)
-			)
+			return moved(deck, node, [op.target.id], context, () => setXfrm(node, op, context))
 		case "setXfrms": {
 			const ids = op.xfrms.map(each => each.id)
-			const move = (): ApplyResult<ShapeOp> => withLockedPaths(deck, node, () => setXfrms(node, op, context), context)
+			const move = (): ApplyResult<ShapeOp> => setXfrms(node, op, context)
 
-			return refitted(
-				deck,
-				node,
-				ids,
-				op.exact === true ? move() : glued(deck, node, context, () => fitted(deck, node, ids, context, move))
-			)
+			// Boxes set exactly bring nothing along.
+			return op.exact === true ? refitted(deck, node, ids, move()) : moved(deck, node, ids, context, move)
 		}
 		case "setConnection":
 			return setConnection(node, op)
@@ -2408,47 +2657,62 @@ function applyOne(deck: Deck, op: ShapeOp, context: ApplyContext): ApplyResult<S
 				),
 				op
 			)
-		case "setAction":
+		case "setAction": {
 			// A url the reader would not read back as one (a space, a control character) would refuse every save.
 			if (op.action?.kind === "url" && classifyHref(op.action.href).kind !== "url")
 				return refused("malformed", "not a link the deck can carry")
 
-			return applied(
-				setField(
-					node,
-					op.target,
-					context,
-					shape => {
-						const prior = shape.actions?.[op.trigger]
+			// An ODP save writes no other action. A click action of kind "refused" is allowed: only an undo sets one, putting
+			// back what the file held.
+			if (deck.format === "odp" && op.action !== undefined && (op.trigger === "hover" || op.action.kind !== "refused")) {
+				const unheld = odpActionRefusal({ [op.trigger]: op.action })
 
-						return {
-							family: "shape",
-							kind: "setAction",
-							target: op.target,
-							trigger: op.trigger,
-							action: prior === undefined ? undefined : clone(prior)
-						}
-					},
-					shape => {
-						const actions = { ...shape.actions }
+				if (unheld !== undefined) return unheld
+			}
 
-						if (op.action === undefined) delete actions[op.trigger]
-						else actions[op.trigger] = clone(op.action)
+			// One no save writes from the model (a script's, a macro's) is put back with the shape's own markup, where that is
+			// held.
+			const own = findShape(node.shapes, op.target.id)
+			const whole =
+				own?.shape.src !== undefined && own.shape.actions?.[op.trigger]?.kind === "refused"
+					? replaceInverse(node.ref, own, context)
+					: undefined
+			const field = setField(
+				node,
+				op.target,
+				context,
+				shape => {
+					const prior = shape.actions?.[op.trigger]
 
-						if (actions.click === undefined && actions.hover === undefined) delete shape.actions
-						else shape.actions = actions
-					},
-					true
-				),
-				op
+					return {
+						family: "shape",
+						kind: "setAction",
+						target: op.target,
+						trigger: op.trigger,
+						action: prior === undefined ? undefined : clone(prior)
+					}
+				},
+				shape => {
+					const actions = { ...shape.actions }
+
+					if (op.action === undefined) delete actions[op.trigger]
+					else actions[op.trigger] = clone(op.action)
+
+					if (actions.click === undefined && actions.hover === undefined) delete shape.actions
+					else shape.actions = actions
+				},
+				true
 			)
+
+			return applied(isRefused(field) || whole === undefined || isRefused(whole) ? field : whole, op)
+		}
 		case "zOrder":
 			return zOrder(node, op, context)
 		case "setHidden":
 			return setHidden(node, op)
 		case "setName": {
-			// A name the writer could not carry would read back as another and refuse the save; an empty one is no name (an
-			// inverse gives back the one the file has, or none).
+			// A name the writer could not carry would read back as another and refuse the save; an empty one is no name (but
+			// a shape the file leaves unnamed gets that back).
 			if (!RESTORING.has(op) && (op.name.trim() === "" || !carries(op.name)))
 				return refused("malformed", "not a name the deck can carry")
 
@@ -2486,9 +2750,9 @@ function applyOne(deck: Deck, op: ShapeOp, context: ApplyContext): ApplyResult<S
 		case "paste":
 			return paste(deck, node, op, context)
 		case "align":
-			return glued(deck, node, context, () => fitted(deck, node, op.shapes, context, () => align(deck, node, op, context)))
+			return moved(deck, node, op.shapes, context, () => align(deck, node, op, context))
 		case "distribute":
-			return glued(deck, node, context, () => fitted(deck, node, op.shapes, context, () => distribute(deck, node, op, context)))
+			return moved(deck, node, op.shapes, context, () => distribute(deck, node, op, context))
 	}
 }
 

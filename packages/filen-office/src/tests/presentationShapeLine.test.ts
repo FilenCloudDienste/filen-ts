@@ -26,7 +26,13 @@ function deck(): Uint8Array {
 							'<a:prstDash val="dash"/><a:headEnd type="triangle" w="med" len="med"/></a:ln>'
 					) +
 					sp(3, "Bare", undefined, `${xfrm(2000, 100, 1000, 500)}${RECT}`) +
-					sp(4, "NoOutline", undefined, `${xfrm(4000, 100, 1000, 500)}${RECT}<a:ln><a:noFill/></a:ln>`)
+					sp(4, "NoOutline", undefined, `${xfrm(4000, 100, 1000, 500)}${RECT}<a:ln><a:noFill/></a:ln>`) +
+					sp(5, "WidthOnly", undefined, `${xfrm(6000, 100, 1000, 500)}${RECT}<a:ln w="9525"/>`) +
+					sp(6, "Themed", undefined, `${xfrm(8000, 100, 1000, 500)}${RECT}<a:ln w="9525"/>`).replace(
+						"</p:spPr>",
+						'</p:spPr><p:style><a:lnRef idx="2"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>' +
+							'<a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>'
+					)
 			}
 		]
 	})
@@ -87,6 +93,22 @@ describe("shape line patch", () => {
 		await patch(h, 3, { w: 12_700 })
 
 		expect((await shape(h, 3)).props?.ln).toEqual({ w: 12_700, fill: { kind: "solid", color: { kind: "srgb", rgb: "000000" } } })
+
+		h.close()
+	})
+
+	it("a dash pick on a source line that names no fill draws it solid black, but leaves the fill to a shape style that gives one", async () => {
+		const h = await editHarness(deck(), EDIT)
+
+		await patch(h, 5, { dash: "dash" })
+		await patch(h, 6, { dash: "dash" })
+
+		expect((await shape(h, 5)).props?.ln).toEqual({
+			w: 9525,
+			dash: "dash",
+			fill: { kind: "solid", color: { kind: "srgb", rgb: "000000" } }
+		})
+		expect((await shape(h, 6)).props?.ln).toEqual({ w: 9525, dash: "dash" })
 
 		h.close()
 	})

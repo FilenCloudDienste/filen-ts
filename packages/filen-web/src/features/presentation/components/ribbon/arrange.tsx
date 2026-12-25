@@ -701,14 +701,16 @@ export function ActionDialog({
 	const refused = current?.kind === "refused" ? current : undefined
 	const action = actionOfChoice(choice, fields, slides)
 	const urlInvalid = choice === "url" && url.trim() !== "" && action === null
+	// An OpenDocument file holds a click action alone, and no custom show or medium for it.
+	const odp = editor.info.format === "odp"
 	const choices: { value: ActionChoice; label: string }[] = [
 		...(refused === undefined ? [] : [{ value: "keep" as const, label: t("previewPptxActionKeep") }]),
 		{ value: "none", label: t("previewPptxActionNone") },
 		...JUMPS.map(jump => ({ value: jump.value, label: t(jump.label) })),
 		{ value: "slide", label: t("previewPptxActionSlide") },
 		{ value: "url", label: t("previewPptxActionUrl") },
-		...(editor.info.customShows.length === 0 ? [] : [{ value: "customShow" as const, label: t("previewPptxActionCustomShow") }]),
-		...(shape.role === "media" || current?.kind === "media"
+		...(odp || editor.info.customShows.length === 0 ? [] : [{ value: "customShow" as const, label: t("previewPptxActionCustomShow") }]),
+		...(!odp && (shape.role === "media" || current?.kind === "media")
 			? [{ value: "media" as const, label: t("previewPptxActionPlayMedia") }]
 			: [])
 	]
@@ -737,18 +739,20 @@ export function ActionDialog({
 				onClose()
 			}}
 		>
-			<DocxChoiceField
-				label={t("previewPptxActionTrigger")}
-				value={trigger}
-				items={[
-					{ value: "click", label: t("previewPptxActionOnClick") },
-					{ value: "hover", label: t("previewPptxActionOnHover") }
-				]}
-				onChange={next => {
-					setTrigger(next)
-					setFields(fieldsOf(shape.actions?.[next], editor.info))
-				}}
-			/>
+			{odp ? null : (
+				<DocxChoiceField
+					label={t("previewPptxActionTrigger")}
+					value={trigger}
+					items={[
+						{ value: "click", label: t("previewPptxActionOnClick") },
+						{ value: "hover", label: t("previewPptxActionOnHover") }
+					]}
+					onChange={next => {
+						setTrigger(next)
+						setFields(fieldsOf(shape.actions?.[next], editor.info))
+					}}
+				/>
+			)}
 			{refused === undefined ? null : (
 				<p className="text-sm text-muted-foreground">
 					{t("previewPptxActionRefusedKept", { what: t(REFUSED_KEYS[refused.what]) })}

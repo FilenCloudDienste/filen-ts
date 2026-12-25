@@ -2,9 +2,12 @@
 import { describe, expect, it } from "vitest"
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state"
 import { patchRunEffects, patchRunLine, setRunWordArt, type TextCommand, type TextDefaults } from "../core/presentation/edit/commands/text"
-import type { Effect, RunProps, TextBody } from "../core/presentation/model"
+import type { Effect, RunProps, SlideRef, TextBody } from "../core/presentation/model"
 import { runPropsMarkup } from "../core/presentation/render/markup"
 import { bodyToDoc, docToBody, presentationTextSchema } from "../core/presentation/text/schema"
+import { pptxParts } from "../dom/presentation/engine/open/pptx"
+import { driveSession } from "./odpWriteDrive"
+import { editDeck, shapeById } from "./presentationEditFixtures"
 
 // WordArt on text runs: the outline patched field by field over what the run shows, effects replaced by kind with
 // the others kept (inherited ones included), a style set and cleared as one, and the result written as a:rPr.
@@ -91,6 +94,40 @@ describe("WordArt run commands", () => {
 		const rPr = run(patchRunEffects(["outerShdw"], [SHADOW], STYLED), bodyOf({ fill: RED }))
 		const markup = runPropsMarkup(rPr, { fill: () => "<a:solidFill/>", line: () => "<a:ln/>" })
 
-		expect(markup).toMatchObject({ children: expect.stringMatching(/^<a:solidFill\/><a:effectLst><a:glow .*<a:outerShdw /u) })
+		expect(markup).toMatchObject({
+			children: ["<a:solidFill/>", expect.stringMatching(/^<a:effectLst><a:glow .*<a:outerShdw /u)]
+		})
+	})
+
+	it("two effects picked in either order save and stay on the text", async () => {
+		const families: readonly Effect[] = [
+			SHADOW,
+			GLOW,
+			{ kind: "softEdge", rad: 31_750 },
+			{ kind: "reflection", blurRad: 6350, stA: 50_000, endA: 300, endPos: 35_000, dist: 0, dir: 5_400_000, sy: -100_000 }
+		]
+
+		for (const first of families)
+			for (const second of families) {
+				if (first === second) continue
+
+				const d = await driveSession(editDeck(), "pptx")
+				const slide = await pptxParts(d.session.deck)?.slide(d.session.deck.slides[0] as SlideRef)
+
+				if (slide === undefined) throw new Error("no slide")
+
+				const target = { slide: slide.ref, id: 4 }
+				const once = run(patchRunEffects([first.kind], [first]), bodyOf({}))
+				const body = bodyOf(run(patchRunEffects([second.kind], [second]), bodyOf(once)))
+
+				expect(await d.command({ family: "text", kind: "setText", target, body })).toMatchObject({ ok: true })
+				expect((await d.save()).result, `${first.kind}, ${second.kind}`).toMatchObject({ kind: "written" })
+
+				const [held] = shapeById(slide.shapes, 4)?.text?.paragraphs[0]?.runs ?? []
+
+				expect(held?.kind === "r" ? held.rPr.effects?.effects.map(effect => effect.kind).sort() : []).toEqual(
+					[first.kind, second.kind].sort()
+				)
+			}
 	})
 })

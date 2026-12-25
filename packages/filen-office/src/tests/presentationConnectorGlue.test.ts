@@ -9,6 +9,7 @@ import { glueOp, lineEnds, type PlacedShape } from "../core/presentation/edit/co
 import { SHAPE_GALLERY, insertShapeOp } from "../core/presentation/edit/commands/insert"
 import { findShape } from "../core/presentation/edit/changes"
 import type { DeckOp } from "../core/presentation/edit/ops"
+import { holdingGroups, shownThrough } from "../core/presentation/groupSpace"
 import type { ShapeNode, SlideNode, SlideRef, Xfrm } from "../core/presentation/model"
 import type { PlaceholderPrompts } from "../core/presentation/render/prompts"
 import { renderSlide } from "../core/presentation/render/slide"
@@ -209,6 +210,96 @@ describe("glued connectors in the model and the file", () => {
 
 		await h.command(moved(node.ref, 6, { ...boxOf(node, 6), y: 1500 }))
 		expect(lineEnds(boxOf(node, 4)).end).toEqual({ x: 3000, y: 2000 })
+	})
+
+	// Boxes 2 and 3 and their connector in group 6 (its box `cx` by `cy` over a child space of 4000 × 3000 thousand),
+	// with box 7 in a group of its own beside them, all in group 9 enlarged by `scale` when given.
+	function scaledGroup(cx: number, cy: number, scale?: number): Uint8Array {
+		const group = (id: number, box: string, members: string): string =>
+			`<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${String(id)}" name="Group ${String(id)}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr>${box}</p:grpSpPr>${members}</p:grpSp>`
+		const inner = group(
+			6,
+			`<a:xfrm><a:off x="100000" y="100000"/><a:ext cx="${String(cx)}" cy="${String(cy)}"/><a:chOff x="0" y="0"/><a:chExt cx="4000000" cy="3000000"/></a:xfrm>`,
+			box(2, 0, 0, 1_000_000, 1_000_000) +
+				box(3, 3_000_000, 2_000_000, 1_000_000, 1_000_000) +
+				connector(4, GLUED, 1_000_000, 500_000, 2_000_000, 2_000_000)
+		)
+		const beside = group(
+			8,
+			'<a:xfrm><a:off x="7000000" y="0"/><a:ext cx="1111111" cy="777777"/><a:chOff x="0" y="0"/><a:chExt cx="1000000" cy="1000000"/></a:xfrm>',
+			box(7, 0, 0, 1_000_000, 1_000_000)
+		)
+		const outer = `<a:xfrm><a:off x="0" y="0"/><a:ext cx="${String(Math.round(8_111_111 * (scale ?? 1)))}" cy="${String(Math.round(3_000_000 * (scale ?? 1)))}"/><a:chOff x="0" y="0"/><a:chExt cx="8111111" cy="3000000"/></a:xfrm>`
+
+		return buildPptx({ slides: [{ shapes: scale === undefined ? inner : group(9, outer, inner + beside) }] })
+	}
+
+	// Where a shape of the slide shows, through the groups holding it.
+	function shownBox(node: SlideNode, id: number): Xfrm {
+		const chain = holdingGroups(node.shapes, new Set([id]))
+			.map(group => group.xfrm ?? never())
+			.reverse()
+
+		return shownThrough(chain, boxOf(node, id))
+	}
+
+	it.each([undefined, 4.37])(
+		"carries the glued end along in a resized group whatever its scale, undone exactly (outer scale %s)",
+		async scale => {
+			for (let size = 1_900_000; size < 7_000_000; size += 337_511) {
+				const h = await editHarness(scaledGroup(size, Math.round(size * 0.71), scale), EDIT)
+				const node = await h.slide(0)
+				const before = structuredClone(node.shapes)
+
+				for (const [x, y] of [
+					[3_000_000 - 285_750, 2_000_000],
+					[3_000_000 + 9525, 2_000_000 + 9525]
+				] as const) {
+					const from = { box: shownBox(node, 3), end: lineEnds(shownBox(node, 4)).end }
+
+					expect(await h.command(moved(node.ref, 3, { ...boxOf(node, 3), x, y }))).toMatchObject({ ok: true })
+
+					const to = { box: shownBox(node, 3), end: lineEnds(shownBox(node, 4)).end }
+					// A box or a connector's end rounds in each group it is in.
+					const slack = 4 * (scale ?? 1)
+
+					expect(Math.abs(to.end.x - from.end.x - (to.box.x - from.box.x))).toBeLessThanOrEqual(slack)
+					expect(Math.abs(to.end.y - from.end.y - (to.box.y - from.box.y))).toBeLessThanOrEqual(slack)
+					expect(shapeIn(node, 4).connection).toEqual({ start: { id: 2, idx: 3 }, end: { id: 3, idx: 1 } })
+					expect(await h.undo()).toMatchObject({ ok: true, dirty: false })
+					expect(node.shapes).toEqual(before)
+				}
+
+				h.close()
+			}
+		}
+	)
+
+	it("align carries the end along in a resized group, a move of a group beside it leaves the connector, each undone exactly", async () => {
+		const h = await editHarness(scaledGroup(2_028_825, 1_524_000, 4.37), EDIT)
+		const node = await h.slide(0)
+		const before = structuredClone(node.shapes)
+		const end = lineEnds(boxOf(node, 4)).end
+
+		await h.command({ family: "shape", kind: "align", slide: node.ref, shapes: [2, 3], edge: "top", relativeTo: "selection" })
+		expect(lineEnds(boxOf(node, 4)).end.y).toBeCloseTo(end.y - 2_000_000, -1)
+		expect(await h.undo()).toMatchObject({ ok: true, dirty: false })
+		expect(node.shapes).toEqual(before)
+
+		await h.command(moved(node.ref, 7, { ...boxOf(node, 7), x: 123_457 }))
+		expect(boxOf(node, 4)).toEqual(boxOf({ ...node, shapes: before }, 4))
+		expect(await h.undo()).toMatchObject({ ok: true, dirty: false })
+		expect(node.shapes).toEqual(before)
+		h.close()
+	})
+
+	it("a connector dragged off its shapes in a resized group comes unglued", async () => {
+		const h = await editHarness(scaledGroup(2_028_825, 1_524_000), EDIT)
+		const node = await h.slide(0)
+
+		await h.command(moved(node.ref, 4, { ...boxOf(node, 4), y: 5_000_000 }))
+		expect(shapeIn(node, 4).connection).toBeUndefined()
+		h.close()
 	})
 
 	it("writes the re-routed box and keeps the glue and the connector's locks", async () => {

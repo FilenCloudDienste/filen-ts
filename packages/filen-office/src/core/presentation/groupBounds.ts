@@ -54,8 +54,13 @@ function straight(xfrm: Xfrm | undefined): xfrm is Xfrm & { chX: number; chY: nu
 
 // Every group of `shapes` holding a shape of `changed` (however deep) whose mapping is straight takes its members'
 // bounds again, innermost first, through the same mapping: an ODP group's box is where its members are drawn (the
-// reader's reading of the file the writer makes, which places members where the mapping puts them).
-export function refitGroups(shapes: readonly ShapeNode[], changed: ReadonlySet<number>): void {
+// reader's reading of the file the writer makes, which places members where the mapping puts them). One `fits` refuses
+// keeps its box.
+export function refitGroups(
+	shapes: readonly ShapeNode[],
+	changed: ReadonlySet<number>,
+	fits: (group: ShapeNode) => boolean = () => true
+): void {
 	const visit = (shape: ShapeNode, depth: number): boolean => {
 		if (shape.children === undefined || depth > 256) return changed.has(shape.id)
 
@@ -65,7 +70,7 @@ export function refitGroups(shapes: readonly ShapeNode[], changed: ReadonlySet<n
 
 		const xfrm = shape.xfrm
 
-		if (holds && shape.kind === "grpSp" && straight(xfrm)) {
+		if (holds && shape.kind === "grpSp" && straight(xfrm) && fits(shape)) {
 			const sx = xfrm.cx / xfrm.chCx
 			const sy = xfrm.cy / xfrm.chCy
 			// Each member as the writer places it: its centre through the mapping, its size scaled, its turn kept; the

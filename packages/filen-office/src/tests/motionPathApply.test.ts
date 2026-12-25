@@ -19,7 +19,7 @@ import { DEFAULT_PRESENTATION_BUDGETS } from "../core/presentation/budget"
 import { lockedPathOps } from "../core/presentation/edit/apply/motionPath"
 import { addEffectsOp, slideEffects } from "../core/presentation/edit/commands/timing"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import type { Refused, SlideNode } from "../core/presentation/model"
+import type { Refused, SlideNode, SlideRef } from "../core/presentation/model"
 import { authoringHarness, layersOf } from "./animAuthoringFixtures"
 import { buildPptx, sp, xfrm } from "./pptxFixtures"
 import { odpBytes } from "./odpFixtures"
@@ -363,6 +363,63 @@ describe("custom motion paths in a pptx", () => {
 			`M ${String(Math.round((-0.1 - shift) * 1e5) / 1e5)} 0 L ${String(Math.round((0.1 - shift) * 1e5) / 1e5)} 0 E`
 		)
 		h.close()
+	})
+
+	const moves: readonly (readonly [string, (slide: SlideRef) => DeckOp])[] = [
+		["align", slide => ({ family: "shape", kind: "align", slide, shapes: [5, BOX], edge: "left", relativeTo: "selection" })],
+		["distribute", slide => ({ family: "shape", kind: "distribute", slide, shapes: [BOX], axis: "horizontal", relativeTo: "slide" })]
+	]
+
+	it.each(moves)("%s shifts the locked path of a shape it moves; undo and redo put both where they were", async (_name, op) => {
+		const box = (id: number, x: number): string =>
+			sp(id, `Box ${String(id)}`, undefined, `${xfrm(x, 1000000, 1000000, 1000000)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>`)
+		const h = await authoringHarness(buildPptx({ slides: [{ shapes: box(5, 2000000) + box(BOX, 8000000) }] }))
+		const slide = await lockedPath(h, 0, BOX)
+		const x = async (): Promise<number> => (await h.slide(0)).shapes.find(shape => shape.id === BOX)?.xfrm?.x ?? 0
+		const after = await run(h, op(slide.ref))
+		const shift = (8000000 - (await x())) / SIZE.cx
+		const path = onlyMotion(after).path
+
+		expect(shift).toBeGreaterThan(0)
+		expect(path).toBe(`M ${String(Math.round(shift * 1e5) / 1e5)} 0 L ${String(Math.round((0.2 + shift) * 1e5) / 1e5)} 0 E`)
+
+		for (let k = 0; k < 2; k++) {
+			expect((await h.undo()).ok).toBe(true)
+			expect(onlyMotion(await h.slide(0)).path).toBe("M 0 0 L 0.2 0 E")
+			expect(await x()).toBe(8000000)
+			expect((await h.redo()).ok).toBe(true)
+			expect(onlyMotion(await h.slide(0)).path).toBe(path)
+		}
+
+		h.close()
+	})
+
+	it("a member moved shifts its group's own locked path by how far the group's centre moved, not a locked path beside it", async () => {
+		const box = (id: number, x: number): string =>
+			sp(id, `Box ${String(id)}`, undefined, `${xfrm(x, 1000000, 1000000, 1000000)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>`)
+		const group = (id: number): string =>
+			`<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${String(id)}" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3333333" cy="777777"/><a:chOff x="2000000" y="1000000"/><a:chExt cx="5000000" cy="1000000"/></a:xfrm></p:grpSpPr>${box(5, 2000000)}${box(BOX, 6000000)}</p:grpSp>`
+
+		for (const [target, path] of [
+			[50, "M 0.03418 0 L 0.23418 0 E"],
+			[BOX, "M 0 0 L 0.2 0 E"]
+		] as const) {
+			const h = await authoringHarness(buildPptx({ slides: [{ shapes: group(50) }] }))
+			const slide = await lockedPath(h, 0, target)
+
+			// The left member 1250000 to the left: the group's box grows by two thirds of that on the slide.
+			await run(h, {
+				family: "shape",
+				kind: "setXfrm",
+				target: { slide: slide.ref, id: 5 },
+				xfrm: { x: 750_000, y: 1000000, cx: 1000000, cy: 1000000, rot: 0, flipH: false, flipV: false }
+			})
+
+			expect(onlyMotion(await h.slide(0)).path).toBe(path)
+			expect((await h.undo()).ok).toBe(true)
+			expect(onlyMotion(await h.slide(0)).path).toBe("M 0 0 L 0.2 0 E")
+			h.close()
+		}
 	})
 
 	it("moving a placeholder that inherits its box shifts its locked path by how far it moved from the inherited box", async () => {

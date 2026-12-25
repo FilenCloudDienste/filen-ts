@@ -11,7 +11,7 @@ import {
 } from "../core/presentation/edit/commands/selectionPane"
 import { insertPictureOp, insertTableOp } from "../core/presentation/edit/commands/insert"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import { slideRef, type SlideNode, type SlideRef } from "../core/presentation/model"
+import { slideRef, type ShapeNode, type SlideNode, type SlideRef } from "../core/presentation/model"
 import { slideOutline, type OutlineShape } from "../core/presentation/outline"
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
@@ -20,6 +20,7 @@ import { renderSlideFor } from "../dom/presentation/engine/view"
 import type { CallContext } from "../dom/presentation/engine"
 import { odpBytes } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
+import { buildPptx, sp, xfrm } from "./pptxFixtures"
 import { editDeck, shapeById } from "./presentationEditFixtures"
 import { image } from "./presentationObjectsFixtures"
 
@@ -331,5 +332,44 @@ describe("the Selection Pane's commands in an .odp", () => {
 			["pic", true],
 			["frame", true]
 		])
+	})
+})
+
+describe("renaming a shape the file leaves unnamed", () => {
+	const RECT = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+	const decks: readonly (readonly ["pptx" | "odp", () => Uint8Array])[] = [
+		["pptx", () => buildPptx({ slides: [{ shapes: sp(4, "", undefined, `${xfrm(100, 100, 1000, 500)}${RECT}`) }] })],
+		[
+			"odp",
+			() =>
+				odpBytes({
+					body: '<draw:page draw:name="a" draw:master-page-name="M"><draw:rect svg:x="2cm" svg:y="2cm" svg:width="4cm" svg:height="3cm"/></draw:page>'
+				})
+		]
+	]
+
+	it.each(decks)("%s: is undone to no name, with what was done before it, before and after a save", async (format, bytes) => {
+		const d = await driveSession(bytes(), format)
+		const ref = d.session.deck.slides[0] as SlideRef
+		const node = await (format === "odp" ? odpParts(d.session.deck) : pptxParts(d.session.deck))?.slide(ref)
+		const unnamed = (): ShapeNode => node?.shapes[0] ?? (undefined as never)
+		const target = { slide: ref, id: unnamed().id }
+
+		expect(unnamed().name).toBe("")
+		expect(await d.command({ family: "shape", kind: "setAlt", target, alt: { descr: "Before" } })).toMatchObject({
+			ok: true
+		})
+		expect(await d.command({ family: "shape", kind: "setName", target, name: "Logo" })).toMatchObject({ ok: true })
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(unnamed().name).toBe("")
+		expect(await d.undo()).toMatchObject({ ok: true, dirty: false })
+		expect(unnamed().alt?.descr).toBeUndefined()
+		expect(await d.redo()).toMatchObject({ ok: true })
+		expect(await d.redo()).toMatchObject({ ok: true })
+		expect(unnamed().name).toBe("Logo")
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(unnamed().name).toBe("")
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
 	})
 })

@@ -65,17 +65,22 @@ export function portablePictures(value: unknown): PortablePicture[] {
 	return [...out.values()]
 }
 
+// Why a shape's actions are not written to an ODP deck from the model: ODF runs an action on a click alone, and has no
+// form for some.
+export function odpActionRefusal({ click, hover }: { readonly click?: Action; readonly hover?: Action }): Refused | undefined {
+	if (hover !== undefined) return refused("unsupported", "a hover action")
+	if (click !== undefined && !odpWritesAction(click)) return refused("unsupported", `a ${click.kind} action`)
+
+	return undefined
+}
+
 // Why an action a page holds as `name` (a shape's `actions`, a run's link) is not written from the model, else
 // undefined.
 function actionRefusal(name: string, value: unknown): Refused | undefined {
 	if (typeof value !== "object" || value === null) return undefined
 
-	if (name === "actions") {
-		const { click, hover } = value as { readonly click?: Action; readonly hover?: Action }
-
-		if (hover !== undefined) return refused("unsupported", "a hover action")
-		if (click !== undefined && !odpWritesAction(click)) return refused("unsupported", `a ${click.kind} action`)
-	} else if (name === "hlinkClick" && !odpWritesLink(value as Action))
+	if (name === "actions") return odpActionRefusal(value as { readonly click?: Action; readonly hover?: Action })
+	if (name === "hlinkClick" && !odpWritesLink(value as Action))
 		return refused("unsupported", `a text link of kind ${(value as Action).kind}`)
 
 	return undefined
@@ -248,6 +253,27 @@ export function portablePictureKey(picture: PortablePicture): string {
 // The fields of a shape (its click and hover actions) and of a run (its links) that hold an action.
 const ACTION_FIELDS: ReadonlySet<string> = new Set(["click", "hover", "hlinkClick", "hlinkMouseOver"])
 
+// A jump to `slide`; to the next one for none, as a jump to a deleted slide becomes.
+function jumpTo(action: Extract<Action, { kind: "slide" }>, slide: SlideRef | undefined): Action {
+	if (slide !== undefined) return { ...action, slide }
+
+	return { ...JUMP_REPLACEMENT, ...(action.color === undefined ? {} : { color: action.color }) }
+}
+
+// The jumps in `value` (copied shapes) to a slide that is not `listed` any more changed to the next slide, in place.
+export function landJumps(value: unknown, listed: ReadonlySet<SlideRef>): void {
+	if (typeof value !== "object" || value === null || ArrayBuffer.isView(value)) return
+
+	const fields = value as Record<string, unknown>
+
+	for (const [name, each] of Object.entries(fields)) {
+		const action = ACTION_FIELDS.has(name) ? (each as Action | undefined) : undefined
+
+		if (action?.kind !== "slide") landJumps(each, listed)
+		else if (!listed.has(action.slide)) fields[name] = jumpTo(action, undefined)
+	}
+}
+
 // A copy of `value` (a portable slide's shapes, background or timing, a pasted slide's notes: the model a deck holds,
 // so nothing shared with the op) whose picture fills name the inserted image `images` gives the carried image they
 // name, and whose jumps to a slide of the deck it came from name the slide `slides` gives that one (a slide pasted
@@ -283,12 +309,8 @@ export function withDeckIds<T>(
 		for (const [name, each] of Object.entries(fields)) {
 			const action = ACTION_FIELDS.has(name) ? (each as Action | undefined) : undefined
 
-			if (action?.kind === "slide") {
-				const slide = slides.get(action.slide)
-				const color = action.color === undefined ? {} : { color: action.color }
-
-				fields[name] = slide === undefined ? { ...JUMP_REPLACEMENT, ...color } : { ...action, slide }
-			} else walk(each, depth + 1)
+			if (action?.kind === "slide") fields[name] = jumpTo(action, slides.get(action.slide))
+			else walk(each, depth + 1)
 		}
 	}
 

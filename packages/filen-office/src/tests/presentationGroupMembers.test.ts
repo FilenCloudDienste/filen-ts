@@ -13,9 +13,24 @@ import {
 	shownThrough,
 	toParent
 } from "../core/presentation/groupSpace"
-import { slideRef, type Deck, type ShapeNode, type SlideNode, type Xfrm } from "../core/presentation/model"
+import {
+	slideRef,
+	type Deck,
+	type FillProps,
+	type ShapeNode,
+	type ShapeStyleRefs,
+	type SlideNode,
+	type SlideRef,
+	type Xfrm
+} from "../core/presentation/model"
 import { renderSlide } from "../core/presentation/render/slide"
+import { pptxParts } from "../dom/presentation/engine/open/pptx"
+import { review } from "../dom/presentation/engine/review"
 import { SLIDE, THEME, THEME_PART, deckOf as deckOfRender, renderServices } from "./fixtures/presentation/renderDeck"
+import { odpBytes, page } from "./odpFixtures"
+import { driveSession } from "./odpWriteDrive"
+import { editDeck, shapeById } from "./presentationEditFixtures"
+import { buildPptx, sp, xfrm as boxXml } from "./pptxFixtures"
 
 // Editing a group's members in place: their boxes between the slide and the group's child space, and a pptx group
 // fitted to its members (PowerPoint keeps a group's box at its members' bounds) without anything moving on the slide.
@@ -239,6 +254,24 @@ describe("moving a group's member (pptx)", () => {
 		expect(group.xfrm).toEqual(prior)
 	})
 
+	it("a group moved together with its member goes back to the box it had", () => {
+		const { deck, node, group } = deckOf("pptx")
+		const prior = structuredClone(group.xfrm) as Xfrm
+		const inverse = apply(deck, {
+			family: "shape",
+			kind: "setXfrms",
+			slide: node.ref,
+			xfrms: [
+				{ id: 2, xfrm: { ...prior, x: 5000 } },
+				{ id: 4, xfrm: xfrm(1400, 300, 400, 200) }
+			]
+		})
+
+		undo(deck, inverse)
+
+		expect(group.xfrm).toEqual(prior)
+	})
+
 	it("the editor's ops write a member's slide box in the group's child space", () => {
 		const { node, group } = deckOf("pptx", 0)
 		const space = [group.xfrm as Xfrm]
@@ -251,6 +284,325 @@ describe("moving a group's member (pptx)", () => {
 		expect(op).toMatchObject({ kind: "setXfrm", target: { id: 3 }, xfrm: { x: 100, y: 0, cx: 400, cy: 200 } })
 		expect(duplicateOp(node.ref, [3], 200, 100, space)).toMatchObject({ dx: 100, dy: 50 })
 		expect(toParent(space[0] as Xfrm, 0, 0)).toEqual({ x: 1000, y: 1000 })
+	})
+})
+
+type Drive = Awaited<ReturnType<typeof driveSession>>
+
+async function firstSlide(d: Drive): Promise<SlideNode> {
+	const node = await pptxParts(d.session.deck)?.slide(d.session.deck.slides[0] as SlideRef)
+
+	if (node === undefined) throw new Error("no slide")
+
+	return node
+}
+
+const RECT = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+const GREEN: FillProps = { kind: "solid", color: { kind: "srgb", rgb: "00FF00" } }
+
+function groupXml(id: number, box: string, members: string): string {
+	return `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${String(id)}" name="Group ${String(id)}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr>${box}</p:grpSpPr>${members}</p:grpSp>`
+}
+
+function scaledBox(x: number, y: number, cx: number, cy: number, chX: number, chY: number, chCx: number, chCy: number): string {
+	return (
+		`<a:xfrm><a:off x="${String(x)}" y="${String(y)}"/><a:ext cx="${String(cx)}" cy="${String(cy)}"/>` +
+		`<a:chOff x="${String(chX)}" y="${String(chY)}"/><a:chExt cx="${String(chCx)}" cy="${String(chCy)}"/></a:xfrm>`
+	)
+}
+
+describe("undoing an edit that replaced a group's member (pptx)", () => {
+	const style: ShapeStyleRefs = { ln: { idx: 1 }, fill: { idx: 1 }, effect: { idx: 0 }, font: { idx: "minor" } }
+	const edits: readonly (readonly [string, (slide: SlideRef) => DeckOp])[] = [
+		["a fill", slide => ({ family: "shape", kind: "setProps", target: { slide, id: 7 }, props: { fill: GREEN } })],
+		["an outline", slide => ({ family: "shape", kind: "patchLine", target: { slide, id: 7 }, line: { w: 12_700 } })],
+		[
+			"an effect",
+			slide => ({
+				family: "shape",
+				kind: "patchEffects",
+				target: { slide, id: 7 },
+				kinds: ["softEdge"],
+				effects: [{ kind: "softEdge", rad: 12_700 }]
+			})
+		],
+		["a style", slide => ({ family: "shape", kind: "setStyle", target: { slide, id: 7 }, style })],
+		["a z-order", slide => ({ family: "shape", kind: "zOrder", slide, shapes: [7], to: "front" })]
+	]
+
+	it.each(edits)("%s: the group keeps its box, and a later edit of the slide saves", async (_name, op) => {
+		const d = await driveSession(editDeck(), "pptx")
+		const node = await firstSlide(d)
+		const prior = structuredClone(shapeById(node.shapes, 6)?.xfrm)
+
+		expect(await d.command(op(node.ref))).toMatchObject({ ok: true })
+		expect(await d.undo()).toMatchObject({ ok: true, dirty: false })
+		expect(shapeById(node.shapes, 6)?.xfrm).toEqual(prior)
+
+		expect(
+			await d.command({ family: "shape", kind: "setProps", target: { slide: node.ref, id: 3 }, props: { fill: GREEN } })
+		).toMatchObject({ ok: true })
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
+	})
+
+	it("an ungrouping or a grouping inside another group leaves that group's box", async () => {
+		const inner = groupXml(
+			10,
+			scaledBox(0, 0, 1000, 1000, 0, 0, 1000, 1000),
+			sp(11, "a", undefined, boxXml(0, 0, 400, 400) + RECT) + sp(12, "b", undefined, boxXml(600, 600, 400, 400) + RECT)
+		)
+		const outer = groupXml(
+			20,
+			scaledBox(5000, 5000, 6000, 2000, 0, 0, 3000, 1000),
+			inner + sp(13, "c", undefined, boxXml(1500, 0, 400, 400) + RECT) + sp(14, "d", undefined, boxXml(2600, 0, 400, 400) + RECT)
+		)
+		const d = await driveSession(
+			buildPptx({ slides: [{ shapes: outer + sp(3, "Other", undefined, boxXml(0, 0, 500, 500) + RECT) }] }),
+			"pptx"
+		)
+		const node = await firstSlide(d)
+		const prior = structuredClone(shapeById(node.shapes, 20)?.xfrm)
+
+		for (const op of [
+			{ family: "shape", kind: "ungroup", slide: node.ref, group: 10 },
+			{ family: "shape", kind: "group", slide: node.ref, shapes: [13, 14] }
+		] as const) {
+			expect(await d.command(op)).toMatchObject({ ok: true })
+			expect(await d.undo()).toMatchObject({ ok: true, dirty: false })
+			expect(shapeById(node.shapes, 20)?.xfrm).toEqual(prior)
+		}
+
+		await d.command({ family: "shape", kind: "setProps", target: { slide: node.ref, id: 3 }, props: { fill: GREEN } })
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
+	})
+})
+
+describe("aligning and distributing a group without a child space (pptx)", () => {
+	const bare = (id: number, x: number): string =>
+		groupXml(id, boxXml(x, 1000, 2000, 1000), sp(id + 1, "m", undefined, boxXml(x, 1000, 2000, 1000) + RECT))
+	const ops: readonly (readonly [string, (slide: SlideRef) => DeckOp, number])[] = [
+		["align", slide => ({ family: "shape", kind: "align", slide, shapes: [10], edge: "left", relativeTo: "slide" }), 0],
+		[
+			"distribute",
+			slide => ({ family: "shape", kind: "distribute", slide, shapes: [20, 10, 30], axis: "horizontal", relativeTo: "selection" }),
+			9000
+		]
+	]
+
+	it.each(ops)("%s carries the members along; the undo puts them back, and both states save", async (_name, op, x) => {
+		const d = await driveSession(buildPptx({ slides: [{ shapes: bare(10, 5000) + bare(20, 1000) + bare(30, 17_000) }] }), "pptx")
+		const node = await firstSlide(d)
+		const shown = (): number => {
+			const group = shapeById(node.shapes, 10)
+
+			return shownThrough([group?.xfrm as Xfrm], group?.children?.[0]?.xfrm as Xfrm).x
+		}
+
+		expect(await d.command(op(node.ref))).toMatchObject({ ok: true })
+		expect(shown()).toBe(x)
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(shown()).toBe(5000)
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
+	})
+})
+
+describe("a pptx group's box after an undo", () => {
+	const recolor = (slide: SlideRef, id: number): DeckOp => ({ family: "shape", kind: "setName", target: { slide, id }, name: "Other" })
+	const box = (id: number, x: number, y: number, cx = 400_000, cy = 300_000): string =>
+		sp(id, `Box ${String(id)}`, undefined, boxXml(x, y, cx, cy) + RECT)
+	const scaled = (id: number, own: string, child: string, members: string): string =>
+		`<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${String(id)}" name="Group ${String(id)}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr>` +
+		`${own.replace("</a:xfrm>", `${child}</a:xfrm>`)}</p:grpSpPr>${members}</p:grpSp>`
+
+	it("is the one it had, the outer of two scaled groups too, and the slide saves", async () => {
+		const inner = scaled(
+			10,
+			boxXml(0, 0, 1_500_000, 1_500_000),
+			'<a:chOff x="0" y="0"/><a:chExt cx="1000000" cy="1000000"/>',
+			box(11, 0, 0) + box(12, 600_000, 700_000)
+		)
+		const outer = scaled(
+			20,
+			boxXml(500_000, 500_000, 6_000_000, 3_000_000),
+			'<a:chOff x="0" y="0"/><a:chExt cx="3000000" cy="1500000"/>',
+			inner + box(14, 1_800_000, 0) + box(15, 2_600_000, 1_200_000)
+		)
+		const d = await driveSession(buildPptx({ slides: [{ shapes: outer + box(4, 100, 100) }] }), "pptx")
+		const node = await firstSlide(d)
+		const before = structuredClone(node.shapes.map(shape => [shape.xfrm, shape.children?.map(child => child.xfrm)]))
+
+		for (const [x, y] of [
+			[215_450, 512_195],
+			[611_111, 633_333],
+			[123_457, 700_001]
+		] as const) {
+			expect(
+				await d.command({
+					family: "shape",
+					kind: "setXfrm",
+					target: { slide: node.ref, id: 12 },
+					xfrm: xfrm(x, y, 400_000, 300_000)
+				})
+			).toMatchObject({ ok: true })
+			expect(await d.undo()).toMatchObject({ ok: true })
+			expect(node.shapes.map(shape => [shape.xfrm, shape.children?.map(child => child.xfrm)])).toEqual(before)
+		}
+
+		expect(await d.command(recolor(node.ref, 4))).toMatchObject({ ok: true })
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
+	})
+
+	it("has no child space again where the file states none", async () => {
+		const d = await driveSession(
+			buildPptx({
+				slides: [
+					{
+						shapes:
+							groupXml(
+								10,
+								boxXml(5_000_000, 5_000_000, 2_000_000, 1_000_000),
+								box(11, 5_000_000, 5_000_000, 1_000_000, 700_000) + box(12, 6_000_000, 5_300_000, 1_000_000, 700_000)
+							) + box(4, 100, 100)
+					}
+				]
+			}),
+			"pptx"
+		)
+		const node = await firstSlide(d)
+		const before = structuredClone(shapeById(node.shapes, 10)?.xfrm)
+
+		expect(await d.command({ family: "shape", kind: "delete", slide: node.ref, shapes: [11] })).toMatchObject({ ok: true })
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(shapeById(node.shapes, 10)?.xfrm).toEqual(before)
+		expect(await d.command(recolor(node.ref, 4))).toMatchObject({ ok: true })
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
+	})
+})
+
+describe("an ODP group's box after its members change", () => {
+	const member = (name: string, x: number, y: number): string =>
+		`<draw:custom-shape draw:name="${name}" svg:x="${String(x)}cm" svg:y="${String(y)}cm" svg:width="2cm" svg:height="2cm"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/></draw:custom-shape>`
+	const bytes = (): Uint8Array =>
+		odpBytes({ body: page(`<draw:g draw:name="Group">${member("A", 1, 1)}${member("B", 5, 3)}${member("C", 10, 6)}</draw:g>`) })
+	const groupOf = async (d: Drive): Promise<ShapeNode> => {
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		await review(d.context, slide)
+
+		return d.session.deck.nodes.get(slide)?.shapes.find(shape => shape.name === "Group") as ShapeNode
+	}
+	const cm = (value: number): number => value * 360_000
+	const edits: readonly (readonly [string, Partial<Xfrm>, (slide: SlideRef, ids: readonly number[]) => DeckOp])[] = [
+		[
+			"aligned",
+			{ x: cm(1), y: cm(1), cx: cm(2), cy: cm(7) },
+			(slide, shapes) => ({ family: "shape", kind: "align", slide, shapes, edge: "left", relativeTo: "selection" })
+		],
+		[
+			"distributed over the slide",
+			{ x: 0, y: cm(1), cx: cm(28), cy: cm(7) },
+			(slide, shapes) => ({ family: "shape", kind: "distribute", slide, shapes, axis: "horizontal", relativeTo: "slide" })
+		],
+		[
+			"deleted",
+			{ x: cm(1), y: cm(1), cx: cm(6), cy: cm(4) },
+			(slide, shapes) => ({ family: "shape", kind: "delete", slide, shapes: shapes.slice(2) })
+		]
+	]
+
+	it.each(edits)("members %s: their bounds; undone, the box it had", async (_name, box, op) => {
+		const d = await driveSession(bytes(), "odp")
+		const group = await groupOf(d)
+		const prior = structuredClone(group.xfrm)
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		expect(
+			await d.command(
+				op(
+					slide,
+					(group.children ?? []).map(child => child.id)
+				)
+			)
+		).toMatchObject({ ok: true })
+		expect(group.xfrm).toMatchObject(box)
+
+		const saved = await d.save()
+
+		expect(saved.result).toMatchObject({ kind: "written" })
+		expect((await groupOf(await driveSession(saved.bytes as Uint8Array, "odp"))).xfrm).toMatchObject(box)
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect((await groupOf(d)).xfrm).toEqual(prior)
+	})
+
+	it("a member's copy undone gives the box back; a group left empty keeps its box for the undo", async () => {
+		const d = await driveSession(bytes(), "odp")
+		const group = await groupOf(d)
+		const prior = structuredClone(group.xfrm)
+		const slide = d.session.deck.slides[0] as SlideRef
+		const ids = (group.children ?? []).map(child => child.id)
+
+		expect(
+			await d.command({ family: "shape", kind: "duplicate", slide, shapes: ids.slice(2), dx: 360_000, dy: 360_000 })
+		).toMatchObject({ ok: true })
+		expect(group.xfrm?.cx).toBe(cm(12))
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(group.xfrm).toEqual(prior)
+
+		expect(await d.command({ family: "shape", kind: "delete", slide, shapes: ids })).toMatchObject({ ok: true })
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect((await groupOf(d)).xfrm).toEqual(prior)
+	})
+
+	const line = (name: string, y: number): string =>
+		`<draw:line draw:name="${name}" svg:x1="1cm" svg:y1="${String(y)}cm" svg:x2="6cm" svg:y2="${String(y)}cm"/>`
+	const flattening: readonly (readonly [string, (slide: SlideRef, lines: readonly ShapeNode[]) => DeckOp])[] = [
+		[
+			"aligned",
+			(slide, lines) => ({
+				family: "shape",
+				kind: "align",
+				slide,
+				shapes: lines.map(each => each.id),
+				edge: "top",
+				relativeTo: "selection"
+			})
+		],
+		[
+			"moved",
+			(slide, [first, second]) => ({
+				family: "shape",
+				kind: "setXfrm",
+				target: { slide, id: second?.id ?? 0 },
+				xfrm: { ...(second?.xfrm as Xfrm), y: first?.xfrm?.y ?? 0 }
+			})
+		]
+	]
+
+	it.each(flattening)("lines %s onto one height leave no extent to fit by; undone, each group has the box it had", async (_name, op) => {
+		const lines = `<draw:g draw:name="Lines">${line("A", 1)}${line("B", 3)}</draw:g>`
+		const d = await driveSession(odpBytes({ body: page(`<draw:g draw:name="Group">${lines}${member("C", 10, 0)}</draw:g>`) }), "odp")
+		const outer = await groupOf(d)
+		const inner = outer.children?.find(child => child.name === "Lines") as ShapeNode
+		const prior = structuredClone([outer.xfrm, inner.xfrm])
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		expect(prior).toMatchObject([
+			{ y: 0, cy: cm(3) },
+			{ y: cm(1), cy: cm(2) }
+		])
+
+		for (let round = 0; round < 2; round++) {
+			expect(await (round === 0 ? d.command(op(slide, inner.children ?? [])) : d.redo())).toMatchObject({ ok: true })
+			expect([outer.xfrm, inner.xfrm]).toMatchObject([
+				{ y: 0, cy: cm(2) },
+				{ y: cm(1), cy: 0 }
+			])
+			expect((await d.save()).result).toMatchObject({ kind: "written" })
+			expect(await d.undo()).toMatchObject({ ok: true })
+			expect([outer.xfrm, inner.xfrm]).toEqual(prior)
+			expect((await d.save()).result).toMatchObject({ kind: "written" })
+		}
 	})
 })
 

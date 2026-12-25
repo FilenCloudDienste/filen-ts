@@ -1,3 +1,4 @@
+import { strToU8, unzipSync, zipSync } from "fflate"
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { emitPptx } from "../core/pptx/write/emit"
@@ -14,9 +15,10 @@ import { carryMovedRuns, changeLevel, deleteAtEnd, type TextCommand, type TextDe
 import { levelSeed, withLevelStyles } from "../core/presentation/edit/levelStyle"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import { resolveShape } from "../core/presentation/inherit"
-import type { ShapeNode, SlideRef, TextBody } from "../core/presentation/model"
+import type { Deck, ShapeNode, SlideRef, TextBody, Xfrm } from "../core/presentation/model"
 import { bodyToDoc, docToBody, presentationTextSchema } from "../core/presentation/text/schema"
 import { sessionEdits } from "../dom/presentation/engine/edit"
+import { pptxParts } from "../dom/presentation/engine/open/pptx"
 import { textCapability } from "../dom/presentation/engine/text"
 import { presentationTextServices, viewCapability } from "../dom/presentation/engine/view"
 import { installPresentationRealm } from "../dom/presentation/services"
@@ -475,5 +477,172 @@ describe("a master's Title, Text and Footers", () => {
 		expect(xml).toContain('<p:ph type="title"/>')
 		expect(xml).toContain('<p:ph type="body" idx="1"/>')
 		expect(xml).toContain('type="slidenum"')
+	})
+
+	// Where each placeholder of the slides read and the layouts shows.
+	function placed(deck: Deck): Record<string, Xfrm | undefined> {
+		const out: Record<string, Xfrm | undefined> = {}
+
+		for (const node of deck.nodes.values()) {
+			if (node.kind !== "slide" && node.kind !== "layout") continue
+
+			for (const shape of node.shapes)
+				if (shape.ph !== undefined) out[`${node.part} ${String(shape.id)}`] = resolveShape(deck, node.ref, shape).xfrm
+		}
+
+		return out
+	}
+
+	function ownBoxes(deck: Deck): string[] {
+		return [...deck.nodes.values()].flatMap(node =>
+			node.kind === "slide" || node.kind === "layout"
+				? node.shapes
+						.filter(shape => shape.ph !== undefined && shape.xfrm !== undefined)
+						.map(shape => `${node.part} ${String(shape.id)}`)
+				: []
+		)
+	}
+
+	it("taken off, every layout and slide that took a box from them keeps it, saved, undone and redone", async () => {
+		const d = await driveSession(editDeck(), "pptx")
+		const deck = d.session.deck
+		const master = deck.masters[0] as SlideRef
+		const render = async () =>
+			(await viewCapability.render(d.context, [master]))[0] as NonNullable<Awaited<ReturnType<typeof viewCapability.render>>[0]>
+		// Slide 1 follows a layout with a title; slide 4 one without, so its title matches the master's directly.
+		for (const ref of deck.slides) await pptxParts(deck)?.slide(ref)
+
+		const shown = placed(deck)
+		const own = ownBoxes(deck)
+		const titleY = async (index: number): Promise<number | undefined> =>
+			(await viewCapability.render(d.context, [deck.slides[index] as SlideRef]))[0]?.layers.find(layer => layer.box?.id === 2)?.box
+				?.xfrm.y
+		const before = [await titleY(0), await titleY(3)]
+
+		expect(shown["/ppt/slides/slide4.xml 2"]).toMatchObject({ x: 100, y: 200, cx: 3000, cy: 400 })
+
+		for (const op of [toggleTitleOp(await render(), deck), toggleTextOp(await render(), deck)])
+			expect(await d.command(op)).toMatchObject({ ok: true })
+		for (const op of toggleFootersOps(await render(), () => "", deck)) expect(await d.command(op)).toMatchObject({ ok: true })
+
+		expect(placed(deck)).toEqual(shown)
+		expect([await titleY(0), await titleY(3)]).toEqual(before)
+		// The slide on a layout with a title takes the box from there still.
+		expect(ownBoxes(deck)).toContain("/ppt/slideLayouts/slideLayout1.xml 2")
+		expect(ownBoxes(deck)).not.toContain("/ppt/slides/slide1.xml 2")
+		expect(ownBoxes(deck)).toContain("/ppt/slides/slide4.xml 2")
+
+		const saved = await d.save()
+
+		expect(saved.result).toMatchObject({ kind: "written" })
+
+		const again = await driveSession(saved.bytes as Uint8Array, "pptx")
+
+		for (const ref of again.session.deck.slides) await pptxParts(again.session.deck)?.slide(ref)
+		expect(placed(again.session.deck)).toEqual(shown)
+
+		for (;;) {
+			const undone = await d.undo()
+
+			expect(undone).toMatchObject({ ok: true })
+			expect(placed(deck)).toEqual(shown)
+			if (deck.nodes.get(master)?.shapes.some(shape => shape.ph?.type === "title")) break
+		}
+
+		expect(ownBoxes(deck)).toEqual(own)
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
+		expect(await d.redo()).toMatchObject({ ok: true })
+		expect(placed(deck)).toEqual(shown)
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
+	})
+
+	it("taken off, a slide not read yet that matches the master directly keeps its box too", async () => {
+		const d = await driveSession(editDeck(), "pptx")
+		const deck = d.session.deck
+		const slide = deck.slides[3] as SlideRef
+		const master = (await viewCapability.render(d.context, [deck.masters[0] as SlideRef]))[0]
+
+		if (master === undefined) throw new Error("no master")
+
+		expect(deck.nodes.has(slide)).toBe(false)
+		expect(await d.command(toggleTitleOp(master, deck))).toMatchObject({ ok: true })
+		expect(ownBoxes(deck)).toContain("/ppt/slides/slide4.xml 2")
+
+		const saved = await d.save()
+
+		expect(saved.result).toMatchObject({ kind: "written" })
+
+		const again = await driveSession(saved.bytes as Uint8Array, "pptx")
+
+		await pptxParts(again.session.deck)?.slide(again.session.deck.slides[3] as SlideRef)
+		expect(placed(again.session.deck)["/ppt/slides/slide4.xml 2"]).toMatchObject({ x: 100, y: 200, cx: 3000, cy: 400 })
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(ownBoxes(deck)).not.toContain("/ppt/slides/slide4.xml 2")
+		expect(placed(deck)["/ppt/slides/slide4.xml 2"]).toMatchObject({ x: 100, y: 200, cx: 3000, cy: 400 })
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
+	})
+
+	it("taken off beside a slide that does not read, the others keep their boxes", async () => {
+		const files = unzipSync(editDeck())
+
+		files["ppt/slides/slide2.xml"] = strToU8("<p:sld")
+
+		const d = await driveSession(zipSync(files), "pptx")
+		const deck = d.session.deck
+		const master = (await viewCapability.render(d.context, [deck.masters[0] as SlideRef]))[0]
+
+		if (master === undefined) throw new Error("no master")
+
+		expect(await d.command(toggleTitleOp(master, deck))).toMatchObject({ ok: true })
+		expect(ownBoxes(deck)).toContain("/ppt/slides/slide4.xml 2")
+		expect((await d.save()).result).toMatchObject({ kind: "written" })
+	})
+
+	it("a slide not read yet stays unread when an undo takes the master's placeholder off or puts it back", async () => {
+		const d = await driveSession(editDeck(), "pptx")
+		const deck = d.session.deck
+		const slide = deck.masters[0] as SlideRef
+		const title = deck.nodes.get(slide)?.shapes.find(shape => shape.ph?.type === "title") as ShapeNode
+		const edits: readonly DeckOp[] = [
+			{
+				family: "shape",
+				kind: "setProps",
+				target: { slide, id: title.id },
+				props: { fill: { kind: "solid", color: { kind: "srgb", rgb: "00FF00" } } }
+			},
+			{ family: "shape", kind: "insert", slide, shape: { ...structuredClone(title), id: 40 } }
+		]
+
+		for (const op of edits) {
+			expect(await d.command(op)).toMatchObject({ ok: true })
+			expect(await d.undo()).toMatchObject({ ok: true })
+			expect(deck.slides.filter(ref => deck.nodes.has(ref))).toEqual([])
+		}
+	})
+
+	it("one put on the master and taken back by an undo gives no layout or slide a box", async () => {
+		const d = await driveSession(editDeck(), "pptx")
+		const deck = d.session.deck
+		const master = deck.masters[0] as SlideRef
+		// In front of the master's own title, so the placeholders take their box from it.
+		const second: ShapeNode = {
+			id: 40,
+			name: "Second title",
+			hidden: false,
+			kind: "sp",
+			ph: { type: "title", idx: 0 },
+			xfrm: { x: 7, y: 7, cx: 700, cy: 70, rot: 0, flipH: false, flipV: false },
+			text: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [] }] }
+		}
+
+		await pptxParts(deck)?.slide(deck.slides[3] as SlideRef)
+
+		const own = ownBoxes(deck)
+
+		expect(await d.command({ family: "shape", kind: "insert", slide: master, shape: second, index: 0 })).toMatchObject({ ok: true })
+		expect(placed(deck)["/ppt/slides/slide4.xml 2"]).toMatchObject({ x: 7 })
+		expect(await d.undo()).toMatchObject({ ok: true, dirty: false })
+		expect(ownBoxes(deck)).toEqual(own)
+		expect(placed(deck)["/ppt/slides/slide4.xml 2"]).toMatchObject({ x: 100 })
 	})
 })

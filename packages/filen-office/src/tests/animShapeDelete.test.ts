@@ -2,8 +2,11 @@ import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import type { TimeNode, TimingTree } from "../core/anim/model"
+import { customPathPreset, linePath, writeEditablePath } from "../core/anim/motionEdit"
 import { withoutShapes } from "../core/anim/prune"
 import { digestOf } from "../core/presentation/edit/changes"
+import { addEffectsOp, slideEffects } from "../core/presentation/edit/commands/timing"
+import type { DeckOp } from "../core/presentation/edit/ops"
 import type { SlideNode } from "../core/presentation/model"
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
@@ -64,14 +67,15 @@ describe("a slide's timing without deleted shapes", () => {
 	})
 })
 
-function pptxDeck(): Uint8Array {
+function pptxDeck(extra = ""): Uint8Array {
 	return buildPptx({
 		slides: [
 			{
 				shapes:
 					sp(2, "Title", 'type="title"', xfrm(100, 100, 5000000, 800000), body(para("Animated"))) +
 					sp(3, "Body", 'idx="1"', xfrm(100, 1000000, 5000000, 3000000), body(para("One") + para("Two"))) +
-					sp(4, "Box", undefined, xfrm(6000000, 1000000, 1000000, 1000000)),
+					sp(4, "Box", undefined, xfrm(6000000, 1000000, 1000000, 1000000)) +
+					extra,
 				after: `<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>${TIMING_XML}`
 			}
 		]
@@ -124,6 +128,63 @@ describe("deleting an animated shape (pptx)", () => {
 		await h.undo()
 
 		expect((await h.save()).result.kind).toBe("unchanged")
+	})
+})
+
+function effectRows(node: SlideNode) {
+	const effects = slideEffects(node.timing)
+
+	return effects.kind === "effects" ? effects.rows : []
+}
+
+describe("ungrouping an animated group (pptx)", () => {
+	it("takes the group's own effects out, keeps its members', and the undo puts them back after a save", async () => {
+		const h = await driveSession(
+			pptxDeck(
+				'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="7" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2000000" cy="1000000"/><a:chOff x="0" y="0"/><a:chExt cx="2000000" cy="1000000"/></a:xfrm></p:grpSpPr>' +
+					`${sp(5, "One", undefined, xfrm(0, 0, 1000000, 1000000))}${sp(6, "Two", undefined, xfrm(1000000, 0, 1000000, 1000000))}</p:grpSp>`
+			),
+			"pptx"
+		)
+		const deck = h.session.deck
+		const node = (await pptxParts(deck)?.slide(deck.slides[0]!)) as SlideNode
+		const targeted = (): number[] => [...targets(node.timing!.root)].sort((a, b) => a - b)
+
+		expect(
+			await h.command(
+				addEffectsOp(node.ref, effectRows(node), [{ id: 7 }], {
+					preset: customPathPreset(writeEditablePath(linePath({ x: 0, y: 0 }, { x: 0.2, y: 0 }))),
+					aspect: 16 / 9
+				}) as DeckOp
+			)
+		).toMatchObject({ ok: true })
+		expect(targeted()).toEqual([2, 3, 4, 7])
+		expect((await h.save()).result.kind).toBe("written")
+
+		expect(await h.command({ family: "shape", kind: "ungroup", slide: node.ref, group: 7 })).toMatchObject({ ok: true })
+		expect(targeted()).toEqual([2, 3, 4])
+
+		// The next shape made is given the id the group had, without its effects.
+		expect(await h.command({ family: "shape", kind: "duplicate", slide: node.ref, shapes: [5], dx: 0, dy: 0 })).toMatchObject({
+			ok: true
+		})
+		expect(node.shapes.at(-1)?.id).toBe(7)
+		expect(targeted()).toEqual([2, 3, 4])
+		expect(await h.undo()).toMatchObject({ ok: true })
+
+		const saved = await h.save()
+
+		expect(saved.result.kind).toBe("written")
+		expect(await pptxSlideXml(saved.bytes!)).not.toContain('spid="7"')
+		expect(await h.undo()).toMatchObject({ ok: true })
+		expect(targeted()).toEqual([2, 3, 4, 7])
+
+		const restored = await h.save()
+
+		expect(restored.result.kind).toBe("written")
+		expect(await pptxSlideXml(restored.bytes!)).toContain('spid="7"')
+		expect(await h.redo()).toMatchObject({ ok: true })
+		expect(targeted()).toEqual([2, 3, 4])
 	})
 })
 

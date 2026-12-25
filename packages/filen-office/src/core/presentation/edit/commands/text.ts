@@ -4,6 +4,7 @@ import { ReplaceStep, canJoin } from "prosemirror-transform"
 import { withCaretRunProperties, type MathRun } from "../../math"
 import type { Action, Bullet, Effect, FillProps, LineProps, Paragraph, ParaProps, RunProps, TextBody } from "../../model"
 import type { LevelCarry } from "../../output"
+import { effectsInSchemaOrder } from "../../render/markup"
 import { NO_ORIGIN, RUN_MARK, presentationTextSchema, runPropsOf } from "../../text/schema"
 import { sameDigest } from "../changes"
 import { presentationHref, xmlSafeText } from "../xmlText"
@@ -251,7 +252,9 @@ export function patchRunEffects(
 ): TextCommand {
 	return mapRunProps(defaults, (local, shown) => ({
 		...local,
-		effects: { effects: [...(shown.effects?.effects ?? []).filter(effect => !kinds.includes(effect.kind)), ...effects] }
+		effects: {
+			effects: effectsInSchemaOrder([...(shown.effects?.effects ?? []).filter(effect => !kinds.includes(effect.kind)), ...effects])
+		}
 	}))
 }
 

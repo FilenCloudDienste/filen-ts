@@ -429,6 +429,20 @@ describe("presentation Arrange tab", () => {
 		])
 	})
 
+	it.each(["pptx", "odp"] as const)("offers what a file of the deck's format can hold (%s)", async format => {
+		mount(["media"], [2], {}, { info: { ...DECK, format } as unknown as OpenInfo })
+		fireEvent.click(within(commands()).getByRole("button", { name: "Action…" }))
+
+		const dialog = await screen.findByRole("dialog", { name: "Action" })
+
+		expect(within(dialog).queryByRole("combobox", { name: "When" }) !== null).toBe(format === "pptx")
+		fireEvent.click(within(dialog).getByRole("combobox", { name: "Action" }))
+		await screen.findByRole("option", { name: "Link" })
+
+		for (const name of ["Custom show", "Play media"])
+			expect(screen.queryByRole("option", { name }) !== null, name).toBe(format === "pptx")
+	})
+
 	it("builds only http, https and mailto links, and slide jumps to slides the deck has", () => {
 		const fields = { slide: String(slideRef(257)), url: "", show: "", returnAfter: false }
 
