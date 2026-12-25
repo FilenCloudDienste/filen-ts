@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { unzipSync } from "fflate"
 import type { Node } from "prosemirror-model"
-import { AllSelection, TextSelection } from "prosemirror-state"
+import { AllSelection, TextSelection, type Transaction } from "prosemirror-state"
 import { ReplaceStep, type Step } from "prosemirror-transform"
 import { describe, expect, it } from "vitest"
 import { Revision, RevisionFlag, type StoryPart } from "@filen/office/core/docx"
@@ -16,6 +16,7 @@ import { revisionChecks } from "../core/docx/write/checks/revisions"
 import { resolveChanges, storyReviewIndex } from "../core/docx/review/accept"
 import { ReviewKind } from "../core/docx/review/index"
 import { parseReviewCommand } from "../core/docx/edit/commands/review"
+import { replaceAll } from "../core/docx/edit/find"
 import { splitParagraph } from "../core/docx/paged/keys"
 import { flushComposition, minuteDate, paragraphChange, setParagraphChange } from "../core/docx/review/track"
 import { CORPUS_DIR } from "./corpusDir"
@@ -2108,5 +2109,364 @@ describe("docx tracked changes: what a resolved change leaves", () => {
 		expect(xml).not.toContain("<w:hyperlink")
 		expect(session.state.doc.textContent).toBe("Before  after")
 		editor.dispose()
+	})
+})
+
+// What an edit gives once every change is resolved, next to the same edit made untracked.
+describe("docx tracked changes: selections across paragraphs", () => {
+	const erase = (session: DocxEditorSession): unknown => session.dispatch(session.state.tr.deleteSelection())
+	const enter = (session: DocxEditorSession): unknown =>
+		session.dispatch(splitParagraph(session.state, session.formats) ?? session.state.tr)
+	const type =
+		(text: string) =>
+		(session: DocxEditorSession): unknown =>
+			session.dispatch(session.state.tr.insertText(text))
+
+	type Edit = (session: DocxEditorSession) => unknown
+
+	const plainTexts = (session: DocxEditorSession): string[] => paragraphs(session.state.doc).map(node => node.textContent)
+
+	// The document after `edits` untracked, then what accepting and rejecting them all gives when tracked, in the
+	// session and in the saved file opened again.
+	async function outcomes(
+		spec: SyntheticDocx,
+		edits: readonly Edit[]
+	): Promise<{ original: string[]; untracked: string[]; accepted: string[][]; rejected: string[][] }> {
+		const plain = new DocxEditorSession((await openSpec(spec)).context)
+		const original = plainTexts(plain)
+
+		for (const edit of edits) edit(plain)
+
+		const resolved = async (accept: boolean): Promise<string[][]> => {
+			const doc = await tracked(spec)
+
+			for (const edit of edits) edit(doc.session)
+
+			const again = await reopened((await save(doc, [doc.session])).bytes)
+
+			return [doc.session, again].map(session => {
+				session.dispatch(resolveChanges(session, storyReviewIndex(session), { all: true }, accept).tr as never)
+
+				return plainTexts(session)
+			})
+		}
+
+		return { original, untracked: plainTexts(plain), accepted: await resolved(true), rejected: await resolved(false) }
+	}
+
+	const LINES: SyntheticDocx = { body: ["Hello", "foo", "Next", "last"].map(text => p(text)).join("") }
+	const CELL: SyntheticDocx = {
+		body: `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr>${p("foo")}${p("last")}</w:tc></w:tr></w:tbl>${p("After")}`
+	}
+	const CONTROL: SyntheticDocx = {
+		body: `${p("alpha")}<w:sdt><w:sdtPr/><w:sdtContent>${p("inner one")}${p("inner two")}</w:sdtContent></w:sdt>${p("omega")}`
+	}
+	const SELECTIONS: readonly (readonly [string, SyntheticDocx, number, number])[] = [
+		["over two whole paragraphs into a third", LINES, 8, 20],
+		["into the next paragraph", LINES, 8, 15],
+		["from the document's start", LINES, 1, 20],
+		["in a table cell", CELL, 4, 10],
+		["to the start of the next paragraph in a table cell", CELL, 4, 9],
+		["to the start of the next paragraph in a content control", CONTROL, 9, 20]
+	]
+
+	it.each(SELECTIONS)("splits no paragraph a selection from a paragraph's start ends in: %s", async (_name, spec, from, to) => {
+		const over: Edit = session => {
+			select(session, from, to)
+		}
+
+		for (const edits of [[erase], [erase, type("X")], [enter], [enter, type("X")], [type("X")]]) {
+			const { original, untracked, accepted, rejected } = await outcomes(spec, [over, ...edits])
+
+			expect(accepted).toEqual([untracked, untracked])
+			expect(rejected).toEqual([original, original])
+		}
+	})
+
+	it("keeps the last paragraph whole while a deletion from a paragraph's start is recorded", async () => {
+		const { session } = await tracked(LINES)
+
+		select(session, 8, 20)
+		erase(session)
+		expect(texts(session)).toEqual(["Hello", "[-foo-]", "[-Next-]", "[-l-]ast"])
+	})
+
+	it("keeps the text of a table cell a selection from a paragraph's or a row's start ends in", async () => {
+		const spec: SyntheticDocx = { body: p("alpha") + CELL.body }
+
+		// "alpha" and "f" of the cell's "foo"; the cell's "foo" and "l" of "last".
+		for (const [from, to, shows] of [
+			[1, 12, ["[-alpha-]", "[-f-]oo", "last", "After"]],
+			[8, 17, ["alpha", "[-foo-]", "[-l-]ast", "After"]]
+		] as const) {
+			for (const accept of [true, false]) {
+				const { session } = await tracked(spec)
+				const original = session.state.doc
+
+				select(session, from, to)
+				erase(session)
+				expect(texts(session)).toEqual(shows)
+				session.dispatch(resolveChanges(session, storyReviewIndex(session), { all: true }, accept).tr as never)
+
+				if (!accept) expect(session.state.doc.eq(original)).toBe(true)
+				else expect(session.state.doc.textContent).toBe(shows.join("").replace(/\[-\w+-\]/g, ""))
+			}
+		}
+	})
+
+	const SPLIT: SyntheticDocx = { body: p("Hello world") + p("Next") }
+	// Enter after "Hello".
+	const split: Edit = session => {
+		select(session, 6)
+		enter(session)
+	}
+	const OWN_BREAK: readonly (readonly [string, SyntheticDocx, readonly Edit[], number, number])[] = [
+		["all of both halves", SPLIT, [split], 1, 14],
+		["parts of both halves", SPLIT, [split], 4, 11],
+		["from the first half's start", SPLIT, [split], 1, 11],
+		["to the second half's end", SPLIT, [split], 4, 14],
+		["from an own paragraph back into the text", { body: p("Hello") + p("Next") }, [split, type("new")], 4, 11]
+	]
+
+	it.each(OWN_BREAK)("deletes the author's own paragraph break with the text around it: %s", async (_name, spec, first, from, to) => {
+		const over: Edit = session => {
+			select(session, from, to)
+		}
+
+		for (const edits of [[erase], [type("X")], [enter, type("X")]]) {
+			const { original, untracked, accepted, rejected } = await outcomes(spec, [...first, over, ...edits])
+
+			expect(accepted).toEqual([untracked, untracked])
+			expect(rejected).toEqual([original, original])
+		}
+	})
+
+	it("records the author's own paragraph break as deleted once, over its insertion", async () => {
+		const doc = await tracked(SPLIT)
+		const session = doc.session
+
+		split(session)
+		select(session, 4, 11)
+		erase(session)
+
+		const first = paragraphs(session.state.doc)[0] as Node
+		const both = RevisionFlag.Inserted | RevisionFlag.Deleted
+
+		expect(texts(session)).toEqual(["Hel[-lo-]", "[- wo-]rld", "Next"])
+		expect((first.attrs["revision"] as number) & both).toBe(both)
+		expect(paragraphChange(first)).toMatchObject({ inserted: { author: "Ann" }, deleted: { author: "Ann" } })
+
+		// The same selection again has nothing left to delete.
+		const before = session.state.doc
+
+		select(session, 4, 11)
+		erase(session)
+		expect(session.state.doc.eq(before)).toBe(true)
+
+		const again = await reopened((await save(doc, [session])).bytes)
+
+		expect(((paragraphs(again.state.doc)[0] as Node).attrs["revision"] as number) & both).toBe(both)
+	})
+
+	it("flags the author's own paragraph break a deletion into a table takes", async () => {
+		const spec: SyntheticDocx = { body: p("Hello") + CELL.body }
+		// "Hello", an own paragraph "ab" / "cd" after it, then the table.
+		const { session } = await tracked(spec)
+
+		select(session, 6)
+		enter(session)
+		type("ab")(session)
+		enter(session)
+		type("cd")(session)
+
+		const at = (text: string): number => {
+			let found = -1
+
+			session.state.doc.descendants((node, pos) => {
+				if (node.isText && (node.text ?? "").includes(text)) found = pos + (node.text ?? "").indexOf(text)
+			})
+
+			return found
+		}
+
+		select(session, at("ab") + 1, at("foo") + 1)
+		erase(session)
+
+		const flags = paragraphs(session.state.doc).map(node => (node.attrs["revision"] as number) & RevisionFlag.Deleted)
+
+		expect(texts(session).slice(0, 4)).toEqual(["Hello", "[+a+]", "", "[-f-]oo"])
+		expect(flags.slice(0, 3)).toEqual([0, RevisionFlag.Deleted, RevisionFlag.Deleted])
+	})
+
+	it("keeps the author's own paragraph break before table rows pasted over a selection across it", async () => {
+		const cell = (text: string): string => `<w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr>${p(text)}</w:tc>`
+		const { session } = await tracked({
+			body:
+				p("Hello") +
+				`<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr>${cell("one")}</w:tr><w:tr>${cell("two")}</w:tr></w:tbl>` +
+				p("Last")
+		})
+		const slice = inTableContext(session.state.doc.slice(12, 21))
+
+		select(session, 1)
+		type("ab")(session)
+		enter(session)
+		// "b" and the own break.
+		select(session, 2, 5)
+		expect(session.dispatch(session.state.tr.replaceSelection(slice))).toBe(true)
+
+		const first = paragraphs(session.state.doc)[0] as Node
+
+		expect(shown(first)).toBe("[+a+]")
+		expect((first.attrs["revision"] as number) & RevisionFlag.Deleted).toBe(0)
+		expect(texts(session)).toContain("Hello")
+	})
+
+	const MARKS = { plain: "", ins: "ins", del: "del" } as const
+	const FLAGS = { plain: 0, ins: RevisionFlag.Inserted, del: RevisionFlag.Deleted } as const
+	const marked = (text: string, mark: keyof typeof MARKS): string =>
+		pr(run(text), mark === "plain" ? "" : `<w:rPr><w:${MARKS[mark]} w:id="7" w:author="Bob" w:date="2026-01-01T00:00:00Z"/></w:rPr>`)
+	const KINDS = ["plain", "ins", "del"] as const
+
+	it.each(KINDS.flatMap(first => KINDS.map(second => [first, second] as const)))(
+		"keeps the second paragraph's mark on Enter over a selection across two paragraphs: %s then %s",
+		async (first, second) => {
+			const opened = await openSpec({ body: marked("abcd", first) + marked("efgh", second) + p("Last") })
+			const session = new DocxEditorSession(opened.context)
+			const mask = RevisionFlag.Inserted | RevisionFlag.Deleted
+			const flags = (own: DocxEditorSession): number[] =>
+				paragraphs(own.state.doc).map(node => (node.attrs["revision"] as number) & mask)
+
+			select(session, 3, 9)
+			enter(session)
+			expect(texts(session)).toEqual(["ab", "gh", "Last"])
+			expect(flags(session)).toEqual([0, FLAGS[second], 0])
+
+			const [head, tail] = paragraphs(session.state.doc)
+			const stamps = (node: Node | undefined): string[] => {
+				const change = node === undefined ? undefined : paragraphChange(node)
+
+				return [change?.inserted?.author ?? "", change?.deleted?.author ?? ""]
+			}
+
+			expect(stamps(head)).toEqual(["", ""])
+			expect(stamps(tail)).toEqual([second === "ins" ? "Bob" : "", second === "del" ? "Bob" : ""])
+
+			const { bytes, xml } = await save(opened, [session])
+
+			expect([...xml.matchAll(/<w:rPr><w:(ins|del) w:id="\d+" w:author="(\w+)"/g)].map(match => [match[1], match[2]])).toEqual(
+				second === "plain" ? [] : [[MARKS[second], "Bob"]]
+			)
+			expect(flags(await reopened(bytes))).toEqual([0, FLAGS[second], 0])
+		}
+	)
+
+	it.each(["ins", "del"] as const)("splits a paragraph from the end backwards, its mark (%s) staying with its last part", async kind => {
+		const mask = RevisionFlag.Inserted | RevisionFlag.Deleted
+		const flags = (own: DocxEditorSession): number[] => paragraphs(own.state.doc).map(node => (node.attrs["revision"] as number) & mask)
+		const backwards = (session: DocxEditorSession): Transaction => {
+			const tr = session.state.tr
+
+			// The three ", ", the last first.
+			for (const at of [15, 12, 9]) tr.delete(at, at + 2).split(at)
+
+			return tr
+		}
+		const all = (session: DocxEditorSession): Transaction => {
+			const result = replaceAll(session.state, ", ", "^p")
+
+			if (result === null || "refused" in result) throw new Error("not replaced")
+
+			return result.tr
+		}
+
+		for (const edit of [all, backwards]) {
+			for (const accept of [true, false]) {
+				const opened = await openSpec({ body: p("Intro") + marked("a, b, c, d", kind) + p("Last") })
+				const session = new DocxEditorSession(opened.context)
+
+				session.dispatch(edit(session))
+				expect(texts(session)).toEqual(["Intro", "a", "b", "c", "d", "Last"])
+
+				for (const own of [session, await reopened((await save(opened, [session])).bytes)]) {
+					expect(flags(own)).toEqual([0, 0, 0, 0, FLAGS[kind], 0])
+					own.dispatch(resolveChanges(own, storyReviewIndex(own), { all: true }, accept).tr as never)
+
+					// The one mark that is a change goes when a deletion is accepted or an insertion rejected.
+					const joined = kind === (accept ? "del" : "ins")
+
+					expect(plainTexts(own)).toEqual(["Intro", "a", "b", "c", ...(joined ? ["dLast"] : ["d", "Last"])])
+				}
+			}
+		}
+	})
+
+	it("gives a paragraph split off no mark when the same edit then joins the rest to the next paragraph", async () => {
+		const opened = await openSpec({ body: marked("abcd", "ins") + marked("efgh", "del") + p("Last") })
+		const session = new DocxEditorSession(opened.context)
+		const tr = session.state.tr
+
+		// "ab" / "cd", then "d" and "e" with the marks between them.
+		tr.split(3).delete(6, 10)
+		session.dispatch(tr)
+		expect(texts(session)).toEqual(["ab", "cfgh", "Last"])
+
+		const mask = RevisionFlag.Inserted | RevisionFlag.Deleted
+
+		expect(paragraphs(session.state.doc).map(node => (node.attrs["revision"] as number) & mask)).toEqual([0, RevisionFlag.Deleted, 0])
+		expect(paragraphChange(paragraphs(session.state.doc)[1] as Node)?.deleted?.author).toBe("Bob")
+	})
+
+	it("keeps another author's inserted mark on Enter over the author's own break before it", async () => {
+		const doc = await tracked({ body: marked("rest", "ins") + p("Last") })
+		const session = doc.session
+
+		select(session, 1)
+		type("abc")(session)
+		enter(session)
+		type("def")(session)
+		// "c", the own break and "d".
+		select(session, 3, 7)
+		enter(session)
+		expect(texts(session)).toEqual(["[+ab+]", "[+ef+]rest", "Last"])
+		expect(paragraphs(session.state.doc).map(node => paragraphChange(node)?.inserted?.author)).toEqual(["Ann", "Bob", undefined])
+
+		const { xml } = await save(doc, [session])
+
+		expect([...xml.matchAll(/<w:rPr><w:ins w:id="\d+" w:author="(\w+)"/g)].map(match => match[1])).toEqual(["Ann", "Bob"])
+	})
+
+	it("shows the target's text in a cross-reference inserted over a selection", async () => {
+		for (const [show, result] of [
+			["text", "Heading"],
+			["page", "1"]
+		] as const) {
+			const opened = await pagedEditor(buildDocx({ body: p("Heading") + p("Second para") }))
+			const { editor, context } = opened
+			const session = editor.body.session
+
+			context.identity.author = "Ann"
+			context.review.tracking = true
+			await settleAll(editor)
+			select(session, 13, 16)
+			expect(
+				await editor.execute({
+					type: "crossref.insert",
+					target: { kind: "paragraph", pos: 0 },
+					show,
+					hyperlink: true,
+					position: false
+				})
+			).toBe(true)
+
+			const fields: string[] = []
+
+			session.state.doc.descendants(node => {
+				if (node.type === docxSchema.nodes.field) fields.push(node.attrs["result"] as string)
+			})
+			expect(fields).toEqual([result])
+			expect(shown(paragraphs(session.state.doc)[1] as Node)).toMatch(/\[-\w+-\]\[\+<field>\+\]/)
+			editor.dispose()
+		}
 	})
 })

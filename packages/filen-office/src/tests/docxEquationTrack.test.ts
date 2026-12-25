@@ -382,6 +382,96 @@ describe("tracked changes recorded in equations", () => {
 		expect(maths(editor.session.state.doc).filter(found => found.node.attrs["src"] === -1)).toHaveLength(0)
 	})
 
+	it("deletes the equation next to the caret, not the text beyond it, and then what is beyond the deleted equation", async () => {
+		const math = `<m:oMath>${run("x")}</m:oMath>`
+		const text = (content: string): string => `<w:r><w:t>${content}</w:t></w:r>`
+		const line = (doc: Node, part: PagedEditor["session"]["story"]["part"]): string => {
+			let out = ""
+
+			doc.child(0).forEach(child => {
+				const content = child.type === nodes.math ? `<${shown(equationTree(child, part, { view: "markup" }))}>` : (child.text ?? "")
+
+				out += docxSchema.marks.deletion.isInSet(child.marks) === undefined ? content : `{${content}}`
+			})
+
+			return out
+		}
+
+		for (const [caret, from, once, twice] of [
+			// Backspace after the equation, Delete before it.
+			[5, 4, ["abc<-x>def", 4], ["ab{c}<-x>def", 3]],
+			[4, 4, ["abc<-x>def", 5], ["abc<-x>{d}ef", 6]]
+		] as const) {
+			const { editor } = await pagedEditor(docx(`<w:p>${text("abc")}${math}${text("def")}</w:p>`))
+			const session = editor.session
+			const press = (at: number): void => {
+				editor.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at)))
+				editor.dispatch(session.state.tr.delete(from, from + 1))
+			}
+
+			tracked(editor, "Bob")
+			press(caret)
+			expect([line(session.state.doc, session.story.part), session.state.selection.head]).toEqual(once)
+			press(caret)
+			expect([line(session.state.doc, session.story.part), session.state.selection.head]).toEqual(twice)
+			editor.dispose()
+		}
+	})
+
+	it("deletes an equation beyond deleted text, the author's own for real", async () => {
+		const { editor } = await pagedEditor(
+			docx(
+				`<w:p><w:r><w:t>abc</w:t></w:r><m:oMath>${run("x")}</m:oMath><w:del w:id="9" ${ADA}><w:r><w:delText>d</w:delText></w:r></w:del><w:r><w:t>ef</w:t></w:r></w:p>`
+			)
+		)
+		const session = editor.session
+		const caret = (at: number): void => {
+			editor.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at)))
+		}
+
+		tracked(editor, "Bob")
+		// Backspace over the deleted "d".
+		caret(6)
+		editor.dispatch(session.state.tr.delete(5, 6))
+
+		const node = maths(session.state.doc)[0]?.node as Node
+
+		expect(shown(equationTree(node, session.story.part, { view: "markup" }))).toBe("-x")
+		expect(session.state.doc.rangeHasMark(1, 4, docxSchema.marks.deletion)).toBe(false)
+		expect(session.state.selection.head).toBe(4)
+
+		// Bob's own equation right before the deleted text goes for real.
+		caret(5)
+		expect(await run_(editor, { type: "equation.insert", latex: "q", display: false })).toBe(true)
+		expect(maths(session.state.doc)).toHaveLength(2)
+		caret(7)
+		editor.dispatch(session.state.tr.delete(6, 7))
+		expect(maths(session.state.doc).map(found => found.pos)).toEqual([4])
+		expect(session.state.doc.rangeHasMark(1, 4, docxSchema.marks.deletion)).toBe(false)
+	})
+
+	it("inserts a display equation over a selection inside a paragraph or across two", async () => {
+		for (const [from, to, rejected] of [
+			[13, 15, ["First", "Second para", "Third"]],
+			[13, 22, ["First", "Second para", "Third"]]
+		] as const) {
+			const opened = await pagedEditor(docx(p("First") + p("Second para") + p("Third")))
+			const editor = opened.editor
+			const session = editor.session
+
+			tracked(editor, "Bob")
+			editor.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, from, to)))
+			expect(await run_(editor, { type: "equation.insert", latex: "x", display: true })).toBe(true)
+			expect(maths(session.state.doc)).toHaveLength(1)
+			expect(session.state.doc.textContent).toBe("FirstSecond paraThird")
+			expect(await documentXml(await saved(editor, opened))).toContain("<m:oMath>")
+			expect(await run_(editor, { type: "review.rejectAll" })).toBe(true)
+			expect(maths(session.state.doc)).toHaveLength(0)
+			expect(Array.from({ length: session.state.doc.childCount }, (_, k) => session.state.doc.child(k).textContent)).toEqual(rejected)
+			editor.dispose()
+		}
+	})
+
 	it("keeps an earlier change of another author when an edit takes back what they inserted", () => {
 		const before = ommlStringTree(`<m:oMath><w:ins w:id="1" ${ADA}><m:r><m:t>ab</m:t></m:r></w:ins></m:oMath>`) as XElement
 		const after = ommlStringTree("<m:oMath><m:r><m:t>a</m:t></m:r></m:oMath>") as XElement

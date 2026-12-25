@@ -758,6 +758,8 @@ function classify(doc: Node, from: number, to: number, author: string, session: 
 	// Comment anchors that stay by themselves (no revision of their own), and where other content stays.
 	const anchors: { readonly pos: number; readonly key: string; readonly id: string }[] = []
 	const stays: number[] = []
+	// The author's own inserted paragraph marks, and the ends of their paragraphs' content.
+	const ownMarks: { readonly pos: number; readonly end: number }[] = []
 
 	doc.nodesBetween(from, to, (node, pos, parent, index) => {
 		if (node.isInline) {
@@ -843,10 +845,10 @@ function classify(doc: Node, from: number, to: number, author: string, session: 
 			// A body section break's mark is flagged as any (accepted, the sections combine), never deleted for real.
 			const breaks = sectPr !== NO_SOURCE && bodyBreak(session, doc, pos, sectPr)
 
-			// The author's own inserted mark goes for real (with the rest, when nothing else stays).
-			if (!breaks && ownParagraphMark(node, author)) return true
+			// The author's own inserted mark goes for real with the rest when nothing else stays (else see below).
+			const own = !breaks && ownParagraphMark(node, author)
 
-			result.kept = true
+			if (!own) result.kept = true
 
 			const next = parent !== null && index + 1 < parent.childCount ? parent.child(index + 1) : null
 
@@ -857,8 +859,11 @@ function classify(doc: Node, from: number, to: number, author: string, session: 
 				(sectPr === NO_SOURCE || breaks) &&
 				((node.attrs["revision"] as number) & RevisionFlag.Deleted) === 0
 			) {
-				result.paragraphs.push(pos)
-				result.paragraphEnds.push(pos + node.nodeSize - 1)
+				if (own) ownMarks.push({ pos, end: close })
+				else {
+					result.paragraphs.push(pos)
+					result.paragraphEnds.push(close)
+				}
 			}
 
 			return true
@@ -913,6 +918,18 @@ function classify(doc: Node, from: number, to: number, author: string, session: 
 
 	if (anchors.length >= 3 && realAnchors(result, anchors, stays) && result.real.some(([start, end]) => start < from || end > to))
 		result.kept = true
+
+	// Around content that stays the author's own marks stay too: flagged deleted over their insertion (accepted or
+	// rejected, their paragraphs join), in document order.
+	if (result.kept && ownMarks.length > 0) {
+		for (const { pos, end } of ownMarks) {
+			result.paragraphs.push(pos)
+			result.paragraphEnds.push(end)
+		}
+
+		result.paragraphs.sort((a, b) => a - b)
+		result.paragraphEnds.sort((a, b) => a - b)
+	}
 
 	return result
 }
@@ -1022,9 +1039,9 @@ function insertionPoint(doc: Node, preferred: number, other: number): number {
 	return inside(preferred) && !inside(other) ? other : preferred
 }
 
-// A key deleting only deleted text deletes the next character beyond it (as Word does), in the same
+// A key deleting only deleted text deletes the next character or equation beyond it (as Word does), in the same
 // paragraph; undefined when there is none.
-function beyondDeleted(doc: Node, from: number, to: number, backward: boolean): [number, number] | undefined {
+function beyondDeleted(doc: Node, from: number, to: number, backward: boolean, part: StoryPart): [number, number] | undefined {
 	const $from = doc.resolve(from)
 
 	if (!$from.parent.inlineContent || $from.parent !== doc.resolve(to).parent) return undefined
@@ -1037,7 +1054,7 @@ function beyondDeleted(doc: Node, from: number, to: number, backward: boolean): 
 
 		if (node === null || !node.isInline) return undefined
 
-		if (!isDeleted(node) && markable(node)) {
+		if (node.type === nodes.math ? !equationDeleted(node, part) : !isDeleted(node) && markable(node)) {
 			// A whole character: one outside the BMP is a surrogate pair, two positions (an edit splitting one is
 			// refused).
 			const size = !node.isText ? node.nodeSize : insidePair(doc, backward ? pos - 1 : pos + 1) ? 2 : 1
@@ -1427,9 +1444,10 @@ function rewriteStep(
 			deletion.marked.length === 0 &&
 			deletion.real.length === 0 &&
 			deletion.paragraphs.length === 0 &&
-			deletion.rows.length === 0
+			deletion.rows.length === 0 &&
+			deletion.equations.length === 0
 		) {
-			const beyond = beyondDeleted(out.doc, from, to, backward)
+			const beyond = beyondDeleted(out.doc, from, to, backward, session.story.part)
 
 			if (beyond === undefined) return backward ? from : to
 
@@ -1498,7 +1516,8 @@ function rewriteStep(
 			return range[1]
 		}
 
-		if (!lone) return filler(step.slice) ? after.map(from, -1) : undefined
+		// In place of whole blocks the caret goes before them; reopened for the text after, it stays with that text.
+		if (!lone) return step.slice.openEnd === 0 && filler(step.slice) ? after.map(from, -1) : undefined
 
 		// Backspace leaves the caret before what it deleted, Delete after it.
 		return backward ? after.map(from, -1) : after.map(to, 1)
@@ -1753,17 +1772,15 @@ function recordDeletion(plan: TrackPlan, deletion: Deletion, at: number): void {
 	for (const pos of deletion.equations) plan.equations.push({ pos, at })
 }
 
-// A closed slice of one empty paragraph: what a deletion of whole blocks puts in their place.
+// What a deletion of whole blocks puts in their place: one empty paragraph (closed), or only the opening of what holds
+// the text after it: a paragraph, with the table or content control around it, or those alone before a whole block.
 function filler(slice: Slice): boolean {
+	if (slice.openStart !== 0) return false
+	if (slice.openEnd > 0) return slice.size === slice.openEnd
+
 	const only = slice.content.firstChild
 
-	return (
-		slice.openStart === 0 &&
-		slice.openEnd === 0 &&
-		slice.content.childCount === 1 &&
-		only?.type === nodes.paragraph &&
-		only.content.size === 0
-	)
+	return slice.content.childCount === 1 && only?.type === nodes.paragraph && only.content.size === 0
 }
 
 function insertedRange(out: Transaction, at: number): [number, number] | undefined {
@@ -2895,58 +2912,76 @@ function markFollows(transactions: readonly Transaction[], state: EditorState): 
 
 		const session = sessions.get(tr)
 		const later = transactions.slice(index + 1)
-		const map = (pos: number, from: number, assoc: number): number => {
-			let mapped = tr.mapping.slice(from).map(pos, assoc)
-
-			for (const other of later) mapped = other.mapping.map(mapped, assoc)
-
-			return mapped
-		}
+		// The states of the marks the steps so far moved or made, by the end of the paragraph each is on now (the
+		// steps' own documents do not show them), the latest last.
+		let carried: { end: number; readonly state: MarkState }[] = []
 
 		tr.steps.forEach((step, k) => {
-			if (!(step instanceof ReplaceStep || step instanceof ReplaceAroundStep)) return
-
 			const before = tr.docs[k]
+			const stepMap = tr.mapping.maps[k]
 
-			if (before === undefined) return
+			if (before === undefined || stepMap === undefined) return
 
-			const $to = before.resolve(step.to)
-			const $from = before.resolve(step.from)
+			// What the step inserted, when a mark state may come or go with it.
+			let made: readonly [number, number] | undefined
 
-			// Inside one paragraph and nothing split: no mark comes or goes.
-			if (!$to.parent.isTextblock || ($from.parent === $to.parent && step.slice.openStart === 0 && step.slice.openEnd === 0)) return
+			if (step instanceof ReplaceStep || step instanceof ReplaceAroundStep) {
+				const $to = before.resolve(step.to)
+				const tail = $to.parent
+				const joins = before.resolve(step.from).parent !== tail
 
-			const tail = $to.parent
+				// Inside one paragraph and nothing split: no mark comes or goes.
+				if (tail.isTextblock && (joins || step.slice.openStart !== 0 || step.slice.openEnd !== 0)) {
+					const tailEnd = $to.end()
+					const known = carried.findLast(entry => entry.end === tailEnd)?.state
 
-			// No mark state comes or goes (a split of a paragraph whose mark has no revision): nothing to look up.
-			if ($from.parent === tail && sameState(tail, NEW_MARK) && !carriesMarkState(step.slice)) return
+					// Nor does a state with a split of a paragraph whose mark has no revision.
+					if (known !== undefined || joins || !sameState(tail, NEW_MARK) || carriesMarkState(step.slice)) {
+						carried = carried.filter(entry => entry.end !== tailEnd)
+						carried.push({ end: tailEnd, state: known ?? markState(tail, session) })
+						made = [step.from, stepMap.map(step.to, 1)]
+					}
+				}
+			}
 
-			const moved = markState(tail, session)
-			const end = map($to.end(), k, 1)
-			const $end = doc.resolve(Math.max(0, Math.min(doc.content.size, end)))
+			for (const entry of carried) entry.end = stepMap.map(entry.end, 1)
 
-			if ($end.parent.type !== nodes.paragraph || $end.depth === 0 || $end.pos !== $end.end()) return
+			if (made === undefined) return
 
-			const keeper = $end.before()
 			// Marks the step made: the paragraphs ending inside what it inserted.
-			const newFrom = map(step.from, k, -1)
+			const [from, to] = made
 
-			doc.nodesBetween(Math.max(0, newFrom), Math.min(doc.content.size, keeper), (node, pos) => {
+			;(tr.docs[k + 1] ?? tr.doc).nodesBetween(from, to, (node, pos) => {
 				if (node.isInline) return false
 				if (node.type !== nodes.paragraph) return true
 
-				const close = pos + node.nodeSize - 1
+				const end = pos + node.nodeSize - 1
 
-				if (pos !== keeper && close >= newFrom && close < $end.pos && !sameState(node, NEW_MARK))
-					setState((repair ??= state.tr), pos, node, NEW_MARK)
+				if (end >= from && end < to && !sameState(node, NEW_MARK)) carried.push({ end, state: NEW_MARK })
 
 				return false
 			})
-
-			const node = doc.nodeAt(keeper)
-
-			if (node !== null && !sameState(node, moved)) setState((repair ??= state.tr), keeper, node, moved)
 		})
+
+		const states = new Map<number, MarkState>()
+
+		for (const { end, state: moved } of carried)
+			states.set(
+				later.reduce((pos, other) => other.mapping.map(pos, 1), end),
+				moved
+			)
+
+		for (const [end, moved] of states) {
+			const $end = doc.resolve(Math.max(0, Math.min(doc.content.size, end)))
+
+			if ($end.parent.type !== nodes.paragraph || $end.depth === 0 || $end.pos !== $end.end()) continue
+
+			// As earlier repairs left it (they move nothing).
+			const pos = $end.before()
+			const node = (repair?.doc ?? doc).nodeAt(pos)
+
+			if (node !== null && !sameState(node, moved)) setState((repair ??= state.tr), pos, node, moved)
+		}
 	})
 
 	return repair
