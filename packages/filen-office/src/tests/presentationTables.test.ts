@@ -95,6 +95,83 @@ describe("table edits", () => {
 		expect(shape?.xfrm?.cy).toBe(1600)
 	})
 
+	it("formats what goes in above or left of the selection like the selection, below or right like it too", async () => {
+		const h = await editHarness(tableDeck(), EDIT)
+		const target = TARGET(h)
+		const table = async (): Promise<TableModel> => tableOf(shapeById((await h.slide(0)).shapes, 3))
+		const insert = async (command: "insertAbove" | "insertBelow" | "insertLeft" | "insertRight"): Promise<TableModel> => {
+			const shape = tableShapeOf(await table())
+
+			if (shape === undefined) throw new Error("no shape")
+
+			for (const op of tableCommandOps(target, shape, { row: 1, col: 1, rows: 1, cols: 1 }, command))
+				expect((await h.command(op)).ok).toBe(true)
+
+			const made = await table()
+
+			expect((await h.undo()).ok).toBe(true)
+
+			return made
+		}
+		const spans = (model: TableModel, row: number) =>
+			model.rows[row]?.cells.map(cell => cell.gridSpan ?? (cell.hMerge === true ? 0 : 1))
+
+		// A title row, merged across the table, taller and with margins of its own; a first column wider, with its own too.
+		for (const op of [
+			{ family: "table", kind: "setCellProps", target, range: { row: 0, col: 0, rows: 1, cols: 3 }, props: { marT: 7 } },
+			{ family: "table", kind: "setCellProps", target, range: { row: 1, col: 0, rows: 1, cols: 1 }, props: { marL: 9 } },
+			{ family: "table", kind: "setRowHeights", target, row: 0, heights: [900, 400] },
+			{ family: "table", kind: "setColumnWidths", target, col: 0, widths: [3000, 1000] },
+			{ family: "table", kind: "merge", target, range: { row: 0, col: 0, rows: 1, cols: 3 } }
+		] as const)
+			expect((await h.command(op)).ok).toBe(true)
+
+		for (const command of ["insertAbove", "insertBelow"] as const) {
+			const made = await insert(command)
+			const row = command === "insertAbove" ? 1 : 2
+
+			expect(made.rows.map(each => each.h)).toEqual([900, 400, 400])
+			expect(made.rows[row]?.cells.map(cell => cell.props)).toEqual([{ marL: 9 }, {}, {}])
+			expect(spans(made, row)).toEqual([1, 1, 1])
+			expect(spans(made, 0)).toEqual([3, 0, 0])
+		}
+
+		for (const command of ["insertLeft", "insertRight"] as const) {
+			const made = await insert(command)
+
+			expect(made.grid).toEqual([3000, 1000, 1000, 1000])
+			expect(made.rows[1]?.cells.map(cell => cell.props)).toEqual([{ marL: 9 }, {}, {}, {}])
+			expect(spans(made, 0)).toEqual([4, 0, 0, 0])
+		}
+	})
+
+	it("repeats the merges of the row the new ones are formatted like, from either side of them", async () => {
+		const h = await editHarness(tableDeck(), EDIT)
+		const target = TARGET(h)
+
+		expect((await h.command({ family: "table", kind: "merge", target, range: { row: 1, col: 1, rows: 1, cols: 2 } })).ok).toBe(true)
+		expect((await h.command({ family: "table", kind: "insertRows", target, at: 1, count: 2, like: 1 })).ok).toBe(true)
+
+		const table = tableOf(shapeById((await h.slide(0)).shapes, 3))
+
+		expect(table.rows.map(row => row.cells.map(cell => cell.gridSpan ?? (cell.hMerge === true ? 0 : 1)))).toEqual([
+			[1, 1, 1],
+			[1, 2, 0],
+			[1, 2, 0],
+			[1, 2, 0]
+		])
+	})
+
+	it("refuses new rows formatted like a row the table does not have", async () => {
+		const h = await editHarness(tableDeck(), EDIT)
+
+		for (const like of [-1, 2, 0.5, Number.NaN])
+			expect(await h.command({ family: "table", kind: "insertRows", target: TARGET(h), at: 1, count: 1, like })).toMatchObject({
+				ok: false,
+				refusal: "malformed"
+			})
+	})
+
 	it("undoes a row insert back to the source frame and saves only the edited slide", async () => {
 		const h = await editHarness(tableDeck(), EDIT)
 		const before = tableOf(shapeById((await h.slide(0)).shapes, 3))

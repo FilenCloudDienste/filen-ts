@@ -576,6 +576,96 @@ export function pictureOf(fragment: Fragment, images: readonly number[]): string
 	return parts.find(part => IMAGE_TYPES.test(part)) ?? parts[0]
 }
 
+// table:number-columns-repeated of a column or a cell.
+function columnsRepeated(context: OdpContext, attributes: ReadonlyMap<string, string>): number {
+	return Math.min(context.budgets.gridColumns, Math.max(1, Number(attributes.get("table:number-columns-repeated") ?? "1") || 1))
+}
+
+// A table's column and row elements in order, those in its groups and headers too.
+function tableLines(fragment: Fragment, table: number): { readonly columns: number[]; readonly rows: number[] } {
+	const document = fragment.document
+	const columns: number[] = []
+	const rows: number[] = []
+	const collect = (container: number, depth: number): void => {
+		if (depth > 4) return
+
+		for (let child = document.firstChildElement(container); child >= 0; child = document.nextSiblingElement(child)) {
+			const name = fragment.name(child)
+
+			if (name === "table:table-column") columns.push(child)
+			else if (name === "table:table-row") rows.push(child)
+			else if (name.startsWith("table:table-") && name !== "table:table-cell") collect(child, depth + 1)
+		}
+	}
+
+	collect(table, 0)
+
+	return { columns, rows }
+}
+
+// The cell style each cell element of a table takes: its own, else its row's default, else its column's
+// (table:default-cell-style-name, §19.615), one for each column a repeated cell stands in.
+export function tableCellStyles(
+	context: OdpContext,
+	fragment: Fragment,
+	table: number
+): ReadonlyMap<number, readonly (string | undefined)[]> {
+	const document = fragment.document
+	const { columns, rows } = tableLines(fragment, table)
+	const byColumn = columns.flatMap(column => {
+		const attributes = fragment.attributes(column)
+
+		return new Array<string | undefined>(columnsRepeated(context, attributes)).fill(attributes.get("table:default-cell-style-name"))
+	})
+	const out = new Map<number, readonly (string | undefined)[]>()
+
+	for (const row of rows) {
+		const byRow = fragment.attributes(row).get("table:default-cell-style-name")
+		let column = 0
+
+		for (let cell = document.firstChildElement(row); cell >= 0; cell = document.nextSiblingElement(cell)) {
+			const name = fragment.name(cell)
+
+			if (name !== "table:table-cell" && name !== "table:covered-table-cell") continue
+
+			const attributes = fragment.attributes(cell)
+			const style = attributes.get("table:style-name") ?? byRow
+
+			out.set(
+				cell,
+				Array.from({ length: columnsRepeated(context, attributes) }, () => {
+					const inColumn = byColumn[column++]
+
+					return style ?? inColumn
+				})
+			)
+		}
+	}
+
+	return out
+}
+
+// The text defaults a cell's style gives its text (its paragraph and text properties) over its template role's.
+export function cellTextDefaults(
+	context: OdpContext,
+	fragment: Fragment,
+	role: string | undefined,
+	styleName: string | undefined
+): ListStyle | undefined {
+	if (role === undefined && styleName === undefined) return undefined
+
+	const own = (name: string | undefined, kind: string): OdfProperties =>
+		name === undefined ? NO_PROPERTIES : context.ownProperties("table-cell", name, fragment.scope, kind)
+
+	return listStyleOf([
+		levelStyle(
+			overlay(own(role, "paragraph"), own(styleName, "paragraph")),
+			overlay(own(role, "text"), own(styleName, "text")),
+			context
+		)
+	])
+}
+
 function tableOf(context: OdpContext, scope: ShapeScope, node: number, box: Box): TableModel {
 	const fragment = scope.fragment
 	const document = fragment.document
@@ -598,7 +688,7 @@ function tableOf(context: OdpContext, scope: ShapeScope, node: number, box: Box)
 
 	const column = (child: number): void => {
 		const columnAttributes = fragment.attributes(child)
-		const repeat = Math.min(budgets.gridColumns, Math.max(1, Number(columnAttributes.get("table:number-columns-repeated") ?? "1") || 1))
+		const repeat = columnsRepeated(context, columnAttributes)
 		const style = columnAttributes.get("table:style-name")
 		const width =
 			style === undefined
@@ -633,10 +723,7 @@ function tableOf(context: OdpContext, scope: ShapeScope, node: number, box: Box)
 			if (name !== "table:table-cell" && name !== "table:covered-table-cell") continue
 
 			const cellAttributes = fragment.attributes(cell)
-			const repeat = Math.min(
-				budgets.gridColumns,
-				Math.max(1, Number(cellAttributes.get("table:number-columns-repeated") ?? "1") || 1)
-			)
+			const repeat = columnsRepeated(context, cellAttributes)
 
 			for (let k = 0; k < repeat; k++) {
 				if (++cells > budgets.cellsPerTable) tooLarge("table cells", budgets.cellsPerTable)
@@ -667,44 +754,19 @@ function tableOf(context: OdpContext, scope: ShapeScope, node: number, box: Box)
 										? {}
 										: { borders: { ...roleProps.borders, ...ownProps.borders } })
 								}
-				const text =
-					name === "table:covered-table-cell"
-						? undefined
-						: readTextBody(
-								context,
-								{ ...scope.text, fragment, listStyle: undefined },
-								cell,
-								// The cell style's paragraph and text properties are its text's defaults.
-								styleName === undefined && role === undefined
-									? undefined
-									: listStyleOf([
-											levelStyle(
-												overlay(
-													role === undefined
-														? NO_PROPERTIES
-														: context.ownProperties("table-cell", role, fragment.scope, "paragraph"),
-													styleName === undefined
-														? NO_PROPERTIES
-														: context.ownProperties("table-cell", styleName, fragment.scope, "paragraph")
-												),
-												overlay(
-													role === undefined
-														? NO_PROPERTIES
-														: context.ownProperties("table-cell", role, fragment.scope, "text"),
-													styleName === undefined
-														? NO_PROPERTIES
-														: context.ownProperties("table-cell", styleName, fragment.scope, "text")
-												),
-												context
-											)
-										])
-							)
+				const covered = name === "table:covered-table-cell"
+				// A cell without text has its style's defaults too: they are what text it is given takes.
+				const lstStyle = cellTextDefaults(context, fragment, role, styleName)
+				const text = covered ? undefined : readTextBody(context, { ...scope.text, fragment, listStyle: undefined }, cell, lstStyle)
 				const span = Number(cellAttributes.get("table:number-columns-spanned") ?? "1")
 				const rowSpan = Number(cellAttributes.get("table:number-rows-spanned") ?? "1")
-				const covered = name === "table:covered-table-cell"
 
 				out.push({
-					text: text ?? { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [] }] },
+					text: text ?? {
+						bodyPr: {},
+						...(lstStyle === undefined ? {} : { lstStyle }),
+						paragraphs: [{ pPr: {}, runs: [] }]
+					},
 					...(Number.isInteger(span) && span > 1 ? { gridSpan: span } : {}),
 					...(Number.isInteger(rowSpan) && rowSpan > 1 ? { rowSpan } : {}),
 					...(covered ? { hMerge: true } : {}),
@@ -718,21 +780,10 @@ function tableOf(context: OdpContext, scope: ShapeScope, node: number, box: Box)
 		rows.push({ h: Math.round(height * EMU_PER_PT), cells: out })
 	}
 
-	const rowNodes: number[] = []
-	const collect = (container: number, depth: number): void => {
-		if (depth > 4) return
+	const lines = tableLines(fragment, node)
 
-		for (let child = document.firstChildElement(container); child >= 0; child = document.nextSiblingElement(child)) {
-			const name = fragment.name(child)
-
-			if (name === "table:table-column") column(child)
-			else if (name === "table:table-row") rowNodes.push(child)
-			else if (name.startsWith("table:table-") && name !== "table:table-cell") collect(child, depth + 1)
-		}
-	}
-
-	collect(node, 0)
-	rowNodes.forEach((child, index) => row(child, index, rowNodes.length))
+	lines.columns.forEach(column)
+	lines.rows.forEach((child, index) => row(child, index, lines.rows.length))
 
 	// A covered cell below a row span continues it vertically, not horizontally.
 	for (let r = 0; r < rows.length; r++) {
@@ -768,6 +819,7 @@ function tableOf(context: OdpContext, scope: ShapeScope, node: number, box: Box)
 	return { grid, rows, flags, src: fragment.src(node) }
 }
 
+// The cell properties a table-cell style gives, its parents' included.
 export function cellProps(context: OdpContext, fragment: Fragment, styleName: string): TableCellProps | undefined {
 	// LibreOffice writes a cell's fill and anchor as loext:graphic-properties and its borders in the paragraph
 	// properties; ODF's own places are graphic and table-cell properties (§17.18).

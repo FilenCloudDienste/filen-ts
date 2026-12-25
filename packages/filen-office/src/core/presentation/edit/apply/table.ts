@@ -175,10 +175,18 @@ function fitFrame(shape: ShapeNode, table: TableModel): void {
 	shape.xfrm = { ...shape.xfrm, cx: Math.round(sum(table.grid)), cy: Math.round(sum(table.rows.map(row => row.h))) }
 }
 
+// An empty body like a cell's; in an ODF table with the text defaults of the cell's style, which the file gives a cell
+// written like it.
+function clearedText(table: TableModel, like: TextBody | undefined): TextBody {
+	const body = emptyBody(like)
+
+	return table.src?.format === "odp" && like?.lstStyle !== undefined ? { ...body, lstStyle: cloneModel(like.lstStyle) } : body
+}
+
 // A new cell like `like` (its properties, an empty paragraph with its text's properties).
-function cellLike(like: TableCell | undefined): TableCell {
+function cellLike(table: TableModel, like: TableCell | undefined): TableCell {
 	return {
-		text: emptyBody(like?.text),
+		text: clearedText(table, like?.text),
 		...(like?.props === undefined ? {} : { props: cloneModel(like.props) })
 	}
 }
@@ -225,7 +233,10 @@ const ROWS: Axis = {
 	area: (start, from, extent) => ({ r: start, c: from, rows: 1, cols: extent }),
 	insert(table, at, count, reference) {
 		const like = table.rows[reference]
-		const rows = Array.from({ length: count }, () => ({ h: like?.h ?? 0, cells: table.grid.map((_, c) => cellLike(like?.cells[c])) }))
+		const rows = Array.from({ length: count }, () => ({
+			h: like?.h ?? 0,
+			cells: table.grid.map((_, c) => cellLike(table, like?.cells[c]))
+		}))
 
 		spliceAll(table.rows, at, 0, rows)
 	},
@@ -255,7 +266,7 @@ const COLUMNS: Axis = {
 
 		table.grid.splice(at, 0, ...Array.from({ length: count }, () => width))
 
-		for (const row of table.rows) row.cells.splice(at, 0, ...Array.from({ length: count }, () => cellLike(row.cells[reference])))
+		for (const row of table.rows) row.cells.splice(at, 0, ...Array.from({ length: count }, () => cellLike(table, row.cells[reference])))
 	},
 	remove(table, at, count) {
 		table.grid.splice(at, count)
@@ -322,9 +333,16 @@ function deleteLines(table: TableModel, areas: CellArea[], axis: Axis, at: numbe
 			const heir = axis.cell(table, end, from)
 
 			if (origin !== undefined && heir !== undefined) {
-				const { props: _props, ...rest } = heir
+				const { props: _props, src, ...rest } = heir
+				// An ODF cell's source gives the style its text and properties are written over: the origin's go with them.
+				const source = table.src?.format === "odp" ? origin.src : src
 
-				axis.put(table, end, from, { ...rest, text: origin.text, ...(origin.props === undefined ? {} : { props: origin.props }) })
+				axis.put(table, end, from, {
+					...rest,
+					text: origin.text,
+					...(origin.props === undefined ? {} : { props: origin.props }),
+					...(source === undefined ? {} : { src: source })
+				})
 			}
 
 			axis.set(area, at, span)
@@ -471,7 +489,7 @@ function merge(table: TableModel, op: Op<"merge">): TableModel | Refused {
 
 		const { src: _src, ...rest } = cell
 
-		row.cells[area.c] = { ...rest, text: emptyBody(cell.text) }
+		row.cells[area.c] = { ...rest, text: clearedText(table, cell.text) }
 	}
 
 	const row = next.rows[range.row]
@@ -517,7 +535,7 @@ function split(table: TableModel, op: Op<"split">): TableModel | Refused {
 	next.grid.splice(col + 1, 0, width - half)
 	next.grid[col] = half
 
-	for (const row of next.rows) row.cells.splice(col + 1, 0, cellLike(row.cells[col]))
+	for (const row of next.rows) row.cells.splice(col + 1, 0, cellLike(table, row.cells[col]))
 
 	const out: CellArea[] = [{ r: area.r, c: col + 1, rows: 1, cols: 1 }]
 
@@ -581,7 +599,7 @@ function setCellText(table: TableModel, op: Op<"setCellText">, context: ApplyCon
 	const next = working(table)
 	const row = next.rows[op.row]
 
-	if (row !== undefined) row.cells[op.col] = { ...cell, text: body.paragraphs.length === 0 ? emptyBody(cell.text) : body }
+	if (row !== undefined) row.cells[op.col] = { ...cell, text: body.paragraphs.length === 0 ? clearedText(table, cell.text) : body }
 
 	return next
 }
@@ -780,6 +798,13 @@ function applyOne(deck: Deck, op: TableOp, context: ApplyContext): ApplyResult<T
 	if (isRefused(at)) return at
 	// Cell fills the page held (a picture fill naming an image the registry let go of) no save could write.
 	if (op.kind === "setCellProps" && namesLostImage(deck, op.props)) return refused("notFound", "an image no longer held")
+
+	const fill = op.kind === "setCellProps" ? op.props.fill : undefined
+
+	// A cell's gradient, pattern or picture stays as an ODF file has it (odp/write/emit/table.ts); a new one no save
+	// would be sure to write as it is set.
+	if (deck.format === "odp" && fill !== undefined && fill !== "none" && fill.kind !== "solid")
+		return refused("unsupported", `a ${fill.kind} fill in an ODF table cell`)
 
 	const table = nextTable(at.table, op, context)
 

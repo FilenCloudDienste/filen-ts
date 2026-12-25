@@ -240,15 +240,15 @@ export function odpBackgroundStyle(
 	return undefined
 }
 
-// A gradient, pattern or picture fill (of a page's background, or of a shape's graphic style in a source's save) as
-// a drawing resource of styles.xml; what ODF holds only nearly is refused, never written changed.
+// A gradient, pattern or picture fill (of a page's background, or of a shape's or a table cell's graphic properties in
+// a source's save) as a drawing resource of styles.xml; what ODF holds only nearly is refused, never written changed.
 export function odpResourceFill(
 	changes: StyleChanges,
 	fill: Exclude<FillProps, { kind: "solid" | "group" }>,
 	context: OdpEmitContext,
-	family: "graphic" | "drawing-page"
+	family: "graphic" | "loext:graphic" | "drawing-page"
 ): Refused | undefined {
-	const what = family === "drawing-page" ? "a page background" : "a shape's fill"
+	const what = family === "drawing-page" ? "a page background" : family === "graphic" ? "a shape's fill" : "a cell's fill"
 
 	// A gradient needs its two ends (draw:start-color, draw:end-color): one without stops has nothing to write.
 	if (fill.kind === "gradient" && fill.stops.length === 0) return refused("unsupported", `${what} gradient without stops`)

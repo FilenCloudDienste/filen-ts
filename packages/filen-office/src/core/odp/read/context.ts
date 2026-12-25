@@ -11,6 +11,7 @@ import {
 	type StyleScope
 } from "../../odf/index"
 import type { DeckTally, PresentationBudgets } from "../../presentation/budget"
+import { digestOf } from "../../presentation/edit/changes"
 import { BUILTIN_SUFFIX, builtinPresentationStyle } from "./builtinStyles"
 import type { PictureSizes } from "./fills"
 import type { FormulaMath } from "../../math/mathml"
@@ -79,6 +80,19 @@ export class Fragment {
 }
 
 const FONT_INDEPENDENT = "style:font-independent-line-spacing"
+
+const FIELD_ID = "{odp-field-"
+const FIELD_ATTRIBUTE = /^(?:loext|office|style|text):/u
+
+type FieldAttributes = readonly (readonly [string, string])[]
+
+// Fields whose text is worked out from the deck, not the one their element stores.
+const COMPUTED_FIELDS: ReadonlySet<string> = new Set(["text:page-number", "text:page-count"])
+
+// A field by its element's name, its text (but for computed fields) and the digest of its attributes.
+function fieldKey(element: string, text: string, digest: string): string {
+	return `${element}\u0000${COMPUTED_FIELDS.has(element) ? "" : text}\u0000${digest}`
+}
 
 // The presentation styles a master page writes for its objects (LibreOffice's names, §16.4): none of them makes it a
 // master without styles.
@@ -151,6 +165,9 @@ export class OdpContext {
 	pageCount = 0
 	private readonly pages: ReadonlyMap<string, SlideRef>
 	private fields = 0
+	// What the elements of the fields read say beyond the model (their data style, what they display, the variable they
+	// name), by fieldKey.
+	private readonly fieldsRead = new Map<string, FieldAttributes>()
 	private readonly owned = new Map<string, OdfProperties>()
 	// Whether each master page writes no presentation styles of its own.
 	private readonly styleless = new Map<string, boolean>()
@@ -227,14 +244,40 @@ export class OdpContext {
 		}
 	}
 
+	// The cell styles of a table template's roles.
+	templateStyles(name: string | undefined): readonly string[] {
+		return [...((name === undefined ? undefined : this.facts.templates.get(name))?.values() ?? [])]
+	}
+
 	pageNamed(name: string): SlideRef | undefined {
 		return this.pages.get(name)
 	}
 
-	fieldId(): string {
+	// A field run's id: it holds the digest of its element's attributes, which fieldAttributes finds them by wherever the
+	// run is by then.
+	fieldId(element: string, text: string, attributes?: ReadonlyMap<string, string>): string {
+		const own = [...(attributes ?? [])].filter(([name]) => FIELD_ATTRIBUTE.test(name))
+		const digest = digestOf(own)
+
+		if (attributes !== undefined) this.fieldsRead.set(fieldKey(element, text, digest), own)
+
 		this.fields++
 
-		return `{odp-field-${String(this.fields)}}`
+		return `${FIELD_ID}${String(this.fields)} ${digest}}`
+	}
+
+	// The attributes of the element the field run `id` was read from; undefined for a field put in since or read from
+	// another file, and for one whose element or text is another now.
+	fieldAttributes(id: string, element: string, text: string): FieldAttributes | undefined {
+		if (!id.startsWith(FIELD_ID)) return undefined
+
+		return this.fieldsRead.get(fieldKey(element, text, id.slice(id.indexOf(" ") + 1, -1)))
+	}
+
+	// The fields the session's reading before a save read: one cut before the save may be pasted after it, one the save
+	// took out undone.
+	carryRead(from: OdpContext): void {
+		for (const [key, attributes] of from.fieldsRead) this.fieldsRead.set(key, attributes)
 	}
 
 	// Runs and characters a body added, against the per-slide and per-deck budgets.
