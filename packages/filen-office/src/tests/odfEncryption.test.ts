@@ -685,6 +685,23 @@ describe("password-encrypted ODT documents held where the engine runs", () => {
 		server.close(3)
 	})
 
+	it("shows a document whose decrypted package has a picture with a damaged local header", { timeout: budget(20_000) }, async () => {
+		const name = "Pictures/a.png"
+		const plain = odtBytes({ body: "<text:p>text</text:p>", extra: [{ name, data: Uint8Array.of(1, 2, 3) }] })
+		const entry = (await ZipArchive.open(bytesSource(plain))).get(name)
+
+		if (entry === undefined) throw new Error(`no ${name}`)
+
+		// The first byte of the name, after the header's 30 fixed ones.
+		plain[entry.localHeaderOffset + 30] = 0x51
+
+		const server = docxRtfServer()
+		const sealed = await (await unlocked(fixture("aes-gcm"))).sealing.seal(plain)
+
+		expect(await server.open(1, sealed, "odt", PASSWORD)).toMatchObject({ ok: true, integrity: "verified" })
+		server.close(1)
+	})
+
 	it("opens in-thread with its password, and plain files ignore one", async () => {
 		const rtf = inThreadDocxRtf(() => services(), "odt")
 		const locked = await rtf.open(fixture("blowfish"))

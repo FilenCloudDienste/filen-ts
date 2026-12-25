@@ -27,6 +27,7 @@ import {
 } from "../odf/index"
 import { ODF_LINE_GAP, ODF_OBJECT_LINES, ODF_PADDING, ODF_STYLE_NS } from "../docx/layout/geometry"
 import { metaTitle } from "../odf/meta"
+import { packagePart } from "../odp/read/fills"
 import { FORMULA_MEDIA_TYPE } from "../convert/text/odtMath"
 import { baseFontSize, mathmlContent } from "../math/mathml"
 import { OMML_NAMESPACE, writeOmml } from "../math/ommlWriter"
@@ -193,24 +194,25 @@ class FormulaReader {
 	}
 }
 
-// The first `length` bytes of a stream (fewer where it is shorter), inflating no further than they reach.
+// The first `length` bytes of a stream (fewer where it is shorter), inflating no further than they reach; none of a
+// damaged one.
 async function head(archive: ZipArchive, name: string, clock: SliceClock | undefined, length = SNIFF_LENGTH): Promise<Uint8Array> {
 	const entry = archive.get(name)
 
 	if (entry === undefined) return new Uint8Array(0)
 
-	if (entry.method === METHOD_STORED) {
-		const { dataOffset } = await archive.layout(entry)
-
-		return archive.source.read(dataOffset, Math.min(length, entry.compressedSize))
-	}
-
-	// A step can inflate nothing (a stored deflate block not yet whole) or less than the sniff needs: chunks are
-	// copied in (each is the caller's only until the stream moves on) until it is held.
-	const out = new Uint8Array(Math.min(length, entry.uncompressedSize))
-	let held = 0
-
 	try {
+		if (entry.method === METHOD_STORED) {
+			const { dataOffset } = await archive.layout(entry)
+
+			return await archive.source.read(dataOffset, Math.min(length, entry.compressedSize))
+		}
+
+		// A step can inflate nothing (a stored deflate block not yet whole) or less than the sniff needs: chunks are
+		// copied in (each is the caller's only until the stream moves on) until it is held.
+		const out = new Uint8Array(Math.min(length, entry.uncompressedSize))
+		let held = 0
+
 		for await (const chunk of archive.stream(entry, clock)) {
 			const take = Math.min(chunk.length, out.length - held)
 
@@ -219,13 +221,13 @@ async function head(archive: ZipArchive, name: string, clock: SliceClock | undef
 
 			if (held === out.length) break
 		}
+
+		return out.subarray(0, held)
 	} catch (error) {
 		if (error instanceof ZipError) return new Uint8Array(0)
 
 		throw error
 	}
-
-	return out.subarray(0, held)
 }
 
 // How far into a JPEG its frame header is looked for: EXIF (with its thumbnail), ICC and other application segments
@@ -252,8 +254,8 @@ export async function jpegSize(archive: ZipArchive, name: string, clock: SliceCl
 	}
 }
 
-// Whether any graphic style of the document crops (fo:clip, Part 3 §20.179): only then do pictures' own sizes past
-// their first bytes matter.
+// Whether any graphic style of the document crops (fo:clip, Part 3 §20.179): the own size of any picture may then
+// matter, else only a bitmap fill's (fillPictures).
 function cropsPictures(sheet: OdfStyleSheet): boolean {
 	const crops = (style: OdfStyle | undefined): boolean => cropped(style?.properties.get("graphic")?.attributes.get("fo:clip"))
 
@@ -266,6 +268,20 @@ function cropsPictures(sheet: OdfStyleSheet): boolean {
 	}
 
 	return false
+}
+
+// The package entries the bitmap fills name (§16.42 draw:fill-image), as resourceFill looks up their sizes: a tile sized
+// by a length scales by its picture's own size.
+function fillPictures(sheet: OdfStyleSheet): Set<string> {
+	const names = new Set<string>()
+
+	for (const element of sheet.drawResources.get("draw:fill-image")?.values() ?? []) {
+		const part = packagePart(element.attributes.get("xlink:href"))
+
+		if (part !== undefined) names.add(part.slice(1))
+	}
+
+	return names
 }
 
 export function configBoolean(settings: XmlDocument | undefined, name: string): boolean | undefined {
@@ -418,7 +434,7 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 	const gap = lineGap(configurationSettings(settingsXml))
 	const kinds = new Map<string, ImageKind>()
 	const sizes = new Map<string, PictureSize>()
-	// JPEGs whose frame header lies past their first bytes (EXIF first): sized once a style crops.
+	// JPEGs whose frame header lies past their first bytes (EXIF first): sized where a style crops or a bitmap fill names them.
 	const unsized: string[] = []
 	// Those of them read to no size (header past the limit, truncated stream).
 	const unsizable = new Set<string>()
@@ -457,8 +473,12 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 		const sheet = clock === undefined ? new OdfStyleSheet(styles, prologue) : await OdfStyleSheet.build(styles, prologue, clock)
 		sheet.keepAtMost = KEEP_STYLES
 
-		if (unsized.length > 0 && cropsPictures(sheet)) {
+		if (unsized.length > 0) {
+			const wanted = cropsPictures(sheet) ? undefined : fillPictures(sheet)
+
 			for (const name of unsized) {
+				if (wanted?.has(name) === false) continue
+
 				const size = await jpegSize(odf.archive, name, clock)
 
 				if (size === undefined) unsizable.add(name)
@@ -518,12 +538,33 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 			for (const block of batch.blocks) {
 				if (clock?.due === true) await clock.pause()
 
-				const first = body.count
-				const state = translator.blockState()
+				let first = body.count
+				let state = translator.blockState()
 
+				body.begin()
 				translator.blockBase = block.start - batch.document.start(block.node)
 				await runSliced(translator.blockSteps(block.node, body), clock)
 				translator.blockBase = undefined
+
+				// The paragraph a section ends in after a table is of neither the table nor what starts the next section: a block of
+				// its own, of no element.
+				if (body.carriers.has(first)) {
+					const at = origins.findLastIndex(origin => origin.count > 0) + 1
+					const end = origins[at - 1]?.end ?? block.start
+
+					origins.splice(at, 0, {
+						stream: "content.xml",
+						start: end,
+						end,
+						part: "word/document.xml",
+						first: first++,
+						count: 1,
+						lossy: [],
+						state: origins[at]?.state ?? state
+					})
+					state = undefined
+				}
+
 				origins.push({
 					stream: "content.xml",
 					start: block.start,
@@ -644,6 +685,7 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 			...assemble(odf, translator, body, origins, originsExact, floatsOnPage, gap, title),
 			endState,
 			...(translator.tableSpacing.size === 0 ? {} : { tableSpacing: translator.tableSpacing }),
+			...(body.carriers.size === 0 ? {} : { carriers: body.carriers }),
 			...(unsizable.size === 0 ? {} : { unsizedPictures: unsizable })
 		}
 	}
@@ -946,6 +988,7 @@ function assemble(
 		origins,
 		originsExact,
 		...(annotationNames.size === 0 ? {} : { annotationNames }),
+		...(translator.noteIds.size === 0 ? {} : { noteIds: translator.noteIds }),
 		facts: odf.facts,
 		lossy: translator.lossyCounts,
 		objects: translator.objectKinds,

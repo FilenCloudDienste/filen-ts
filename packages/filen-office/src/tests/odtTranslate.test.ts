@@ -3,6 +3,7 @@ import { bytesSource } from "@filen/office/core/opc"
 import { openOdtAsDocx, translateOdt } from "../core/odt/index"
 import { imageKind } from "../core/odt/frames"
 import { decodeUtf8, encodeUtf8 } from "../core/xml/index"
+import { docxRtfServer } from "../dom/docx/rtfWorker"
 import { pageLines } from "./layoutFixtures"
 import { documentXml, odtBytes, odtLayout, partText, translated, type OdtParts } from "./odtFixtures"
 import { png } from "./security/generate"
@@ -661,8 +662,61 @@ describe("ODT picture sniffing", () => {
 			expect(result.translation.parts.has("word/media/image1.svg")).toBe(true)
 			expect(result.translation.lossy.has("unsupportedImage")).toBe(false)
 		})
+
+		it(`opens a document whose ${stored ? "stored" : "deflated"} picture has a damaged local header, without the picture`, async () => {
+			const name = "Pictures/a.png"
+			const odt = odtBytes({
+				body: `<text:p>before<draw:frame text:anchor-type="as-char" svg:width="1cm" svg:height="1cm"><draw:image xlink:href="${name}"/></draw:frame></text:p>`,
+				extra: [{ name, data: png(2, 2) }]
+			})
+			const result = await translateOdt(bytesSource(await damagingHeader(stored ? await storing(odt, name) : odt, name)))
+
+			if (!result.ok) throw new Error(result.message)
+
+			expect(partText(result.translation, "word/document.xml")).toContain("before")
+			expect(result.translation.lossy.get("unsupportedImage")).toBe(1)
+		})
+
+		it(`leaves a document whose ${stored ? "stored" : "deflated"} picture has a damaged local header to the viewer, as no save can copy it`, async () => {
+			const name = "Pictures/a.png"
+			const odt = odtBytes({ body: "<text:p>text</text:p>", extra: [{ name, data: png(2, 2) }] })
+			const server = docxRtfServer()
+
+			expect(await server.open(1, await damagingHeader(stored ? await storing(odt, name) : odt, name), "odt")).toEqual({
+				ok: false,
+				notRtf: true
+			})
+			expect(await server.open(2, odt, "odt")).toMatchObject({ ok: true })
+			server.close(2)
+		})
 	}
+
+	it("holds a document whose damaged entry is the preview image, which a save leaves out", async () => {
+		const name = "Thumbnails/thumbnail.png"
+		const odt = odtBytes({ body: "<text:p>text</text:p>", extra: [{ name, data: png(2, 2) }] })
+		const server = docxRtfServer()
+
+		expect(await server.open(1, await damagingHeader(odt, name), "odt")).toMatchObject({ ok: true })
+		expect(await server.prove(1)).toEqual([])
+		server.close(1)
+	})
 })
+
+// The package with entry `name` named differently in its local header than in the central directory.
+async function damagingHeader(odt: Uint8Array, name: string): Promise<Uint8Array> {
+	const { ZipArchive } = await import("@filen/office/core/opc")
+	const entry = (await ZipArchive.open(bytesSource(odt))).get(name)
+
+	if (entry === undefined) throw new Error(`no ${name}`)
+
+	const damaged = odt.slice()
+	// The name follows the header's 30 fixed bytes.
+	const at = entry.localHeaderOffset + 30
+
+	damaged[at] = (damaged[at] ?? 0) ^ 1
+
+	return damaged
+}
 
 // The package rebuilt with entry `name` stored rather than deflated.
 async function storing(odt: Uint8Array, name: string): Promise<Uint8Array> {

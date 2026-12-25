@@ -1,4 +1,4 @@
-import { bytesSource, planZip, writeZip, type ByteSink, type PartBytes, type PartChange, ZipError } from "../../opc/index"
+import { bytesSource, planZip, writeZip, type ByteSink, type PartBytes, type PartChange, type ZipArchive, ZipError } from "../../opc/index"
 import { metaOnSave } from "../../odf/meta"
 import { OdfPackage } from "../../odf/index"
 import { withoutManifestEntries } from "../../odp/write/manifestPrune"
@@ -67,6 +67,20 @@ export async function savedMeta(source: OdtSource, date: string): Promise<Uint8A
 		return metaOnSave(await source.archive.read(entry), date)
 	} catch (error) {
 		if (error instanceof ZipError) return undefined
+
+		throw error
+	}
+}
+
+// Whether writePackage can copy the source's entries: a translation opens without a picture whose local header is
+// damaged, a save cannot be written then.
+export async function copyable(archive: ZipArchive): Promise<boolean> {
+	try {
+		for (const entry of archive.entries) if (entry.name !== THUMBNAIL) await archive.layout(entry)
+
+		return true
+	} catch (error) {
+		if (error instanceof ZipError) return false
 
 		throw error
 	}

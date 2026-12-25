@@ -162,6 +162,33 @@ describe("ODT lossy flags", () => {
 		expect(translation.pictureSizes?.has("Pictures/a.jpg")).toBe(false)
 	})
 
+	it("scales a tile sized by lengths by its JPEG's own size, however long the EXIF segment before its header", async () => {
+		// 400 × 200 px at 96 dpi: 300 × 150 pt.
+		const tiled = async (exifBytes: number, href: string) => {
+			const translation = await translated({
+				styles: `<draw:fill-image draw:name="Photo" xlink:href="${href}"/>`,
+				automatic:
+					'<style:style style:name="gr1" style:family="graphic"><style:graphic-properties draw:fill="bitmap" draw:fill-image-name="Photo" style:repeat="repeat" draw:fill-image-width="30pt" draw:fill-image-height="30pt"/></style:style>',
+				body: '<text:p><draw:rect draw:style-name="gr1" text:anchor-type="as-char" svg:width="10cm" svg:height="8cm"/><draw:frame text:anchor-type="as-char" svg:width="1cm" svg:height="1cm"><draw:image xlink:href="Pictures/other.jpg"/></draw:frame></text:p>',
+				extra: [
+					{ name: "Pictures/a b.jpg", data: exifJpeg(400, 200, exifBytes) },
+					{ name: "Pictures/other.jpg", data: exifJpeg(40, 20, 20_000) }
+				]
+			})
+
+			// Neither filling nor cropped: not read further, nor counted as read to no size.
+			expect(translation.pictureSizes?.has("Pictures/other.jpg")).toBe(false)
+			expect(translation.unsizedPictures).toBeUndefined()
+
+			return /<a:tile [^>]*>/.exec(new TextDecoder().decode(translation.parts.get("word/document.xml") as Uint8Array))?.[0]
+		}
+		const short = await tiled(16, "Pictures/a%20b.jpg")
+
+		expect(short).toContain('sx="10000" sy="20000"')
+		expect(await tiled(20_000, "Pictures/a%20b.jpg")).toBe(short)
+		expect(await tiled(20_000, "./Pictures/a%20b.jpg")).toBe(short)
+	})
+
 	it("translates image opacity as DrawingML alpha", async () => {
 		const translation = await translated(picture('draw:image-opacity="40%"'))
 		const document = new TextDecoder().decode(translation.parts.get("word/document.xml") as Uint8Array)

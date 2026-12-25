@@ -5,6 +5,7 @@ import { RtfAborted, openRtfSource, proveRtf, writeRtf, type RtfTurns } from "..
 import type { DocxGateReason } from "../../core/docx/package"
 import { hasMacros } from "../../core/macros/types"
 import { odtGate } from "../../core/odt/open"
+import { copyable } from "../../core/odt/write/package"
 import { openOdtSource } from "../../core/odt/write/source"
 import { OdtWriteRefusal, proveOdt, writeOdt } from "../../core/odt/write/writer"
 import type { DocxEngineServices } from "./engine"
@@ -131,6 +132,8 @@ async function openOdt(bytes: Uint8Array, turns: RtfTurns, password: string | un
 	}
 
 	if (!opened.ok) return undefined
+	// Left to the viewer, which reads no encrypted file: one its password opened is held all the same.
+	if (sealing === undefined && !(await copyable(opened.source.archive))) return undefined
 
 	const source = opened.source
 	const deflate = nativeDeflate()
