@@ -166,6 +166,49 @@ describe("charts in the sheet view", () => {
 		open.session.close()
 	})
 
+	it("charts whole columns, rows and the whole sheet beside the sheet's cells", async () => {
+		const last = { row: 1_048_575, col: 16_383 }
+
+		for (const [focus, col] of [
+			[{ row: last.row, col: 2 }, 4],
+			[{ row: 3, col: last.col }, 4],
+			[last, 4]
+		] as const) {
+			const open = await opened()
+			let model: SheetGridModel | null = null
+
+			render(
+				<Harness
+					open={open}
+					onModel={created => {
+						model = created
+					}}
+				/>
+			)
+
+			const grid = model as unknown as SheetGridModel
+
+			act(() => {
+				grid.select({
+					active: { row: 0, col: 0 },
+					anchor: { row: 0, col: 0 },
+					focus,
+					ranges: [{ startRow: 0, startCol: 0, endRow: focus.row, endCol: focus.col }]
+				})
+				requestChart(grid, "column")
+			})
+			await waitFor(() => {
+				expect(screen.getAllByLabelText<HTMLInputElement>("Values").map(field => field.value)).toEqual([
+					"Data!$B$2:$B$4",
+					"Data!$C$2:$C$4"
+				])
+			})
+			expect(grid.layout(open.info.activeSheet)?.extensions?.drawings?.objects[0]?.anchor).toMatchObject({ from: { row: 0, col } })
+			cleanup()
+			open.session.close()
+		}
+	})
+
 	it("returns focus to the grid when the editor closes", async () => {
 		const open = await opened()
 		let model: SheetGridModel | null = null

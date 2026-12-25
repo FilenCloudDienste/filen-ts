@@ -1,6 +1,7 @@
+import { MAX_POINTS } from "../../drawingml/chart/data"
 import { D, drawingReader } from "../../drawingml/reader"
 import { partKey } from "../../opc/partNames"
-import { type SheetId, type SheetRange, type SheetRefusal } from "../../sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId, type SheetRange, type SheetRefusal } from "../../sheet/protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
 import type { XlsxDocument } from "../edit/document"
 import { coveringAnchor } from "../drawings/media"
@@ -13,7 +14,7 @@ import { odsChartLookFixed } from "../../ods/charts/write"
 import { freePartName, partFolder } from "../comments/parts"
 import { escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import { chartBook } from "./book"
-import { chartSheetNames, refreshChartCaches } from "./cache"
+import { chartSheetNames, refreshChartCaches, type ChartSheetCells } from "./cache"
 import { chartAreas } from "./refs"
 import { referenceSpans } from "../../sheet/refs/formulaRefs"
 import { chartNames, documentCells, readySheets } from "./cells"
@@ -166,6 +167,15 @@ async function editChart(
 	return writes.step(report)
 }
 
+// Whole columns, rows or a whole sheet as far as the sheet's cells; a range ending before the sheet does as it is.
+function cellsInUse(range: SheetRange, cells: ChartSheetCells): SheetRange {
+	return {
+		...range,
+		endRow: range.endRow < SHEET_MAX_ROWS - 1 ? range.endRow : Math.max(range.startRow, Math.min(range.endRow, cells.lastRow)),
+		endCol: range.endCol < SHEET_MAX_COLS - 1 ? range.endCol : Math.max(range.startCol, Math.min(range.endCol, cells.lastCol))
+	}
+}
+
 async function insertChart(
 	document: XlsxDocument,
 	command: {
@@ -177,13 +187,11 @@ async function insertChart(
 	},
 	changes: SheetChangeSink
 ): Promise<SheetHandled> {
-	const { sheet, range, chart: type } = command
+	const { sheet, range: asked, chart: type } = command
 	const name = sheetName(document, sheet)
 
 	if (document.entry(sheet)?.kind !== "worksheet") return refused({ reason: "unsupported", detail: "sheet" })
-	if (range.endRow < range.startRow || range.endCol < range.startCol) return refused({ reason: "chartUnsupported", detail: "range" })
-	if ((range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1) > 1 << 20)
-		return refused({ reason: "tooLarge", detail: "chart" })
+	if (asked.endRow < asked.startRow || asked.endCol < asked.startCol) return refused({ reason: "chartUnsupported", detail: "range" })
 
 	await document.ready(sheet)
 
@@ -191,7 +199,17 @@ async function insertChart(
 
 	if (cells === null) return refused({ reason: "unsupported", detail: "sheet" })
 
+	const range = cellsInUse(asked, cells)
+
+	if ((range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1) > 1 << 20)
+		return refused({ reason: "tooLarge", detail: "chart" })
+
 	const layout = chartLayout(cells, range, type)
+
+	// A longer series gets no cache, so it would show nothing (a row is never that long).
+	if (layout.byColumns && range.endRow - range.startRow + (layout.nameLine ? 0 : 1) > MAX_POINTS)
+		return refused({ reason: "tooLarge", detail: "chart" })
+
 	const source = chartSource(name, range, layout, type)
 
 	if (source.series.length === 0) return refused({ reason: "chartUnsupported", detail: "range" })
@@ -209,10 +227,12 @@ async function insertChart(
 		})
 	)
 	const writes = new DrawingWrites(workbook)
+	const { from } = command.placement
 	const anchor = coveringAnchor(
 		document,
 		sheet,
-		command.placement.from,
+		// Beside the cells charted, not past the last column.
+		range.endCol < asked.endCol ? { ...from, col: Math.min(from.col, range.endCol + 2) } : from,
 		command.placement.cx ?? DEFAULT_WIDTH,
 		command.placement.cy ?? DEFAULT_HEIGHT
 	)

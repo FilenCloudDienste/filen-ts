@@ -1,16 +1,18 @@
+import { isTimeFormat } from "../../sheet/numfmt/edit"
+import { numFmt, Tok } from "../../sheet/numfmt/index"
 import { referenceText } from "../../sheet/refs/formulaRefs"
 import type { SheetRange } from "../../sheet/protocol"
 import { escapeText } from "../../xml/entities"
 import { encodeUtf8 } from "../../xml/index"
-import type { ChartSheetCells } from "./cache"
+import type { ChartCell, ChartSheetCells } from "./cache"
 import type { SheetChartType } from "./edit"
 import type { ChartGrouping } from "./model"
 import { CHART_NAMESPACE, CHART_STRICT_NAMESPACE } from "./parts"
 
 // A new chart part from a range of cells, laid out as Excel lays one out ("Change how rows and columns of data are
 // plotted in a chart"): the larger dimension runs along the category axis, so with more rows than columns each column
-// is a series, otherwise each row is; a first row or column holding text (or both, under a blank corner) names the
-// series and the categories. A scatter chart's first column (or row) is the x values of every series.
+// is a series, otherwise each row is; a first row or column holding text or dates (or both, under a blank corner) names
+// the series and the categories. A scatter chart's first column (or row) is the x values of every series.
 
 const MAX_SERIES = 255
 
@@ -21,10 +23,56 @@ export interface ChartLayout {
 	readonly categoryLine: boolean
 }
 
-function isLabel(sheet: ChartSheetCells, row: number, col: number): boolean {
-	const cell = sheet.cell(row, col)
-
+function isLabel(cell: ChartCell): boolean {
 	return cell.kind === "text" || cell.kind === "empty"
+}
+
+// What a date cell shows: a day (with or without a time) or a time only. An elapsed time ([h]:mm) is an amount.
+function dateKind(cell: ChartCell): "day" | "time" | null {
+	if (cell.kind !== "number") return null
+
+	const format = numFmt(cell.format)
+
+	if (!format.isDate) return null
+
+	for (const { kind } of format.sections[0]?.tokens ?? [])
+		if (kind === Tok.ELAPSED_HOUR || kind === Tok.ELAPSED_MINUTE || kind === Tok.ELAPSED_SECOND) return null
+
+	return isTimeFormat(format) ? "time" : "day"
+}
+
+// Whether a cell is a date and the next cell holding something below (or right of) it is one of its kind.
+function datesRun(sheet: ChartSheetCells, range: SheetRange, row: number, col: number, down: boolean): boolean {
+	const kind = dateKind(sheet.cell(row, col))
+
+	if (kind === null) return false
+
+	for (let r = down ? row + 1 : row, c = down ? col : col + 1; r <= range.endRow && c <= range.endCol; down ? r++ : c++) {
+		const next = sheet.cell(r, c)
+
+		if (next.kind !== "empty") return dateKind(next) === kind
+	}
+
+	return false
+}
+
+// Whether a range's first column holds dates (under a header or not) and its first row does not hold only such dates.
+function datesDown(sheet: ChartSheetCells, range: SheetRange): boolean {
+	let kind: "day" | "time" | null = null
+
+	for (let row = range.startRow; row <= range.endRow; row++) {
+		const cell = sheet.cell(row, range.startCol)
+
+		kind ??= dateKind(cell)
+
+		if (!isLabel(cell) && dateKind(cell) === null) return false
+	}
+
+	if (kind === null) return false
+
+	for (let col = range.startCol; col <= range.endCol; col++) if (dateKind(sheet.cell(range.startRow, col)) !== kind) return true
+
+	return false
 }
 
 // Where a range's labels and series are (Excel's reading of a selection).
@@ -34,10 +82,32 @@ export function chartLayout(sheet: ChartSheetCells, range: SheetRange, type: She
 	const corner = sheet.cell(range.startRow, range.startCol)
 	let topLabels = rows > 1
 	let leftLabels = cols > 1
+	// Dates are a scatter chart's x values: only beside a corner that is no value itself do they head columns. Beside a
+	// corner that starts a run of dates they are data like it.
+	const scatter = type === "scatter"
+	const topDates = scatter ? corner.kind !== "number" : !datesRun(sheet, range, range.startRow, range.startCol, true)
+	// Dates beside dates are categories where columns are the series, and values where rows are.
+	const leftDates = !scatter && (rows > cols || !datesRun(sheet, range, range.startRow, range.startCol, false))
 
-	for (let col = range.startCol + 1; col <= range.endCol && topLabels; col++) if (!isLabel(sheet, range.startRow, col)) topLabels = false
-	for (let row = range.startRow + 1; row <= range.endRow && leftLabels; row++)
-		if (!isLabel(sheet, row, range.startCol)) leftLabels = false
+	for (let col = range.startCol + 1; col <= range.endCol && topLabels; col++) {
+		const cell = sheet.cell(range.startRow, col)
+
+		// Dates over dates (times over times) are the first of the data, not its header.
+		if (!isLabel(cell) && !(topDates && dateKind(cell) !== null && !datesRun(sheet, range, range.startRow, col, true)))
+			topLabels = false
+	}
+
+	for (let row = range.startRow + 1; row <= range.endRow && leftLabels; row++) {
+		const cell = sheet.cell(row, range.startCol)
+
+		if (
+			!isLabel(cell) &&
+			!(leftDates && dateKind(cell) !== null && (rows > cols || !datesRun(sheet, range, row, range.startCol, false)))
+		)
+			leftLabels = false
+	}
+
+	const headerOnly = topLabels && !leftLabels
 
 	// A single column (or row) has no category line to vote on its first cell: only text there names the series.
 	if (cols === 1 && rows > 1) topLabels = corner.kind === "text"
@@ -51,7 +121,9 @@ export function chartLayout(sheet: ChartSheetCells, range: SheetRange, type: She
 
 	const dataRows = rows - (topLabels ? 1 : 0)
 	const dataCols = cols - (leftLabels ? 1 : 0)
-	const byColumns = type === "scatter" ? dataRows >= dataCols || cols > 1 : dataRows > dataCols
+	// A header row's text is never x values: under one alone, or beside a column of dates, a scatter chart's series are
+	// the columns.
+	const byColumns = scatter ? dataRows >= dataCols || headerOnly || datesDown(sheet, range) : dataRows > dataCols
 
 	return byColumns
 		? { byColumns, nameLine: topLabels, categoryLine: leftLabels }
