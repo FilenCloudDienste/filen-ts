@@ -14,17 +14,17 @@ import {
 	TEXT_KINDS,
 	blockAt,
 	blockKind,
-	blockStamp,
+	blockStamps,
 	finalSectionEntry,
 	finalSectionStamp,
 	lastTextEnd,
-	markStamp,
-	sourceStamp,
 	stampedAuthors,
+	textStamp,
 	type Stamp
 } from "../review/stamps"
 import { docxSchema } from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
+import type { DocxStyles } from "../styles/index"
 import type { PagedEditor } from "./editor"
 import { MarkBoxes, type Affinity, type CaretBox, type PagedGeometry } from "./geometry"
 
@@ -154,8 +154,10 @@ interface Change {
 
 const NO_FORMAT: readonly EditFormatItem[] = []
 
-// A story's comments (by id, numbered) and changes with all their ranges, owners the comments then the changes.
+// A story's comments (by id, numbered) and changes with all their ranges, owners the comments then the changes. What
+// formatting changes list is told by the styles as they were (`styles`, another object once one changes).
 interface StoryReview {
+	readonly styles: DocxStyles
 	readonly ids: ReadonlyMap<string, number>
 	readonly changes: readonly (readonly [string, Change])[]
 	readonly ranges: readonly Range[]
@@ -182,6 +184,7 @@ interface KeptChangeBoxes {
 interface StoryPage {
 	readonly content: object | undefined
 	readonly doc: Node
+	readonly styles: DocxStyles
 	readonly comments: ReadonlyMap<string, readonly number[]>
 	readonly changes: readonly { readonly key: string; readonly change: Change; readonly boxes: readonly number[] }[]
 }
@@ -232,9 +235,14 @@ export class EditAnnotations {
 		list: [],
 		order: new Map()
 	}
-	private readonly formats = new WeakMap<Node, { readonly style: string | undefined; readonly format: readonly EditFormatItem[] }>()
+	private readonly formats = new WeakMap<
+		Node,
+		{ readonly styles: DocxStyles; readonly style: string | undefined; readonly format: readonly EditFormatItem[] }
+	>()
+	// The document's styles as last told of (see the constructor).
+	private knownStyles: DocxStyles
 	private global = 0
-	// The comments changed while pages are still to be laid out again (see the constructor).
+	// The comments or styles changed while pages are still to be laid out again (see the constructor).
 	private held = false
 	private reads = 0
 	private queued = false
@@ -245,16 +253,21 @@ export class EditAnnotations {
 		this.pages = pages
 		this.store = docxComments(editor)
 		this.numbered = modelAuthors(editor.edits.model)
+		this.knownStyles = this.styles
 		this.stops.push(
 			editor.subscribe(event => {
+				// A style renamed or changed: what formatting changes list may differ on pages not laid out again. Told
+				// before the command that did it is done, whose edits may still lay pages out: held until then.
+				if (this.knownStyles !== this.styles) {
+					this.knownStyles = this.styles
+					this.held = true
+					this.notify()
+				}
+
 				if (event.type === "pages") {
 					for (const page of event.changed) this.pageVersions[page] = (this.pageVersions[page] ?? 0) + 1
 
-					if (this.held && editor.settled) {
-						this.held = false
-						this.global++
-					}
-
+					this.release()
 					this.notify()
 				} else if (event.type === "story") {
 					this.global++
@@ -264,9 +277,8 @@ export class EditAnnotations {
 			this.store.subscribe(() => {
 				// Text an edit changed has no boxes until its page is laid out again: the pages are read again then, as
 				// each is and all of them once layout has caught up. The comments themselves are told at once.
-				if (editor.settled || editor.suspended) this.global++
-				else this.held = true
-
+				this.held = true
+				this.release()
 				this.notify()
 			})
 		)
@@ -500,6 +512,19 @@ export class EditAnnotations {
 
 	// ---- internals ----------------------------------------------------------------------------------------
 
+	// Has every page read again for what changed (see held), once layout has caught up or shows nothing.
+	private release(): void {
+		if (!this.held || !(this.editor.settled || this.editor.suspended)) return
+
+		this.held = false
+		this.global++
+	}
+
+	// The document's styles with those edits created or changed.
+	private get styles(): DocxStyles {
+		return this.editor.body.session.context.resolver.styles
+	}
+
 	// The store's comments in order (threads, each its first comment and then its replies), kept while it is unchanged.
 	private flatComments(): EditAnnotations["flat"] {
 		const version = this.store.version
@@ -562,6 +587,8 @@ export class EditAnnotations {
 			this.queued = false
 
 			if (this.disposed) return
+
+			this.release()
 
 			for (const listener of [...this.listeners]) listener()
 		})
@@ -702,7 +729,7 @@ export class EditAnnotations {
 
 		const cached = kept.get(page)
 
-		if (cached !== undefined && cached.content === content && cached.doc === doc) return cached
+		if (cached !== undefined && cached.content === content && cached.doc === doc && cached.styles === this.styles) return cached
 
 		const { ids, changes: changeList, ranges } = this.storyReview(story, index, doc)
 		const owned = Array.from({ length: ids.size + changeList.length }, (): number[] => [])
@@ -717,6 +744,7 @@ export class EditAnnotations {
 		const result: StoryPage = {
 			content,
 			doc,
+			styles: this.styles,
 			comments,
 			changes: changeList.map(([key, change], k) => {
 				const boxes = owned[ids.size + k] ?? []
@@ -737,9 +765,10 @@ export class EditAnnotations {
 	}
 
 	private storyReview(story: Located, index: ReviewIndex, doc: Node): StoryReview {
+		const styles = this.styles
 		const kept = this.storyReviews.get(doc)
 
-		if (kept !== undefined) return kept
+		if (kept?.styles === styles) return kept
 
 		const ids = new Map<string, number>()
 		const entries = index.commentEntries()
@@ -776,7 +805,7 @@ export class EditAnnotations {
 		})
 		ranges.sort((a, b) => a.from - b.from)
 
-		const review: StoryReview = { ids, changes: changeList, ranges }
+		const review: StoryReview = { styles, ids, changes: changeList, ranges }
 
 		this.storyReviews.set(doc, review)
 
@@ -1141,7 +1170,6 @@ export class EditAnnotations {
 
 		if (text !== undefined || entry.kind === ReviewKind.FIELD_UPDATE) {
 			const node = doc.nodeAt(entry.from)
-			const mark = text === undefined ? undefined : node?.marks.find(candidate => candidate.type === text.mark)
 			// A change inside an equation: its revisions' author and date (the equation carries no mark for it).
 			const inEquation = node?.type === docxSchema.nodes.math ? equationChangeOf(node, story.session.story.part, entry.id) : undefined
 
@@ -1152,7 +1180,7 @@ export class EditAnnotations {
 				target: "text",
 				stamp:
 					inEquation === undefined
-						? markStamp(mark)
+						? textStamp(node, entry.kind)
 						: { author: inEquation.author, date: inEquation.date === "" ? undefined : inEquation.date },
 				text:
 					text === undefined || text.kind === "formatting" || inEquation !== undefined
@@ -1186,14 +1214,14 @@ export class EditAnnotations {
 					}
 				: undefined
 
-		const described = blockKind(block.node, entry.kind)
+		const described = blockKind(block.node, entry.kind, entry.id)
 
 		return {
 			story,
 			id: entry.id,
 			kind: described.kind,
 			target: described.target,
-			stamp: blockStamp(block.node, entry.kind, src => sourceStamp(story.session, src), entry.id),
+			stamp: blockStamps(story.session, block.node, entry.kind, entry.id)[0],
 			text: "",
 			format:
 				described.kind === "formatting" && block.node.isTextblock
@@ -1206,17 +1234,18 @@ export class EditAnnotations {
 		}
 	}
 
-	// What a formatting change of `node` (text in a paragraph of style `style`) changed: read once per node and
-	// style (an unchanged node is the same object).
+	// What a formatting change of `node` (text in a paragraph of style `style`) changed: read once per node,
+	// style and styles (an unchanged node is the same object).
 	private formatOf(
 		node: Node,
 		style: string | undefined,
 		read: (style: string | undefined) => readonly EditFormatItem[]
 	): readonly EditFormatItem[] {
+		const styles = this.styles
 		let cached = this.formats.get(node)
 
-		if (cached?.style !== style || cached === undefined) {
-			cached = { style, format: read(style) }
+		if (cached?.styles !== styles || cached.style !== style) {
+			cached = { styles, style, format: read(style) }
 			this.formats.set(node, cached)
 		}
 

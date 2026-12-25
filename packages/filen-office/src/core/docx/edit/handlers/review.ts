@@ -14,7 +14,7 @@ import {
 	type ReviewScope
 } from "../../review/accept"
 import { compareTransaction, documentReadsAs } from "../../review/compare"
-import { ReviewKind, type ReviewEntry } from "../../review/index"
+import { ReviewKind, anonymousChangeId, blockRevisionsOf, type ReviewEntry } from "../../review/index"
 import { trackTransaction } from "../../review/track"
 import type { DocxMarkupView } from "../commands/review"
 import type { DocumentCommandContext, DocumentCommandHandler, DocxTransactionTransformer, FeatureHandlers } from "../registry"
@@ -120,15 +120,17 @@ function sessionsWithChanges(editor: PagedEditor): DocxEditorSession[] {
 // The changes Show Markup shows (the editor's revision marks): undefined when it shows them all.
 type ChangeShown = (session: DocxEditorSession, entry: ReviewEntry) => boolean
 
-function shownChanges(editor: PagedEditor): ChangeShown | undefined {
+// `whole`: a change several reviewers stand for is shown while all of them are (what resolves it resolves each one's),
+// else while the one its balloon names is.
+function shownChanges(editor: PagedEditor, whole: boolean): ChangeShown | undefined {
 	const marks = editor.revisionMarks
 
 	if (allRevisionMarks(marks)) return undefined
 
 	return (session, entry) => {
-		const { formatting, author } = reviewEntryFilter(session, entry)
+		const { formatting, authors } = reviewEntryFilter(session, entry)
 
-		return revisionShown(marks, formatting, author)
+		return whole ? authors.every(author => revisionShown(marks, formatting, author)) : revisionShown(marks, formatting, authors[0])
 	}
 }
 
@@ -175,16 +177,39 @@ function resolve(sessions: readonly DocxEditorSession[], scope: ReviewScope, acc
 	return done
 }
 
+// The revisions (RevisionFlag bits) of the paragraph marks, rows and cells change `id` stands for.
+function blockRevisions(session: DocxEditorSession, id: string): number {
+	const doc = session.state.doc
+	let out = 0
+
+	for (const [from] of storyReviewIndex(session).changeRanges(id))
+		if (from <= doc.content.size) out |= blockRevisionsOf(doc.resolve(from).parent, id)
+
+	return out
+}
+
 const resolveOne = <T extends "review.accept" | "review.reject">(accept: boolean): DocumentCommandHandler<T> => ({
 	enabled: context => revisionCount(context.session) > 0,
 	run(context, command) {
-		const selection = context.session.state.selection
+		const session = context.session
+		const selection = session.state.selection
 		const { id, next } = command as { readonly id?: string; readonly next?: boolean }
-		const scope: ReviewScope = id !== undefined ? { id } : { from: selection.from, to: selection.to }
+		// Without an id: the change a move selected (others can be at the same place, or inside it), else those selected.
+		const moved = id === undefined ? movedChange(session) : undefined
+		const one = moved === undefined || anonymousChangeId(moved) ? id : moved
+		const scope: ReviewScope = one !== undefined ? { id: one } : { from: selection.from, to: selection.to }
+		const resolved =
+			next === true && id === undefined && one !== undefined
+				? {
+						id: one,
+						from: storyReviewIndex(session).changeRanges(one)[0]?.[0] ?? selection.from,
+						revisions: blockRevisions(session, one)
+					}
+				: undefined
 
-		if (!resolve([context.session], scope, accept)) return false
+		if (!resolve([session], scope, accept)) return false
 		// The resolved change is gone: the next one after where it was (none left: done all the same).
-		if (next === true) step(context, true)
+		if (next === true) step(context, true, resolved)
 
 		return true
 	}
@@ -192,7 +217,7 @@ const resolveOne = <T extends "review.accept" | "review.reject">(accept: boolean
 
 const resolveAll = <T extends "review.acceptAll" | "review.rejectAll">(accept: boolean): DocumentCommandHandler<T> => ({
 	enabled: context => hasChanges(context.editor),
-	run: context => resolve(sessionsWithChanges(context.editor), { all: true }, accept, shownChanges(context.editor))
+	run: context => resolve(sessionsWithChanges(context.editor), { all: true }, accept, shownChanges(context.editor, true))
 })
 
 interface Change {
@@ -290,12 +315,17 @@ function selectChange(editor: PagedEditor, change: Change): boolean {
 
 // Selects the next (previous) change of the document Show Markup shows, across stories (the body, then the other
 // stories on the pages by index); past the last (first) one, the first (last) again. The change at the selection
-// is skipped.
-function step(context: DocumentCommandContext, forward: boolean): boolean {
+// is skipped. `resolved`: the change just resolved, where it started and its blocks' revisions, to go on from there: the
+// first of the others, one left under the same id (an insertion below a deletion) included.
+function step(
+	context: DocumentCommandContext,
+	forward: boolean,
+	resolved?: { readonly id: string; readonly from: number; readonly revisions: number }
+): boolean {
 	const editor = context.editor
 	const active = context.session
 	const changes: Change[] = []
-	const shown = shownChanges(editor)
+	const shown = shownChanges(editor, false)
 	let activeIndexed = false
 
 	for (const session of navigableSessions(editor)) {
@@ -307,7 +337,7 @@ function step(context: DocumentCommandContext, forward: boolean): boolean {
 
 	if (changes.length === 0) return false
 
-	const current = activeIndexed ? currentChange(active, changes) : undefined
+	const current = activeIndexed && resolved === undefined ? currentChange(active, changes) : undefined
 	const at = current === undefined ? -1 : changes.findIndex(change => change.session === active && change.id === current)
 	let next: number
 
@@ -315,9 +345,12 @@ function step(context: DocumentCommandContext, forward: boolean): boolean {
 	else {
 		const here = rankOf(editor, active)
 		const { from, to } = active.state.selection
+		const after = resolved === undefined ? to : Math.min(from, resolved.from)
+		// Left as it was where it could not be resolved.
+		const passed = resolved !== undefined && blockRevisions(active, resolved.id) === resolved.revisions ? resolved.id : undefined
 
 		next = forward
-			? changes.findIndex(change => change.rank > here || (change.rank === here && change.from >= to))
+			? changes.findIndex(change => change.rank > here || (change.rank === here && change.from >= after && change.id !== passed))
 			: changes.findLastIndex(change => change.rank < here || (change.rank === here && change.from < from))
 
 		if (next < 0) next = forward ? 0 : changes.length - 1

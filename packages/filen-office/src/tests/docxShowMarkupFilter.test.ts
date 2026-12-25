@@ -1,13 +1,14 @@
 import type { Node } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
-import { ObjectKind, RevisionView, TrackedLook } from "@filen/office/core/docx"
+import { ObjectKind, RevisionFlag, RevisionView, TrackedLook } from "@filen/office/core/docx"
 import { docxSchema, equationTree } from "@filen/office/core/docx/edit"
 import { equationView } from "../core/docx/layout/objects"
 import { ALL_REVISION_MARKS, revisionAuthors, type RevisionMarks } from "../core/docx/layout/styles"
 import { EditAnnotations } from "../core/docx/paged/annotations"
+import { splitParagraph } from "../core/docx/paged/keys"
 import { storyReviewIndex } from "../core/docx/review/accept"
-import { ReviewKind } from "../core/docx/review/index"
+import { ReviewIndex, ReviewKind } from "../core/docx/review/index"
 import { pdfCommentsOf } from "../dom/docx/annotate"
 import { DOCX_MARKUP_FILTER_ALL, parseDocxMarkupFilter, type DocxAnnotations } from "../dom/docx/annotations"
 import { openBytes } from "./docxEditFixtures"
@@ -367,6 +368,621 @@ describe("changes shown", () => {
 		expect(editor.revisionMarks).toBe(marks)
 		expect(editor.setRevisionMarks({ ...marks })).toBe(false)
 		editor.dispose()
+	})
+})
+
+type Editor = Awaited<ReturnType<typeof pagedEditor>>["editor"]
+
+// Each change's balloon: what it is, of whom, and when.
+function balloonsOf(editor: Editor): { readonly id: string; readonly kind: string; readonly author: string; readonly date: string }[] {
+	const data = new EditAnnotations(editor).read([0])
+
+	return data.revisions.map(({ id, kind, author, date }) => ({ id, kind, author: data.authors[author] ?? "", date }))
+}
+
+function shownAs(editor: Editor): string[] {
+	return balloonsOf(editor)
+		.map(({ kind, author }) => `${kind} ${author}`)
+		.sort()
+}
+
+// The position in the story where `text` starts.
+function textAt(editor: Editor, text: string): number {
+	let at = -1
+
+	editor.state.doc.descendants((node, pos) => {
+		const within = node.isText ? (node.text ?? "").indexOf(text) : -1
+
+		if (at < 0 && within >= 0) at = pos + within
+	})
+
+	return at
+}
+
+function select(editor: Editor, from: number, to: number = from): void {
+	editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, from, to)))
+}
+
+describe("changes of several reviewers on one paragraph, row or cell of the file", () => {
+	const CY = 'w:author="Cy" w:date="2026-01-03T00:00:00Z"'
+	const cell = (text: string, properties = ""): string =>
+		`<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/>${properties}</w:tcPr>${p(text)}</w:tc>`
+	const table = (row: string, properties = "", grid = ""): string =>
+		`<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/>${properties}</w:tblPr><w:tblGrid><w:gridCol w:w="3000"/>${grid}</w:tblGrid>` +
+		`<w:tr>${cell("first")}</w:tr>${row}</w:tbl>`
+	const SECTION =
+		'<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>'
+	const cases: readonly {
+		readonly name: string
+		readonly body: string
+		readonly shown: readonly string[]
+		readonly by: readonly string[]
+	}[] = [
+		{
+			name: "a paragraph mark inserted and the paragraph's formatting",
+			body: `<w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:ins w:id="1" ${ADA}/></w:rPr><w:pPrChange w:id="2" ${BOB}><w:pPr/></w:pPrChange></w:pPr>${run("One")}</w:p>`,
+			shown: ["formatting Bob", "insertion Ada"],
+			by: ["Ada", "Bob"]
+		},
+		{
+			name: "a paragraph mark's formatting and the paragraph's",
+			body:
+				`<w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:b/><w:rPrChange w:id="1" ${CY}><w:rPr/></w:rPrChange></w:rPr>` +
+				`<w:pPrChange w:id="2" ${BOB}><w:pPr/></w:pPrChange></w:pPr>${run("One")}</w:p>`,
+			shown: ["formatting Bob"],
+			by: ["Bob"]
+		},
+		{
+			name: "a section's properties and its last paragraph's",
+			body:
+				`<w:p><w:pPr><w:jc w:val="center"/>${SECTION}<w:sectPrChange w:id="1" ${ADA}>${SECTION}</w:sectPr></w:sectPrChange></w:sectPr>` +
+				`<w:pPrChange w:id="2" ${BOB}><w:pPr/></w:pPrChange></w:pPr>${run("One")}</w:p>`,
+			shown: ["formatting Bob"],
+			by: ["Ada", "Bob"]
+		},
+		{
+			name: "a paragraph mark inserted, then deleted",
+			body: `<w:p><w:pPr><w:rPr><w:ins w:id="1" ${ADA}/><w:del w:id="2" ${BOB}/></w:rPr></w:pPr>${run("One")}</w:p>`,
+			shown: ["deletion Bob"],
+			by: ["Ada", "Bob"]
+		},
+		{
+			name: "a row inserted and its formatting",
+			body: table(
+				`<w:tr><w:trPr><w:cantSplit/><w:ins w:id="1" ${ADA}/><w:trPrChange w:id="2" ${BOB}><w:trPr/></w:trPrChange></w:trPr>${cell("row")}</w:tr>`
+			),
+			shown: ["formatting Bob", "insertion Ada"],
+			by: ["Ada", "Bob"]
+		},
+		{
+			name: "a row inserted, then deleted",
+			body: table(`<w:tr><w:trPr><w:ins w:id="1" ${ADA}/><w:del w:id="2" ${BOB}/></w:trPr>${cell("row")}</w:tr>`),
+			shown: ["deletion Bob"],
+			by: ["Ada", "Bob"]
+		},
+		{
+			name: "a cell inserted and its formatting",
+			body: table(
+				`<w:tr>${cell("row", `<w:shd w:val="clear" w:color="auto" w:fill="FF0000"/><w:cellIns w:id="1" ${ADA}/><w:tcPrChange w:id="2" ${BOB}><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr></w:tcPrChange>`)}</w:tr>`
+			),
+			shown: ["formatting Bob", "insertion Ada"],
+			by: ["Ada", "Bob"]
+		},
+		{
+			name: "a table's grid and its formatting",
+			body: table(
+				"",
+				`<w:jc w:val="center"/><w:tblPrChange w:id="2" ${BOB}><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr></w:tblPrChange>`,
+				`<w:tblGridChange w:id="1" ${ADA}><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid></w:tblGridChange>`
+			),
+			shown: ["formatting Bob"],
+			by: ["Ada", "Bob"]
+		}
+	]
+
+	it.each(cases)("$name: each is its reviewer's, and left alone while one of them is hidden", async ({ body, shown, by }) => {
+		for (const type of ["review.acceptAll", "review.rejectAll"] as const) {
+			const { editor } = await pagedEditor(buildDocx({ body: p("Zero") + body + p("Two") }))
+
+			editor.setView(RevisionView.Markup)
+			await settleAll(editor)
+			expect(shownAs(editor)).toEqual(shown)
+
+			const before = editor.state.doc
+
+			for (const author of by) {
+				editor.setRevisionMarks({ ...ALL_REVISION_MARKS, hiddenAuthors: new Set([author]) })
+				await editor.execute({ type })
+				await settleAll(editor)
+				expect(editor.state.doc.eq(before), `${type} without ${author}`).toBe(true)
+			}
+
+			// One who changed none of it hidden: resolved.
+			editor.setRevisionMarks({ ...ALL_REVISION_MARKS, hiddenAuthors: new Set(["Dee"]) })
+			expect(await editor.execute({ type })).toBe(true)
+			editor.dispose()
+		}
+	})
+
+	it.each(cases.filter(({ by }) => by.length > 1))("$name: is stepped to as the reviewer its balloon names", async ({ body, shown }) => {
+		const { editor } = await pagedEditor(
+			buildDocx({ body: p("Zero") + body + p("Two") + `<w:p><w:ins w:id="9" ${CY}>${run("Later")}</w:ins></w:p>` })
+		)
+
+		editor.setView(RevisionView.Markup)
+		await settleAll(editor)
+
+		for (const hidden of ["Ada", "Bob"]) {
+			editor.setRevisionMarks({ ...ALL_REVISION_MARKS, hiddenAuthors: new Set([hidden]) })
+			await settleAll(editor)
+
+			// The later change can be on the next page.
+			const visible = new Set([
+				...balloonsOf(editor)
+					.filter(({ author }) => author !== hidden)
+					.map(({ id }) => id),
+				"9"
+			])
+			const stops = new Set<string | null>()
+
+			select(editor, 1)
+
+			for (let k = 0; k < shown.length + 1; k++) {
+				expect(editor.execute({ type: "review.next" })).toBe(true)
+				stops.add(editor.snapshot().review.current)
+			}
+
+			expect(stops, `without ${hidden}`).toEqual(visible)
+		}
+
+		editor.dispose()
+	})
+})
+
+describe("fields updated while tracking", () => {
+	const field = (result: string): string =>
+		'<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> NUMPAGES </w:instrText></w:r>' +
+		`<w:r><w:fldChar w:fldCharType="separate"/></w:r>${result}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`
+	const BOBS = `<w:p>${run("x ")}<w:ins w:id="9" ${BOB}>${run("Bob one")}</w:ins></w:p>`
+	const resultOf = (editor: Editor): unknown => {
+		let result: unknown
+
+		editor.state.doc.descendants(node => {
+			if (node.type === docxSchema.nodes.field) result = node.attrs["result"]
+		})
+
+		return result
+	}
+	const updated = async (source: "file" | "session"): Promise<Editor> => {
+		const { editor, context } = await pagedEditor(
+			buildDocx({
+				body:
+					(source === "session"
+						? field(run("77"))
+						: field(`<w:del w:id="5" ${ADA}>${deleted("77")}</w:del><w:ins w:id="6" ${ADA}>${run("1")}</w:ins>`)) + BOBS
+			})
+		)
+
+		editor.setView(RevisionView.Markup)
+		await settleAll(editor)
+
+		if (source === "session") {
+			context.identity.author = "Ada"
+			context.identity.now = () => Date.UTC(2026, 0, 1)
+			context.review.tracking = true
+			expect(await editor.execute({ type: "field.updateAll" })).toBe(true)
+			context.review.tracking = false
+			await settleAll(editor)
+		}
+
+		return editor
+	}
+
+	it.each(["file", "session"] as const)("are their author's, resolved and stepped to only while shown (from the %s)", async source => {
+		const editor = await updated(source)
+		const annotations = new EditAnnotations(editor)
+
+		expect(shownAs(editor)).toEqual(["insertion Ada", "insertion Bob"])
+		expect(balloonsOf(editor).every(balloon => balloon.date.startsWith("202"))).toBe(true)
+		annotations.read([0])
+		expect(annotations.authors.unnamed).toBe(false)
+		expect(resultOf(editor)).toBe("1")
+		editor.setRevisionMarks({ ...ALL_REVISION_MARKS, hiddenAuthors: new Set(["Ada"]) })
+
+		for (let k = 0; k < 2; k++) {
+			expect(editor.execute({ type: "review.next" })).toBe(true)
+			expect(editor.snapshot().review.current).toBe("9")
+		}
+
+		expect(await editor.execute({ type: "review.rejectAll" })).toBe(true)
+		await settleAll(editor)
+		expect(shownAs(editor)).toEqual(["insertion Ada"])
+		expect(resultOf(editor)).toBe("1")
+
+		// Changes without an author hidden: hers is still shown, and resolved.
+		editor.setRevisionMarks({ ...ALL_REVISION_MARKS, hiddenAuthors: new Set([""]) })
+		expect(await editor.execute({ type: "review.rejectAll" })).toBe(true)
+		await settleAll(editor)
+		expect(shownAs(editor)).toEqual([])
+		expect(resultOf(editor)).toBe("77")
+		editor.dispose()
+	})
+
+	it("number their author where no page is laid out", async () => {
+		const { editor, context } = await pagedEditor(buildDocx({ body: field(run("77")) }))
+
+		await settleAll(editor)
+
+		const annotations = new EditAnnotations(editor)
+
+		context.identity.author = "Ada"
+		context.review.tracking = true
+		expect(await editor.execute({ type: "field.updateAll" })).toBe(true)
+		editor.suspend()
+		annotations.readAuthors()
+		expect(annotations.authors.names).toEqual(["Ada"])
+		annotations.dispose()
+		editor.dispose()
+	})
+})
+
+describe("an insertion and a deletion recorded on one paragraph mark or row", () => {
+	const fresh = (editor: Editor): void => {
+		const index = storyReviewIndex(editor.body.session)
+		const other = new ReviewIndex(editor.state.doc)
+
+		expect(index.entries()).toEqual(other.entries())
+		expect(index.revisionCount).toBe(other.revisionCount)
+	}
+	const texts = (editor: Editor): string[] => {
+		const out: string[] = []
+
+		editor.state.doc.descendants(node => {
+			if (node.isTextblock) out.push(node.textContent)
+		})
+
+		return out
+	}
+	// Ada's paragraph (its mark an insertion of the file), split by Bob where `split`, then deleted by him from its
+	// middle into the next one.
+	const deletedAcross = async (split: boolean): Promise<Editor> => {
+		const { editor, context } = await pagedEditor(
+			buildDocx({
+				body:
+					`<w:p><w:pPr><w:rPr><w:ins w:id="1" ${ADA}/></w:rPr></w:pPr>${run("First para")}</w:p>` + p("Second para") + p("Third")
+			})
+		)
+
+		editor.setView(RevisionView.Markup)
+		context.identity.author = "Bob"
+		context.review.tracking = true
+
+		if (split) {
+			select(editor, textAt(editor, "para"))
+
+			const tr = splitParagraph(editor.state, editor.body.session.formats)
+
+			if (tr === null) throw new Error("Not split")
+
+			editor.dispatch(tr)
+		}
+
+		select(editor, textAt(editor, "para") + 2, textAt(editor, "Second") + 3)
+		editor.dispatch(editor.state.tr.deleteSelection())
+		context.review.tracking = false
+		await settleAll(editor)
+
+		return editor
+	}
+	const markOf = (editor: Editor, kind: string, author: string): string =>
+		balloonsOf(editor).find(balloon => {
+			const entry = storyReviewIndex(editor.body.session)
+				.entries()
+				.find(candidate => candidate.kind === ReviewKind.PARAGRAPH && candidate.id === balloon.id)
+
+			return entry !== undefined && balloon.kind === kind && balloon.author === author
+		})?.id ?? ""
+
+	// A row Ada inserted and Bob then deleted.
+	const insertedRow = async (): Promise<Editor> => {
+		const { editor, context } = await pagedEditor(
+			buildDocx({
+				body:
+					p("Start") +
+					`<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr>${p("first")}</w:tc></w:tr></w:tbl>` +
+					p("End")
+			})
+		)
+
+		editor.setView(RevisionView.Markup)
+		context.review.tracking = true
+		context.identity.author = "Ada"
+		select(editor, textAt(editor, "first"))
+		expect(await editor.execute({ type: "table.row.insertBelow" })).toBe(true)
+		editor.dispatch(editor.state.tr.insertText("new"))
+		context.identity.author = "Bob"
+		expect(await editor.execute({ type: "table.row.delete" })).toBe(true)
+		context.review.tracking = false
+		await settleAll(editor)
+
+		return editor
+	}
+	// The row's changes: the deletion, then the insertion.
+	const rowIds = (editor: Editor): string[] =>
+		storyReviewIndex(editor.body.session)
+			.entries()
+			.filter(entry => entry.kind === ReviewKind.ROW)
+			.map(entry => entry.id)
+	// The rows' tracked insertions and deletions.
+	const revisions = (editor: Editor): unknown[] => {
+		const out: unknown[] = []
+
+		editor.state.doc.descendants(node => {
+			if (node.type === docxSchema.nodes.table_row) out.push(node.attrs["revision"])
+		})
+
+		return out
+	}
+
+	it.each([true, false])("are two changes, each its reviewer's (split: %s)", async split => {
+		const editor = await deletedAcross(split)
+		const marks = storyReviewIndex(editor.body.session)
+			.entries()
+			.filter(entry => entry.kind === ReviewKind.PARAGRAPH)
+
+		// Bob's own split has a mark of its own.
+		expect(marks).toHaveLength(split ? 3 : 2)
+		expect(marks.at(-1)?.from).toBe(marks.at(-2)?.from)
+		expect(shownAs(editor)).toEqual(["deletion Bob", "deletion Bob", "insertion Ada", ...(split ? ["insertion Bob"] : [])])
+		fresh(editor)
+		editor.dispose()
+	})
+
+	it.each([true, false])("are resolved apart (split: %s)", async split => {
+		const joined = split ? ["First ", "paond para", "Third"] : ["First paond para", "Third"]
+		const kept = split ? ["First ", "para", "Second para", "Third"] : ["First para", "Second para", "Third"]
+		const left = ["insertion Ada", ...(split ? ["insertion Bob"] : [])]
+
+		for (const [type, paragraphs] of [
+			["review.accept", joined],
+			["review.reject", kept]
+		] as const) {
+			const editor = await deletedAcross(split)
+			const deletion = markOf(editor, "deletion", "Bob")
+
+			expect(deletion).not.toBe("")
+			expect(await editor.execute({ type, id: deletion })).toBe(true)
+			await settleAll(editor)
+			expect(texts(editor)).toEqual(paragraphs)
+			// The mark joined away takes Ada's insertion with it.
+			expect(shownAs(editor)).toEqual(type === "review.accept" ? left.slice(1) : left)
+			fresh(editor)
+			editor.dispose()
+		}
+
+		const editor = await deletedAcross(split)
+
+		expect(await editor.execute({ type: "review.accept", id: markOf(editor, "insertion", "Ada") })).toBe(true)
+		await settleAll(editor)
+		expect(texts(editor)).toEqual(kept)
+		expect(shownAs(editor)).toEqual(["deletion Bob", "deletion Bob", ...(split ? ["insertion Bob"] : [])])
+		fresh(editor)
+		editor.dispose()
+	})
+
+	it("are both stepped to, the deletion first at the caret", async () => {
+		const editor = await deletedAcross(false)
+		const insertion = markOf(editor, "insertion", "Ada")
+		const deletion = markOf(editor, "deletion", "Bob")
+		const seen: (string | null)[] = []
+
+		select(editor, 1)
+
+		for (let k = 0; k < 4; k++) {
+			expect(editor.execute({ type: "review.next" })).toBe(true)
+			seen.push(editor.snapshot().review.current)
+		}
+
+		expect(new Set(seen.slice(0, 2))).toEqual(new Set([insertion, deletion]))
+		expect(seen.slice(2)).toEqual(seen.slice(0, 2))
+		expect(editor.execute({ type: "review.prev" })).toBe(true)
+		expect(editor.snapshot().review.current).toBe(seen[0])
+
+		// A caret at the mark takes the change made last.
+		const mark = storyReviewIndex(editor.body.session)
+			.entries()
+			.find(entry => entry.kind === ReviewKind.PARAGRAPH)
+
+		expect(storyReviewIndex(editor.body.session).changeAt(mark?.from ?? -1)?.id).toBe(deletion)
+		editor.dispose()
+	})
+
+	it("leave the shown one to Accept All while the other's reviewer is hidden", async () => {
+		const editor = await deletedAcross(false)
+
+		editor.setRevisionMarks(HIDE_BOB)
+		expect(await editor.execute({ type: "review.acceptAll" })).toBe(true)
+		await settleAll(editor)
+		expect(texts(editor)).toEqual(["First para", "Second para", "Third"])
+		expect(new Set(shownAs(editor))).toEqual(new Set(["deletion Bob"]))
+		editor.dispose()
+	})
+
+	it("are two changes of a row too", async () => {
+		for (const [type, which, left] of [
+			["review.reject", 0, [0, RevisionFlag.Inserted]],
+			["review.accept", 0, [0]],
+			["review.accept", 1, [0, RevisionFlag.Deleted]],
+			["review.reject", 1, [0]]
+		] as const) {
+			const editor = await insertedRow()
+			const ids = rowIds(editor)
+
+			expect(ids).toHaveLength(2)
+			expect(
+				ids
+					.map(id => balloonsOf(editor).find(balloon => balloon.id === id && /ion$/.test(balloon.kind)))
+					.map(balloon => balloon?.author)
+			).toEqual(["Bob", "Ada"])
+			fresh(editor)
+			expect(await editor.execute({ type, id: ids[which] ?? "" })).toBe(true)
+			await settleAll(editor)
+			expect(revisions(editor), `${type} ${String(which)}`).toEqual(left)
+			fresh(editor)
+			editor.dispose()
+		}
+	})
+
+	const stepTo = (editor: Editor, id: string): void => {
+		select(editor, 1)
+
+		for (let k = 0; k < 4; k++) {
+			expect(editor.execute({ type: "review.next" })).toBe(true)
+			if (editor.snapshot().review.current === id) return
+		}
+
+		throw new Error("Not stepped to")
+	}
+
+	it.each([
+		["review.accept", "insertion", "Ada", ["First para", "Second para", "Third"], ["deletion Bob", "deletion Bob"]],
+		["review.reject", "insertion", "Ada", ["First paraSecond para", "Third"], ["deletion Bob"]],
+		["review.accept", "deletion", "Bob", ["First paond para", "Third"], []],
+		["review.reject", "deletion", "Bob", ["First para", "Second para", "Third"], ["insertion Ada"]]
+	] as const)("%s without an id resolves the %s of %s stepped to on a paragraph mark", async (type, kind, author, paragraphs, left) => {
+		const editor = await deletedAcross(false)
+
+		stepTo(editor, markOf(editor, kind, author))
+		expect(await editor.execute({ type })).toBe(true)
+		await settleAll(editor)
+		expect(texts(editor)).toEqual(paragraphs)
+		expect(shownAs(editor)).toEqual(left)
+		editor.dispose()
+	})
+
+	it.each([
+		["review.accept", "insertion", 1, [0, RevisionFlag.Deleted]],
+		["review.reject", "insertion", 1, [0]],
+		["review.accept", "deletion", 0, [0]],
+		["review.reject", "deletion", 0, [0, RevisionFlag.Inserted]]
+	] as const)("%s without an id resolves the row's %s stepped to", async (type, _name, which, left) => {
+		const editor = await insertedRow()
+
+		stepTo(editor, rowIds(editor)[which] ?? "")
+		expect(await editor.execute({ type })).toBe(true)
+		await settleAll(editor)
+		expect(revisions(editor)).toEqual(left)
+		editor.dispose()
+	})
+
+	it("go on to the one left when the other is resolved with a step to the next", async () => {
+		const mark = await deletedAcross(false)
+
+		stepTo(mark, markOf(mark, "deletion", "Bob"))
+		expect(await mark.execute({ type: "review.reject", next: true })).toBe(true)
+		await settleAll(mark)
+		expect(mark.snapshot().review.current).toBe(markOf(mark, "insertion", "Ada"))
+		mark.dispose()
+
+		const row = await insertedRow()
+		const [deletion, insertion] = rowIds(row)
+
+		stepTo(row, insertion ?? "")
+		expect(await row.execute({ type: "review.accept", next: true })).toBe(true)
+		expect(row.snapshot().review.current).toBe(deletion)
+		expect(await row.execute({ type: "review.reject" })).toBe(true)
+		expect(revisions(row)).toEqual([0, 0])
+		row.dispose()
+	})
+
+	it("of the file, under one id: rejecting the deletion stepped to keeps the insertion", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: `<w:p><w:pPr><w:rPr><w:ins w:id="1" ${ADA}/><w:del w:id="2" ${BOB}/></w:rPr></w:pPr>${run("One")}</w:p>` + p("Two")
+			})
+		)
+
+		editor.setView(RevisionView.Markup)
+		await settleAll(editor)
+		stepTo(editor, markOf(editor, "deletion", "Bob"))
+		expect(await editor.execute({ type: "review.reject" })).toBe(true)
+		await settleAll(editor)
+		expect(texts(editor)).toEqual(["One", "Two"])
+		expect(shownAs(editor)).toEqual(["insertion Ada"])
+		editor.dispose()
+	})
+
+	it("of the file, under one id: rejecting the deletion with a step to the next stops at the insertion left", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					`<w:p><w:pPr><w:rPr><w:ins w:id="1" ${ADA}/><w:del w:id="2" ${BOB}/></w:rPr></w:pPr>${run("One")}</w:p>` +
+					`<w:p><w:ins w:id="9" ${ADA}>${run("Two")}</w:ins></w:p>`
+			})
+		)
+
+		editor.setView(RevisionView.Markup)
+		await settleAll(editor)
+
+		const id = markOf(editor, "deletion", "Bob")
+
+		stepTo(editor, id)
+		expect(await editor.execute({ type: "review.reject", next: true })).toBe(true)
+		await settleAll(editor)
+		expect(shownAs(editor)).toEqual(["insertion Ada", "insertion Ada"])
+		expect(editor.snapshot().review.current).toBe(id)
+		expect(await editor.execute({ type: "review.accept", next: true })).toBe(true)
+		expect(editor.snapshot().review.current).toBe("9")
+		editor.dispose()
+	})
+})
+
+describe("a moved paragraph's mark stepped to", () => {
+	const START = (side: "From" | "To", id: number): string => `<w:move${side}RangeStart w:id="${String(id)}" w:name="move1" ${ADA}/>`
+	const END = (side: "From" | "To", id: number): string => `<w:move${side}RangeEnd w:id="${String(id)}"/>`
+	const moved = (side: "From" | "To", id: number, before: string, after: string): string =>
+		`<w:p><w:pPr><w:rPr><w:move${side} w:id="${String(id)}" ${ADA}/></w:rPr></w:pPr>${before}` +
+		`<w:move${side} w:id="${String(id + 1)}" ${ADA}>${run("Moved.")}</w:move${side}>${after}</w:p>`
+	const between =
+		START("From", 10) +
+		moved("From", 11, "", "") +
+		END("From", 10) +
+		p("Middle.") +
+		START("To", 20) +
+		moved("To", 21, "", "") +
+		END("To", 20)
+	const inside = moved("From", 11, START("From", 10), END("From", 10)) + p("Middle.") + moved("To", 21, START("To", 20), END("To", 20))
+
+	const texts = (editor: Editor): string[] => {
+		const out: string[] = []
+
+		editor.state.doc.forEach(node => out.push(node.textContent))
+
+		return out
+	}
+
+	it.each([
+		["between the paragraphs", between],
+		["inside them", inside]
+	])("resolves the whole move, its range markers %s", async (_name, body) => {
+		for (let stop = 1; stop <= 4; stop++)
+			for (const [type, paragraphs] of [
+				["review.accept", ["Middle.", "Moved.", "End"]],
+				["review.reject", ["Moved.", "Middle.", "End"]]
+			] as const) {
+				const { editor } = await pagedEditor(buildDocx({ body: body + p("End") }))
+
+				editor.setView(RevisionView.Markup)
+				await settleAll(editor)
+
+				for (let k = 0; k < stop; k++) expect(editor.execute({ type: "review.next" })).toBe(true)
+
+				expect(await editor.execute({ type })).toBe(true)
+				await settleAll(editor)
+				expect(texts(editor), `${type} at stop ${String(stop)}`).toEqual(paragraphs)
+				expect(storyReviewIndex(editor.body.session).revisionCount).toBe(0)
+				editor.dispose()
+			}
 	})
 })
 

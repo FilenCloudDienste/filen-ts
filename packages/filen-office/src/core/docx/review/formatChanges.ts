@@ -20,7 +20,7 @@ import {
 } from "../props/index"
 import { mergeRun } from "../styles/index"
 import type { Mutable } from "../styles/merge"
-import type { StyleDef } from "../styles/styles"
+import type { DocxStyles, StyleDef } from "../styles/styles"
 import { paragraphAttrs, paragraphChange, type ParagraphAttrs } from "./track"
 
 // What a tracked formatting change changed, as Word describes it in a balloon ("Formatted: Font: Bold, Italic";
@@ -212,7 +212,7 @@ function formatTabs(tabs: readonly TabStop[] | undefined): EditFormatTab[] {
 function styleName(context: DocxEditContext, id: string | undefined): string | null {
 	if (id === undefined) return null
 
-	return context.styles.byId(id)?.name ?? context.newStyles.get(id) ?? id
+	return context.resolver.styles.byId(id)?.name ?? context.newStyles.get(id) ?? id
 }
 
 // One properties object per paragraph style (and none), the key the resolver keeps a style's formatting under.
@@ -240,13 +240,10 @@ function styleOnly(context: DocxEditContext, styleId: string | undefined): Parag
 // A character style's run properties along its basedOn chain.
 function characterRun(context: DocxEditContext, styleId: string): RunProps {
 	const acc: Mutable<RunProps> = {}
+	const styles = context.resolver.styles
 	const chain: StyleDef[] = []
 
-	for (
-		let style = context.resolver.characterStyle(styleId);
-		style !== undefined && chain.length < 32;
-		style = context.styles.parent(style)
-	) {
+	for (let style = context.resolver.characterStyle(styleId); style !== undefined && chain.length < 32; style = styles.parent(style)) {
 		if (chain.includes(style)) break
 
 		chain.push(style)
@@ -257,16 +254,18 @@ function characterRun(context: DocxEditContext, styleId: string): RunProps {
 	return acc
 }
 
-const INHERITED = new WeakMap<DocxEditContext, Map<string, RunProps>>()
+// By the styles read: a style created or changed makes the document's another object.
+const INHERITED = new WeakMap<DocxStyles, Map<string, RunProps>>()
 
 // What a run in style `characterStyle` of a paragraph in style `paragraphStyle` has before its own formatting:
 // the document defaults and the paragraph style, then the character style (its toggles flip theirs, §17.7.3).
 function inheritedRun(context: DocxEditContext, paragraphStyle: string | undefined, characterStyle: string | undefined): RunProps {
-	let byKey = INHERITED.get(context)
+	const styles = context.resolver.styles
+	let byKey = INHERITED.get(styles)
 
 	if (byKey === undefined) {
 		byKey = new Map()
-		INHERITED.set(context, byKey)
+		INHERITED.set(styles, byKey)
 	}
 
 	const key = `${paragraphStyle ?? ""}\u0000${characterStyle ?? ""}`
@@ -280,7 +279,7 @@ function inheritedRun(context: DocxEditContext, paragraphStyle: string | undefin
 		} else {
 			const acc: Mutable<RunProps> = { ...base }
 
-			mergeRun(acc, characterRun(context, characterStyle), context.styles.defaultRun)
+			mergeRun(acc, characterRun(context, characterStyle), styles.defaultRun)
 			run = acc
 		}
 

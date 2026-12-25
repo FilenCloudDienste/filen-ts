@@ -192,6 +192,41 @@ describe("docx review index", () => {
 		}
 	})
 
+	it("lists an insertion and a deletion of one block apart, and as one where they count under one id", async () => {
+		const stamp = (kind: "ins" | "del", id: number, author: string): string =>
+			`<w:${kind} w:id="${String(id)}" w:author="${author}" w:date="2026-01-01T00:00:00Z"/>`
+		const marked = (revisions: string): string => `<w:p><w:pPr><w:rPr>${revisions}</w:rPr></w:pPr>${run("text")}</w:p>`
+		const session = await sessionOf({
+			body: marked(stamp("ins", 1, "Ann")) + marked(stamp("ins", 2, "Ann") + stamp("del", 3, "Bob")) + `<w:p>${run("end")}</w:p>`
+		})
+		const listed = (): string[] =>
+			session.reviewIndex
+				.entries()
+				.filter(entry => entry.kind === ReviewKind.PARAGRAPH)
+				.map(entry => entry.id)
+		const own = session.state.doc.children.map(node => `#${String(node.attrs["src"])}`)
+
+		// Both of the file: one change of the paragraph's.
+		expect(listed()).toEqual([own[0], own[1]])
+		expect(session.reviewIndex.revisionCount).toBe(2)
+
+		// A deletion the editor records on the first is another change, listed first.
+		const deleted = { deleted: { author: "Bob", date: "2026-01-02T00:00:00Z", id: 40 } }
+
+		expect(
+			session.dispatch(
+				markCommand(
+					session.state.tr
+						.step(new AttrStep(0, "revision", 3))
+						.step(new AddNodeMarkStep(0, docxSchema.marks.paragraph_change.create({ value: deleted })))
+				)
+			)
+		).toBe(true)
+		expect(listed()).toEqual(["40", own[0], own[1]])
+		expect(session.reviewIndex.revisionCount).toBe(3)
+		expectFresh(session)
+	})
+
 	it("follows the story's end markers, row and cell revisions, the document's attributes and node marks", async () => {
 		const comment = '<w:comment w:id="1" w:author="A"><w:p><w:r><w:t>c</w:t></w:r></w:p></w:comment>'
 		// Markers after the last paragraph: typing in it reads its region again up to the story's end.

@@ -706,6 +706,125 @@ describe("what a formatting change changed, with character styles", () => {
 	})
 })
 
+describe("what a formatting change changed, after its styles changed", () => {
+	const STYLES =
+		'<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:sz w:val="22"/></w:rPr></w:style>' +
+		'<w:style w:type="paragraph" w:customStyle="1" w:styleId="Lead"><w:name w:val="Lead"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="28"/></w:rPr></w:style>' +
+		'<w:style w:type="character" w:customStyle="1" w:styleId="Term"><w:name w:val="Term"/><w:rPr><w:color w:val="FF0000"/></w:rPr></w:style>' +
+		'<w:style w:type="character" w:customStyle="1" w:styleId="KeyTerm"><w:name w:val="Key Term"/><w:basedOn w:val="Term"/></w:style>'
+	const styled = async (
+		body: string,
+		header?: string
+	): Promise<{ readonly editor: PagedEditor; readonly annotations: EditAnnotations }> => {
+		const { editor, context } = await open(
+			buildDocx({
+				body: header === undefined ? body : `${body}<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>`,
+				...(header === undefined ? {} : { headers: { rIdH: header } }),
+				parts: [STYLES_PART(STYLES)],
+				relationships: [{ id: "rIdS", type: "styles", target: "styles.xml" }]
+			})
+		)
+
+		context.review.tracking = true
+		editor.setView(RevisionView.Markup)
+		await settleAll(editor)
+
+		return { editor, annotations: new EditAnnotations(editor) }
+	}
+	const paragraph = (text: string, run = "", style = "Lead"): string =>
+		`<w:p><w:pPr><w:pStyle w:val="${style}"/></w:pPr><w:r><w:rPr>${run}</w:rPr><w:t>${text}</w:t></w:r></w:p>`
+	const formats = (annotations: EditAnnotations): unknown[] =>
+		annotations
+			.read([0])
+			.revisions.filter(revision => revision.kind === "formatting")
+			.map(revision => revision.format)
+	const cleared = `<w:rPrChange ${EVE}><w:rPr><w:sz w:val="40"/></w:rPr></w:rPrChange>`
+
+	it("follows a style modified, and undone, with the annotations read before", async () => {
+		const { editor, annotations } = await styled(paragraph("One", cleared) + paragraph("Two", '<w:sz w:val="28"/>'))
+		const versions = (): number => annotations.pageVersion(0)
+
+		expect(formats(annotations)).toEqual([[{ kind: "size", script: "default", points: 14 }]])
+
+		const before = versions()
+
+		expect(await editor.execute({ type: "style.modify", styleId: "Lead", definition: { size: 60 } })).toBe(true)
+		await settleAll(editor)
+		expect(versions()).toBeGreaterThan(before)
+		expect(formats(annotations)).toEqual([[{ kind: "size", script: "default", points: 30 }]])
+
+		// A later change is told against the style as it is now.
+		select(editor, 6, 9)
+		expect(await editor.execute({ type: "font.size", halfPoints: 60 })).toBe(true)
+		await settleAll(editor)
+		expect(formats(annotations)[1]).toEqual([{ kind: "size", script: "default", points: 30 }])
+		expect(await editor.execute({ type: "history.undo" })).toBe(true)
+		expect(await editor.execute({ type: "history.undo" })).toBe(true)
+		await settleAll(editor)
+		expect(formats(annotations)).toEqual([[{ kind: "size", script: "default", points: 14 }]])
+		annotations.dispose()
+	})
+
+	it("follows the style a character style is based on", async () => {
+		const { editor, annotations } = await styled(
+			paragraph("One", `<w:rStyle w:val="KeyTerm"/><w:rPrChange ${EVE}><w:rPr/></w:rPrChange>`, "Normal")
+		)
+		const colour = (rgb: string): unknown[] => [
+			[
+				{ kind: "style", paragraph: false, name: "Key Term" },
+				{ kind: "color", color: { kind: "rgb", rgb } }
+			]
+		]
+
+		expect(formats(annotations)).toEqual(colour("FF0000"))
+		expect(await editor.execute({ type: "style.modify", styleId: "Term", definition: { color: "00FF00" } })).toBe(true)
+		await settleAll(editor)
+		expect(formats(annotations)).toEqual(colour("00FF00"))
+		annotations.dispose()
+	})
+
+	it("follows a style in a header that is not being edited", async () => {
+		const { editor, annotations } = await styled(p("Body"), paragraph("Head", cleared))
+
+		expect(formats(annotations)).toEqual([[{ kind: "size", script: "default", points: 14 }]])
+		expect(await editor.execute({ type: "style.modify", styleId: "Lead", definition: { size: 60 } })).toBe(true)
+		await settleAll(editor)
+		expect(formats(annotations)).toEqual([[{ kind: "size", script: "default", points: 30 }]])
+		annotations.dispose()
+	})
+
+	it("names a style created in the session, and one renamed since it was read", async () => {
+		const { editor, annotations } = await styled(paragraph("One", "", "Normal") + paragraph("Two", "", "Normal"))
+		const names = (): unknown[] =>
+			(formats(annotations) as { readonly kind: string; readonly name?: string }[][]).map(
+				items => items.find(item => item.kind === "style")?.name
+			)
+
+		select(editor, 2)
+		expect(await editor.execute({ type: "style.create", kind: "paragraph", name: "Contract Clause (2nd)", definition: {} })).toBe(true)
+		select(editor, 7)
+		expect(await editor.execute({ type: "style.apply", styleId: "Lead" })).toBe(true)
+		await settleAll(editor)
+		expect(names()).toEqual(["Contract Clause (2nd)", "Lead"])
+
+		const before = annotations.pageVersion(0)
+		let told = 0
+		const stop = annotations.subscribe(() => told++)
+
+		// Lays nothing out again.
+		expect(await editor.execute({ type: "style.modify", styleId: "Lead", definition: { name: "Lead Two" } })).toBe(true)
+		await settleAll(editor)
+		expect(annotations.pageVersion(0)).toBeGreaterThan(before)
+		expect(told).toBeGreaterThan(0)
+		expect(names()).toEqual(["Contract Clause (2nd)", "Lead Two"])
+		expect(await editor.execute({ type: "history.undo" })).toBe(true)
+		await settleAll(editor)
+		expect(names()).toEqual(["Contract Clause (2nd)", "Lead"])
+		stop()
+		annotations.dispose()
+	})
+})
+
 describe("comments in many notes", () => {
 	it(
 		"makes no note's session to open, and reads comments and changes of the pages in view under a millisecond",

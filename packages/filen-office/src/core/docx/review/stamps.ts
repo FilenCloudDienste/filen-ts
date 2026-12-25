@@ -1,10 +1,11 @@
 import type { Mark, Node } from "prosemirror-model"
+import { fieldUpdateOf } from "../fields/evaluate"
 import { equationChangeOf, equationChanges } from "../math/edit"
-import { RevisionFlag } from "../model/index"
+import { Revision, RevisionFlag } from "../model/index"
 import { docxSchema } from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
 import type { EditAnnotationRevisionKind, EditAnnotationRevisionTarget } from "../paged/annotations"
-import { ReviewKind, anonymousChangeId, type ReviewEntry } from "./index"
+import { ReviewKind, anonymousChangeId, blockRevisionStamp, blockRevisionsOf, type ReviewEntry } from "./index"
 
 // Who made a tracked change and what kind it is, as a review index entry stands for it: what the margin shows of
 // it, and what Show Markup filters it by.
@@ -29,7 +30,7 @@ export interface Stamp {
 	readonly date: string | undefined
 }
 
-export const NO_STAMP: Stamp = { author: undefined, date: undefined }
+const NO_STAMP: Stamp = { author: undefined, date: undefined }
 
 function stampOf(value: unknown): Stamp | undefined {
 	if (typeof value !== "object" || value === null) return undefined
@@ -40,7 +41,7 @@ function stampOf(value: unknown): Stamp | undefined {
 	return typeof author === "string" ? { author, date: typeof date === "string" ? date : undefined } : undefined
 }
 
-export function markStamp(mark: Mark | undefined): Stamp {
+function markStamp(mark: Mark | undefined): Stamp {
 	return (mark === undefined ? undefined : stampOf(mark.attrs)) ?? NO_STAMP
 }
 
@@ -60,14 +61,47 @@ function changeIdOf(value: unknown): number | undefined {
 	return typeof own === "number" ? own : undefined
 }
 
-// Who recorded a block's change and when: a stamp the editor recorded on it, else the source's revision. With
-// `id` (a review entry's), the stamp of that change when the block holds several (a paragraph with a source
-// property change and a recorded section change): a stamp of another id is never taken for it.
-export function blockStamp(node: Node, kind: ReviewKind, source: (src: number) => Stamp, id?: string): Stamp {
-	const keys = kind === ReviewKind.PROPERTIES ? PROPERTY_STAMPS : REVISION_STAMPS
+// The source revisions a property change stands for (Revision), its own first: what blocks of its type record.
+const PARAGRAPH_PROPERTIES = [Revision.ParagraphProperties, Revision.SectionProperties, Revision.Numbering]
+const PROPERTY_REVISIONS = new Map<unknown, readonly number[]>([
+	[docxSchema.nodes.table, [Revision.TableProperties, Revision.TableGrid]],
+	[docxSchema.nodes.table_row, [Revision.RowProperties, Revision.TablePropertiesException]],
+	[docxSchema.nodes.table_cell, [Revision.CellProperties, Revision.CellMerge]]
+])
+
+// The revisions of a paragraph mark, row or cell, the one told of it first, with the source revision of each.
+const BLOCK_REVISIONS: readonly {
+	readonly flag: number
+	readonly kind: EditAnnotationRevisionKind
+	readonly paragraph: number
+	readonly row?: number
+	readonly cell?: number
+}[] = [
+	{
+		flag: RevisionFlag.Deleted,
+		kind: "deletion",
+		paragraph: Revision.ParagraphMarkDeletion,
+		row: Revision.RowDeletion,
+		cell: Revision.CellDeletion
+	},
+	{ flag: RevisionFlag.MovedFrom, kind: "moveFrom", paragraph: Revision.ParagraphMarkMoveFrom },
+	{ flag: RevisionFlag.MovedTo, kind: "moveTo", paragraph: Revision.ParagraphMarkMoveTo },
+	{
+		flag: RevisionFlag.Inserted,
+		kind: "insertion",
+		paragraph: Revision.ParagraphMarkInsertion,
+		row: Revision.RowInsertion,
+		cell: Revision.CellInsertion
+	}
+]
+
+// The property change the editor recorded on a block under `id` (a review entry's), if it did: a block can hold
+// several (a paragraph with a source property change and a recorded section change), and a stamp of another id is
+// never taken for it.
+function recordedPropertyStamp(node: Node, id: string): Stamp | undefined {
 	const values: unknown[] = STAMPED_MARKS.map(type => type.isInSet(node.marks)?.attrs["value"])
 	// A recorded change without an id is listed under its block's id, a section change under the anonymous one.
-	const anonymous = id !== undefined && anonymousChangeId(id)
+	const anonymous = anonymousChangeId(id)
 	let fallback: Stamp | undefined
 
 	if (node.type === docxSchema.nodes.table) values.push(node.attrs["props"])
@@ -77,12 +111,11 @@ export function blockStamp(node: Node, kind: ReviewKind, source: (src: number) =
 
 		if (typeof value !== "object" || value === null) continue
 
-		for (const key of keys) {
+		for (const key of PROPERTY_STAMPS) {
 			const recorded: unknown = (value as Readonly<Record<string, unknown>>)[key]
 			const stamp = stampOf(recorded)
 
 			if (stamp === undefined) continue
-			if (id === undefined) return stamp
 
 			const own = changeIdOf(recorded)
 
@@ -92,33 +125,87 @@ export function blockStamp(node: Node, kind: ReviewKind, source: (src: number) =
 		}
 	}
 
-	if (fallback !== undefined) return fallback
-
-	const src: unknown = node.attrs["src"]
-
-	return typeof src === "number" && src >= 0 ? source(src) : NO_STAMP
+	return fallback
 }
 
-export function blockKind(node: Node, kind: ReviewKind): { kind: EditAnnotationRevisionKind; target: EditAnnotationRevisionTarget } {
+// Who made the changes of block `node` entry `id` of kind `kind` stands for and when, the one told of it (blockKind)
+// first: stamps the editor recorded, else the source's revisions. Never empty.
+export function blockStamps(session: DocxEditorSession, node: Node, kind: ReviewKind, id: string): readonly [Stamp, ...Stamp[]] {
+	const src: unknown = node.attrs["src"]
+	const out: Stamp[] = []
+	const add = (stamp: Stamp | undefined): void => {
+		if (stamp !== undefined) out.push(stamp)
+	}
+	const source = (revision: number | undefined): Stamp | undefined =>
+		typeof src !== "number" || src < 0 || revision === undefined ? undefined : sourceStamp(session, src, revision)
+
+	if (kind === ReviewKind.PROPERTIES) {
+		const recorded = recordedPropertyStamp(node, id)
+
+		if (recorded !== undefined) return [recorded]
+
+		// A section change the editor recorded is an entry of its own, in place of the source's.
+		const section = marks.section_change.isInSet(node.marks)?.attrs["value"] as { readonly change?: unknown } | null | undefined
+
+		for (const revision of PROPERTY_REVISIONS.get(node.type) ?? PARAGRAPH_PROPERTIES)
+			if (revision !== Revision.SectionProperties || section?.change === undefined) add(source(revision))
+	} else {
+		const flags = blockRevisionsOf(node, id)
+		const of = kind === ReviewKind.ROW ? "row" : kind === ReviewKind.CELL ? "cell" : "paragraph"
+
+		for (const revision of BLOCK_REVISIONS)
+			if ((flags & revision.flag) !== 0) add(stampOf(blockRevisionStamp(node, revision.flag)) ?? source(revision[of]))
+	}
+
+	const [first = NO_STAMP, ...rest] = out
+
+	return [first, ...rest]
+}
+
+// What entry `id` of kind `kind` of block `node` is shown as.
+export function blockKind(
+	node: Node,
+	kind: ReviewKind,
+	id: string
+): { kind: EditAnnotationRevisionKind; target: EditAnnotationRevisionTarget } {
 	const target = node.isTextblock ? "paragraph" : "table"
 
 	if (kind === ReviewKind.PROPERTIES) return { kind: "formatting", target }
 
-	const revision: unknown = node.attrs["revision"]
-	const flags = typeof revision === "number" ? revision : 0
+	const flags = blockRevisionsOf(node, id)
 
-	if ((flags & RevisionFlag.Deleted) !== 0) return { kind: "deletion", target }
-	if ((flags & RevisionFlag.MovedFrom) !== 0) return { kind: "moveFrom", target }
-	if ((flags & RevisionFlag.MovedTo) !== 0) return { kind: "moveTo", target }
-
-	return { kind: "insertion", target }
+	return { kind: BLOCK_REVISIONS.find(({ flag }) => (flags & flag) !== 0)?.kind ?? "insertion", target }
 }
 
-// The source revisions' authors and dates by item, per story part (read once).
+// Who made the text change `kind` of `node` and when: its mark's stamp, or what a field's tracked update holds.
+export function textStamp(node: Node | null, kind: ReviewKind): Stamp {
+	if (node === null) return NO_STAMP
+
+	if (kind === ReviewKind.FIELD_UPDATE) {
+		const update = fieldUpdateOf(node)
+
+		return update === null ? NO_STAMP : { author: filled(update.author), date: filled(update.date) }
+	}
+
+	const type = TEXT_KINDS[kind]?.mark
+
+	return markStamp(node.marks.find(mark => mark.type === type))
+}
+
+function filled(value: string): string | undefined {
+	return value === "" ? undefined : value
+}
+
+// The source revisions' authors and dates by item and kind (see stampKey), per story part (read once).
 const sourceStamps = new WeakMap<object, Map<number, Stamp>>()
 
-// The author and date of a source revision of item `src` in a story's part.
-export function sourceStamp(session: DocxEditorSession, src: number): Stamp {
+// Revision kinds are below 32.
+function stampKey(item: number, kind: number): number {
+	return item * 32 + kind
+}
+
+// The author and date of the source revision of kind `kind` (Revision) of item `src` in a story's part, if it has one.
+function sourceStamp(session: DocxEditorSession, src: number, kind: number): Stamp | undefined {
 	const part = session.story.part
 	let stamps = sourceStamps.get(part)
 
@@ -130,15 +217,16 @@ export function sourceStamp(session: DocxEditorSession, src: number): Stamp {
 
 		for (let row = 0; row < table.count; row++) {
 			const item = table.item[row] ?? -1
+			const key = stampKey(item, table.kind[row] ?? 0)
 
-			if (item >= 0 && !stamps.has(item))
-				stamps.set(item, { author: model.string(table.author[row] ?? -1), date: model.string(table.date[row] ?? -1) })
+			if (item >= 0 && !stamps.has(key))
+				stamps.set(key, { author: model.string(table.author[row] ?? -1), date: model.string(table.date[row] ?? -1) })
 		}
 
 		sourceStamps.set(part, stamps)
 	}
 
-	return stamps.get(src) ?? NO_STAMP
+	return stamps.get(stampKey(src, kind))
 }
 
 // Whether `entry` is the change of the body's own final section properties: it sits at the story's end.
@@ -153,7 +241,7 @@ export function finalSectionStamp(session: DocxEditorSession): Stamp {
 	const recorded = typeof final === "object" && final !== null ? stampOf((final as { readonly change?: unknown }).change) : undefined
 	const src: unknown = doc.attrs["sectPr"]
 
-	return recorded ?? (typeof src === "number" && src >= 0 ? sourceStamp(session, src) : NO_STAMP)
+	return recorded ?? (typeof src === "number" && src >= 0 ? sourceStamp(session, src, Revision.SectionProperties) : undefined) ?? NO_STAMP
 }
 
 // The end of the text of a story's last paragraph: where the final section's change is drawn.
@@ -169,12 +257,12 @@ export function lastTextEnd(doc: Node): number | undefined {
 	return node === null ? undefined : end - 1
 }
 
-// What Show Markup tells tracked change `entry` of a session's story by: whether it changed formatting, and its
-// author (as the margin reads them).
+// What Show Markup tells tracked change `entry` of a session's story by: whether it changed formatting, and the
+// authors of what it stands for (the margin names the first).
 export function reviewEntryFilter(
 	session: DocxEditorSession,
 	entry: ReviewEntry
-): { readonly formatting: boolean; readonly author: string | undefined } {
+): { readonly formatting: boolean; readonly authors: readonly (string | undefined)[] } {
 	const doc = session.state.doc
 	const text = TEXT_KINDS[entry.kind]
 
@@ -182,23 +270,21 @@ export function reviewEntryFilter(
 		const node = doc.nodeAt(entry.from)
 		const inEquation = node?.type === docxSchema.nodes.math ? equationChangeOf(node, session.story.part, entry.id) : undefined
 
-		if (inEquation !== undefined) return { formatting: false, author: inEquation.author }
+		if (inEquation !== undefined) return { formatting: false, authors: [inEquation.author] }
 
-		const mark = text === undefined ? undefined : node?.marks.find(candidate => candidate.type === text.mark)
-
-		return { formatting: text?.kind === "formatting", author: markStamp(mark).author }
+		return { formatting: text?.kind === "formatting", authors: [textStamp(node, entry.kind).author] }
 	}
 
 	const block = blockAt(doc, entry.from)
 
 	if (block === undefined)
 		return finalSectionEntry(doc, entry)
-			? { formatting: true, author: finalSectionStamp(session).author }
-			: { formatting: false, author: undefined }
+			? { formatting: true, authors: [finalSectionStamp(session).author] }
+			: { formatting: false, authors: [undefined] }
 
 	return {
-		formatting: blockKind(block.node, entry.kind).kind === "formatting",
-		author: blockStamp(block.node, entry.kind, src => sourceStamp(session, src), entry.id).author
+		formatting: entry.kind === ReviewKind.PROPERTIES,
+		authors: blockStamps(session, block.node, entry.kind, entry.id).map(stamp => stamp.author)
 	}
 }
 
@@ -226,6 +312,7 @@ export function stampedAuthors(session: DocxEditorSession): ReadonlySet<string> 
 
 		if (node.type === docxSchema.nodes.table) addRecorded(node.attrs["props"])
 		else if (node.type === docxSchema.nodes.math) for (const change of equationChanges(node, part)) add(change.author)
+		else if (node.type === docxSchema.nodes.field) add(textStamp(node, ReviewKind.FIELD_UPDATE).author)
 	})
 	add(finalSectionStamp(session).author)
 

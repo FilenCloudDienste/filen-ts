@@ -7,7 +7,7 @@ import { fieldUpdateOf } from "../fields/evaluate"
 import { equationChanges } from "../math/edit"
 import { RevisionFlag, type StoryPart } from "../model/index"
 import type { CellOverrides, RowOverrides, TableOverrides } from "../edit/tables/map"
-import type { ParagraphChange } from "./track"
+import type { ParagraphChange, RevisionStamp } from "./track"
 import type { Slicing } from "../../slicing"
 
 // Where a story's comments and tracked changes are, kept up to date edit by edit: positions are mapped
@@ -664,6 +664,57 @@ function changeId(stamp: { readonly id?: number } | undefined): string | undefin
 	return stamp?.id === undefined ? undefined : String(stamp.id)
 }
 
+// The tracked revision bits of a paragraph mark, row or cell. A cell's w:cellMerge is a property change, no insertion
+// or deletion of the cell.
+function blockFlags(node: Node): number {
+	const revision: unknown = node.attrs["revision"]
+
+	return typeof revision !== "number" ? 0 : node.type === nodes.table_cell ? revision & ~RevisionFlag.Merged : revision
+}
+
+// The stamp the editor recorded for revision `flag` of a paragraph mark, row or cell (a source move has none).
+export function blockRevisionStamp(node: Node, flag: number): RevisionStamp | undefined {
+	const inserted = flag === RevisionFlag.Inserted
+
+	if (!inserted && flag !== RevisionFlag.Deleted) return undefined
+
+	if (node.type === nodes.paragraph) {
+		const change = PROPERTIES_MARK.isInSet(node.marks)?.attrs["value"] as ParagraphChange | undefined
+
+		return inserted ? change?.inserted : change?.deleted
+	}
+
+	const value = tableMarkValue(node)
+
+	return inserted ? value?.ins : value?.del
+}
+
+// The id revision `flag` of a paragraph mark, row or cell counts under: its stamp's, else its block's.
+function blockRevisionId(node: Node, flag: number): string {
+	return changeId(blockRevisionStamp(node, flag)) ?? `#${String(node.attrs["src"])}`
+}
+
+// The revisions (RevisionFlag bits) of a paragraph mark, row or cell that entry `id` stands for.
+export function blockRevisionsOf(node: Node, id: string): number {
+	const flags = blockFlags(node)
+	let out = 0
+
+	for (let flag = 1; flag <= flags; flag <<= 1) if ((flags & flag) !== 0 && blockRevisionId(node, flag) === id) out |= flag
+
+	return out
+}
+
+// What the table commands recorded on a row or cell (row_props / cell_props).
+function tableMarkValue(node: Node): RowOverrides | CellOverrides | undefined {
+	for (const type of TABLE_MARKS) {
+		const mark = type.isInSet(node.marks)
+
+		if (mark !== undefined) return mark.attrs["value"] as RowOverrides | CellOverrides
+	}
+
+	return undefined
+}
+
 // Keys of a paragraph change that are no property change (the mark's own revisions, a resolved source change).
 const NOT_PROPERTIES: ReadonlySet<string> = new Set(["inserted", "deleted", "source"])
 
@@ -747,7 +798,6 @@ function* scanSteps(
 	const close = (node: Node, pos: number): void => {
 		const end = pos + node.nodeSize - 1
 		const kind = BLOCK_KINDS.get(node.type)
-		const revision: unknown = node.attrs["revision"]
 
 		if (!within(end)) return
 
@@ -755,19 +805,18 @@ function* scanSteps(
 		const change = PROPERTIES_MARK.isInSet(node.marks)?.attrs["value"] as ParagraphChange | undefined
 		// Rows and cells the table commands tracked carry their stamps in row_props / cell_props, tables in props.
 		const tableProps = node.type === nodes.table ? ((node.attrs["props"] as TableOverrides | null) ?? undefined) : undefined
-		const cellProps =
-			node.type === nodes.table
-				? undefined
-				: (TABLE_MARKS.find(type => type.isInSet(node.marks) !== undefined)?.isInSet(node.marks)?.attrs["value"] as
-						| RowOverrides
-						| CellOverrides
-						| undefined)
-		const table = tableProps ?? cellProps
-		// A cell's w:cellMerge is a property change (below), no insertion or deletion of the cell.
-		const flags = typeof revision === "number" ? (node.type === nodes.table_cell ? revision & ~RevisionFlag.Merged : revision) : 0
+		const table = tableProps ?? (node.type === nodes.table ? undefined : tableMarkValue(node))
+		const flags = kind === undefined ? 0 : blockFlags(node)
 
-		if (kind !== undefined && flags !== 0)
-			found.add(end, end + 1, kind, changeId(change?.inserted ?? change?.deleted ?? cellProps?.ins ?? cellProps?.del) ?? own)
+		if (kind !== undefined && flags !== 0) {
+			const deleted = (flags & RevisionFlag.Deleted) === 0 ? undefined : blockRevisionId(node, RevisionFlag.Deleted)
+			const inserted = (flags & RevisionFlag.Inserted) === 0 ? undefined : blockRevisionId(node, RevisionFlag.Inserted)
+
+			// One entry per change: the deletion first (made on top of the insertion), both as one where they share an id.
+			if (deleted !== undefined) found.add(end, end + 1, kind, deleted)
+			if (inserted !== undefined && inserted !== deleted) found.add(end, end + 1, kind, inserted)
+			if (deleted === undefined && inserted === undefined) found.add(end, end + 1, kind, own)
+		}
 
 		const section = node.type === nodes.paragraph ? sectionChange(SECTION_MARK.isInSet(node.marks)?.attrs["value"]) : undefined
 
