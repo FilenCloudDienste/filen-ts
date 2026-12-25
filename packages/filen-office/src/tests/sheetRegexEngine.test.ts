@@ -214,6 +214,30 @@ describe("regex engine: matching", () => {
 		expect(exec("a{2}+", "aaa")).toEqual(["aa"])
 		expect(exec("x[a-c]*+", "xabc")).toEqual(["xabc"])
 	})
+
+	it("runs a possessive fixed count of what matches in one way only", () => {
+		expect(exec("(ab){2}+c", "ababc")).toEqual(["ababc", "ab"])
+		expect(exec("(?:\\d{3}-){2}+\\d{4}", "555-123-4567")).toEqual(["555-123-4567"])
+		expect(exec("(\\b\\d{2}(?:-\\d){2}){1}+5", "12-3-45")).toEqual(["12-3-45", "12-3-4"])
+		expect(exec("(a|ab){0}+c", "abc")).toEqual(["c", undefined])
+		expect(exec("(?:\\d++\\.){3}+\\d++", "1.2.3.44")).toEqual(["1.2.3.44"])
+		expect(exec("(?:\\d{1,3}\\.){3}+\\d", "10.2.3.4")).toEqual(["10.2.3.4"])
+		expect(exec("(?:\\d+?\\.){3}+\\d", "10.2.3.4")).toEqual(["10.2.3.4"])
+		expect(exec("(\\d+$){1}+", "a12")).toEqual(["12", "12"])
+		expect(exec("(?:\\d+?){1}+", "123")).toEqual(["1"])
+		expect(exec("(?:\\d+\\s){2}+", "1 2 ")).toEqual(["1 2 "])
+		expect(exec("(?:[a-z]+[0-9]+){1}+", "ab12")).toEqual(["ab12"])
+		expect(exec("(?:[^,;]+[,;]){2}+x", "ä,b;x")).toEqual(["ä,b;x"])
+		expect(exec("(?:[a-c]+X){2}+", "aXbx", true)).toEqual(["aXbx"])
+		expect(exec("(?:[a-z]+[0-9]+){2}+", "ab12c3")).toEqual(["ab12c3"])
+		expect(exec("(?:[a-z]+[0-9]+){2}+[a-z]", "ab12c3d")).toEqual(["ab12c3d"])
+		// Alternatives no place lets match both.
+		expect(exec("(?:ab|cd){2}+", "abcd")).toEqual(["abcd"])
+		expect(exec("(?:[A-Z]{2}|\\d{2}){2}+-", "AB12-")).toEqual(["AB12-"])
+		expect(exec("(?:a+b|[0-9]c?|$){2}+", "aab7c")).toEqual(["aab7c"])
+		expect(exec("(?:(?:a|b)1|[cd]\\d+){2}+", "a1d23")).toEqual(["a1d23"])
+		expect(exec("(Mr|Dr|Prof){1}+ ", "Dr X")).toEqual(["Dr ", "Dr"])
+	})
 })
 
 describe("regex engine: patterns PCRE2 rejects", () => {
@@ -290,6 +314,26 @@ describe("regex engine: constructs held, not run", () => {
 		["\\N{name}", "\\N{U+0041}"],
 		["possessive quantifier followed by an overlapping item", "a*+a"],
 		["possessive quantifier on a group", "(ab)*+c"],
+		["possessive fixed count of alternatives", "(a|ab){2}+c"],
+		["possessive fixed count of alternatives, the longer first", "(?:Mrs|Mr){1}+s"],
+		["possessive fixed count of alternatives, one that may be empty", "(?:a|b?){2}+b"],
+		["possessive fixed count of alternatives that overlap in the other case", "(?i)(?:ab|A){1}+b"],
+		["possessive fixed count of an alternative matching in several ways", "(?:a+|b){1}+a"],
+		["possessive fixed count of a repeat", "(\\d+){1}+5"],
+		["possessive fixed count of a repeat at the end", "(a*){2}+"],
+		["possessive fixed count of a repeat before what it overlaps", "(?:\\w+1){2}+1"],
+		["possessive fixed count of a repeat before what may be left out", "(?:[a-z]+[0-9]*a){2}+"],
+		["possessive fixed count of a repeat before what follows it", "(?:[a-z]+[0-9]+){2}+[0-9]"],
+		["possessive fixed count of a repeat before a class it overlaps", "(?:\\w+\\d){2}+"],
+		["possessive fixed count of a repeat before the other case", "(?i)(?:[a-k]+K){2}+"],
+		["possessive fixed count of a repeat before what folds to it", "(?i)(?:\\x{212A}+[k]){2}+"],
+		["possessive fixed count of a repeat that may reach past a line end", "(?:\\s*$){1}+\\n"],
+		["possessive fixed count of a possessive repeat before what it overlaps", "(\\d++){2}+5"],
+		["possessive fixed count of a lazy repeat before what follows it", "(?:b+?){1}+a"],
+		["possessive fixed count of a lazy repeat before a character", "(?:[a-z]\\d+?){2}+x"],
+		["possessive fixed count of a lazy repeat before the end", "(?:\\d+?){1}+$"],
+		["possessive fixed count of a lazy repeat that may be left out", "(?:[^b]b*?){1}+$"],
+		["possessive repeat of a group that matches in one way", "(?:ab)*+abc"],
 		["newer quantifier form", "a{,3}"],
 		["quantifier after a comment", "a(?#x)*"],
 		["quantifier after an empty quote", "a\\Q\\E*"],

@@ -4,7 +4,8 @@ import type { SheetLocale } from "../protocol"
 
 // Text read as a date or time inside formulas (DATEVALUE("8/22/2011"), MONTH("5/1/2020"), "22-MAY-2011"+1): the
 // locale's day, month and year order, ISO dates in every locale, English month names (input/locale.ts
-// formulaTextDate), and a time of hours and minutes (seconds optional, AM/PM optional) alone or after the date.
+// formulaTextDate), and a time of hours and minutes (seconds optional, AM/PM optional) or an hour with AM or PM ("9 AM")
+// alone or after the date.
 // Excel reads text dates by the system's date settings (support.microsoft.com "DATEVALUE function"); the engine's
 // own default is day first.
 
@@ -12,8 +13,12 @@ type TextDateTime = ReturnType<ConfigParams["parseDateTime"]>
 
 const TIME = /^(\d{1,2}):(\d{1,2})(?::(\d{1,2}(?:\.\d+)?))?(?: ?([ap])m?)?$/i
 
+// An hour alone needs the space and the M, so that codes ("5A", "12P") stay text.
+const HOUR = /^(\d{1,2})( [ap]m)$/i
+const HOUR_AT_END = / \d{1,2} [ap]m$/i
+
 function timeOf(text: string): TextDateTime {
-	const match = TIME.exec(text)
+	const match = TIME.exec(text.replace(HOUR, "$1:00$2"))
 
 	if (match === null) return undefined
 
@@ -53,9 +58,9 @@ export function textDateParser(locale: SheetLocale = EN_US_LOCALE, now: () => nu
 
 		if (time !== undefined) return time
 
-		// The time is the run from the last space before its first ":" ("5 Jan 2024 6:35 AM").
+		// The time is the run from the last space before its first ":" ("5 Jan 2024 6:35 AM"), or the hour at the end.
 		const colon = trimmed.indexOf(":")
-		const space = colon < 0 ? -1 : trimmed.lastIndexOf(" ", colon)
+		const space = colon < 0 ? trimmed.search(HOUR_AT_END) : trimmed.lastIndexOf(" ", colon)
 
 		if (space < 0) return undefined
 

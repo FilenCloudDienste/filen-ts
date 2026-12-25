@@ -1,4 +1,4 @@
-import { CharClass, complement, DIGIT, HORIZONTAL, normalize, POSIX, SPACE, VERTICAL, WORD, type Ranges } from "./charset"
+import { ASCII_FOLDING, CharClass, complement, DIGIT, HORIZONTAL, normalize, POSIX, SPACE, VERTICAL, WORD, type Ranges } from "./charset"
 import { RegexSyntaxError, RegexUnsupportedError, type AssertKind, type Node, type Parsed } from "./syntax"
 
 // A PCRE2 pattern (UTF mode, newline LF, no Unicode properties) read into a tree. What PCRE2 rejects throws
@@ -778,34 +778,27 @@ class Parser {
 }
 
 // Checks possessive quantifiers: one is run as a greedy one where that matches the same, which this engine proves
-// only for a single-character body followed by a disjoint single character, an end anchor it cannot reach past, or
-// the end of the pattern. Any other is held.
-function checkPossessive(node: Node, atEnd: boolean): void {
+// only for a fixed count of a body that matches in one way (oneWay), and for a single-character body followed by a
+// disjoint one, an end anchor it cannot reach past, or the end of the pattern. Any other is held. `next`: what follows
+// the node, null for the end of the pattern, undefined where that is not told.
+function checkPossessive(node: Node, next: Node | null | undefined): void {
 	switch (node.type) {
 		case "group":
-			checkPossessive(node.body, atEnd)
+			checkPossessive(node.body, next)
 			return
 		case "alternate":
-			for (const alternative of node.alternatives) checkPossessive(alternative, atEnd)
+			for (const alternative of node.alternatives) checkPossessive(alternative, next)
 
 			return
 		case "repeat":
-			if (node.possessive && node.min !== node.max && !(atEnd && single(node.body))) unsupported("possessive quantifier")
+			if (node.possessive && !(next === null && single(node.body)) && !oneWay({ ...node, possessive: false }, next))
+				unsupported("possessive quantifier")
 
-			checkPossessive(node.body, false)
+			checkPossessive(node.body, undefined)
 			return
 		case "concat":
 			node.items.forEach((item, index) => {
-				const after = node.items[index + 1]
-
-				if (item.type === "repeat" && item.possessive && item.min !== item.max && after !== undefined && single(item.body)) {
-					if (!disjoint(item.body, after)) unsupported("possessive quantifier")
-
-					checkPossessive(item.body, false)
-					return
-				}
-
-				checkPossessive(item, atEnd && index === node.items.length - 1)
+				checkPossessive(item, index === node.items.length - 1 ? next : node.items[index + 1])
 			})
 			return
 		default:
@@ -813,29 +806,86 @@ function checkPossessive(node: Node, atEnd: boolean): void {
 	}
 }
 
+// Whether a node matches in at most one way at a position before `next` (checkPossessive): nothing for a possessive
+// quantifier to give up. A possessive repeat always does; checkPossessive holds one that does not run so. A run of single
+// characters before an item none of them can start ("\d+\.") ends in one place; a lazy one only where that item is `inside`
+// the possessive body: what follows the body does not carry it on ("(?:\d+?){1}+x" takes one digit). Of alternatives, at most
+// one can match at any place (apart).
+function oneWay(node: Node, next: Node | null | undefined, inside = false): boolean {
+	switch (node.type) {
+		case "group":
+			return oneWay(node.body, next, inside)
+		case "concat":
+			return node.items.every((item, index) =>
+				index === node.items.length - 1 ? oneWay(item, next, inside) : oneWay(item, node.items[index + 1], true)
+			)
+		case "alternate":
+			return node.alternatives.every(
+				(alternative, index) =>
+					oneWay(alternative, next, inside) && node.alternatives.slice(index + 1).every(other => apart(alternative, other))
+			)
+		case "repeat":
+			if (node.possessive || node.max === 0) return true
+			if (single(node.body))
+				return (
+					node.min === node.max || next === null || (next !== undefined && (node.greedy || inside) && disjoint(node.body, next))
+				)
+			// Before itself again, then before what follows.
+			return node.min === node.max && oneWay(node.body, next, inside) && (node.max === 1 || oneWay(node.body, node.body, true))
+		default:
+			return true
+	}
+}
+
+// The nodes a match of `node` starts with one of, undefined where it may start with none.
+function leading(node: Node | undefined): readonly Node[] | undefined {
+	if (node?.type === "group") return leading(node.body)
+	if (node?.type === "concat") return leading(node.items[0])
+	if (node?.type === "repeat") return node.min > 0 ? leading(node.body) : undefined
+	if (node?.type !== "alternate") return node && [node]
+
+	const starts = node.alternatives.map(leading)
+
+	return starts.every(start => start !== undefined) ? starts.flat() : undefined
+}
+
 function single(node: Node): boolean {
 	return node.type === "char" || node.type === "class" || node.type === "any"
 }
 
-// Whether no character `body` matches lets `after` match where it stands.
-function disjoint(body: Node, after: Node): boolean {
-	const matches = (code: number): boolean => {
-		if (body.type === "char") return body.code === code || (body.caseless && caselessEqual(body.code, code))
-		if (body.type === "class") return body.set.matches(code)
+// Whether a single-character node matches a code point.
+function matchesCode(node: Node, code: number): boolean {
+	if (node.type === "char") return node.code === code || (node.caseless && caselessEqual(node.code, code))
+	if (node.type === "class") return node.set.matches(code)
 
-		return body.type === "any" && (body.newline || code !== NEWLINE)
-	}
+	return node.type === "any" && (node.newline || code !== NEWLINE)
+}
 
-	if (after.type === "assert") {
-		if (after.kind === "end") return true
-		if (after.kind === "eol") return !matches(NEWLINE)
+// Whether no character `body` matches lets `next` match where it stands.
+function disjoint(body: Node, next: Node): boolean {
+	return leading(next)?.every(after => disjointFrom(body, after)) === true
+}
 
-		return false
-	}
+// disjoint, of the node a match starts with. Of two single-character nodes, told where one of them names ASCII
+// characters alone: every character it matches is tried.
+function disjointFrom(body: Node, after: Node): boolean {
+	if (after.type === "assert") return after.kind === "end" || (after.kind === "eol" && !matchesCode(body, NEWLINE))
+	if (after.type === "char" && !after.caseless) return !matchesCode(body, after.code)
+	if (!single(after)) return false
+	if (![body, after].some(node => (node.type === "char" ? node.code < 0x80 : node.type === "class" && node.set.ascii7))) return false
 
-	if (after.type !== "char" || after.caseless) return false
+	const both = (code: number): boolean => matchesCode(body, code) && matchesCode(after, code)
 
-	return !matches(after.code)
+	for (let code = 0; code < 0x80; code++) if (both(code)) return false
+
+	return !ASCII_FOLDING.some(both)
+}
+
+// Whether two alternatives start with characters that differ, so that no place lets both match.
+function apart(a: Node, b: Node): boolean {
+	const from = (node: Node, other: Node): boolean => leading(node)?.every(start => single(start) && disjoint(start, other)) === true
+
+	return from(a, b) || from(b, a)
 }
 
 function caselessEqual(a: number, b: number): boolean {
@@ -845,7 +895,7 @@ function caselessEqual(a: number, b: number): boolean {
 export function parse(pattern: string, caseless: boolean): Parsed {
 	const parsed = new Parser(pattern, caseless).parse()
 
-	checkPossessive(parsed.root, true)
+	checkPossessive(parsed.root, null)
 
 	return parsed
 }

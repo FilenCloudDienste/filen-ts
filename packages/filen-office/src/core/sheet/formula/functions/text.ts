@@ -81,6 +81,8 @@ function occurrences(text: string, delimiters: readonly string[], caseless: bool
 	return found
 }
 
+// The text (and each option) lifts over a range, one result a cell; the engine never lifts an ANY argument, so an array
+// of delimiters stays one set.
 const PIECES = {
 	parameters: [
 		{ argumentType: FunctionArgumentType.STRING },
@@ -89,8 +91,7 @@ const PIECES = {
 		{ argumentType: FunctionArgumentType.INTEGER, defaultValue: 0, emptyAsDefault: true },
 		{ argumentType: FunctionArgumentType.INTEGER, defaultValue: 0, emptyAsDefault: true },
 		{ argumentType: FunctionArgumentType.SCALAR, optionalArg: true, emptyAsDefault: true }
-	],
-	vectorizationForbidden: true
+	]
 }
 
 // One added to a string of decimal digits.
@@ -390,14 +391,23 @@ export class TextFunctions extends SheetFunctionPlugin {
 	}
 
 	// NUMBERVALUE(text, [decimal_separator], [group_separator]): text read as a number with the given separators (the
-	// first character of each; "." and "," by default): spaces left out, group separators before the decimal one
-	// ignored, each "%" at the end a hundredth. "" is 0; anything else is #VALUE!.
+	// first character of each), the session locale's where left out: spaces left out, group separators before the
+	// decimal one ignored, each "%" at the end a hundredth. "" is 0; anything else is #VALUE!. A decimal separator given
+	// that is the locale's group separator leaves none. Without a group separator given, a "." that is neither is #VALUE!
+	// ("1.234" beside "," could be either), but the decimal one where the locale's is U+066B.
 	numbervalue(ast: PluginCall, state: PluginState): unknown {
 		return this.runFunction(ast.args, state, this.metadata("NUMBERVALUE"), (text: string, decimalArg?: string, groupArg?: string) => {
-			const decimal = (decimalArg ?? ".").charAt(0)
-			const group = (groupArg ?? ",").charAt(0)
+			const locale = engineLocale(this.config)
+			const decimal = (decimalArg ?? locale.decimal).charAt(0)
+			let group = (groupArg ?? locale.group).charAt(0)
 
-			if (decimalArg === "" || groupArg === "" || decimal === group) return valueError()
+			if (decimalArg === "" || groupArg === "" || decimal === groupArg?.charAt(0)) return valueError()
+
+			const strayPoint = groupArg === undefined && decimal !== "." && group !== "." && text.includes(".")
+
+			if (strayPoint && (decimalArg !== undefined || decimal !== "\u066b")) return valueError()
+
+			if (decimal === group) group = ""
 
 			let body = text.replace(/\s+/g, "")
 			let percent = 0
@@ -412,7 +422,7 @@ export class TextFunctions extends SheetFunctionPlugin {
 			const point = body.indexOf(decimal)
 
 			if (point >= 0 && body.indexOf(decimal, point + 1) >= 0) return valueError()
-			if (point >= 0 && body.indexOf(group, point) >= 0) return valueError()
+			if (point >= 0 && group !== "" && body.indexOf(group, point) >= 0) return valueError()
 
 			const plain = (point < 0 ? body : body.slice(0, point)).split(group).join("") + (point < 0 ? "" : `.${body.slice(point + 1)}`)
 

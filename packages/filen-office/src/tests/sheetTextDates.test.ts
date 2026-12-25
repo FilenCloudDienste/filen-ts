@@ -49,6 +49,36 @@ describe("text dates in formulas", () => {
 		expect(bad).toBe("#VALUE!")
 	})
 
+	it("read an hour alone with AM or PM, by itself and after a date", () => {
+		expect(
+			results([
+				'=TIMEVALUE("9 AM")',
+				'="6 pm"+0',
+				'=TIMEVALUE("12 AM")',
+				'=TIMEVALUE("12 PM")',
+				'=VALUE("1/2/2024 6 PM")',
+				'=VALUE("2024-01-02 12 AM")',
+				'=TIMEVALUE("13 PM")',
+				'=VALUE("2/30/2024 6 PM")'
+			])
+		).toEqual([0.375, 0.75, 0, 0.5, 45293.75, 45293, "#VALUE!", "#VALUE!"])
+	})
+
+	it("read a number and a letter as text without the space and the M", () => {
+		expect(
+			results([
+				'="9"+0',
+				'=ISNUMBER(--"5A")',
+				'=ISNUMBER(--"12P")',
+				'=ISNUMBER(--"9AM")',
+				'=ISNUMBER(--"5 A")',
+				'=ISNUMBER(--"1/2/2024 6PM")',
+				'=ISNUMBER(--"Room 6 PM")',
+				'=COUNTIF({"5A","6B"},">=5A")'
+			])
+		).toEqual([9, false, false, false, false, false, false, 2])
+	})
+
 	it("read text in arithmetic as a date, as a typed date reads", () => {
 		expect(results(['="1/2/2020"+1', '="2020-01-02"-1'])).toEqual([43833, 43831])
 	})
@@ -94,6 +124,7 @@ describe("text dates with month names and without a year", () => {
 		expect(parse("Feb-32")).toEqual({ year: 1932, month: 2, day: 1 })
 		expect(parse("Mar-2023")).toEqual({ year: 2023, month: 3, day: 1 })
 		expect(parse("5 Jan 2024 6:35 PM")).toEqual({ year: 2024, month: 1, day: 5, hours: 18, minutes: 35, seconds: 0 })
+		expect(parse("5 Jan 2024 6 PM")).toEqual({ year: 2024, month: 1, day: 5, hours: 18, minutes: 0, seconds: 0 })
 		expect(parse("31-Feb-2024")).toBeUndefined()
 		expect(parse("5-Janu-2024")).toBeUndefined()
 		expect(parse("Ma 5")).toBeUndefined()

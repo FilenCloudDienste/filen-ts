@@ -122,6 +122,9 @@ const FOLD_EXCEPTIONS = new Map<number, number>([
 	[0x1fbe, 0x03b9]
 ])
 
+// The characters past ASCII folding to one of it: the long s and the kelvin sign.
+export const ASCII_FOLDING: readonly number[] = [0x17f, 0x212a]
+
 // Folds of the BMP, filled as met (0: not yet; the fold of 0 is 0 and never looked up).
 let bmpFolds: Uint16Array | null = null
 
@@ -222,6 +225,11 @@ export class CharClass {
 		if (this.folds !== null) return contains(this.folds, folded)
 
 		return contains(this.cased, folded) || contains(this.cased, upper(code)) || contains(this.cased, upper(folded))
+	}
+
+	// Whether it names ASCII characters alone: what else matches it folds to one (ASCII_FOLDING).
+	get ascii7(): boolean {
+		return !this.negated && [this.plain, this.cased].every(ranges => ranges.every(code => code < 0x80))
 	}
 
 	matches(code: number): boolean {

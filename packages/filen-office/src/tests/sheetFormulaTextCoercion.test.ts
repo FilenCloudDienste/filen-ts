@@ -204,6 +204,69 @@ describe("numbers as text in the session's locale", () => {
 		})
 	})
 
+	// support.microsoft.com "NUMBERVALUE function": "If the Decimal_separator and Group_separator arguments are not
+	// specified, separators from the current locale are used."
+	describe("NUMBERVALUE", () => {
+		const read = (formulas: string[], locale?: SheetLocale): unknown[] => Object.values(column(formulas, {}, locale))
+
+		it("reads the locale's separators where they are left out", () => {
+			expect(
+				read(
+					[
+						'=NUMBERVALUE("3,5")',
+						"=NUMBERVALUE(3.5)",
+						'=NUMBERVALUE("2.500,27")',
+						'=NUMBERVALUE(TEXT(1234.5,"#,##0.00"))',
+						'=NUMBERVALUE("1,5.0")',
+						'=NUMBERVALUE("2,500.27",".",",")',
+						'=NUMBERVALUE("3.5%",".",",")'
+					],
+					GERMAN
+				)
+			).toEqual([3.5, 3.5, 2500.27, 1234.5, "!#VALUE!", 2500.27, 0.035])
+		})
+
+		it("reads a separator given that is the locale's other one", () => {
+			expect(read(['=NUMBERVALUE("3.5",".")', '=NUMBERVALUE("3,5",",")', '=NUMBERVALUE("3.5",".",".")'], GERMAN)).toEqual([
+				3.5,
+				3.5,
+				"!#VALUE!"
+			])
+			expect(
+				read([
+					'=NUMBERVALUE("3,5",",")',
+					'=NUMBERVALUE("1.234",",")',
+					'=NUMBERVALUE("3,5",",",",")',
+					'=NUMBERVALUE("3.5","")',
+					'=NUMBERVALUE("3.5",,",")'
+				])
+			).toEqual([3.5, "!#VALUE!", "!#VALUE!", "!#VALUE!", "!#VALUE!"])
+		})
+
+		it("reads space groups, no group and the Arabic decimal separator", () => {
+			const french: SheetLocale = { ...SEPARATORS, group: "\u202f" }
+			const arabic: SheetLocale = { ...SEPARATORS, decimal: "\u066b", group: "\u066c" }
+
+			expect(read(['=NUMBERVALUE("3,5")', '=NUMBERVALUE(TEXT(1234.5,"#,##0.00"))'], french)).toEqual([3.5, 1234.5])
+			expect(read(['=NUMBERVALUE("1.234",",")', '=NUMBERVALUE("1 234,5",",")', '=NUMBERVALUE("1.5",".")'], french)).toEqual([
+				"!#VALUE!",
+				1234.5,
+				1.5
+			])
+			expect(read(['=NUMBERVALUE("1.234")', '=VALUE("1.234")'], french)).toEqual(["!#VALUE!", "!#VALUE!"])
+			expect(read(['=NUMBERVALUE("1234,5")', '=NUMBERVALUE("1.234",",")'], { ...SEPARATORS, group: "" })).toEqual([
+				1234.5,
+				"!#VALUE!"
+			])
+			expect(
+				read(
+					['=NUMBERVALUE("3.5")', '=NUMBERVALUE("1\u066c234\u066b5")', '=NUMBERVALUE("1.2\u066b5")', "=NUMBERVALUE(3.5)"],
+					arabic
+				)
+			).toEqual([3.5, 1234.5, "!#VALUE!", 3.5])
+		})
+	})
+
 	// An OpenDocument session's entries read without the locale's patterns; its formulas still write what cells show.
 	it("writes month names as an OpenDocument session's cells show them", async () => {
 		const document = new XlsxDocument((await openOdsFixture({ body: table("S", MONTH_ROW) })).workbook, new RenderStyleTable(), {

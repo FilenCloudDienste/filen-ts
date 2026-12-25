@@ -26,7 +26,7 @@ import {
 const LAZY = { vectorizationForbidden: true, enableArrayArithmeticForArguments: true } as const
 const ANY = { argumentType: FunctionArgumentType.ANY } as const
 
-// Named functions that take the set a value is relative to as a second value.
+// Named functions that take the set a value is relative to as a second value, and read nothing but its sum.
 const PAIRED: ReadonlySet<string> = new Set(["PERCENTOF"])
 
 const TOTAL = "Total"
@@ -59,6 +59,10 @@ interface Sort {
 	readonly index: number
 	readonly descending: boolean
 }
+
+// What a function's second value was read as, by the data rows it stands for (the same array for every group it is the
+// same set for), then by value column: as an array, and as its sum alone.
+type Wholes = WeakMap<readonly number[], { readonly arrays: SimpleRangeValue[]; readonly sums: SimpleRangeValue[] }>
 
 interface Request {
 	readonly rows: PluginAst | undefined
@@ -95,6 +99,27 @@ function omitted(ast: PluginAst | undefined): boolean {
 
 function matrix(value: PluginValue): PluginScalar[][] {
 	return value instanceof SimpleRangeValue ? value.data : [[value]]
+}
+
+// The values of a column in the data rows `rows`, as a column.
+function vector(values: readonly (readonly PluginScalar[])[], rows: readonly number[], column: number): SimpleRangeValue {
+	return SimpleRangeValue.onlyValues(rows.map(row => [values[row]?.[column] ?? EmptyValue]))
+}
+
+// Their sum as one value, or their first error: what PERCENTOF reads the same as all of them. The error stands in an
+// array of two, as the engine gives a function no array of an error alone: the error of its first value is read first.
+function summed(values: readonly (readonly PluginScalar[])[], rows: readonly number[], column: number): SimpleRangeValue {
+	let sum = 0
+
+	for (const row of rows) {
+		const value = values[row]?.[column] ?? EmptyValue
+
+		if (value instanceof CellError) return SimpleRangeValue.onlyValues([[value], [EmptyValue]])
+
+		sum += rawNumber(value) ?? 0
+	}
+
+	return SimpleRangeValue.onlyValues([[sum]])
 }
 
 // The groups of the data rows `rows` by the key columns of `keys`: a tree of `levels` levels, or (table) one level
@@ -337,13 +362,29 @@ export class GroupFunctions extends LambdaFunctions {
 		values: readonly (readonly PluginScalar[])[],
 		column: number,
 		aggregator: Aggregator,
+		wholes: Wholes,
 		state: PluginState
 	): PluginScalar {
 		if (rows.length === 0) return EmptyValue
 
-		const vector = (of: readonly number[]): SimpleRangeValue =>
-			SimpleRangeValue.onlyValues(of.map(row => [values[row]?.[column] ?? EmptyValue]))
-		const args = aggregator.paired ? [vector(rows), vector(relative())] : [vector(rows)]
+		const args = [vector(values, rows, column)]
+
+		if (aggregator.paired) {
+			const of = relative()
+			let known = wholes.get(of)
+
+			if (known === undefined) {
+				known = { arrays: [], sums: [] }
+				wholes.set(of, known)
+			}
+
+			args.push(
+				aggregator.lambda.eta === null
+					? (known.arrays[column] ??= vector(values, of, column))
+					: (known.sums[column] ??= summed(values, of, column))
+			)
+		}
+
 		const result = this.apply(aggregator.lambda, args, state)
 
 		if (!(result instanceof SimpleRangeValue)) return result
@@ -474,10 +515,11 @@ export class GroupFunctions extends LambdaFunctions {
 		const rowRoot = grouped(rowFields, kept, rowLevels, table)
 		const colRoot = grouped(colFields, kept, colLevels, false)
 		const [main] = functions.list as [Aggregator]
+		const wholes: Wholes = new WeakMap()
 		const sortMeasure =
 			(other: Group) =>
 			(rows: readonly number[], column: number): PluginScalar =>
-				this.aggregate(rows, () => other.rows, valueRows, column, main, state)
+				this.aggregate(rows, () => other.rows, valueRows, column, main, wholes, state)
 
 		this.order(rowRoot, rowLevels, table, rowSorts, sortMeasure(rowRoot))
 		this.order(colRoot, colLevels, false, colSorts, sortMeasure(colRoot))
@@ -562,6 +604,19 @@ export class GroupFunctions extends LambdaFunctions {
 				return at >= colGroup.first && at < colGroup.end
 			})
 		}
+		// Those a function's second value is of, made once for all the groups they are the same for.
+		const parents = new Map<Group, Map<Group, readonly number[]>>()
+		const shared = (rowGroup: Group, colGroup: Group): readonly number[] => {
+			let known = parents.get(rowGroup)
+
+			if (known === undefined) parents.set(rowGroup, (known = new Map()))
+
+			let rows = known.get(colGroup)
+
+			if (rows === undefined) known.set(colGroup, (rows = within(rowGroup, colGroup, ranks)))
+
+			return rows
+		}
 		// Each data row's column leaf rank.
 		const ranks = new Int32Array(height)
 
@@ -605,9 +660,9 @@ export class GroupFunctions extends LambdaFunctions {
 							case 2:
 								return rowRoot.rows
 							case 3:
-								return within(rowGroup.parent ?? rowGroup, colGroup, ranks)
+								return shared(rowGroup.parent ?? rowGroup, colGroup)
 							case 4:
-								return within(rowGroup, colGroup.parent ?? colGroup, ranks)
+								return shared(rowGroup, colGroup.parent ?? colGroup)
 							default:
 								return colGroup.rows
 						}
@@ -620,6 +675,7 @@ export class GroupFunctions extends LambdaFunctions {
 							valueRows,
 							column,
 							(aggregator ?? horizontal) as Aggregator,
+							wholes,
 							state
 						)
 					})

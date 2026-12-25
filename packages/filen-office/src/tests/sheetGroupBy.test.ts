@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest"
+import { SimpleRangeValue } from "hyperformula"
+import { describe, expect, it, vi } from "vitest"
 import { results as resultsBelow, type Typed } from "./sheetEngineFixtures"
 
 // GROUPBY and PIVOTBY against their pages on support.microsoft.com ("GROUPBY function", "PIVOTBY function"). The
@@ -229,6 +230,90 @@ describe("GROUPBY", () => {
 				"=GROUPBY(A2:A8,D2:D8)"
 			])
 		).toEqual(["!#VALUE!", "!#VALUE!", "!#VALUE!", "!#VALUE!"])
+	})
+})
+
+// The set a function's second value names is one array for all the groups it is the same for.
+describe("a function relative to a whole", () => {
+	const ROWS = 300
+	const GROUPS = 100
+	const LARGE: Typed[][] = Array.from({ length: ROWS }, (_, row) => [`g${String(row % GROUPS)}`, row < ROWS / 2 ? "x" : "y", row + 1])
+	const TOTAL = (ROWS * (ROWS + 1)) / 2
+
+	// The result of a formula, and the arrays built meanwhile of at least a column group's rows.
+	function counted(formula: string): { value: unknown; built: number } {
+		const spy = vi.spyOn(SimpleRangeValue, "onlyValues")
+
+		try {
+			const [value] = resultsBelow(LARGE, [formula], { stored: true })
+
+			return { value, built: spy.mock.calls.filter(([data]) => data.length >= ROWS / 2).length }
+		} finally {
+			spy.mockRestore()
+		}
+	}
+
+	it("builds the whole once, not for each group", () => {
+		const paired = counted("=INDEX(GROUPBY(A1:A300,C1:C300,LAMBDA(part,all,SUM(part)/SUM(all)),,,-2),1,2)")
+		const named = counted("=INDEX(GROUPBY(A1:A300,C1:C300,_xleta.PERCENTOF,,,-2),1,2)")
+
+		expect(paired.value).toEqual(close((100 + 200 + 300) / TOTAL))
+		expect(named.value).toEqual(close((100 + 200 + 300) / TOTAL))
+		expect(paired.built).toBeLessThan(6)
+		expect(named.built).toBeLessThan(6)
+	})
+
+	it("builds one for each column group of a pivot", () => {
+		const { value, built } = counted("=INDEX(PIVOTBY(A1:A300,B1:B300,C1:C300,LAMBDA(part,all,SUM(part)/SUM(all))),2,2)")
+
+		// g0 of the first half: rows 1 and 101.
+		expect(value).toEqual(close(102 / ((150 * 151) / 2)))
+		expect(built).toBeLessThan(10)
+	})
+
+	it("reads each value column's own whole, and gives its first error", () => {
+		const data: Typed[][] = [
+			["a", 1, 10, 0, "=1/0"],
+			["b", 3, 30, 0, 1]
+		]
+
+		expect(
+			resultsBelow(
+				data,
+				[
+					"=INDEX(GROUPBY(A1:A2,B1:C2,_xleta.PERCENTOF),1,2)",
+					"=INDEX(GROUPBY(A1:A2,B1:C2,HSTACK(_xleta.PERCENTOF,LAMBDA(part,all,SUM(all))),0),2,5)",
+					"=INDEX(GROUPBY(A1:A2,D1:D2,_xleta.PERCENTOF),2,2)",
+					"=INDEX(GROUPBY(A1:A2,E1:E2,_xleta.PERCENTOF),2,2)"
+				],
+				{ stored: true }
+			)
+		).toEqual([0.25, 40, "!#DIV/0!", "!#DIV/0!"])
+	})
+
+	it("gives a group's own error before the whole's", () => {
+		const data: Typed[][] = [
+			["a", null, "=1/0"],
+			["b", null, "=NA()"],
+			["b", null, 4],
+			["c", null, 5]
+		]
+		const errors = (fn: string): unknown[] =>
+			resultsBelow(
+				data,
+				[1, 2, 3].map(row => `=INDEX(GROUPBY(A1:A4,C1:C4,${fn}),${String(row)},2)`),
+				{ stored: true }
+			)
+
+		expect(errors("_xleta.PERCENTOF")).toEqual(["!#DIV/0!", "!#N/A", "!#DIV/0!"])
+		expect(errors("LAMBDA(p,a,PERCENTOF(p,a))")).toEqual(["!#DIV/0!", "!#N/A", "!#DIV/0!"])
+	})
+
+	it("builds one for each parent of a pivot's groups", () => {
+		const parent = counted("=INDEX(PIVOTBY(HSTACK(B1:B300,A1:A300),B1:B300,C1:C300,LAMBDA(part,all,SUM(all)),,,,,,,3),2,3)")
+
+		expect(parent.value).toEqual((150 * 151) / 2)
+		expect(parent.built).toBeLessThan(20)
 	})
 })
 
