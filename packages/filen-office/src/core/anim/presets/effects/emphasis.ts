@@ -14,7 +14,7 @@ export const EMPHASIS_PRESETS: readonly EffectPreset[] = [
 		durationMs: 2000,
 		colored: true,
 		build: ({ target, durationMs, color }) => [
-			colorTo(target, "fill.color", color, durationMs),
+			colorTo(target, "fillcolor", color, durationMs),
 			set(target, "fill.type", "solid"),
 			set(target, "fill.on", "true")
 		]
@@ -40,7 +40,7 @@ export const EMPHASIS_PRESETS: readonly EffectPreset[] = [
 		colored: true,
 		build: ({ target, durationMs, color }) => [
 			scale(target, { by: { x: 110000, y: 110000 } }, durationMs),
-			colorTo(target, "fill.color", color, durationMs),
+			colorTo(target, "fillcolor", color, durationMs),
 			set(target, "fill.on", "true")
 		]
 	},
@@ -133,7 +133,7 @@ export const EMPHASIS_PRESETS: readonly EffectPreset[] = [
 		durationMs: 2000,
 		colored: true,
 		build: ({ target, durationMs, color }) => [
-			colorTo(target, "fill.color", color, durationMs),
+			colorTo(target, "fillcolor", color, durationMs),
 			colorTo(target, "stroke.color", color, durationMs),
 			set(target, "fill.on", "true")
 		]
@@ -145,7 +145,7 @@ export const EMPHASIS_PRESETS: readonly EffectPreset[] = [
 		group: "moderate",
 		subtypes: [],
 		durationMs: 2000,
-		build: ({ target, durationMs }) => [colorBy(target, "fill.color", { h: 10800000, s: 0, l: 0 }, durationMs, { dir: "cw" })]
+		build: ({ target, durationMs }) => [colorBy(target, "fillcolor", { h: 10800000, s: 0, l: 0 }, durationMs, { dir: "cw" })]
 	},
 	{
 		presetClass: "emph",
@@ -154,7 +154,7 @@ export const EMPHASIS_PRESETS: readonly EffectPreset[] = [
 		group: "moderate",
 		subtypes: [],
 		durationMs: 2000,
-		build: ({ target, durationMs }) => [colorBy(target, "fill.color", { h: 7200000, s: 0, l: 0 }, durationMs, { dir: "cw" })]
+		build: ({ target, durationMs }) => [colorBy(target, "fillcolor", { h: 7200000, s: 0, l: 0 }, durationMs, { dir: "cw" })]
 	},
 	{
 		presetClass: "emph",
@@ -163,7 +163,7 @@ export const EMPHASIS_PRESETS: readonly EffectPreset[] = [
 		group: "moderate",
 		subtypes: [],
 		durationMs: 2000,
-		build: ({ target, durationMs }) => [colorBy(target, "fill.color", { h: 10800000, s: 50000, l: 0 }, durationMs, { dir: "ccw" })]
+		build: ({ target, durationMs }) => [colorBy(target, "fillcolor", { h: 10800000, s: 50000, l: 0 }, durationMs, { dir: "ccw" })]
 	},
 	{
 		presetClass: "emph",
@@ -242,7 +242,7 @@ export const EMPHASIS_PRESETS: readonly EffectPreset[] = [
 		group: "moderate",
 		subtypes: [],
 		durationMs: 2000,
-		build: ({ target, durationMs }) => [colorBy(target, "fill.color", { h: 0, s: 0, l: -30000 }, durationMs)]
+		build: ({ target, durationMs }) => [colorBy(target, "fillcolor", { h: 0, s: 0, l: -30000 }, durationMs)]
 	},
 	{
 		presetClass: "emph",
@@ -251,7 +251,7 @@ export const EMPHASIS_PRESETS: readonly EffectPreset[] = [
 		group: "moderate",
 		subtypes: [],
 		durationMs: 2000,
-		build: ({ target, durationMs }) => [colorBy(target, "fill.color", { h: 0, s: -100000, l: 0 }, durationMs)]
+		build: ({ target, durationMs }) => [colorBy(target, "fillcolor", { h: 0, s: -100000, l: 0 }, durationMs)]
 	},
 	{
 		presetClass: "emph",
@@ -306,7 +306,7 @@ export const EMPHASIS_PRESETS: readonly EffectPreset[] = [
 		group: "moderate",
 		subtypes: [],
 		durationMs: 2000,
-		build: ({ target, durationMs }) => [colorBy(target, "fill.color", { h: 0, s: 0, l: 30000 }, durationMs)]
+		build: ({ target, durationMs }) => [colorBy(target, "fillcolor", { h: 0, s: 0, l: 30000 }, durationMs)]
 	},
 	{
 		presetClass: "emph",

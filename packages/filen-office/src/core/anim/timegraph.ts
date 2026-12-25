@@ -11,6 +11,7 @@ import {
 	VAR_Y,
 	attributeEntry,
 	byHsl,
+	colorFields,
 	compileFormula,
 	isMediaBehavior,
 	ease,
@@ -862,7 +863,7 @@ export function compile(slide: SlideNode, layers: LayerIndex, budgets: TimingBud
 							? { values: Float64Array.of(to) }
 							: { colors: [colorOf(to, options)] }
 
-				if (attribute === "style.visibility" && typeof to === "string") {
+				if (entry?.route === "visibility" && typeof to === "string") {
 					for (const layer of targets) if (firstVisibility[layer] === -1) firstVisibility[layer] = to === "visible" ? 1 : 0
 				}
 
@@ -2106,21 +2107,22 @@ class Instance implements TimegraphInstance {
 				break
 			}
 			case "dom":
-				this.domValue(entry, state, value)
+				this.domValue(compiled, entry, state, value)
 				break
 			default:
 				break
 		}
 	}
 
-	private domValue(entry: AttributeEntry, state: SampleState, value: number | string): void {
+	private domValue(compiled: CompiledBehavior, entry: AttributeEntry, state: SampleState, value: number | string): void {
 		const dom = (state.dom ??= {})
 
 		switch (entry.dom) {
 			case "fill":
 			case "stroke":
 			case "textColor":
-				if (typeof value === "number") dom[entry.dom] = value
+			case "dim":
+				if (typeof value === "number") this.color(compiled, state, value)
 				break
 			case "fontWeight":
 				dom["fontWeight"] = value === "bold" ? 700 : value === "normal" ? 400 : typeof value === "number" ? value : 400
@@ -2137,11 +2139,11 @@ class Instance implements TimegraphInstance {
 	}
 
 	private color(compiled: CompiledBehavior, state: SampleState, color: Rgba): void {
-		const dom = compiled.entry?.dom
+		const behavior = compiled.behavior
 
-		if (dom !== "fill" && dom !== "stroke" && dom !== "textColor") return
+		if (isMediaBehavior(behavior)) return
 
-		;(state.dom ??= {})[dom] = color
+		for (const field of colorFields(compiled.entry, behavior.common.target.kind)) (state.dom ??= {})[field] = color
 	}
 
 	// T(centre + d) · R · K · S · T(−centre), as [a, b, c, d, e, f].

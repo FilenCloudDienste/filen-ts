@@ -175,12 +175,15 @@ function revealed(kind: string, options: TransitionOptions): (p: number) => (u: 
 	}
 }
 
-// The animEffect filters PowerPoint's presets write (entrance families; exits play them out), each with its formula at a progress.
-const FILTERS: readonly [string, (p: number) => (u: number, v: number) => boolean][] = [
-	["wipe(down)", p => (_u, v) => v < p],
-	["wipe(up)", p => (_u, v) => v >= 1 - p],
-	["wipe(left)", p => (u, _v) => u >= 1 - p],
-	["wipe(right)", p => (u, _v) => u < p],
+type FilterFormula = (p: number) => (u: number, v: number) => boolean
+
+// The animEffect filters PowerPoint's presets write (entrance families; exits play them out), each with its formula at a
+// progress, and its formula played out where that is not the first run backwards: a wipe starts at the side it names.
+const FILTERS: readonly (readonly [string, FilterFormula, FilterFormula?])[] = [
+	["wipe(down)", p => (_u, v) => v >= 1 - p, p => (_u, v) => v < 1 - p],
+	["wipe(up)", p => (_u, v) => v < p, p => (_u, v) => v >= p],
+	["wipe(left)", p => (u, _v) => u < p, p => (u, _v) => u >= p],
+	["wipe(right)", p => (u, _v) => u >= 1 - p, p => (u, _v) => u < 1 - p],
 	["barn(inVertical)", p => (u, _v) => u < p / 2 || u >= 1 - p / 2],
 	["barn(outHorizontal)", p => (_u, v) => v >= 0.5 - p / 2 && v < 0.5 + p / 2],
 	["box(out)", p => (u, v) => Math.abs(u - 0.5) <= p / 2 && Math.abs(v - 0.5) <= p / 2],
@@ -204,15 +207,17 @@ const FILTERS: readonly [string, (p: number) => (u: number, v: number) => boolea
 describe("animEffect filters as CSS", () => {
 	const box = { x: 0, y: 0, w: 960, h: 720 }
 
-	it("reveals each filter's region within 1% of its formula at 0, 0.5 and 1, in and out", () => {
-		for (const [filter, formula] of FILTERS) {
-			for (const p of [0, 0.5, 1]) {
+	it("reveals each filter's region within 1% of its formula at 0, 0.25, 0.5 and 1, in and out", () => {
+		for (const [filter, into, out = (p: number) => into(1 - p)] of FILTERS) {
+			for (const p of [0, 0.25, 0.5, 1]) {
 				for (const reverse of [false, true]) {
 					const frame = filterFrame(filter, p, reverse)
-					const q = reverse ? 1 - p : p
 					const css = frame.clip === undefined ? "" : clipPathCss(frame.clip, box)
 
-					expect(mismatch(css, formula(q)), `${filter} at ${String(p)}${reverse ? " out" : ""}`).toBeLessThanOrEqual(0.01)
+					expect(
+						mismatch(css, reverse ? out(p) : into(p)),
+						`${filter} at ${String(p)}${reverse ? " out" : ""}`
+					).toBeLessThanOrEqual(0.01)
 				}
 			}
 		}
@@ -232,7 +237,7 @@ describe("animEffect filters as CSS", () => {
 		const both = filterFrame("fade;wipe(right)", 0.5, false)
 
 		expect(both.opacity).toBe(0.5)
-		expect(mismatch(clipPathCss(both.clip ?? { kind: "none" }, box), u => u < 0.5)).toBe(0)
+		expect(mismatch(clipPathCss(both.clip ?? { kind: "none" }, box), u => u >= 0.5)).toBe(0)
 		expect(filterFrame("image", 0.5, false)).toEqual({ opacity: 1, dx: 0, dy: 0 })
 	})
 
@@ -265,7 +270,7 @@ describe("animEffect filters as CSS", () => {
 	it("reaches past the box on its edges, so effects outside the shape box show with the edge they touch", () => {
 		const css = clipPathCss(filterFrame("wipe(right)", 0.5, false).clip ?? { kind: "none" }, { x: 100, y: 100, w: 200, h: 100 })
 
-		expect(polygonsOfCss(css)).toEqual([[-700, -300, 200, -300, 200, 600, -700, 600]])
+		expect(polygonsOfCss(css)).toEqual([[200, -300, 1100, -300, 1100, 600, 200, 600]])
 	})
 })
 

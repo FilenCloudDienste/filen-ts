@@ -9,7 +9,7 @@
 //   dom:        the shape painted by its SVG/DOM layer for the effect's span (fill, stroke, text colour and style)
 //   image:      CSS filters on the bitmap where exact, otherwise sampled re-renders
 
-import type { Behavior, TimeNode, TimingTree } from "./model"
+import type { AnimTarget, Behavior, TimeNode, TimingTree } from "./model"
 
 export type MediaBehavior = Extract<Behavior, { type: "audio" | "video" }>
 
@@ -46,14 +46,19 @@ export type AttributeRoute = "transform" | "opacity" | "visibility" | "filter" |
 // The transform channel an attribute drives.
 export type TransformChannel = "x" | "y" | "w" | "h" | "rotation" | "xshear" | "yshear"
 
+// The colours of LayerState.dom.
+export type ColorField = "fill" | "stroke" | "textColor"
+
 export interface AttributeEntry {
 	readonly route: AttributeRoute
 	readonly channel?: TransformChannel
-	// The LayerState.dom field a dom attribute sets.
-	readonly dom?: "fill" | "stroke" | "textColor" | "fontWeight" | "fontStyle" | "underline"
+	// The LayerState.dom field a dom attribute sets; "dim" is every colour its target has (colorFields).
+	readonly dom?: ColorField | "dim" | "fontWeight" | "fontStyle" | "underline"
 	// The attribute's name in ODF SMIL (LibreOffice's names for smil:attributeName).
 	readonly odf: string
 }
+
+const FILL_COLOR: AttributeEntry = { route: "dom", dom: "fill", odf: "fill-color" }
 
 export const ATTRIBUTE_MATRIX: Readonly<Record<string, AttributeEntry>> = {
 	ppt_x: { route: "transform", channel: "x", odf: "x" },
@@ -68,12 +73,15 @@ export const ATTRIBUTE_MATRIX: Readonly<Record<string, AttributeEntry>> = {
 	"fill.opacity": { route: "opacity", odf: "fill-opacity" },
 	"style.visibility": { route: "visibility", odf: "visibility" },
 	"style.fontSize": { route: "fontSize", odf: "font-size" },
-	"fill.color": { route: "dom", dom: "fill", odf: "fill-color" },
+	// PowerPoint takes only the first of these in p:animClr ([MS-OI29500] §19.5.2), so it is the one ODF reads as.
+	fillcolor: FILL_COLOR,
+	"fill.color": FILL_COLOR,
 	"fill.type": { route: "dom", odf: "fill" },
 	"fill.on": { route: "dom", odf: "fill-on" },
 	"stroke.color": { route: "dom", dom: "stroke", odf: "stroke-color" },
 	"stroke.on": { route: "dom", odf: "stroke" },
 	"style.color": { route: "dom", dom: "textColor", odf: "color" },
+	ppt_c: { route: "dom", dom: "dim", odf: "dim" },
 	"style.fontWeight": { route: "dom", dom: "fontWeight", odf: "font-weight" },
 	"style.fontStyle": { route: "dom", dom: "fontStyle", odf: "font-style" },
 	"style.textDecorationUnderline": { route: "dom", dom: "underline", odf: "text-underline" },
@@ -107,11 +115,12 @@ for (const [lo, name] of [
 	["SkewY", "yshear"],
 	["Opacity", "style.opacity"],
 	["Visibility", "style.visibility"],
-	["FillColor", "fill.color"],
+	["FillColor", "fillcolor"],
 	["FillStyle", "fill.type"],
 	["LineColor", "stroke.color"],
 	["LineStyle", "stroke.on"],
 	["CharColor", "style.color"],
+	["DimColor", "ppt_c"],
 	["CharHeight", "style.fontSize"],
 	["CharWeight", "style.fontWeight"],
 	["CharPosture", "style.fontStyle"],
@@ -121,9 +130,31 @@ for (const [lo, name] of [
 	BY_ODF.set(lo, name)
 }
 
-// Own entries only: the name comes from the file, and "constructor" or "toString" must not resolve.
+// PowerPoint takes the names in any case ([MS-OI29500] §19.5.7).
+const BY_LOWER_CASE = new Map(Object.entries(ATTRIBUTE_MATRIX).map(([name, entry]) => [name.toLowerCase(), entry]))
+
 export function attributeEntry(name: string): AttributeEntry | undefined {
-	return Object.hasOwn(ATTRIBUTE_MATRIX, name) ? ATTRIBUTE_MATRIX[name] : undefined
+	return BY_LOWER_CASE.get(name.toLowerCase())
+}
+
+const DIM_SHAPE: readonly ColorField[] = ["fill", "stroke", "textColor"]
+const DIM_BACKGROUND: readonly ColorField[] = ["fill", "stroke"]
+const SINGLE: Readonly<Record<ColorField, readonly ColorField[]>> = { fill: ["fill"], stroke: ["stroke"], textColor: ["textColor"] }
+const NO_COLORS: readonly ColorField[] = []
+
+// The colours an attribute sets on its target, none when it holds no colour. Dimming a text range leaves the
+// shape, dimming a shape's background leaves its text.
+export function colorFields(entry: AttributeEntry | undefined, target: AnimTarget["kind"]): readonly ColorField[] {
+	switch (entry?.dom) {
+		case "fill":
+		case "stroke":
+		case "textColor":
+			return SINGLE[entry.dom]
+		case "dim":
+			return target === "text" ? SINGLE.textColor : target === "bg" ? DIM_BACKGROUND : DIM_SHAPE
+		default:
+			return NO_COLORS
+	}
 }
 
 // The ECMA attribute an ODF smil:attributeName names, or undefined.

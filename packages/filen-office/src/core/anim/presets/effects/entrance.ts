@@ -37,7 +37,8 @@ export function filtered(names: Readonly<Record<number, string>>, transition: "i
 
 const IN_OUT = [16, 32] as const
 
-export const SIDE_FILTER: Readonly<Record<number, string>> = { 1: "down", 2: "left", 4: "up", 8: "right" }
+// A wipe names the side it starts from, in and out.
+export const SIDE_FILTER: Readonly<Record<number, string>> = { 1: "up", 2: "right", 4: "down", 8: "left" }
 
 export const SLIDE_FROM: Readonly<Record<number, string>> = {
 	1: "slide(fromTop)",
@@ -358,7 +359,7 @@ export const ENTRANCE_PRESETS: readonly EffectPreset[] = [
 		durationMs: 500,
 		build: ({ target, subtype, durationMs }) => [
 			show(target),
-			filter(target, "in", `wipe(${SIDE_FILTER[subtype] ?? "up"})`, durationMs)
+			filter(target, "in", `wipe(${SIDE_FILTER[subtype] ?? "down"})`, durationMs)
 		]
 	},
 	{ presetClass: "entr", id: 23, name: "Zoom", group: "moderate", subtypes: [16, 528, 32], durationMs: 500, build: zoomIn },

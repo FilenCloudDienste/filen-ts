@@ -465,17 +465,25 @@
 	will-change: transform, opacity;
 }
 
+/* Whatever draws a layer: what can be clicked lies in hotspots of its own, over or under it. */
 .fo-show-bitmap,
-.fo-show-links {
+.fo-show-tint,
+.fo-show-links,
+.fo-show-dom,
+.fo-show-dom .fo-docx-text,
+.fo-show-dom .fo-docx-text * {
 	pointer-events: none;
 }
 
-/* A layer's DOM paint while its colours or text style animate (custom properties set per frame by the player). */
-.fo-show-dom[data-fo-fill] path:not([fill="none"]) {
+/*
+ * A layer's DOM paint while its colours or text style animate (custom properties set per frame by the player). A path
+ * without a stroke attribute has no outline; the paths in defs are masks, clips and pattern tiles.
+ */
+.fo-show-dom[data-fo-fill] path:not([fill="none"], defs path) {
 	fill: var(--fo-show-fill) !important;
 }
 
-.fo-show-dom[data-fo-stroke] path:not([stroke="none"]) {
+.fo-show-dom[data-fo-stroke] path[stroke]:not([stroke="none"], defs path) {
 	stroke: var(--fo-show-stroke) !important;
 }
 

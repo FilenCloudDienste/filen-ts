@@ -8,7 +8,7 @@ import type {
 	TimingTree,
 	Transition
 } from "../../../core/anim/model"
-import { attributeEntry, isMediaBehavior } from "../../../core/anim/attributes"
+import { attributeEntry, colorFields, isMediaBehavior } from "../../../core/anim/attributes"
 import {
 	DRAWING_RUN,
 	RUN_INTS,
@@ -886,7 +886,10 @@ function recoloured(timing: TimingTree | undefined): Set<number> {
 
 		const { target, attrNames } = behavior.common
 
-		if ((target.kind === "shape" || target.kind === "text") && attrNames.some(name => attributeEntry(name)?.dom === "textColor"))
+		if (
+			(target.kind === "shape" || target.kind === "text") &&
+			attrNames.some(name => colorFields(attributeEntry(name), target.kind).includes("textColor"))
+		)
 			out.add(target.shape)
 	})
 

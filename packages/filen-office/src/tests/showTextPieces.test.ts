@@ -359,11 +359,11 @@ describe("a shape's effects in its layer", () => {
 
 describe("a split text whose colour animates", () => {
 	const text = body(`<a:p>${BULLET}${run("Ab")}</a:p><a:p>${equation("7")}</a:p>`)
-	const colors = (b: TimingBuilder) =>
+	const colors = (b: TimingBuilder, attribute = "style.color") =>
 		b.behavior(
 			{
 				type: "animClr",
-				common: { target: { kind: "shape", shape: 3 }, attrNames: ["style.color"] },
+				common: { target: { kind: "shape", shape: 3 }, attrNames: [attribute] },
 				clrSpc: "rgb",
 				to: { kind: "srgb", rgb: "808080" }
 			},
@@ -399,6 +399,18 @@ describe("a split text whose colour animates", () => {
 			expect(
 				apart.flatMap(callsOf).filter(call => call.op === "fillText" && call.shadow[0] !== SHADOWED && call.shadow[0] !== undefined)
 			).toEqual([])
+		} finally {
+			close()
+		}
+	})
+
+	it("has them apart when the shape is dimmed too", async () => {
+		const { plan, close } = await open(SHADOW, text)
+
+		try {
+			const layers = own(await plan("paragraphs", b => colors(b, "ppt_c")))
+
+			expect(layers.map(layer => layer.untinted === true)).toEqual([true, false, true, false])
 		} finally {
 			close()
 		}

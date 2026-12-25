@@ -10,6 +10,8 @@ import {
 	lerpHsl,
 	rgbToHsl
 } from "../core/anim/attributes"
+import type { Behavior, LayerState } from "../core/anim/model"
+import { EFFECT_PRESETS } from "../core/anim/presets/effects/index"
 import { compile, instantiate } from "../core/anim/timegraph"
 import { BUDGETS, TimingBuilder, animatedSlide, shape } from "./animFixtures"
 
@@ -28,6 +30,21 @@ describe("the attribute matrix", () => {
 		expect(ATTRIBUTE_MATRIX["imageData.grayscale"]?.route).toBe("image")
 		expect(attributeFromOdf("rotate")).toBe("style.rotation")
 		expect(attributeFromOdf("CharColor")).toBe("style.color")
+	})
+
+	it("knows PowerPoint's names in any case, and what they are in ODF", () => {
+		for (const name of ["fillcolor", "fillColor", "FillColor", "fill.color"]) {
+			expect(attributeEntry(name)).toMatchObject({ route: "dom", dom: "fill" })
+			expect(attributeToOdf(name)).toBe("fill-color")
+		}
+
+		expect(attributeEntry("PPT_X")).toMatchObject({ route: "transform", channel: "x" })
+		expect(attributeToOdf("ppt_c")).toBe("dim")
+		expect(attributeFromOdf("fill-color")).toBe("fillcolor")
+		expect(attributeFromOdf("FillColor")).toBe("fillcolor")
+		expect(attributeFromOdf("dim")).toBe("ppt_c")
+		expect(attributeFromOdf("DimColor")).toBe("ppt_c")
+		expect(attributeEntry("Constructor")).toBeUndefined()
 	})
 
 	it("evaluates time-animate formulas with the shape's geometry and $", () => {
@@ -129,5 +146,85 @@ describe("the attribute matrix", () => {
 		}
 
 		expect(t.sample(500)[1]?.dom?.textColor).toBe(0x800080ff)
+	})
+
+	const red = { kind: "srgb", rgb: "FF0000" } as const
+	const blue = { kind: "srgb", rgb: "0000FF" } as const
+	const paragraph = { kind: "text", shape: 2, unit: "para", start: 0, end: 0 } as const
+
+	// The colours of shape 2 half way through a one second effect, or of its first paragraph.
+	function colorsOf(behavior: Behavior): LayerState["dom"] {
+		const b = new TimingBuilder()
+		const effect = b.effect(2, { presetID: 1, presetClass: "emph", nodeType: "clickEffect" }, 0, [b.behavior(behavior, { dur: 1000 })])
+		const slide = animatedSlide(b.root([b.mainSeq([b.click([[0, [effect]]])])]), [shape(2)])
+		const layers = { shapes: Int32Array.of(2, 2), ranges: [undefined, { unit: "para", start: 0, end: 0 }] } as const
+		const t = instantiate(compile(slide, layers, BUDGETS))
+
+		t.fire({ kind: "slideBegin" }, 0)
+		t.fire({ kind: "next" }, 0)
+
+		return t.sample(500)[0]?.dom
+	}
+
+	it.each(["fillcolor", "fillColor", "fill.color"])("fades and sets the fill of a shape named %s", name => {
+		const common = { target: { kind: "shape", shape: 2 }, attrNames: [name] } as const
+
+		expect(colorsOf({ type: "animClr", common, clrSpc: "rgb", from: red, to: blue })).toEqual({ fill: 0x800080ff })
+		expect(colorsOf({ type: "set", common, to: blue })).toEqual({ fill: BLUE })
+	})
+
+	it("dims fill, stroke and text of a shape, the text alone of a paragraph, and no text with a background (ppt_c)", () => {
+		const whole = { target: { kind: "shape", shape: 2 }, attrNames: ["ppt_c"] } as const
+		const text = { target: paragraph, attrNames: ["ppt_c"] } as const
+		const background = { target: { kind: "bg", shape: 2 }, attrNames: ["ppt_c"] } as const
+
+		expect(colorsOf({ type: "set", common: whole, to: blue })).toEqual({ fill: BLUE, stroke: BLUE, textColor: BLUE })
+		expect(colorsOf({ type: "animClr", common: whole, clrSpc: "rgb", from: red, to: blue })).toEqual({
+			fill: 0x800080ff,
+			stroke: 0x800080ff,
+			textColor: 0x800080ff
+		})
+		expect(colorsOf({ type: "set", common: text, to: blue })).toEqual({ textColor: BLUE })
+		expect(colorsOf({ type: "animClr", common: text, clrSpc: "rgb", from: red, to: blue })).toEqual({ textColor: 0x800080ff })
+		expect(colorsOf({ type: "set", common: background, to: blue })).toEqual({ fill: BLUE, stroke: BLUE })
+		expect(colorsOf({ type: "animClr", common: background, clrSpc: "rgb", from: red, to: blue })).toEqual({
+			fill: 0x800080ff,
+			stroke: 0x800080ff
+		})
+	})
+
+	it("hides a shape before an entrance that names its visibility in another case", () => {
+		const b = new TimingBuilder()
+		const effect = b.effect(2, { presetID: 1, presetClass: "entr", nodeType: "clickEffect" }, 0, [
+			b.set(2, "Style.Visibility", "visible", { stCondLst: [{ delay: 0 }] })
+		])
+		const slide = animatedSlide(b.root([b.mainSeq([b.click([[0, [effect]]])])]), [shape(2)])
+		const t = instantiate(compile(slide, { shapes: Int32Array.of(2) }, BUDGETS))
+
+		t.fire({ kind: "slideBegin" }, 0)
+		expect(t.sample(0)[0]?.visible).toBe(false)
+		t.fire({ kind: "next" }, 100)
+		expect(t.sample(200)[0]?.visible).toBe(true)
+	})
+
+	it("authors colour emphases under the names PowerPoint takes in p:animClr", () => {
+		const names = EFFECT_PRESETS.flatMap(preset =>
+			preset
+				.build({
+					target: { kind: "shape", shape: 2 },
+					subtype: preset.subtypes[0] ?? 0,
+					durationMs: 1000,
+					color: red,
+					aspect: 16 / 9
+				})
+				.flatMap(node =>
+					node.kind === "behavior" && node.behavior.type === "animClr"
+						? node.behavior.common.attrNames.map(name => [preset.name, name] as const)
+						: []
+				)
+		)
+
+		expect(names.filter(([, name]) => name === "fillcolor")).toHaveLength(9)
+		expect(names.filter(([, name]) => !["style.color", "fillcolor", "stroke.color"].includes(name))).toEqual([])
 	})
 })

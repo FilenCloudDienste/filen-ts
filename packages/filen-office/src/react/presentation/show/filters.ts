@@ -5,7 +5,8 @@ import { transitionFrame, type Region, type TransitionOptions } from "../../../c
 // what the stage does to a layer at progress p: the region of its shape box left visible, an opacity and an offset.
 // The regions are the slide transitions' own (core/anim/transitions.ts) where a filter is one of them; "in" variants
 // of the shape reveals (box, circle, diamond, plus) close from the edges, so they are the complement of the "out"
-// shape at 1 - p. An effect that plays out (transition="out") shows at p what playing in shows at 1 - p.
+// shape at 1 - p. An effect that plays out (transition="out") shows at p what playing in shows at 1 - p, but for a wipe,
+// which starts at the side it names both ways.
 
 export type ClipShape =
 	// Polygons (x, y fractions of the box) filled by the even-odd rule. With `reach`, a rectangle's side on the box's
@@ -132,16 +133,27 @@ function reveal(kind: string, options: TransitionOptions, p: number): ClipShape 
 	return polygonsOf(transitionFrame(kind, options, p).reveal)
 }
 
-const SIDES: Readonly<Record<string, string>> = { down: "d", up: "u", left: "l", right: "r" }
+// The slide transition's direction of travel for a wipe by the side it starts at: playing in, and playing out (a reveal
+// run backwards).
+const FROM_RIGHT = ["l", "r"] as const
+const WIPES: Readonly<Record<string, readonly [string, string]>> = {
+	down: ["u", "d"],
+	up: ["d", "u"],
+	left: ["r", "l"],
+	right: FROM_RIGHT
+}
 const CORNERS: Readonly<Record<string, string>> = { downLeft: "ld", upLeft: "lu", downRight: "rd", upRight: "ru" }
 
-// One filter (name and argument) at visible amount q.
-function one(name: string, arg: string, q: number): FilterFrame {
+// One filter (name and argument) at visible amount q, playing in or (reverse) out.
+function one(name: string, arg: string, q: number, reverse: boolean): FilterFrame {
 	switch (name) {
 		case "fade":
 			return { ...WHOLE, opacity: q }
-		case "wipe":
-			return { ...WHOLE, ...clip(reveal("wipe", { dir: (Object.hasOwn(SIDES, arg) ? SIDES[arg] : undefined) ?? "r" }, q)) }
+		case "wipe": {
+			const [into, out] = (Object.hasOwn(WIPES, arg) ? WIPES[arg] : undefined) ?? FROM_RIGHT
+
+			return { ...WHOLE, ...clip(reveal("wipe", { dir: reverse ? out : into }, q)) }
+		}
 		case "blinds":
 			return { ...WHOLE, ...clip(reveal("blinds", { dir: arg === "vertical" ? "vert" : "horz" }, q)) }
 		case "checkerboard":
@@ -237,7 +249,7 @@ export function filterFrame(filter: string, progress: number, reverse: boolean):
 
 		if (parsed === undefined) continue
 
-		const frame = one(parsed.name, parsed.argument, q)
+		const frame = one(parsed.name, parsed.argument, q, reverse)
 
 		out = {
 			opacity: out.opacity * frame.opacity,

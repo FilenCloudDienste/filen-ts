@@ -974,7 +974,7 @@ interface LegacyEffect {
 
 const FLY_SUBTYPES = [8, 1, 2, 4, 9, 3, 12, 6]
 const CROSS = [8, 4, 2, 1]
-const WIPE_FILTERS: Readonly<Record<number, string>> = { 1: "wipe(down)", 2: "wipe(left)", 4: "wipe(up)", 8: "wipe(right)" }
+const WIPE_FILTERS: Readonly<Record<number, string>> = { 1: "wipe(up)", 2: "wipe(right)", 4: "wipe(down)", 8: "wipe(left)" }
 const PEEK_FILTERS: Readonly<Record<number, string>> = {
 	1: "slide(fromTop)",
 	2: "slide(fromRight)",
@@ -1062,7 +1062,7 @@ function legacyEffect(effect: number, direction: number): LegacyEffect {
 		case 7: {
 			const subtype = [2, 4, 8, 1][direction] ?? 2
 
-			return shaped(22, subtype, WIPE_FILTERS[subtype] ?? "wipe(left)")
+			return shaped(22, subtype, WIPE_FILTERS[subtype] ?? "wipe(right)")
 		}
 		case 8:
 			return direction === 1 ? shaped(14, 5, "randombar(vertical)") : shaped(14, 10, "randombar(horizontal)")
@@ -1074,7 +1074,7 @@ function legacyEffect(effect: number, direction: number): LegacyEffect {
 		case 10: {
 			const subtype = [2, 4, 8, 1][direction] ?? 2
 
-			return shaped(22, subtype, WIPE_FILTERS[subtype] ?? "wipe(left)")
+			return shaped(22, subtype, WIPE_FILTERS[subtype] ?? "wipe(right)")
 		}
 		case 11:
 			return direction === 1 ? shaped(4, 16, "box(in)") : shaped(4, 32, "box(out)")

@@ -5,7 +5,7 @@ import type { ColorModel, ShapeNode, SourceRef } from "../presentation/model"
 import { tooDeep, tooLarge } from "../presentation/refusal"
 import { OdfNs, canonicalName } from "../odf/index"
 import { decodeCharacterData, decodeUtf8, encodeUtf8, escapeAttribute } from "../xml/index"
-import { attributeEntry, attributeFromOdf, attributeToOdf, isMediaBehavior } from "./attributes"
+import { attributeEntry, attributeFromOdf, attributeToOdf, colorFields, isMediaBehavior } from "./attributes"
 import { svgMotionPath } from "./motionEdit"
 import { heldMarkup, inScope } from "./prune"
 import { isPageTransitionPar } from "./presets/transitions/odf"
@@ -426,10 +426,10 @@ const FILTERS: readonly (readonly [string, string, string, boolean])[] = [
 	["wheel(3)", "pinWheelWipe", "threeBlade", false],
 	["wheel(4)", "pinWheelWipe", "fourBlade", false],
 	["wheel(8)", "pinWheelWipe", "eightBlade", false],
-	["wipe(right)", "barWipe", "leftToRight", false],
-	["wipe(left)", "barWipe", "leftToRight", true],
-	["wipe(down)", "barWipe", "topToBottom", false],
-	["wipe(up)", "barWipe", "topToBottom", true],
+	["wipe(left)", "barWipe", "leftToRight", false],
+	["wipe(right)", "barWipe", "leftToRight", true],
+	["wipe(up)", "barWipe", "topToBottom", false],
+	["wipe(down)", "barWipe", "topToBottom", true],
 	["slide(fromTop)", "slideWipe", "fromTop", false],
 	["slide(fromBottom)", "slideWipe", "fromBottom", false],
 	["slide(fromLeft)", "slideWipe", "fromLeft", false],
@@ -934,8 +934,8 @@ class OdfTimingReader {
 			case "anim:set": {
 				const to = a.get("smil:to")
 				// A colour attribute's value (LibreOffice's "dim" after-effect sets color) is a colour, as p:clrVal.
-				const dom = attribute === undefined ? undefined : attributeEntry(attribute)?.dom
-				const color = dom === "fill" || dom === "stroke" || dom === "textColor" ? colorFromOdf(to) : undefined
+				const entry = attribute === undefined ? undefined : attributeEntry(attribute)
+				const color = colorFields(entry, target.kind).length > 0 ? colorFromOdf(to) : undefined
 
 				return { type: "set", common, ...(color !== undefined ? { to: color } : to === undefined ? {} : { to }) }
 			}

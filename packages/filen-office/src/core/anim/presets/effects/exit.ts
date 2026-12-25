@@ -7,9 +7,6 @@ import type { EffectPreset, PresetBuild } from "./types"
 
 const IN_OUT = [16, 32] as const
 
-// The wipe that takes a shape away towards `side` (the reverse of the entrance's).
-const WIPE_OUT: Readonly<Record<number, string>> = { 1: "up", 2: "right", 4: "down", 8: "left" }
-
 function out(names: Readonly<Record<number, string>>) {
 	return ({ target, subtype, durationMs }: PresetBuild): TimeNode[] => [
 		filter(target, "out", names[subtype] ?? Object.values(names)[0] ?? "fade", durationMs),
@@ -262,7 +259,7 @@ export const EXIT_PRESETS: readonly EffectPreset[] = [
 		subtypes: DIRECTIONS_4,
 		durationMs: 500,
 		build: ({ target, subtype, durationMs }) => [
-			filter(target, "out", `wipe(${WIPE_OUT[subtype] ?? SIDE_FILTER[subtype] ?? "down"})`, durationMs),
+			filter(target, "out", `wipe(${SIDE_FILTER[subtype] ?? "down"})`, durationMs),
 			hide(target, durationMs)
 		]
 	},
