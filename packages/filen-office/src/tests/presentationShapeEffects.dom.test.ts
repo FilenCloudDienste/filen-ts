@@ -62,9 +62,11 @@ describe("effects of a shape with no fill or line", () => {
 	})
 
 	it("are drawn on the text holder, with an inert mirrored copy of the text", async () => {
-		const root = paintSlide(await rendered(false), context()).root as HTMLElement
+		const render = await rendered(false)
+		const root = paintSlide(render, context()).root as HTMLElement
 		const holder = root.querySelector<HTMLElement>(".fo-slide-layer > .fo-slide-text")
 		const copy = root.querySelector<HTMLElement>(".fo-slide-reflection .fo-slide-reflection-text")
+		const faded = root.querySelector<HTMLElement>(".fo-slide-reflection > div")
 
 		// The first outer shadow (3 px at 45 degrees), which no drawing item carries.
 		expect(holder?.style.filter).toMatch(/^drop-shadow\(2\.828\d*px 2\.828\d*px 2px rgba\(0,0,0,1\)\)/u)
@@ -73,6 +75,11 @@ describe("effects of a shape with no fill or line", () => {
 		expect(copy?.textContent).toContain("Shadowed title")
 		expect(copy?.hasAttribute("inert")).toBe(true)
 		expect(copy?.style.pointerEvents).toBe("none")
+		// Its mask covers only the box it is on, which the absolute copy does not size.
+		expect(faded?.style.width).toBe(`${String(render.layers[0]?.drawing.width)}px`)
+		expect(faded?.style.height).toBe(`${String(render.layers[0]?.drawing.height)}px`)
+		// That box lies over what is under the shape: a link there stays clickable.
+		expect(root.querySelector<HTMLElement>(".fo-slide-reflection")?.style.pointerEvents).toBe("none")
 		// The editor's text holder is the layer's direct child; the copy never is.
 		expect(root.querySelectorAll(".fo-slide-layer > .fo-slide-text")).toHaveLength(1)
 	})
@@ -84,6 +91,7 @@ describe("effects of a shape with no fill or line", () => {
 		expect(root.querySelector<HTMLElement>(".fo-slide-text")?.style.filter ?? "").toBe("")
 		expect(root.querySelector(".fo-slide-reflection-text")).toBeNull()
 		expect(root.querySelectorAll(".fo-slide-reflection svg")).toHaveLength(1)
+		expect(root.querySelector<HTMLElement>(".fo-slide-reflection")?.style.pointerEvents).toBe("none")
 	})
 
 	it("cast on the text on a canvas only when the shape draws nothing", async () => {

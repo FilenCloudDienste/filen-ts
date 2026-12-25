@@ -3,6 +3,7 @@ import { slideListRows } from "../../../core/presentation/edit/commands/slide"
 import type { Section, SlideRef } from "../../../core/presentation/model"
 import { PageRail, PageRailThumb, RAIL_ITEM_GAP } from "../../shared/pageRail"
 import type { PresentationThumb } from "../store"
+import { useThumbnailRelease } from "./thumbnailRelease"
 
 // The slide rail: the shared page rail (react/shared/pageRail.tsx) over a deck's slides, each drawing its thumbnail
 // bitmap into a canvas. Thumbnails are asked for as items come into view; the store skips fresh and pending ones. A
@@ -72,6 +73,8 @@ export function SlideRail({
 	onMove,
 	onCommandKey
 }: SlideRailProps) {
+	useThumbnailRelease(requestThumbnails)
+
 	const vertical = orientation !== "horizontal"
 	const hasSections = sections !== undefined && sections.length > 0
 	const rows = hasSections

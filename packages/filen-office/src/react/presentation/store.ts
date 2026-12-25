@@ -18,8 +18,8 @@ import { releaseSlidePictures } from "./paint/slide"
 // The page's side of an open deck: what the worker said about it, the renders of the slides around the one shown
 // (of the layout or master the Slide Master view shows, and of one slide pinned outside them) and the rail's
 // thumbnails. Memory is bounded whatever the deck's size: renders are kept only inside a window around the current
-// slide, thumbnails in a byte-bounded LRU whose evicted bitmaps are closed. Snapshots are immutable per change, for
-// useSyncExternalStore.
+// slide, thumbnails in a byte-bounded LRU whose evicted bitmaps are closed (the ones the rail shows are never evicted).
+// Snapshots are immutable per change, for useSyncExternalStore.
 //
 // Worker time goes to what is on screen first. The open window streams in ("slides", the shown slide first); after
 // it, the rest of the render window is asked for one slide at a time, nearest first, and a move of the window stops
@@ -49,7 +49,7 @@ export interface PresentationStoreOptions {
 	readonly fontHost?: FontHost
 	// Renders kept and requested: the current slide ± this.
 	readonly renderWindow?: number
-	// Thumbnail bitmaps kept, in bytes (4 per pixel).
+	// Thumbnail bitmaps kept, in bytes (4 per pixel); what the rail shows is kept beyond it.
 	readonly thumbBytes?: number
 }
 
@@ -142,7 +142,10 @@ function documentFontHost(): FontHost | undefined {
 interface ThumbBatch {
 	readonly refs: SlideRef[]
 	readonly width: number
+	// The last change when it was asked.
+	readonly change: number
 	call?: Promise<void>
+	aborted?: boolean
 }
 
 function thumbBytes(bitmap: BitmapLike): number {
@@ -171,6 +174,10 @@ class Store implements PresentationStore {
 	// Recency order: the first entry is evicted first.
 	private readonly thumbs = new Map<SlideRef, PresentationThumb>()
 	private bytes = 0
+	// The slides of the latest thumbnail request, never evicted: the rail would ask for them again without end.
+	private shown: ReadonlySet<SlideRef> = new Set()
+	// The change that last touched each slide, until a thumbnail asked for after it arrives.
+	private readonly changedThumbs = new Map<SlideRef, number>()
 	private readonly renders = new Map<SlideRef, SlideRender>()
 	private readonly pendingRenders = new Set<SlideRef>()
 	// Renders a change made stale: shown until their next render arrives (an edit never blanks the slide), each with
@@ -187,10 +194,9 @@ class Store implements PresentationStore {
 	private inFlight: { readonly ref: SlideRef; readonly call: Promise<unknown> } | undefined = undefined
 	// The batch each pending thumbnail is in.
 	private readonly pendingThumbs = new Map<SlideRef, ThumbBatch>()
+	// The thumbnail calls not settled yet, aborted ones included, oldest first.
 	private readonly batches = new Set<ThumbBatch>()
 	private batch: ThumbBatch | undefined = undefined
-	// The width each pending thumbnail was asked at.
-	private readonly widths = new Map<SlideRef, number>()
 	// The slide kept beside the window (setPinned).
 	private pinned: SlideRef | undefined = undefined
 	// Deck index per slide ref, for the current slide list.
@@ -560,6 +566,7 @@ class Store implements PresentationStore {
 		for (const ref of event.slides) this.failedRenders.delete(ref)
 
 		for (const ref of event.slides) if (this.renders.has(ref) || this.pendingRenders.has(ref)) this.staleRenders.set(ref, change)
+		for (const ref of touched) this.changedThumbs.set(ref, change)
 
 		for (const [ref, thumb] of this.thumbs) {
 			if (!present.has(ref)) {
@@ -573,6 +580,7 @@ class Store implements PresentationStore {
 
 		for (const ref of this.renders.keys()) if (!present.has(ref)) this.renders.delete(ref)
 		for (const ref of this.staleRenders.keys()) if (!present.has(ref)) this.staleRenders.delete(ref)
+		for (const ref of this.changedThumbs.keys()) if (!present.has(ref)) this.changedThumbs.delete(ref)
 
 		const center = Math.min(this.snapshot.window, Math.max(0, slides.length - 1))
 
@@ -598,12 +606,31 @@ class Store implements PresentationStore {
 		thumb.bitmap.close()
 	}
 
+	// Drops the least recently used thumbnails the rail does not show while over budget; whether any went (the
+	// snapshot must then be replaced: it may not hold a closed bitmap).
+	private evictThumbs(): boolean {
+		let evicted = false
+
+		for (const [ref, thumb] of this.thumbs) {
+			if (this.bytes <= this.budget) break
+			if (this.shown.has(ref)) continue
+
+			this.removeThumb(ref, thumb)
+			evicted = true
+		}
+
+		return evicted
+	}
+
 	private addThumbs(items: readonly { readonly slide: SlideRef; readonly revision: number; readonly bitmap: BitmapLike }[]): void {
 		const present = this.indices
+		// The worker answers in order, an abort included: what arrives belongs to the oldest call not settled yet.
+		const asked = this.batches.values().next().value
 		let changed = false
 
 		for (const item of items) {
-			this.pendingThumbs.delete(item.slide)
+			// An aborted batch's late one leaves the slide pending in the batch asked since.
+			if (this.pendingThumbs.get(item.slide) === asked) this.pendingThumbs.delete(item.slide)
 
 			const known = this.thumbs.get(item.slide)
 
@@ -618,34 +645,39 @@ class Store implements PresentationStore {
 
 			if (known !== undefined) this.removeThumb(item.slide, known)
 
+			// Asked for before the slide's last change: shown, and asked for again.
+			const change = this.changedThumbs.get(item.slide)
+			const stale = change !== undefined && (asked === undefined || change > asked.change)
+
+			if (!stale) this.changedThumbs.delete(item.slide)
+
 			this.thumbs.set(item.slide, {
 				bitmap: item.bitmap,
 				revision: item.revision,
-				width: this.widths.get(item.slide) ?? item.bitmap.width,
-				stale: false
+				width: asked?.width ?? item.bitmap.width,
+				stale
 			})
-			this.widths.delete(item.slide)
 			this.bytes += thumbBytes(item.bitmap)
 			changed = true
 		}
 
-		for (const [ref, thumb] of this.thumbs) {
-			if (this.bytes <= this.budget) break
-
-			this.removeThumb(ref, thumb)
-		}
-
-		if (changed) this.set({ thumbs: new Map(this.thumbs) })
+		if (this.evictThumbs() || changed) this.set({ thumbs: new Map(this.thumbs) })
 	}
 
-	// `refs` are what the rail shows now, in the order they matter (the slides in view first). One batch is in flight
-	// at a time: a request that the batch in flight does not cover, or that leaves some of its slides behind, aborts it
-	// and asks again in the new order, so a fast scroll never queues thumbnails nobody sees ahead of the ones in view.
-	// The worker keeps the pictures it decoded, so what an abort cut short costs little the next time.
+	// `refs` are what the rail shows now, in the order they matter (the slides in view first; none: it closed). One
+	// batch is in flight at a time: a request that the batch in flight does not cover, or that leaves some of its slides
+	// behind, aborts it and asks again in the new order, so a fast scroll never queues thumbnails nobody sees ahead of
+	// the ones in view. The worker keeps the pictures it decoded, so what an abort cut short costs little the next time.
 	requestThumbnails = (refs: readonly SlideRef[], widthPx: number): void => {
 		const session = this.connection?.session
+		const shown = new Set(refs)
+
+		this.shown = shown
 
 		if (session === undefined || this.disposed || this.snapshot.info === undefined) return
+
+		// What the last request kept over the budget goes once the rail shows other slides.
+		if (this.evictThumbs()) this.set({ thumbs: new Map(this.thumbs) })
 
 		const width = Math.max(1, Math.round(widthPx))
 		const wanted: SlideRef[] = []
@@ -664,29 +696,27 @@ class Store implements PresentationStore {
 			wanted.push(ref)
 		}
 
-		const shown = new Set(refs)
 		const covered = wanted.every(ref => this.pendingThumbs.get(ref)?.width === width)
 		const stray = [...this.pendingThumbs.keys()].some(ref => !shown.has(ref))
 
 		if (covered && !stray) return
 
 		for (const batch of [...this.batches, ...(this.batch === undefined ? [] : [this.batch])]) {
+			if (batch.aborted === true) continue
+
+			batch.aborted = true
 			this.releaseBatch(batch)
 
 			if (batch.call !== undefined) this.connection?.abort?.(batch.call)
 		}
 
-		this.batches.clear()
 		this.batch = undefined
 
 		if (wanted.length === 0) return
 
-		const batch: ThumbBatch = { refs: wanted, width }
+		const batch: ThumbBatch = { refs: wanted, width, change: this.changes }
 
-		for (const ref of wanted) {
-			this.pendingThumbs.set(ref, batch)
-			this.widths.set(ref, width)
-		}
+		for (const ref of wanted) this.pendingThumbs.set(ref, batch)
 
 		this.batch = batch
 		queueMicrotask(() => {
@@ -697,10 +727,7 @@ class Store implements PresentationStore {
 	// Forgets the batch's slides still pending in it (they are asked for again when shown).
 	private releaseBatch(batch: ThumbBatch): void {
 		for (const ref of batch.refs) {
-			if (this.pendingThumbs.get(ref) === batch) {
-				this.pendingThumbs.delete(ref)
-				this.widths.delete(ref)
-			}
+			if (this.pendingThumbs.get(ref) === batch) this.pendingThumbs.delete(ref)
 		}
 	}
 
@@ -771,6 +798,7 @@ class Store implements PresentationStore {
 		for (const thumb of this.thumbs.values()) thumb.bitmap.close()
 
 		this.thumbs.clear()
+		this.changedThumbs.clear()
 		this.bytes = 0
 		this.renders.clear()
 

@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
-import { act } from "react"
+import { act, StrictMode, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { slideRef, type SlideRef } from "../core/presentation/model"
 import type { BitmapLike, PresentationEvent, PresentationSessionApi, SlideRender } from "../dom/presentation/protocol"
 import { presentationActions } from "../react/presentation/links"
 import { NotesPanel } from "../react/presentation/notes/NotesPanel"
+import { MasterRail } from "../react/presentation/rail/MasterRail"
 import { SlideRail } from "../react/presentation/rail/SlideRail"
 import { railKeyTarget } from "../react/shared/railWindow"
 import { SlideView, type SlidePainter } from "../react/presentation/SlideView"
@@ -152,15 +153,22 @@ describe("presentation store", () => {
 		const { fake, store } = openStore({ thumbBytes: bytes * 3 })
 
 		fake.emit({ type: "opened", info: openInfo(50) })
-		store.requestThumbnails([slideRef(10), slideRef(11), slideRef(12), slideRef(13)], 192)
+		store.requestThumbnails([slideRef(10), slideRef(11), slideRef(12)], 192)
 		await flush()
 
 		expect(fake.thumbnails).toHaveBeenCalledTimes(1)
-		expect(fake.thumbnails).toHaveBeenCalledWith([slideRef(10), slideRef(11), slideRef(12), slideRef(13)], 192)
+		expect(fake.thumbnails).toHaveBeenCalledWith([slideRef(10), slideRef(11), slideRef(12)], 192)
 
 		const items = [10, 11, 12, 13].map(n => ({ slide: slideRef(n), revision: 0, bitmap: new Bitmap() }))
 
-		fake.emit({ type: "thumbs", items })
+		fake.emit({ type: "thumbs", items: items.slice(0, 3) })
+		await flush()
+		expect(items.some(item => item.bitmap.closed)).toBe(false)
+
+		// The rail moved on.
+		store.requestThumbnails([slideRef(13)], 192)
+		await flush()
+		fake.emit({ type: "thumbs", items: items.slice(3) })
 		await flush()
 
 		// Over budget: the least recently used is closed.
@@ -191,6 +199,64 @@ describe("presentation store", () => {
 		store.dispose()
 		expect(Bitmap.open).toBe(0)
 		expect(fake.dispose).toHaveBeenCalledTimes(1)
+	})
+
+	it("never evicts a thumbnail the rail asked for last, and trims to the budget once it asks for others", async () => {
+		const { fake, store } = openStore({ thumbBytes: 192 * 108 * 4 * 3 })
+		const refs = [10, 11, 12, 13, 14].map(slideRef)
+		const items = refs.map(slide => ({ slide, revision: 0, bitmap: new Bitmap() }))
+		let shown = store.getSnapshot().thumbs
+
+		fake.thumbnails.mockReturnValue(new Promise(() => undefined))
+		fake.emit({ type: "opened", info: openInfo(50) })
+		// The rail asks again whenever the thumbnails change.
+		const unsubscribe = store.subscribe(() => {
+			const thumbs = store.getSnapshot().thumbs
+
+			if (thumbs === shown) return
+
+			shown = thumbs
+			queueMicrotask(() => store.requestThumbnails(refs, 192))
+		})
+
+		store.requestThumbnails(refs, 192)
+		await flush()
+
+		for (const item of items) {
+			fake.emit({ type: "thumbs", items: [item] })
+			await flush()
+		}
+
+		expect(fake.thumbnails).toHaveBeenCalledTimes(1)
+		expect([...store.getSnapshot().thumbs.keys()].sort()).toEqual(refs)
+		expect(Bitmap.open).toBe(5)
+		unsubscribe()
+
+		// Slides already held: nothing is asked for, yet what is off screen goes, from the snapshot too.
+		store.requestThumbnails([slideRef(10), slideRef(11)], 192)
+		await flush()
+
+		expect(fake.thumbnails).toHaveBeenCalledTimes(1)
+		expect([...store.getSnapshot().thumbs.keys()].sort()).toEqual([slideRef(10), slideRef(11), slideRef(14)])
+		expect([...store.getSnapshot().thumbs.values()].some(thumb => (thumb.bitmap as Bitmap).closed)).toBe(false)
+		expect(Bitmap.open).toBe(3)
+
+		// A rail that closes shows nothing, and what it held over the budget goes.
+		store.requestThumbnails(refs, 192)
+		await flush()
+		fake.emit({ type: "thumbs", items: [11, 12, 13].map(n => ({ slide: slideRef(n), revision: 0, bitmap: new Bitmap() })) })
+		expect(Bitmap.open).toBe(5)
+		store.requestThumbnails([], 192)
+		expect(Bitmap.open).toBe(3)
+		expect(store.getSnapshot().thumbs.size).toBe(3)
+
+		// One bitmap over the whole budget is not kept, asked for or not.
+		const huge = new Bitmap(1920, 1080)
+
+		fake.emit({ type: "thumbs", items: [{ slide: slideRef(10), revision: 1, bitmap: huge }] })
+		expect(huge.closed).toBe(true)
+		store.dispose()
+		expect(Bitmap.open).toBe(0)
 	})
 
 	it("asks again only for stale or missing thumbnails", async () => {
@@ -378,6 +444,47 @@ describe("presentation viewer components", () => {
 		const asked = requestThumbnails.mock.calls.at(-1)?.[0] as SlideRef[]
 
 		expect(asked.length).toBe(options.length)
+	})
+
+	it("lets go of its thumbnails when it closes, before the rail that takes its place asks for its own", () => {
+		const requestThumbnails = vi.fn((_refs: readonly SlideRef[], _widthPx: number) => undefined)
+		const levels = [{ ref: slideRef(5), kind: "master" as const, label: "Slide Master" }]
+		const common = {
+			thumbs: new Map<SlideRef, PresentationThumb>(),
+			aspect: 0.5625,
+			current: 0,
+			onSelect: () => undefined,
+			requestThumbnails,
+			label: "Slides"
+		}
+		const show = (rail: ReactNode): void => act(() => root.render(<StrictMode>{rail}</StrictMode>))
+		const last = (): readonly SlideRef[] | undefined => requestThumbnails.mock.calls.at(-1)?.[0]
+		const slides = (
+			<SlideRail
+				{...common}
+				slides={slideList(2)}
+				slideLabel={() => "Slide"}
+			/>
+		)
+
+		show(slides)
+		expect(last()).toEqual([slideRef(10), slideRef(11)])
+
+		requestThumbnails.mockClear()
+		show(
+			<MasterRail
+				{...common}
+				items={levels}
+			/>
+		)
+		expect(requestThumbnails.mock.calls[0]?.[0]).toEqual([])
+		expect(last()).toEqual([slideRef(5)])
+
+		show(null)
+		expect(last()).toEqual([])
+		show(slides)
+		show(null)
+		expect(last()).toEqual([])
 	})
 
 	it("dims hidden slides and names them, and keeps the current one mounted", () => {
@@ -615,6 +722,8 @@ describe("presentation viewer components", () => {
 
 		expect(hotspots).toHaveLength(1)
 		expect(hotspots[0]?.getAttribute("aria-label")).toBe("Go to slide 3")
+		expect(hotspots[0]?.tabIndex).toBe(0)
+		expect(hotspots[0]?.hasAttribute("aria-hidden")).toBe(false)
 
 		act(() => hotspots[0]?.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })))
 		expect(navigate).not.toHaveBeenCalled()
@@ -643,6 +752,10 @@ describe("presentation viewer components", () => {
 		)
 
 		const hotspot = host.querySelector<HTMLButtonElement>(".fo-slide-hotspot")
+
+		// A press without the modifier does nothing here: no tab stop, and nothing for a screen reader.
+		expect(hotspot?.getAttribute("tabindex")).toBe("-1")
+		expect(hotspot?.getAttribute("aria-hidden")).toBe("true")
 
 		act(() => hotspot?.click())
 		expect(navigate).not.toHaveBeenCalled()

@@ -887,11 +887,14 @@ function paint(render: Parameters<SlidePainter>[0], context: Parameters<SlidePai
 					.filter(part => part !== "")
 					.join(" ")
 
+				// The mask covers this box only, and the text copy in it is absolute: sized as the drawing is.
 				inner.style.cssText =
-					`transform-origin:0 0;transform:translate(0,${String(2 * h + finite(effect.distance))}px) scale(1,-1);` +
+					`width:${String(width)}px;height:${String(height)}px;transform-origin:0 0;transform:translate(0,${String(2 * h + finite(effect.distance))}px) scale(1,-1);` +
 					`mask-image:linear-gradient(to top,rgba(0,0,0,${String(effect.startAlpha)}) 0%,rgba(0,0,0,${String(effect.endAlpha)}) ${String(end)}%,transparent ${String(end)}%)` +
 					(filters === "" ? "" : `;filter:${filters}`)
 				mirror.setAttribute("aria-hidden", "true")
+				// A mask hides nothing from the pointer: what lies under the mirror stays clickable.
+				mirror.style.pointerEvents = "none"
 				fill(inner)
 				mirror.append(inner)
 				element.append(mirror)

@@ -9,7 +9,7 @@ import type { ActionTrigger, PresentationActionActivator } from "./links"
 // both themes, painted by the compositor it is given. Click actions get a focusable hotspot over their shape; hover
 // actions are never wired. Text links (paintPage's data-fo-link inside a layer's data-fo-layer) go through the
 // same action policy, judged on click. In the editor the selection layer lies over the slide, so a Mod+click is
-// matched to the link or hotspot under its point.
+// matched to the link or hotspot under its point; hotspots there take no focus.
 
 export interface SlidePaintContext {
 	readonly document: Document
@@ -528,6 +528,9 @@ export function SlideView({
 					className="fo-slide-hotspot"
 					data-fo-action={action.kind}
 					data-fo-hotspot={index}
+					// In the editor only a Mod+click follows it, found by its point: a key press there would do nothing.
+					tabIndex={mode === "edit" ? -1 : undefined}
+					aria-hidden={mode === "edit" ? true : undefined}
 					aria-label={
 						actionLabel?.(action, layer) ?? layer.alt ?? (action.kind === "url" ? action.href : layer.shape.id.toString())
 					}

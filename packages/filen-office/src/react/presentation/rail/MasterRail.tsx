@@ -3,6 +3,7 @@ import type { SlideRef } from "../../../core/presentation/model"
 import { PageRail, PageRailThumb } from "../../shared/pageRail"
 import type { PresentationThumb } from "../store"
 import { DEFAULT_THUMB_WIDTH } from "./SlideRail"
+import { useThumbnailRelease } from "./thumbnailRelease"
 
 // The Slide Master view's rail: each master (numbered) followed by its layouts, drawn smaller and set in under it, as
 // PowerPoint's master view lists them. The shared page rail (virtualized, keyboard navigation) with the slide rail's
@@ -47,6 +48,8 @@ export function MasterRail({
 	className,
 	onCommandKey
 }: MasterRailProps) {
+	useThumbnailRelease(requestThumbnails)
+
 	// Each master's number, by item index.
 	const numbers = new Map<number, number>()
 
