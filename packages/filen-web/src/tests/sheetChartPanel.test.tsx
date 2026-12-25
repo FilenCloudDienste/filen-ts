@@ -526,6 +526,11 @@ describe("chart editor choices", () => {
 				{ ...INFO.plots[0], type: "line", grouping: "standard" } as ChartInfo["plots"][number]
 			]).map(option => option.value)
 		).toEqual(["default", "ctr"])
+		// 3-D plots take none, pies aside.
+		expect(labelPositionOptions(INFO.plots.map(plot => ({ ...plot, threeD: true }))).map(option => option.value)).toEqual(["default"])
+		expect(
+			labelPositionOptions(INFO.plots.map(plot => ({ ...plot, type: "pie" as const, threeD: true }))).map(option => option.value)
+		).toEqual(["default", "bestFit", "ctr", "inEnd", "outEnd"])
 	})
 
 	it("names axes by where they sit and reads number fields", () => {

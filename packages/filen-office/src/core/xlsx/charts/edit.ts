@@ -98,9 +98,9 @@ export type SheetChartEdit =
 			readonly categories: string | null
 			readonly values: string
 	  }
-	// `series`: the series' place among the chart's series; `id`, when given, its c:idx as the editor read it, which
-	// names it instead (an edit sent before the editor saw the last one acts on the series it was meant for, or refuses
-	// once that series is gone).
+	// `series`: the series' place among the chart's series; `id`, when given, its c:idx as the editor read it. A series
+	// at that place with another c:idx is not the one meant: the c:idx then names it (an edit sent before the editor saw
+	// the last one acts on the series it was meant for, or refuses once that series is gone).
 	| { readonly kind: "series.remove"; readonly series: number; readonly id?: number }
 	| { readonly kind: "series.move"; readonly series: number; readonly to: number; readonly id?: number }
 	| {
@@ -389,8 +389,11 @@ const TARGET_ELEMENT: Readonly<Record<SheetChartType, string>> = {
 	radar: "radarChart"
 }
 
-// Where data labels may sit (ST_DLblPos), by plot (Excel's "Label Position" choices; others make Excel repair the file).
-export function labelPositions(type: ChartType, grouping: ChartGrouping | null): readonly ChartLabelPosition[] {
+// Where data labels may sit (ST_DLblPos), by plot (Excel's "Label Position" choices; others make Excel repair the file:
+// of the 3-D plots only pies take one, [MS-OI29500] 2.1.1456).
+export function labelPositions(type: ChartType, grouping: ChartGrouping | null, threeD = false): readonly ChartLabelPosition[] {
+	if (threeD && type !== "pie") return []
+
 	switch (type) {
 		case "column":
 		case "bar":
@@ -490,7 +493,8 @@ function richMarkup(context: Context, text: string, previous: number): string {
 	const lstStyle = reader.child(rich, D.A, "lstStyle")
 	const paragraph = reader.child(rich, D.A, "p")
 	const pPr = reader.child(paragraph, D.A, "pPr")
-	const rPr = reader.child(reader.child(paragraph, D.A, "r"), D.A, "rPr")
+	const run = reader.child(paragraph, D.A, "r")
+	const rPr = reader.child(run >= 0 ? run : reader.child(paragraph, D.A, "fld"), D.A, "rPr")
 	const head = `${bodyPr >= 0 ? raw(context, bodyPr) : "<a:bodyPr/>"}${lstStyle >= 0 ? raw(context, lstStyle) : "<a:lstStyle/>"}`
 	const paragraphProperties = pPr >= 0 ? raw(context, pPr) : "<a:pPr><a:defRPr/></a:pPr>"
 	const runProperties = rPr >= 0 ? raw(context, rPr) : '<a:rPr lang="en-US"/>'
@@ -581,30 +585,61 @@ function editLegend(context: Context, chart: number, position: ChartLegendPositi
 	setChild(context, legend, ORDER["legend"] ?? [], "legendPos", valElement(context, "legendPos", position))
 }
 
+// The c:dLbls when it holds settings of its own: one that only deletes the labels has none (CT_DLbls is a choice).
+function ownLabels(context: Context, node: number): number {
+	return chartChild(context, node, "delete") >= 0 ? -1 : node
+}
+
+function showsLabels(context: Context, node: number): boolean {
+	return ["showLegendKey", "showVal", "showCatName", "showSerName", "showPercent", "showBubbleSize"].some(local => {
+		const flag = chartChild(context, node, local)
+
+		return flag >= 0 && context.reader.bool(flag, "val", true)
+	})
+}
+
 // Data labels (CT_DLbls) showing what `labels` asks, the labels of single points, their number format, shape and text
-// properties kept.
-function labelsMarkup(context: Context, node: number, labels: ChartLabels, pie: boolean): string {
+// properties, legend key, separator and leader lines kept. New labels of a series take all but the single points' from
+// the plot's (`plotLabels`), which they stand in for.
+function labelsMarkup(
+	context: Context,
+	node: number,
+	labels: ChartLabels,
+	pie: boolean,
+	positioned: boolean,
+	plotLabels: number = -1
+): string {
 	let kept = ""
 
 	if (node >= 0) {
 		checkExtensions(context, node, "data labels")
 
-		for (const local of ["dLbl", "numFmt", "spPr", "txPr"])
-			for (const child of context.reader.children(node, D.C, local)) kept += raw(context, child)
+		for (const child of context.reader.children(node, D.C, "dLbl"))
+			kept += positioned ? raw(context, child) : withoutPositions(context, child)
 	}
 
-	const position = labels.position === null ? "" : valElement(context, "dLblPos", labels.position)
+	const own = ownLabels(context, node)
+	const source = own >= 0 ? own : ownLabels(context, plotLabels)
+
+	for (const local of ["numFmt", "spPr", "txPr"]) kept += keptChildren(context, source, local)
+
+	const position = labels.position === null || !positioned ? "" : valElement(context, "dLblPos", labels.position)
 	const flags =
-		valElement(context, "showLegendKey", 0) +
+		(keptChildren(context, source, "showLegendKey") || valElement(context, "showLegendKey", 0)) +
 		valElement(context, "showVal", labels.value ? 1 : 0) +
 		valElement(context, "showCatName", labels.category ? 1 : 0) +
 		valElement(context, "showSerName", labels.series ? 1 : 0) +
 		valElement(context, "showPercent", pie && labels.percent ? 1 : 0) +
 		valElement(context, "showBubbleSize", 0)
-	const leader = pie ? valElement(context, "showLeaderLines", 1) : ""
-	const extension = node < 0 ? -1 : chartChild(context, node, "extLst")
+	// Labels already shown without c:showLeaderLines have none: only a pie's new labels get them.
+	const leader =
+		keptChildren(context, source, "showLeaderLines") ||
+		(pie && !showsLabels(context, source) ? valElement(context, "showLeaderLines", 1) : "")
 
-	return `<${context.c}dLbls>${kept}${position}${flags}${leader}${extension >= 0 ? raw(context, extension) : ""}</${context.c}dLbls>`
+	return (
+		`<${context.c}dLbls>${kept}${position}${flags}${keptChildren(context, source, "separator")}${leader}` +
+		`${keptChildren(context, source, "leaderLines")}${keptChildren(context, node, "extLst")}</${context.c}dLbls>`
+	)
 }
 
 function hiddenLabelsMarkup(context: Context): string {
@@ -651,27 +686,36 @@ function editLabels(context: Context, plots: readonly number[], labels: ChartLab
 
 		const { type, grouping } = plotType(context, plot)
 
-		if (labels !== null && labels.position !== null && !labelPositions(type, grouping).includes(labels.position))
+		const pie = type === "pie" || type === "doughnut"
+		// A 3-D plot other than a pie takes no position. One asked for is left out rather than refused: a chart may hold
+		// one already, and the editor sends it back with every other change to the labels.
+		const positioned = !element.includes("3D") || type === "pie"
+
+		if (positioned && labels !== null && labels.position !== null && !labelPositions(type, grouping).includes(labels.position))
 			refuse("label position")
 
-		const pie = type === "pie" || type === "doughnut"
+		const own = chartChild(context, plot, "dLbls")
 
 		for (const series of context.reader.children(plot, D.C, "ser")) {
 			checkExtensions(context, series, "series")
 
 			const existing = chartChild(context, series, "dLbls")
 
-			setChild(context, series, seriesOrder, "dLbls", labels === null ? null : labelsMarkup(context, existing, labels, pie))
+			setChild(
+				context,
+				series,
+				seriesOrder,
+				"dLbls",
+				labels === null ? null : labelsMarkup(context, existing, labels, pie, positioned, own)
+			)
 		}
-
-		const own = chartChild(context, plot, "dLbls")
 
 		setChild(
 			context,
 			plot,
 			order,
 			"dLbls",
-			labels === null ? (own < 0 ? null : hiddenLabelsMarkup(context)) : labelsMarkup(context, own, labels, pie)
+			labels === null ? (own < 0 ? null : hiddenLabelsMarkup(context)) : labelsMarkup(context, own, labels, pie, positioned)
 		)
 	}
 }
@@ -798,10 +842,10 @@ function seriesOf(
 	all: readonly { plot: number; series: number }[],
 	edit: { readonly series: number; readonly id?: number }
 ): { plot: number; series: number } {
-	const found =
-		edit.id === undefined
-			? all[edit.series]
-			: all.find(({ series }) => context.reader.number(chartChild(context, series, "idx"), "val", -1) === edit.id)
+	const { id } = edit
+	const at = all[edit.series]
+	const named = (entry: { series: number }): boolean => context.reader.number(chartChild(context, entry.series, "idx"), "val", -1) === id
+	const found = id === undefined || (at !== undefined && named(at)) ? at : all.find(named)
 
 	return found ?? refuse("series")
 }
@@ -894,22 +938,23 @@ function addSeries(context: Context, plots: readonly number[], plot: number, edi
 	else insertChild(context, plot, order, "ser", series)
 }
 
-// A series' markup with its c:order set to `order`.
-function withOrder(context: Context, series: number, order: number): string {
+// An element's markup with its `local` child's value set, as written when it has none.
+function withVal(context: Context, element: number, local: string, value: number): string {
 	const document = context.document
-	const node = chartChild(context, series, "order")
-	const bytes = document.raw(series)
+	const node = chartChild(context, element, local)
+	const bytes = document.raw(element)
 
 	if (node < 0) return decodeUtf8(bytes)
 
-	const start = document.start(series)
+	const start = document.start(element)
 	const before = decodeUtf8(bytes.subarray(0, document.start(node) - start))
 	const after = decodeUtf8(bytes.subarray(document.end(node) - start))
 
-	return `${before}${valElement(context, "order", order)}${after}`
+	return `${before}${valElement(context, local, value)}${after}`
 }
 
-function moveSeries(context: Context, plot: number, from: number, to: number): void {
+// The plot's series in their new order.
+function moveSeries(context: Context, plot: number, from: number, to: number): readonly number[] {
 	const list = context.reader.children(plot, D.C, "ser")
 
 	if (to < 0 || to >= list.length) refuse("series position")
@@ -926,7 +971,102 @@ function moveSeries(context: Context, plot: number, from: number, to: number): v
 	list.forEach((slot, position) => {
 		const series = moved[position]
 
-		if (series !== undefined) context.editor.replace(slot, withOrder(context, series, orders[position] ?? position))
+		if (series !== undefined) context.editor.replace(slot, withVal(context, series, "order", orders[position] ?? position))
+	})
+
+	return moved
+}
+
+// --- Legend entries ---
+
+// A series as the legend lists it: its node and its trendlines', -1 for what an edit adds.
+interface LegendSeries {
+	readonly node: number
+	readonly trendlines: readonly number[]
+}
+
+function legendSeries(context: Context, plot: number): readonly LegendSeries[] {
+	const reader = context.reader
+
+	return reader
+		.children(plot, D.C, "ser")
+		.map((node, position) => {
+			const idx = reader.number(chartChild(context, node, "idx"), "val", position)
+
+			return {
+				node,
+				order: reader.number(chartChild(context, node, "order"), "val", idx),
+				trendlines: reader.children(node, D.C, "trendline")
+			}
+		})
+		.sort((a, b) => a.order - b.order)
+}
+
+// Whether the legend names a plot's points or value bands rather than its `count` series.
+function listsPoints(context: Context, plot: number, count: number): boolean {
+	const element = context.reader.local(plot)
+	const kind = SERIES_KIND[element]
+
+	if (kind === "pie" || element === "surfaceChart" || element === "surface3DChart") return true
+	if (count !== 1 || (kind !== "bar" && element !== "bubbleChart")) return false
+
+	const vary = chartChild(context, plot, "varyColors")
+
+	return vary >= 0 && context.reader.bool(vary, "val", true)
+}
+
+// A c:legendEntry names its entry by place: the series, plot by plot, each plot's by c:order, then the trendlines. With
+// `plot`'s series changed by `change`, every entry follows what it names and goes with it. Entries that name points stay
+// as written; all go when the legend turns from points to series or back, as they name nothing it lists any more.
+// `toPoints`: whether the legend names `plot`'s points once changed, when its kind changes with it.
+function renumberLegend(
+	context: Context,
+	chart: number,
+	plots: readonly number[],
+	plot: number,
+	change: (series: readonly LegendSeries[]) => readonly LegendSeries[],
+	toPoints?: boolean
+): void {
+	const reader = context.reader
+	const entries = reader.children(chartChild(context, chart, "legend"), D.C, "legendEntry")
+
+	if (entries.length === 0) return
+
+	const before = plots.map(node => ({ plot: node, series: legendSeries(context, node) }))
+	const after = before.map(entry => (entry.plot === plot ? { plot, series: change(entry.series) } : entry))
+	const nodesIn = (lists: typeof before): number[] => {
+		const series = lists.flatMap(entry => entry.series)
+
+		return [...series.map(entry => entry.node), ...series.flatMap(entry => entry.trendlines)]
+	}
+	const points = before.some(entry => listsPoints(context, entry.plot, entry.series.length))
+	const pointsAfter = after.some(entry =>
+		entry.plot === plot && toPoints !== undefined ? toPoints : listsPoints(context, entry.plot, entry.series.length)
+	)
+	const switched = points !== pointsAfter
+
+	if (points && !switched) return
+
+	const was = nodesIn(before)
+	const now = nodesIn(after)
+	const kept: { place: number; markup: string }[] = []
+
+	for (const entry of switched ? [] : entries) {
+		const place = reader.number(chartChild(context, entry, "idx"), "val", -1)
+		const node = was[place]
+		// One past the last entry stays past it.
+		const next = node !== undefined ? now.indexOf(node) : place < 0 ? place : place + now.length - was.length
+
+		if (node === undefined || next >= 0)
+			kept.push({ place: next, markup: next < 0 ? raw(context, entry) : withVal(context, entry, "idx", next) })
+	}
+
+	kept.sort((a, b) => a.place - b.place)
+	entries.forEach((entry, slot) => {
+		const next = kept[slot]
+
+		if (next === undefined) context.editor.remove(entry)
+		else context.editor.replace(entry, next.markup)
 	})
 }
 
@@ -1445,12 +1585,24 @@ function withoutPositions(context: Context, node: number): string {
 	return out + decodeUtf8(bytes.subarray(at))
 }
 
+// The c:errBars a series converted to the kind `to` takes: x bars mean nothing off a scatter plot, and a bar or line
+// series holds one c:errBars (CT_BarSer, CT_LineSer).
+function convertedErrorBars(context: Context, series: number, from: string, to: string): readonly number[] {
+	const isX = (node: number): boolean => val(context.reader, node, "errDir") === "x"
+	const all = context.reader.children(series, D.C, "errBars")
+	const bars = from === "scatter" && to !== "scatter" ? all.filter(node => !isX(node)) : all
+
+	return bars.length > 1 && (to === "bar" || to === "line") ? [bars.find(node => !isX(node)) ?? bars[0] ?? -1] : bars
+}
+
 // `sameFamily`: the series stay areas of colour, or lines and points (their spPr and points' colours keep their sense).
 function convertSeries(context: Context, series: number, from: string, to: string, stacked: boolean, sameFamily: boolean): string {
 	const order = SERIES_ORDER[to] ?? []
 	const parts = new Map<string, string[]>()
 
 	checkExtensions(context, series, "series")
+
+	const errorBars = convertedErrorBars(context, series, from, to)
 
 	for (const child of children(context, series)) {
 		if (context.reader.group(child) !== D.C) refuse("series markup")
@@ -1468,6 +1620,7 @@ function convertSeries(context: Context, series: number, from: string, to: strin
 
 		if (!sameFamily && (local === "spPr" || local === "dPt")) continue
 		if (local === "trendline" && stacked) continue
+		if (local === "errBars" && !errorBars.includes(child)) continue
 		if (local === "dLbls") markup = withoutPositions(context, child)
 
 		const list = parts.get(local) ?? []
@@ -1475,6 +1628,10 @@ function convertSeries(context: Context, series: number, from: string, to: strin
 		list.push(markup)
 		parts.set(local, list)
 	}
+
+	// Excel smooths a line or scatter series without c:smooth.
+	if ((to === "line" || to === "scatter") && from !== "line" && from !== "scatter" && !parts.has("smooth"))
+		parts.set("smooth", [valElement(context, "smooth", 0)])
 
 	let out = ""
 
@@ -1569,6 +1726,7 @@ const SWAP: Readonly<Record<string, string>> = { b: "l", l: "b", t: "r", r: "t" 
 
 function editType(
 	context: Context,
+	chart: number,
 	plotArea: number,
 	plots: readonly number[],
 	index: number,
@@ -1617,7 +1775,11 @@ function editType(
 	// A radar plot keeps its style when it stays one; a new plot's style is written below.
 	const filledTo = target === element ? filledFrom : FILLED_PLOTS.has(target)
 	const seriesMarkup = series.map(node => convertSeries(context, node, from, to, stacked, filledFrom === filledTo)).join("")
-	const axisIds = reader.children(plot, D.C, "axId").map(node => reader.number(node, "val", -1))
+	// The category and value axes: a 3-D plot may name a third, 0 where it has none.
+	const axisIds = reader
+		.children(plot, D.C, "axId")
+		.slice(0, 2)
+		.map(node => reader.number(node, "val", -1))
 	const allAxes = axisNodes(reader, plotArea)
 	const byId = new Map(allAxes.map(axis => [reader.number(chartChild(context, axis, "axId"), "val", -1), axis] as const))
 	const needsAxes = to !== "pie"
@@ -1626,8 +1788,8 @@ function editType(
 	if (needsAxes) {
 		const taken = new Set(byId.keys())
 
-		if (axisIds.length >= 2 && axisIds.every(id => byId.has(id))) {
-			ids = axisIds.slice(0, 2)
+		if (axisIds.length === 2 && axisIds.every(id => byId.has(id))) {
+			ids = axisIds
 
 			const [first, second] = ids.map(id => byId.get(id) ?? -1)
 			const fromDirection = from === "bar" && val(reader, plot, "barDir") === "bar" ? "bar" : "column"
@@ -1722,6 +1884,18 @@ function editType(
 		`<${c}${target}>${head}${seriesMarkup}${labels}${tail}${axes}${extension >= 0 ? raw(context, extension) : ""}</${c}${target}>`
 	)
 
+	// Only a pie names its points: every other plot is written without varying colours.
+	const trendlines = !stacked && (SERIES_ORDER[to] ?? []).includes("trendline")
+
+	renumberLegend(
+		context,
+		chart,
+		plots,
+		plot,
+		list => (trendlines ? list : list.map(entry => ({ node: entry.node, trendlines: [] }))),
+		to === "pie"
+	)
+
 	// Axes no plot refers to any more go.
 	const used = new Set<number>(ids)
 
@@ -1776,22 +1950,28 @@ export function applyChartEdit(document: XmlDocument, edit: SheetChartEdit, host
 			break
 		}
 		case "type":
-			editType(context, plotArea, plots, edit.plot, edit.type, edit.grouping)
+			editType(context, chart, plotArea, plots, edit.plot, edit.type, edit.grouping)
 			break
-		case "series.add":
-			addSeries(context, plots, plots[edit.plot] ?? refuse("plot"), edit)
+		case "series.add": {
+			const plot = plots[edit.plot] ?? refuse("plot")
+
+			addSeries(context, plots, plot, edit)
+			renumberLegend(context, chart, plots, plot, series => [...series, { node: -1, trendlines: [] }])
 			break
+		}
 		case "series.remove": {
 			const found = seriesOf(context, all, edit)
 
 			context.editor.remove(found.series)
+			renumberLegend(context, chart, plots, found.plot, series => series.filter(entry => entry.node !== found.series))
 			break
 		}
 		case "series.move": {
 			const found = seriesOf(context, all, edit)
 			const inPlot = reader.children(found.plot, D.C, "ser")
+			const moved = moveSeries(context, found.plot, inPlot.indexOf(found.series), edit.to)
 
-			moveSeries(context, found.plot, inPlot.indexOf(found.series), edit.to)
+			renumberLegend(context, chart, plots, found.plot, series => moved.flatMap(node => series.filter(entry => entry.node === node)))
 			break
 		}
 		case "series.set": {
@@ -1808,8 +1988,16 @@ export function applyChartEdit(document: XmlDocument, edit: SheetChartEdit, host
 		}
 		case "series.trendline": {
 			const found = seriesOf(context, all, edit)
+			const has = chartChild(context, found.series, "trendline") >= 0
 
 			editTrendline(context, found.plot, found.series, edit.trendline)
+
+			// Set in place, a trendline keeps its legend entry.
+			if (has !== (edit.trendline !== null))
+				renumberLegend(context, chart, plots, found.plot, series =>
+					series.map(entry => (entry.node === found.series ? { node: entry.node, trendlines: has ? [] : [-1] } : entry))
+				)
+
 			break
 		}
 		case "series.errorBars": {

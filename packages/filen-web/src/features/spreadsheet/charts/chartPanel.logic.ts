@@ -100,7 +100,7 @@ export function labelPositionOptions(
 	let shared: readonly ChartLabelPosition[] | null = null
 
 	for (const plot of plots) {
-		const allowed = labelPositions(plot.type, plot.grouping)
+		const allowed = labelPositions(plot.type, plot.grouping, plot.threeD)
 
 		shared = shared === null ? allowed : shared.filter(position => allowed.includes(position))
 	}
