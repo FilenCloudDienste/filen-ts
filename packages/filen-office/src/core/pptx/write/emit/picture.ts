@@ -1,3 +1,4 @@
+import { PICTURE_EXTENSIONS } from "../../../drawingml/picture"
 import { insertedImage, insertedImageWritten, pictureFillOf, type PictureFill } from "../../../presentation/edit/apply/picture"
 import { adjustXml } from "../../../presentation/render/markup"
 import { refused, type ColorModel, type EdgeFractions, type Refused, type ShapeNode } from "../../../presentation/model"
@@ -6,20 +7,23 @@ import { isRefused } from "../../../presentation/refusal"
 import type { Relationships } from "../../../opc/index"
 import type { DeckTally } from "../../../presentation/budget"
 import type { XmlDocument } from "../../../xml/index"
-import { readBlipFill, readColor } from "../../read/drawing"
+import { readBlipFill, readColor, svgBlip } from "../../read/drawing"
 import { G, partReader, type PartReader } from "../../read/xml"
 import type { EmitPiece, EmitResult, PptxEmitFamily } from "../types"
 import {
 	IMAGE_RELATIONSHIP,
 	Pieces,
 	attr,
-	lineMarkup,
+	childElements,
+	endTag,
 	newCNvPr,
 	readerOf,
 	shapeElement,
 	sourceNode,
+	spPrXml,
+	startTag,
+	styleXml,
 	unmodeledAttributes,
-	xfrmXml,
 	type EmitContext
 } from "./shape"
 
@@ -27,7 +31,8 @@ import {
 // family's (its p:blipFill kept as source). A typed fill (an edit: crop, adjustments, another image) writes
 // p:blipFill from the model: a:blip naming the image's part (an inserted image added as a new part here), its
 // adjustments, a:srcRect and a:stretch or a:tile; what the model does not hold of the source a:blip (its other
-// effects, its extension list: a:svgBlip, a:imgProps) stays. A picture an op made is written whole.
+// effects, its extension list) stays, but for the extensions about its image (asvg:svgBlip, a14:imgProps) once the
+// fill shows another one. A picture an op made is written whole.
 
 const ROTATION: ReadonlySet<string> = new Set(["rotWithShape"])
 const ADJUST_LOCALS: ReadonlySet<string> = new Set(["lum", "grayscl", "biLevel", "duotone", "alphaModFix"])
@@ -54,6 +59,35 @@ export function imageId(context: EmitContext, fill: Pick<PictureFill, "part" | "
 	return context.parts.relate(written.part, IMAGE_RELATIONSHIP)
 }
 
+// Whether the fill shows another image than the source a:blip (its r:embed, else its svgBlip's, as readBlipFill reads
+// it).
+function otherImage(context: EmitContext, r: PartReader, blip: number, fill: PictureFill): boolean {
+	if (fill.inserted !== undefined) return true
+
+	const id = r.rel(blip, "embed") ?? r.rel(svgBlip(r, blip), "embed")
+
+	if (id === undefined || fill.part === undefined) return false
+
+	const relationships = context.relationships
+	const name = relationships?.byId(id)?.partName
+	const part = relationships === undefined ? context.parts.target(id) : name === undefined ? undefined : `/${name}`
+
+	return part !== undefined && part !== fill.part
+}
+
+// The extension list of a blip whose image is another one now, without the extensions about the image it had.
+function keptExtensions(context: EmitContext, r: PartReader, list: number, out: Pieces): void {
+	const kept = childElements(r.document, list).filter(ext => !PICTURE_EXTENSIONS.has(r.attr(ext, "uri") ?? ""))
+
+	if (kept.length === 0) return
+
+	out.append([startTag(context, list)])
+
+	for (const ext of kept) out.hole(ext)
+
+	out.text(endTag(context, list))
+}
+
 // p:blipFill of a typed fill; `source` the source p:blipFill (its a:blip's other children and attributes kept).
 export function blipFillXml(context: EmitContext, fill: PictureFill, source: number): readonly EmitPiece[] | Refused {
 	const r = readerOf(context)
@@ -72,13 +106,18 @@ export function blipFillXml(context: EmitContext, fill: PictureFill, source: num
 		`<a:blip r:embed="${id}"${unmodeledAttributes(context, blip, new Set(["r:embed", "r:link"])).replace(/ r:(?:embed|link)="[^"]*"/gu, "")}>`
 	)
 
+	const replaced = r !== undefined && blip >= 0 && otherImage(context, r, blip, fill)
+
 	for (let child = blip < 0 || r === undefined ? -1 : r.first(blip); child >= 0 && r !== undefined; child = r.next(child)) {
 		const adjusting = r.group(child) === G.A && ADJUST_LOCALS.has(r.local(child))
 
 		// The model's adjustments go before the source's other effects and its extension list.
 		if (adjust !== undefined && adjusting) continue
-		if (r.local(child) === "extLst" && adjust !== undefined) out.text(adjust).hole(child)
-		else out.hole(child)
+		if (r.local(child) === "extLst") {
+			if (adjust !== undefined) out.text(adjust)
+			if (replaced) keptExtensions(context, r, child, out)
+			else out.hole(child)
+		} else out.hole(child)
 	}
 
 	if (adjust !== undefined && (blip < 0 || r?.child(blip, G.A, "extLst") === -1)) out.text(adjust)
@@ -101,6 +140,18 @@ export function blipFillXml(context: EmitContext, fill: PictureFill, source: num
 	return out.text("</p:blipFill>").out
 }
 
+// The p:spPr (and p:style) of a new p:pic: its box, outline, line and effects as a new p:sp's, without its picture fill
+// (p:blipFill's). It is written as no placeholder, so its outline is a rectangle unless it has one.
+export function newPictureProps(context: EmitContext, shape: ShapeNode): readonly EmitPiece[] | Refused {
+	const { ph: _ph, ...bare } = shape
+	const { fill: _fill, ...props } = shape.props ?? {}
+	const spPr = spPrXml(context, { ...bare, props }, "p:spPr", -1, undefined)
+
+	if (!(spPr instanceof Pieces)) return spPr
+
+	return (shape.style === undefined ? spPr : spPr.text(styleXml(shape.style))).out
+}
+
 function newPicture(context: EmitContext, shape: ShapeNode, fill: PictureFill): EmitResult {
 	if (shape.xfrm === undefined) return refused("unsupported", "A new picture without a box")
 
@@ -108,9 +159,9 @@ function newPicture(context: EmitContext, shape: ShapeNode, fill: PictureFill): 
 
 	if (!Array.isArray(blipFill)) return blipFill as Refused
 
-	const ln = shape.props?.ln === undefined ? "" : lineMarkup(context, shape.props.ln)
+	const spPr = newPictureProps(context, shape)
 
-	if (typeof ln !== "string") return ln
+	if (isRefused(spPr)) return spPr
 
 	const cNvPr = newCNvPr(context, shape)
 
@@ -121,7 +172,8 @@ function newPicture(context: EmitContext, shape: ShapeNode, fill: PictureFill): 
 		.append(cNvPr)
 		.text('<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>')
 		.append(blipFill as readonly EmitPiece[])
-		.text(`<p:spPr>${xfrmXml("a:xfrm", shape.xfrm, false)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${ln}</p:spPr></p:pic>`)
+		.append(spPr)
+		.text("</p:pic>")
 		.markup()
 }
 

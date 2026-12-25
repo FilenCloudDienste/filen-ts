@@ -9,21 +9,24 @@ import {
 	writeZip,
 	type ByteSink,
 	type ByteSource,
+	type PartBytes,
 	type ZipChanges
 } from "../../opc/index"
 import { arrivalChecked, checkedItems, IN_MEMORY_LIMIT } from "../../pptx/write/save"
 import type { PptxSaveOptions, PptxSaveOutcome, PptxSnapshot } from "../../pptx/write/types"
+import { sizeStateOf, type SizeState } from "../../presentation/edit/apply/design"
 import { noteIssuedNames } from "../../presentation/issuedNames"
 import { mediaDropped, noteRestoredMedia } from "../../presentation/restoredMedia"
 import { PresentationError, refused, type Deck, type Refused, type SlideNode, type SlideRef } from "../../presentation/model"
-import { Namespaces, NodeKind, XmlError, decodeUtf8, parseXml } from "../../xml/index"
+import { Namespaces, NodeKind, XmlError, decodeCharacterData, decodeUtf8, encodeUtf8, parseXml } from "../../xml/index"
 import { concatBytes } from "../../xml/bytes"
 import { openOdp, type HeldEntry, type OdpOpen, type OdpParts } from "../read/document"
 import { packagePart } from "../read/fills"
-import { notesDiffer, slideDiffers } from "./meaning"
+import { odpMasterName } from "./emit/design"
+import { notesDiffer, scaledTolerance, slideDiffers } from "./meaning"
 import { withManifestEntries, withoutManifestEntries } from "./manifestPrune"
 import { odpSplice, sameCopied, type OdpSaveInput, type OdpSplice } from "./splice"
-import type { PageBaseline } from "./source"
+import type { SavedPage } from "./source"
 import { isRefused } from "../../presentation/refusal"
 
 // Saving an ODP deck into its own source (§1.5.4): the splice (splice.ts) at revision R, proof gate 2, then the zip.
@@ -48,6 +51,8 @@ export interface OdpSnapshot extends PptxSnapshot {
 	// back against these, not against the deck, which an edit made since may have changed (the next save writes that).
 	readonly expected: ReadonlyMap<SlideRef, { readonly node: SlideNode; readonly notes: SlideNode | undefined }>
 	readonly order: readonly SlideRef[]
+	// What scaled size changes let the pages' text differ by (scaledTolerance), as the pages were written.
+	readonly within: number | undefined
 }
 
 // A model value as it is now: objects and arrays copied, byte arrays (never edited in place) shared.
@@ -88,14 +93,19 @@ export async function odpSnapshot(input: OdpSaveInput): Promise<OdpSnapshot | Re
 		path => heldOdpObject(input.deck, path)
 	)
 
+	const size = sizeStateOf(input.deck)
 	const splice = await odpSplice(input)
 
 	if (isRefused(splice)) return splice
 
 	const replacedNames = new Set(splice.replace.map(change => change.name))
 	// Entries this session wrote that nothing reaches any more (dom/presentation/prune.ts), and their manifest entries,
-	// but those the content.xml and styles.xml this save writes name (a page copied as the package has it).
-	const proposed = (input.prune ?? []).filter(name => !replacedNames.has(name) && archive.entries.some(entry => entry.name === name))
+	// but those the content.xml and styles.xml this save writes name (a page copied as the package has it). A save that
+	// writes neither leaves them to the next one that does.
+	const proposed =
+		splice.content === undefined
+			? []
+			: (input.prune ?? []).filter(name => !replacedNames.has(name) && archive.entries.some(entry => entry.name === name))
 	const media = await releasedMedia(
 		input,
 		splice,
@@ -139,6 +149,14 @@ export async function odpSnapshot(input: OdpSaveInput): Promise<OdpSnapshot | Re
 	for (const entry of back) noteRestoredMedia(input.deck, entry.name)
 
 	const add = [...splice.add, ...back.map(entry => ({ name: entry.name, bytes: entry.bytes }))]
+	const lost = lostPicture(
+		replace.find(change => change.name === "styles.xml")?.bytes,
+		parts.sheet.stylesDocument?.bytes,
+		name => add.some(entry => entry.name === name) || (!prune.includes(name) && archive.entries.some(entry => entry.name === name))
+	)
+
+	if (lost !== undefined) return refused("proofFailed", `styles.xml names ${lost}, which the package lacks`)
+
 	const changes: ZipChanges = { replace, add, ...(prune.length === 0 ? {} : { remove: prune }) }
 	const copies = archive.entries.length - replace.length - prune.length
 
@@ -155,6 +173,13 @@ export async function odpSnapshot(input: OdpSaveInput): Promise<OdpSnapshot | Re
 	}
 
 	const order = [...input.deck.slides]
+	// One not parsed is listed where styles.xml has its master page; a deck read without any has one of no name.
+	const masterName = (ref: SlideRef, index: number): string | undefined => {
+		const name = odpMasterName(input.deck, ref, parts.stylesFragment)
+
+		return name ?? (input.deck.nodes.get(ref)?.synthetic === true ? undefined : parts.sheet.masterOrder[index])
+	}
+	const masters = new Map(input.deck.masters.map((ref, index) => [masterName(ref, index) ?? "", ref]))
 	let orders = snapshotOrders.get(input.deck)
 
 	if (orders === undefined) {
@@ -162,7 +187,7 @@ export async function odpSnapshot(input: OdpSaveInput): Promise<OdpSnapshot | Re
 		snapshotOrders.set(input.deck, orders)
 	}
 
-	orders.set(splice.revision, { order, baselines: splice.baselines })
+	orders.set(splice.revision, { order, masters, baselines: splice.baselines, size })
 
 	return {
 		revision: splice.revision,
@@ -173,7 +198,8 @@ export async function odpSnapshot(input: OdpSaveInput): Promise<OdpSnapshot | Re
 		deck: input.deck,
 		changed: [...input.changes.parts.keys()],
 		expected,
-		order
+		order,
+		within: scaledTolerance(input.deck)
 	}
 }
 
@@ -182,7 +208,16 @@ export async function odpSnapshot(input: OdpSaveInput): Promise<OdpSnapshot | Re
 // snapshot), with the nodes it saved them from. Kept until a commit at that revision or a later one lands.
 const snapshotOrders = new WeakMap<
 	Deck,
-	Map<number, { readonly order: readonly SlideRef[]; readonly baselines: ReadonlyMap<SlideRef, PageBaseline> }>
+	Map<
+		number,
+		{
+			readonly order: readonly SlideRef[]
+			// By the name of their master page.
+			readonly masters: ReadonlyMap<string, SlideRef>
+			readonly baselines: ReadonlyMap<SlideRef, SavedPage>
+			readonly size: SizeState
+		}
+	>
 >()
 
 // The slides the deck's snapshot at `revision` wrote, page by page (what the rebase onto that save's file binds its
@@ -191,10 +226,20 @@ export function snapshotSlideOrder(deck: Deck, revision: number): readonly Slide
 	return snapshotOrders.get(deck)?.get(revision)?.order
 }
 
+// The deck's masters as its snapshot at `revision` wrote them, by the name of their master page.
+export function snapshotMasters(deck: Deck, revision: number): ReadonlyMap<string, SlideRef> | undefined {
+	return snapshotOrders.get(deck)?.get(revision)?.masters
+}
+
 // The nodes, at their revisions, the deck's snapshot at `revision` saved its parsed pages from (the baselines of the
 // reading of that save's file).
-export function snapshotBaselines(deck: Deck, revision: number): ReadonlyMap<SlideRef, PageBaseline> | undefined {
+export function snapshotBaselines(deck: Deck, revision: number): ReadonlyMap<SlideRef, SavedPage> | undefined {
 	return snapshotOrders.get(deck)?.get(revision)?.baselines
+}
+
+// What size changes had made of the deck when its snapshot at `revision` was taken.
+export function snapshotSizeState(deck: Deck, revision: number): SizeState | undefined {
+	return snapshotOrders.get(deck)?.get(revision)?.size
 }
 
 // The revision of the deck's latest snapshot still kept (a caller that does not say which save's file it rebases
@@ -269,7 +314,7 @@ export function hasHeldOdpMedia(deck: Deck): boolean {
 	return (heldMedia.get(deck)?.size ?? 0) > 0
 }
 
-// Lets go of held media no step the history names any more.
+// Lets go of held media nothing names any more (`named`: by the history's steps and the markup live shapes read from).
 export function keepHeldOdpMedia(deck: Deck, named: ReadonlySet<string>): void {
 	const held = heldMedia.get(deck)
 
@@ -402,6 +447,23 @@ function unnamed(names: readonly string[], splice: OdpSplice, parts: OdpParts): 
 	return names.filter(name => !texts.some(text => text.includes(name)))
 }
 
+// A picture the written styles.xml (a background's or a fill's) names that the package has not (`has`); one
+// the file's own named already was missing in it.
+function lostPicture(written: PartBytes | undefined, before: Uint8Array | undefined, has: (name: string) => boolean): string | undefined {
+	if (!(written instanceof Uint8Array)) return undefined
+
+	const own = before === undefined ? "" : decodeUtf8(before)
+
+	for (const [link, value = ""] of decodeUtf8(written).matchAll(/xlink:href="((?:\.\/)?Pictures\/[^"]*)"/gu)) {
+		const href = encodeUtf8(value)
+		const name = packagePart(decodeCharacterData(href, 0, href.length, true))?.slice(1)
+
+		if (name !== undefined && !own.includes(link) && !has(name)) return name
+	}
+
+	return undefined
+}
+
 // A refusal of the whole content stream, naming every part the save changes.
 function wholeRefusal(snapshot: OdpSnapshot, what: string): Refused {
 	return refused("proofFailed", `content.xml ${what} (${snapshot.changed.join(" ")})`)
@@ -426,6 +488,8 @@ async function verifyPages(snapshot: OdpSnapshot, opened: OdpOpen, copiedBytes: 
 	if (written.length !== splice.pages.length) return wholeRefusal(snapshot, "reads back with another page count")
 
 	const source = snapshot.parts.content.bytes
+	// (A source may name master pages it has not itself.)
+	const missing = new Set(snapshot.parts.pageRefs().map(ref => snapshot.parts.missingMaster(ref)))
 
 	for (const [index, page] of splice.pages.entries()) {
 		const ref = written[index]
@@ -435,6 +499,11 @@ async function verifyPages(snapshot: OdpSnapshot, opened: OdpOpen, copiedBytes: 
 		const name = splice.names.get(page.ref) ?? ""
 
 		if (opened.parts.pageName(ref) !== name) return pageRefusal(snapshot, index, page.ref, "reads back as another name")
+
+		const master = opened.parts.missingMaster(ref)
+
+		if (master !== undefined && !missing.has(master))
+			return pageRefusal(snapshot, index, page.ref, "names a master page the file has not")
 
 		if (page.kind === "copied") {
 			if (!copiedBytes) continue
@@ -453,12 +522,18 @@ async function verifyPages(snapshot: OdpSnapshot, opened: OdpOpen, copiedBytes: 
 
 		const node = at.node
 		const read = await opened.parts.slide(ref)
-		const differs = slideDiffers(node, read, name, {
-			at: index,
-			count: written.length,
-			expected: target => snapshot.order.indexOf(target),
-			read: target => written.indexOf(target)
-		})
+		const differs = slideDiffers(
+			node,
+			read,
+			name,
+			{
+				at: index,
+				count: written.length,
+				expected: target => snapshot.order.indexOf(target),
+				read: target => written.indexOf(target)
+			},
+			snapshot.within
+		)
 
 		if (differs !== undefined) return pageRefusal(snapshot, index, page.ref, `reads back differently: ${differs}`)
 

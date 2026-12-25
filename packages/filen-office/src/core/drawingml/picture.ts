@@ -12,7 +12,10 @@ export interface ImageTarget {
 
 export type ImageResolver = (relationshipId: string) => ImageTarget | undefined
 
-const SVG_BLIP_EXTENSION = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"
+// The a:blip extension holding an SVG picture's own image ([MS-ODRAWXML] 2.3.10 svgBlip).
+export const SVG_BLIP_EXTENSION = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"
+// Extensions of a blip about its picture, gone with it: the SVG it stands for, artistic effects of it (a14:imgProps).
+export const PICTURE_EXTENSIONS: ReadonlySet<string> = new Set([SVG_BLIP_EXTENSION, "{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}"])
 
 const FORMAT_BY_TYPE: Readonly<Record<string, ImageFormat>> = {
 	"image/png": "png",

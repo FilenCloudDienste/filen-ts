@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest"
 import { crc32, ZipArchive, bytesSource } from "@filen/office/core/opc"
 import { mediaPlayback } from "../core/presentation/edit/apply/media"
 import type { FileLike, InsertedMedia } from "../core/presentation/edit/ops"
-import type { ShapeNode } from "../core/presentation/model"
+import type { ShapeNode, SlideRef } from "../core/presentation/model"
 import type { CallSignal, EngineSession, MediaPortServer, Task } from "../dom/presentation/engine"
 import { mediaCapability } from "../dom/presentation/engine/media"
 import { viewCapability } from "../dom/presentation/engine/view"
@@ -16,6 +16,8 @@ import { fixedHuffman } from "./fixedHuffman"
 import { editHarness, type EditHarness } from "./presentationEditFixtures"
 import { body, buildPptx, para, sp } from "./pptxFixtures"
 import { image } from "./presentationObjectsFixtures"
+import { driveSession } from "./odpWriteDrive"
+import { danglingReferences, partsOf, text } from "./pptxWriteFixtures"
 import { buildZip } from "./zipBuilder"
 
 // Media served by range from the deck's package or a registered file: a stored entry where the zip has it, a
@@ -580,5 +582,55 @@ describe.skipIf(!existsSync(EMBEDDED))("presentation media serving over the corp
 			expect(equal(await read(0, meta.size, SIGNAL), await archive.read(entry))).toBe(true)
 			expect(meta.contentType).toMatch(/^video\//u)
 		}
+	})
+})
+
+describe("a poster set on a video the file has", () => {
+	const TIMING =
+		'<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:video><p:cMediaNode vol="80000">' +
+		'<p:cTn id="2" fill="hold" display="0"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="4"/></p:tgtEl>' +
+		"</p:cMediaNode></p:video></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"
+	const FILL = '<p:blipFill><a:blip r:embed="rId12"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>'
+
+	it.each([
+		["stretched", FILL],
+		["turning with its shape", FILL.replace("<p:blipFill>", '<p:blipFill rotWithShape="1">')],
+		["cropped", FILL.replace("<a:stretch>", '<a:srcRect l="10000"/><a:stretch>')],
+		["without a stretch", '<p:blipFill><a:blip r:embed="rId12"/></p:blipFill>'],
+		["without an image", "<p:blipFill><a:blip/><a:stretch><a:fillRect/></a:stretch></p:blipFill>"],
+		["tiled", '<p:blipFill><a:blip r:embed="rId12"/><a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none" algn="tl"/></p:blipFill>']
+	])("%s: is saved, undone and redone, the video and its timing kept", async (_name, fill) => {
+		const files = unzipSync(videoDeck(mp4(512)))
+		const name = "ppt/slides/slide1.xml"
+		const source = text(files[name]).replace(FILL, fill).replace("</p:sld>", `${TIMING}</p:sld>`)
+
+		expect(source).toContain(fill)
+
+		const d = await driveSession(zipSync({ ...files, [name]: new TextEncoder().encode(source) }), "pptx")
+		const target = { slide: d.session.deck.slides[0] as SlideRef, id: 4 }
+		const saved = async (): Promise<string> => {
+			const { result, bytes } = await d.save()
+
+			expect(result).toMatchObject({ kind: "written" })
+			expect(await danglingReferences(bytes as Uint8Array)).toEqual([])
+
+			return text((await partsOf(bytes as Uint8Array)).get(name))
+		}
+		const poster = image(4, 2)
+		const posted = (slide: string): void => {
+			expect(slide).toMatch(/<a:blip r:embed="rId(?!12")\d+"/u)
+			expect(slide).toContain('<a:videoFile r:link="rId10"/>')
+			expect(slide).toContain(TIMING)
+			expect(slide).not.toContain("<a:srcRect")
+			expect(slide.includes('rotWithShape="1"')).toBe(fill.includes("rotWithShape"))
+			expect(slide.includes("<a:tile")).toBe(fill.includes("<a:tile"))
+		}
+
+		expect(await d.command({ family: "media", kind: "setPoster", target, poster })).toMatchObject({ ok: true })
+		posted(await saved())
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(await saved()).toBe(source)
+		expect(await d.redo()).toMatchObject({ ok: true })
+		posted(await saved())
 	})
 })

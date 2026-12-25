@@ -1,5 +1,6 @@
 import { EMU_PER_PX, type TextBodyProps, type TextUnderline } from "../../drawingml/index"
 import { isTextHorizontalOverflow, isTextVerticalOverflow } from "../../drawingml/displayList"
+import { SVG_BLIP_EXTENSION } from "../../drawingml/picture"
 import type { Relationships } from "../../opc/index"
 import type { DeckTally } from "../../presentation/budget"
 import {
@@ -256,11 +257,10 @@ export function readFill(context: ReadContext, node: number): FillProps | "none"
 	}
 }
 
-const SVG_BLIP_EXT = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"
-
-function svgBlip(r: ReadContext["reader"], blip: number): number {
+// The asvg:svgBlip of an a:blip's extension list, else -1.
+export function svgBlip(r: ReadContext["reader"], blip: number): number {
 	for (const ext of r.children(r.child(blip, G.A, "extLst"), G.A, "ext"))
-		if (r.attr(ext, "uri") === SVG_BLIP_EXT) return r.child(ext, G.Asvg, "svgBlip")
+		if (r.attr(ext, "uri") === SVG_BLIP_EXTENSION) return r.child(ext, G.Asvg, "svgBlip")
 
 	return -1
 }

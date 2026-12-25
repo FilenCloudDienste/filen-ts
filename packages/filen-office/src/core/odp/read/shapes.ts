@@ -306,7 +306,7 @@ interface ShapeStyle {
 // "-notes"; LibreOffice's names, §16.4).
 const CLASS_STYLES: Readonly<Record<string, string>> = { title: "title", subtitle: "subtitle", outline: "outline1", notes: "notes" }
 
-function masterStyleOf(context: OdpContext, master: string | undefined, presentationClass: string | undefined): string | undefined {
+export function masterStyleOf(context: OdpContext, master: string | undefined, presentationClass: string | undefined): string | undefined {
 	const suffix = presentationClass === undefined ? undefined : own(CLASS_STYLES, presentationClass)
 
 	if (suffix === undefined) return undefined
@@ -570,7 +570,7 @@ function first(fragment: Fragment, node: number, names: ReadonlySet<string>): nu
 const IMAGE_TYPES = /\.(png|jpe?g|gif|bmp|webp)$/iu
 
 // The picture of a frame: a raster one when the frame offers several (LibreOffice writes an SVG with a PNG beside it).
-function pictureOf(fragment: Fragment, images: readonly number[]): string | undefined {
+export function pictureOf(fragment: Fragment, images: readonly number[]): string | undefined {
 	const parts = images.map(image => packagePart(fragment.attributes(image).get("xlink:href"))).filter(part => part !== undefined)
 
 	return parts.find(part => IMAGE_TYPES.test(part)) ?? parts[0]
@@ -768,7 +768,7 @@ function tableOf(context: OdpContext, scope: ShapeScope, node: number, box: Box)
 	return { grid, rows, flags, src: fragment.src(node) }
 }
 
-function cellProps(context: OdpContext, fragment: Fragment, styleName: string): TableCellProps | undefined {
+export function cellProps(context: OdpContext, fragment: Fragment, styleName: string): TableCellProps | undefined {
 	// LibreOffice writes a cell's fill and anchor as loext:graphic-properties and its borders in the paragraph
 	// properties; ODF's own places are graphic and table-cell properties (§17.18).
 	const graphic = overlay(
@@ -1337,7 +1337,7 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 // A picture's adjustments in its graphic style (draw:luminance §20.123, draw:contrast §20.120, draw:color-mode §20.121,
 // draw:image-opacity §20.125) as the model's (edit/ops.ts PictureAdjust); undefined when every one is the default.
 // "mono" is a bi-level picture at the middle threshold (LibreOffice draws it so).
-function pictureAdjust(attributes: ReadonlyMap<string, string>): PictureAdjust | undefined {
+export function pictureAdjust(attributes: ReadonlyMap<string, string>): PictureAdjust | undefined {
 	const percent = (name: string): number | undefined => {
 		const match = /^(-?\d+(?:\.\d+)?)%$/u.exec(attributes.get(name)?.trim() ?? "")
 		const value = match === null ? undefined : Number(match[1])
@@ -1357,6 +1357,33 @@ function pictureAdjust(attributes: ReadonlyMap<string, string>): PictureAdjust |
 	if (opacity !== undefined && opacity < 100_000) adjust.alpha = 100_000 - Math.max(0, opacity)
 
 	return Object.keys(adjust).length === 0 ? undefined : adjust
+}
+
+// The crop of a picture cut by fo:clip, as fractions of its image's own size; none where that is not known.
+export function cropToClip(
+	{ shape, clip }: ShapeScope["clips"][number],
+	size: { readonly width: number; readonly height: number } | undefined
+): void {
+	const fill = shape.props?.fill
+
+	if (size === undefined || size.width <= 0 || size.height <= 0 || fill === undefined || fill === "none" || fill.kind !== "picture")
+		return
+
+	const [top, right, bottom, left] = clip
+	const fraction = (value: number, whole: number): number => Math.round(Math.min(1, Math.max(-1, value / whole)) * 100_000)
+
+	shape.props = {
+		...shape.props,
+		fill: {
+			...fill,
+			crop: {
+				l: fraction(left, size.width),
+				t: fraction(top, size.height),
+				r: fraction(right, size.width),
+				b: fraction(bottom, size.height)
+			}
+		}
+	}
 }
 
 // fo:clip="rect(top, right, bottom, left)" (§20.180) in points; undefined for none, "auto" sides or all zero.

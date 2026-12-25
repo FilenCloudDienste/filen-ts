@@ -159,6 +159,22 @@ describe("presentation conversions", () => {
 		)
 	})
 
+	it("keeps an ODF picture's border and shadow", async () => {
+		const deck = odpBytes({
+			automatic:
+				'<style:style style:name="gr1" style:family="graphic"><style:graphic-properties draw:stroke="solid" svg:stroke-width="0.1cm" svg:stroke-color="#ff0000" draw:shadow="visible" draw:shadow-offset-x="0.2cm" draw:shadow-offset-y="0.2cm" draw:shadow-color="#000000" draw:shadow-opacity="50%"/></style:style>',
+			body: page(
+				'<draw:frame draw:name="Pic" draw:style-name="gr1" svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="4cm"><draw:image xlink:href="Pictures/a.png" xlink:type="simple"/></draw:frame>'
+			),
+			extra: [{ name: "Pictures/a.png", data: FIXTURE_PNG, mediaType: "image/png" }]
+		})
+		const { bytes, losses } = await convert(await odp(deck), "pptx")
+		const picture = /<p:pic>.*?<\/p:pic>/su.exec(text((await entriesOf(bytes)).get("ppt/slides/slide1.xml")))?.[0] ?? ""
+
+		expect(losses).toEqual([])
+		expect(picture).toMatch(/<a:prstGeom prst="rect">.*<a:ln w="36000".*<a:effectLst><a:outerShdw /su)
+	})
+
 	const tableDeck = (cell: string) =>
 		odpBytes({
 			body: page(

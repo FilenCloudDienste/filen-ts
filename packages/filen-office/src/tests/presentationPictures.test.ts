@@ -4,12 +4,14 @@ import { viewCapability } from "../dom/presentation/engine/view"
 import { readBlipFill } from "../core/pptx/read/drawing"
 import { G, partReader } from "../core/pptx/read/xml"
 import { applyPicture, insertedImage, pictureFillOf, type PictureReading } from "../core/presentation/edit/apply/picture"
-import type { ShapeNode } from "../core/presentation/model"
+import type { DeckOp } from "../core/presentation/edit/ops"
+import type { ShapeNode, SlideRef } from "../core/presentation/model"
 import { pictureFormat } from "../dom/presentation/engine/picture"
 import { image, pictureDeck, png } from "./presentationObjectsFixtures"
 import { body, buildPptx, para, sp } from "./pptxFixtures"
 import { editHarness, shapeById } from "./presentationEditFixtures"
-import { differingParts, openDeck, partsOf, saveEdits, slideNode, text } from "./pptxWriteFixtures"
+import { danglingReferences, differingParts, openDeck, partsOf, saveEdits, slideNode, text } from "./pptxWriteFixtures"
+import { clip } from "../dom/presentation/engine/clip"
 import { driveSession } from "./odpWriteDrive"
 
 // Picture edits end to end: an inserted image lives in the deck's registry until a save stores it as a new image part
@@ -328,5 +330,225 @@ describe("a picture's format for the Picture tab", () => {
 		// No crop or adjustments: only its image's own size (png(2, 1) at 96 per inch, in points).
 		expect(await pictureFormat(h.context, { slide, id: 4 })).toEqual({ size: { width: 1.5, height: 0.75 } })
 		await expect(pictureFormat(h.context, { slide, id: 2 })).rejects.toMatchObject({ reason: "unsupported" })
+	})
+})
+
+type Target = { readonly slide: SlideRef; readonly id: number }
+
+const CROP = (target: Target): DeckOp => ({ family: "picture", kind: "crop", target, crop: { l: 0, t: 25_000, r: 0, b: 25_000 } })
+const ADJUST = (target: Target): DeckOp => ({ family: "picture", kind: "adjust", target, adjust: { grayscale: true } })
+const REPLACE = (target: Target): DeckOp => ({ family: "picture", kind: "replace", target, image: image(4, 2) })
+
+describe("a source picture's edits undone and redone across saves", () => {
+	async function drive() {
+		const d = await driveSession(pictureDeck(), "pptx")
+		const target: Target = { slide: d.session.deck.slides[0] as SlideRef, id: 4 }
+		const saved = async () => {
+			const { result, bytes } = await d.save()
+
+			expect(result).toMatchObject({ kind: "written" })
+			expect(await danglingReferences(bytes as Uint8Array)).toEqual([])
+
+			const parts = await partsOf(bytes as Uint8Array)
+
+			return { slide: text(parts.get("ppt/slides/slide1.xml")), parts }
+		}
+
+		return { d, target, saved }
+	}
+
+	const original = async () => await partsOf(pictureDeck())
+
+	it.each([
+		["replace", REPLACE, /<a:blip r:embed="(?!rId9")rId\d+"/u],
+		["crop", CROP, /<a:srcRect l="0" t="25000" r="0" b="25000"\/>/u],
+		["adjust", ADJUST, /<a:grayscl\/>/u]
+	] as const)("%s: each undo and redo reaches the file", async (_name, op, edited) => {
+		const { d, target, saved } = await drive()
+		const before = await original()
+
+		expect(await d.command(op(target))).toMatchObject({ ok: true })
+		expect((await saved()).slide).toMatch(edited)
+
+		for (let k = 0; k < 2; k++) {
+			expect(await d.undo()).toMatchObject({ ok: true })
+
+			const undone = await saved()
+
+			expect(undone.slide).toBe(text(before.get("ppt/slides/slide1.xml")))
+			expect(undone.parts.get("ppt/media/image1.png")).toEqual(before.get("ppt/media/image1.png"))
+			expect(await d.redo()).toMatchObject({ ok: true })
+			expect((await saved()).slide).toMatch(edited)
+		}
+	})
+
+	it("undoes each of two edits one save wrote together", async () => {
+		const { d, target, saved } = await drive()
+
+		expect(await d.command(CROP(target))).toMatchObject({ ok: true })
+		expect(await d.command(ADJUST(target))).toMatchObject({ ok: true })
+		expect((await saved()).slide).toContain("<a:grayscl/>")
+		expect(await d.undo()).toMatchObject({ ok: true })
+
+		const cropped = (await saved()).slide
+
+		expect(cropped).not.toContain("<a:grayscl/>")
+		expect(cropped).toContain('<a:srcRect l="0" t="25000" r="0" b="25000"/>')
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect((await saved()).slide).toBe(text((await original()).get("ppt/slides/slide1.xml")))
+	})
+	it.each([
+		["replace", REPLACE],
+		["crop", CROP],
+		["adjust", ADJUST],
+		[
+			"line",
+			(target: Target): DeckOp => ({
+				family: "shape",
+				kind: "setProps",
+				target,
+				props: { ln: { w: 25_400, fill: { kind: "solid", color: { kind: "srgb", rgb: "FF0000" } } } }
+			})
+		]
+	] as const)("%s: undone while its save uploads, the next save writes the undo", async (_name, op) => {
+		const { d, target, saved } = await drive()
+		const before = text((await original()).get("ppt/slides/slide1.xml"))
+
+		expect(await d.command(op(target))).toMatchObject({ ok: true })
+
+		const release = d.drive.hold()
+		const saving = d.begin()
+
+		while (d.drive.received === 0) await new Promise(resolve => setTimeout(resolve, 1))
+
+		expect(await d.undo()).toMatchObject({ ok: true })
+		release()
+
+		const begun = await saving
+
+		expect(begun.result).toMatchObject({ kind: "written" })
+		await begun.commit()
+		// The picture is copied from the markup it reads from now.
+		expect(await clip(d.context, { kind: "shapes", slide: target.slide, shapes: [target.id] })).toMatchObject({ ok: true })
+		expect((await saved()).slide).toBe(before)
+		expect(await clip(d.context, { kind: "shapes", slide: target.slide, shapes: [target.id] })).toMatchObject({ ok: true })
+
+		expect(await d.redo()).toMatchObject({ ok: true })
+		expect((await saved()).slide).not.toBe(before)
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect((await saved()).slide).toBe(before)
+	})
+
+	it.each([
+		["replace", REPLACE],
+		["crop", CROP],
+		["adjust", ADJUST]
+	] as const)("%s: undone, its slide deleted before the next save and put back after it", async (_name, op) => {
+		const { d, target, saved } = await drive()
+		const before = text((await original()).get("ppt/slides/slide1.xml"))
+
+		// A deck keeps one slide.
+		expect(await d.command({ family: "slide", kind: "duplicate", slide: target.slide })).toMatchObject({ ok: true })
+		expect(await d.command(op(target))).toMatchObject({ ok: true })
+		expect((await saved()).slide).not.toBe(before)
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(await d.command({ family: "slide", kind: "delete", slides: [target.slide] })).toMatchObject({ ok: true })
+		await d.save()
+		expect(await d.undo()).toMatchObject({ ok: true })
+
+		const { parts } = await saved()
+		const part = d.session.deck.nodes.get(target.slide)?.part.slice(1) ?? ""
+
+		expect(text(parts.get(part)) || text(parts.get("ppt/slides/slide1.xml"))).toBe(before)
+	})
+})
+
+const SVG_EXT =
+	'<a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rId10"/></a:ext>'
+const EFFECTS_EXT =
+	'<a:ext uri="{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}"><a14:imgProps xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"/></a:ext>'
+const DPI_EXT =
+	'<a:ext uri="{28A0092B-C50C-407E-A947-70E740481C1C}"><a14:useLocalDpi xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" val="0"/></a:ext>'
+
+// A graphic as PowerPoint stores an icon: a PNG with the SVG in the blip's extension list (`embed` "": the SVG alone).
+function graphicDeck(extensions: string, embed = ' r:embed="rId9"'): Uint8Array {
+	return buildPptx({
+		slides: [
+			{
+				shapes:
+					'<p:pic><p:nvPicPr><p:cNvPr id="4" name="Graphic 3"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>' +
+					`<p:blipFill><a:blip${embed}><a:extLst>${extensions}</a:extLst></a:blip><a:stretch><a:fillRect/></a:stretch></p:blipFill>` +
+					'<p:spPr><a:xfrm><a:off x="100" y="100"/><a:ext cx="2000" cy="1000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>',
+				rels: [
+					["rId9", "image", "../media/image1.png"],
+					["rId10", "image", "../media/image2.svg"]
+				]
+			}
+		],
+		parts: {
+			"ppt/media/image1.png": { data: png(), type: "image/png" },
+			"ppt/media/image2.svg": {
+				data: new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"/>'),
+				type: "image/svg+xml"
+			}
+		}
+	})
+}
+
+describe("an SVG graphic's edits", () => {
+	async function edited(source: Uint8Array, ...ops: readonly ((target: Target) => DeckOp)[]) {
+		const d = await driveSession(source, "pptx")
+		const target: Target = { slide: d.session.deck.slides[0] as SlideRef, id: 4 }
+
+		for (const op of ops) expect(await d.command(op(target))).toMatchObject({ ok: true })
+
+		const saved = await d.save()
+
+		expect(saved.result).toMatchObject({ kind: "written" })
+
+		const parts = await partsOf(saved.bytes as Uint8Array)
+
+		return { d, bytes: saved.bytes as Uint8Array, parts, slide: text(parts.get("ppt/slides/slide1.xml")) }
+	}
+
+	it("Change Picture drops the old image's SVG and effects, keeping the blip's other extensions", async () => {
+		const { d, bytes, parts, slide } = await edited(graphicDeck(SVG_EXT + EFFECTS_EXT + DPI_EXT), ADJUST, REPLACE)
+
+		expect(slide).not.toContain("svgBlip")
+		expect(slide).not.toContain("imgProps")
+		expect(slide).toContain(`<a:grayscl/><a:extLst>${DPI_EXT}</a:extLst></a:blip>`)
+		expect(slide.split("<a:grayscl/>")).toHaveLength(2)
+		expect(parts.has("ppt/media/image2.svg")).toBe(false)
+
+		const fresh = await driveSession(bytes, "pptx")
+		const [render] = await viewCapability.render(fresh.context, [fresh.session.deck.slides[0] as SlideRef])
+		const drawn = render?.layers.flatMap(layer => layer.drawing.images) ?? []
+
+		expect(drawn).toHaveLength(1)
+		expect(drawn[0]?.svgPartName).toBeUndefined()
+		expect(drawn[0]?.partName).toMatch(/\.png$/u)
+
+		// Both undone after the save: the graphic is what it was, its SVG with it.
+		await d.undo()
+		await d.undo()
+
+		const undone = await partsOf((await d.save()).bytes as Uint8Array)
+		const before = await partsOf(graphicDeck(SVG_EXT + EFFECTS_EXT + DPI_EXT))
+
+		expect(text(undone.get("ppt/slides/slide1.xml"))).toBe(text(before.get("ppt/slides/slide1.xml")))
+		expect(undone.get("ppt/media/image2.svg")).toEqual(before.get("ppt/media/image2.svg"))
+	})
+
+	it("Change Picture leaves no empty extension list, and writes the adjustments once", async () => {
+		const { slide } = await edited(graphicDeck(SVG_EXT), ADJUST, REPLACE)
+
+		expect(slide).toMatch(/<a:blip r:embed="rId\d+"><a:grayscl\/><\/a:blip>/u)
+	})
+
+	it("a crop or adjustment keeps the SVG, of a graphic with a PNG and of one without", async () => {
+		const both = await edited(graphicDeck(SVG_EXT + EFFECTS_EXT), CROP, ADJUST)
+
+		expect(both.slide).toContain(`<a:blip r:embed="rId9"><a:grayscl/><a:extLst>${SVG_EXT}${EFFECTS_EXT}</a:extLst></a:blip>`)
+		expect((await edited(graphicDeck(SVG_EXT, ""), CROP)).slide).toContain(SVG_EXT)
 	})
 })

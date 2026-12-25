@@ -5,8 +5,8 @@ import { isRefused } from "../../../presentation/refusal"
 import { P14_MEDIA_EXT } from "../../../anim/media"
 import { RELATIONSHIPS, RELATIONSHIP_TYPES } from "../parts"
 import type { EmitPiece, EmitResult, PptxEmitFamily } from "../types"
-import { blipFillXml, pictureElement } from "./picture"
-import { Pieces, lineMarkup, newCNvPr, readerOf, sourceNode, xfrmXml, type EmitContext } from "./shape"
+import { blipFillXml, newPictureProps, pictureElement } from "./picture"
+import { Pieces, newCNvPr, readerOf, sourceNode, type EmitContext } from "./shape"
 
 // The media family's PresentationML: a p:pic playing a medium (ECMA-376 Part 1 §19.3.1.37 with §20.1.3.6 a:videoFile
 // or §20.1.3.1 a:audioFile in p:nvPr, and PowerPoint 2010's p14:media naming the embedded copy it plays). A medium
@@ -44,9 +44,9 @@ function newMedia(context: EmitContext, shape: ShapeNode, id: number): EmitResul
 
 	if (!Array.isArray(blipFill)) return blipFill as Refused
 
-	const ln = shape.props?.ln === undefined ? "" : lineMarkup(context, shape.props.ln)
+	const spPr = newPictureProps(context, shape)
 
-	if (typeof ln !== "string") return ln
+	if (isRefused(spPr)) return spPr
 
 	const added = mediaPart(context, id)
 
@@ -67,7 +67,8 @@ function newMedia(context: EmitContext, shape: ShapeNode, id: number): EmitResul
 				`<p14:media xmlns:p14="${P14}" r:embed="${embed}"/></p:ext></p:extLst></p:nvPr></p:nvPicPr>`
 		)
 		.append(blipFill as readonly EmitPiece[])
-		.text(`<p:spPr>${xfrmXml("a:xfrm", shape.xfrm, false)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${ln}</p:spPr></p:pic>`)
+		.append(spPr)
+		.text("</p:pic>")
 		.markup()
 }
 

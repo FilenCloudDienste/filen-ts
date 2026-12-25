@@ -3,23 +3,24 @@ import { OdfNs, canonicalName, readContentPrologue, type ContentPrologue } from 
 import { emitFamilyOf } from "../../pptx/write/emit"
 import type { PartChange } from "../../opc/index"
 import type { DeckChanges } from "../../presentation/edit/apply"
-import { cloneModel, sameDigest } from "../../presentation/edit/changes"
+import { fieldless, sameDigest } from "../../presentation/edit/changes"
 import { markupBytes } from "../../presentation/edit/proof"
 import { parseInScope } from "../../presentation/edit/canonical"
+import { heldStyles, pageMappingSinceBase, textScaleOf } from "../../presentation/edit/apply/design"
 import { isRawPart } from "../../presentation/edit/ops"
 import {
 	PresentationError,
 	refused,
 	type Deck,
 	type Refused,
+	type Paragraph,
 	type ShapeNode,
 	type SlideNode,
 	type SlideRef,
 	type SourceRef
 } from "../../presentation/model"
 import { forEachShape, shapeById } from "../../presentation/shapes"
-import type { TimeNode } from "../../anim/model"
-import { heldMarkup, inScope, timeNodes } from "../../anim/prune"
+import { inScope, timeNodes } from "../../anim/prune"
 import {
 	Namespaces,
 	NodeKind,
@@ -27,34 +28,42 @@ import {
 	decodeCharacterData,
 	decodeUtf8,
 	encodeUtf8,
-	escapeAttribute,
 	parseXml,
 	utf8Declared,
 	type XmlDocument
 } from "../../xml/index"
 import { concatBytes, isXmlNameEnd } from "../../xml/bytes"
-import { Fragment } from "../read/context"
+import type { Fragment } from "../read/context"
 import type { OdpParts } from "../read/document"
 import type { PageSpan } from "../read/scan"
 import type { ShapeScope } from "../read/shapes"
 import type { EmitPiece } from "../../pptx/write/types"
-import { emitOdp, type OdpEmitContext } from "./emit"
+import { emitOdp, type GivenIds, type OdpEmitContext } from "./emit"
 import { copyObject, isChartObject } from "./emit/chart"
-import { odpDesignStyles } from "./emit/design"
-import { boxesMovedSinceBase } from "../../presentation/edit/apply/design"
-import { IDENTITY, OdpShapeWriter, hasAspects, sourceId, type Aspects } from "./emit/shape"
+import { odpDesignStyles, odpNotesTextMarkup } from "./emit/design"
+import { IDENTITY, OdpShapeWriter, hasAspects, lineOf, sourceSpan, type Aspects } from "./emit/shape"
 import { newPage, pageAspects, pageChanges, startTag, timingPieces } from "./emit/slide"
 import { odpTransitionPar, odpTransitionSound, pageIdOf, placeTransitionPar, transitionParOf, withTransitionPar } from "./emit/transition"
-import { odpOwnParagraphSource, odpParagraphKey, odpParagraphTargets, odpShapeTargets, odpTimingRoot } from "../../anim/odf"
+import { odpParagraphKey, odpParagraphSource, odpParagraphTargets, odpShapeTargets, odpTimingRoot } from "../../anim/odf"
 import { odpGlueTargets, odpNamedShapes } from "./emit/connector"
-import { idsIn, newSettingsMarkup, pageNames, renameIds, settingsMarkup, withRenamedIds } from "./integrity"
+import {
+	contentIds,
+	heldIdRenames,
+	idsIn,
+	markupNames,
+	newSettingsMarkup,
+	objectPath,
+	pageNames,
+	renameIds,
+	settingsMarkup,
+	withRenamedIds,
+	type MarkupNames
+} from "./integrity"
 import { withManifestEntries } from "./manifestPrune"
-import { NamesInUse, objectPath, type HeldNames } from "./namesInUse"
 import { settingsAttributes, type SettingsAttribute } from "./emit/presentation"
-import { savedPage } from "./savedPage"
-import { OdpWriteSource, odpWriteSource, type PageBaseline } from "./source"
-import { notesDiffer, slideDiffers } from "./meaning"
-import { spliceOdpNotes } from "./emit/notes"
+import { OdpWriteSource, odpWriteSource, outlineOf, timeOutlineOf, type SavedPage } from "./source"
+import { notesDiffer, scaledTolerance, slideDiffers } from "./meaning"
+import { odpNotesContext, spliceOdpNotes } from "./emit/notes"
 import { spliceOdpComments } from "./emit/comment"
 import {
 	MASTER_PAGE_NAME_SUFFIX,
@@ -113,7 +122,7 @@ export interface OdpSplice {
 	readonly pages: readonly WrittenPage[]
 	readonly names: ReadonlyMap<SlideRef, string>
 	// Of each parsed page, its nodes at the revisions the splice read them (the next reading's baselines).
-	readonly baselines: ReadonlyMap<SlideRef, PageBaseline>
+	readonly baselines: ReadonlyMap<SlideRef, SavedPage>
 	// Entries replaced and added (content.xml, and the manifest when an entry is added).
 	readonly replace: readonly PartChange[]
 	readonly add: readonly PartChange[]
@@ -294,19 +303,6 @@ export function sameCopied(
 	return at === end
 }
 
-// A body with its fields' ids left out (each reading numbers them anew).
-export function fieldless(body: ShapeNode["text"]): unknown {
-	if (body === undefined) return undefined
-
-	return {
-		...body,
-		paragraphs: body.paragraphs.map(paragraph => ({
-			...paragraph,
-			runs: paragraph.runs.map(run => (run.kind === "fld" ? { ...run, id: "" } : run))
-		}))
-	}
-}
-
 // A shape's identity in the source: the element its ref names in its fragment (a page of content.xml, or markup an
 // undo held), never the node index alone (a held fragment numbers its nodes from 1 too).
 function sourceKey(shape: ShapeNode): string | undefined {
@@ -336,11 +332,15 @@ export function shapeAspects(target: readonly ShapeNode[], pristine: readonly Sh
 			pristine: was,
 			...(sameDigest(shape.xfrm, was.xfrm) ? {} : { xfrm: true }),
 			...(sameDigest(shape.props?.fill, was.props?.fill) ? {} : { fill: true }),
-			...(sameDigest(shape.props?.ln, was.props?.ln) ? {} : { ln: true }),
+			...(sameDigest(lineOf(shape), lineOf(was)) ? {} : { ln: true }),
 			...(sameDigest(shape.props?.effects, was.props?.effects) ? {} : { effects: true }),
 			...(sameDigest(shape.props?.bodyPr, was.props?.bodyPr) ? {} : { bodyPr: true }),
 			...(sameDigest(outline(shape), outline(was)) ? {} : { geometry: true }),
-			...(sameDigest(fieldless(shape.text), fieldless(was.text)) ? {} : { text: true }),
+			...(sameDigest(fieldless(shape.text), fieldless(was.text))
+				? {}
+				: sameDigest(textWithoutArea(shape), textWithoutArea(was))
+					? { textArea: true }
+					: { text: true }),
 			...(sameDigest(shape.alt, was.alt) ? {} : { alt: true }),
 			...(shape.name === was.name ? {} : { name: true }),
 			...(shape.hidden === was.hidden ? {} : { hidden: true }),
@@ -355,6 +355,11 @@ export function shapeAspects(target: readonly ShapeNode[], pristine: readonly Sh
 	})
 
 	return out
+}
+
+// A shape's text but for its text area (its style's to say).
+function textWithoutArea({ text }: ShapeNode): unknown {
+	return text === undefined ? undefined : fieldless({ ...text, bodyPr: {} })
 }
 
 // A shape's outline: none given is a rectangle (a frame, a session's notes body), as the reader reads one back.
@@ -403,45 +408,45 @@ function familyContent(target: readonly ShapeNode[], pristine: readonly ShapeNod
 const TRAILING: ReadonlySet<string> = new Set(["presentation:animations", "presentation:notes"])
 
 // Whether two readings of a shape hold the same paragraphs, text for text, in order.
-function sameParagraphs(shape: ShapeNode, other: ShapeNode | undefined): boolean {
+function sameParagraphs(shape: ShapeNode, other: ShapeNode): boolean {
 	const a = shape.text?.paragraphs ?? []
-	const b = other?.text?.paragraphs
+	const b = other.text?.paragraphs ?? []
+	const plain = (paragraph: Paragraph | undefined) => paragraph?.runs.map(run => (run.kind === "r" ? run.text : run.kind)).join("")
 
-	const plain = (paragraph: (typeof a)[number]) => paragraph.runs.map(run => (run.kind === "r" ? run.text : run.kind)).join("")
-
-	return b !== undefined && a.length === b.length && a.every((paragraph, at) => plain(paragraph) === plain(b[at] as (typeof a)[number]))
+	return a.length === b.length && a.every((paragraph, at) => plain(paragraph) === plain(b[at]))
 }
 
-// The `index`-th paragraph element (text:p, text:h) of a shape whose element is on `fragment`, in document order; -1
-// when the shape is not there or has fewer.
-function paragraphElement(fragment: Fragment, shape: ShapeNode, index: number): number {
-	const src = shape.src
+// Whether a shape's paragraphs are those of its element (`was`, as that reads), copied with it: not edited since, or kept as
+// written with the shape.
+function keepsText(shape: ShapeNode, was: ShapeNode): boolean {
+	return (shape.lock !== undefined && shape.synthetic !== true) || sameDigest(fieldless(shape.text), fieldless(was.text))
+}
 
-	if (!fragment.holds(src)) return -1
+// Every style name a file of the deck's session defined or referred to: held markup may refer to one still, also one no
+// file defines, which must not come to mean a new style.
+const styleNamesHad = new WeakMap<Deck, Set<string>>()
 
-	const document = fragment.document
-	const stack = [src.node]
-	let seen = 0
+// Every page name a file of the deck's session has had.
+const pageNamesHad = new WeakMap<Deck, Set<string>>()
 
-	// Depth first in document order (children pushed last first).
-	while (stack.length > 0) {
-		const node = stack.pop() as number
-		const name = fragment.name(node)
+// Where a jump copied as it is lands, by the page name it holds: the slide written under it (`names`), or no slide for a
+// name a file of the session had (`now`: this one's) and none is written under. (One no file had was dead in the source.)
+function landings(deck: Deck, names: ReadonlyMap<SlideRef, string>, now: readonly (string | undefined)[]): Map<string, SlideRef> {
+	let had = pageNamesHad.get(deck)
 
-		if (node !== src.node && (name === "text:p" || name === "text:h")) {
-			if (seen === index) return node
-
-			seen++
-			continue
-		}
-
-		const children: number[] = []
-
-		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) children.push(child)
-		for (let k = children.length - 1; k >= 0; k--) stack.push(children[k] as number)
+	if (had === undefined) {
+		had = new Set()
+		pageNamesHad.set(deck, had)
 	}
 
-	return -1
+	for (const name of now) if (name !== undefined) had.add(name)
+
+	const out = new Map<string, SlideRef>()
+
+	for (const name of had) out.set(name, -1 as SlideRef)
+	for (const [ref, name] of names) out.set(name, ref)
+
+	return out
 }
 
 // The parts of content.xml around its pages: where office:automatic-styles takes new styles, and the settings.
@@ -555,77 +560,57 @@ function isWhitespace(bytes: Uint8Array): boolean {
 	return true
 }
 
-// IDs every page of the content holds, by a byte scan of `…:id="` attributes (an over-count is harmless).
-function contentIds(bytes: Uint8Array): Set<string> {
+// The chart objects of the package a page's frames name.
+function chartObjects(parts: OdpParts, bytes: Uint8Array): Set<string> {
 	const out = new Set<string>()
-	const text = decodeUtf8(bytes, 0, bytes.length)
 
-	for (const match of text.matchAll(/:id="([^"]*)"/gu)) out.add(match[1] ?? "")
+	for (const match of decodeUtf8(bytes).matchAll(/:href="(?:\.\/)?([^"#]+?)\/?"/gu))
+		if (isChartObject(parts, match[1] ?? "")) out.add(match[1] ?? "")
 
 	return out
 }
 
-// An attribute's canonical name in a document (its prefix as ODF spells the namespace).
-function canonicalIn(namespaces: Namespaces): (node: number, name: string) => string {
-	return (node, name) => {
-		const colon = name.indexOf(":")
+interface Reading {
+	readonly shapes: readonly ShapeNode[]
+	readonly byNode: ReadonlyMap<number, ShapeNode>
+}
 
-		return colon < 0 || name.startsWith("xml:")
-			? name
-			: canonicalName(namespaces.uri(node, name.slice(0, colon)), name.slice(colon + 1))
+const CONTINUED_LIST = "text:continue-list"
+const ID_ATTRIBUTES: readonly string[] = ["xml:id", "draw:id", "text:id", CONTINUED_LIST]
+
+// The ids an element and those in it have (a glue point's draw:id is a number of its shape's own), and the lists theirs
+// continue by id.
+function idAttributes(fragment: Fragment, root: number): Map<number, GivenIdList> {
+	const out = new Map<number, GivenIdList>()
+	const stack = [root]
+
+	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+		if (fragment.name(node) !== "draw:glue-point") {
+			const attributes = fragment.attributes(node)
+			const ids = ID_ATTRIBUTES.flatMap(name => {
+				const value = attributes.get(name)
+
+				return value === undefined ? [] : [[name, value] as const]
+			})
+
+			if (ids.length > 0) out.set(node, ids)
+		}
+
+		for (let child = fragment.document.firstChildElement(node); child >= 0; child = fragment.document.nextSiblingElement(child))
+			stack.push(child)
 	}
+
+	return out
 }
 
-// The ids a shape's element has, those of a group's members apart.
-function shapeIds(shape: ShapeNode, fragment: Fragment): string[] {
-	if (shape.src?.format !== "odp") return []
-	if (shape.kind !== "grpSp")
-		return [...idsIn(fragment.document, shape.src.node, canonicalIn(fragment.namespaces), at => fragment.name(at)).defined]
+type GivenIdList = readonly (readonly [string, string])[]
+type Give = (at: SourceRef | undefined, ids: GivenIdList) => void
 
-	const attributes = fragment.attributes(shape.src.node)
+// The id a paragraph's element is named by.
+function paragraphId(fragment: Fragment, node: number): string | undefined {
+	const attributes = fragment.attributes(node)
 
-	return ["xml:id", "draw:id"].flatMap(name => attributes.get(name) ?? [])
-}
-
-// A slide whose held effects name their shapes and paragraphs as the page is written: one that does not (the save gave a
-// shape another id than its markup has) is written from the model.
-function withNamedEffects(slide: SlideNode, context: OdpEmitContext): SlideNode {
-	const names = (root: TimeNode): string[] => {
-		const tree = { root, builds: [] }
-
-		return [
-			...[...odpShapeTargets(tree)].map(id => {
-				const shape = shapeById(slide.shapes, id)
-
-				return shape === undefined
-					? undefined
-					: (context.targetIds?.get(id) ?? sourceId(shape, context.styles as OdpStyles, context))
-			}),
-			...odpParagraphTargets(tree).map(({ shape, paragraph }) => context.paragraphIds?.get(odpParagraphKey(shape, paragraph)))
-		].filter(name => name !== undefined)
-	}
-	const stale = timeNodes(slide.timing?.root).map(node => {
-		const raw = heldMarkup(node.ctn)
-		const text = raw === undefined ? "" : decodeUtf8(raw, 0, raw.length)
-
-		return raw !== undefined && names(node).some(name => !text.includes(`"${escapeAttribute(name)}"`))
-	})
-
-	if (slide.timing === undefined || !stale.includes(true)) return slide
-
-	const timing = cloneModel(slide.timing)
-
-	timeNodes(timing.root).forEach(({ ctn }, k) => {
-		if (stale[k] === true) delete ctn.raw
-	})
-
-	return { ...slide, timing }
-}
-
-// The id a paragraph the page's timing targets is written with; `node`: the source element a save gives it to, or -1.
-interface GivenParagraph {
-	readonly node: number
-	readonly name: string
+	return attributes.get("xml:id") ?? attributes.get("text:id")
 }
 
 class Splicer {
@@ -635,6 +620,8 @@ class Splicer {
 	readonly styles: OdpStyles
 	readonly context: OdpEmitContext
 	readonly names: Map<SlideRef, string>
+	// Where a jump in markup copied as it is lands (landings).
+	private readonly lands: ReadonlyMap<string, SlideRef>
 	// content.xml's prologue, parsed once for the save.
 	readonly prologue: ContentPrologue
 	// The namespaces content.xml's root binds (new pages and styles declare what it does not).
@@ -642,31 +629,39 @@ class Splicer {
 	// Generated markup (the styles it names are the ones kept).
 	readonly written: string[] = []
 	private readonly fragments = new WeakMap<XmlDocument, Fragment>()
-	private readonly inUse: NamesInUse
+	private readonly notesNames = new Map<string, string>()
 	private ids: Set<string> | undefined
+	// Those of the file alone.
+	private fileIds: ReadonlySet<string> | undefined
+	// Those shapes written from markup of their own took on the pages written so far (ownIds()).
+	private readonly ownTaken = new Set<string>()
 	// Ids this save gave the elements of a source page fragment, by fragment and target: a page duplicated in the same
 	// save takes the same ones before its copy is renamed, as it would after a rebase (so a state writes the same ids).
 	private readonly givenIds = new Map<string, string>()
-	// The ids the page being written gives source elements (an animated shape's, a targeted paragraph's), by node of its
-	// fragment's document: a source span copied into rewritten markup carries them (bytes()).
-	private given: { readonly document: XmlDocument; readonly ids: Map<number, readonly (readonly [string, string])[]> } | undefined
-	// Held fragments the page being written takes under other ids (heldIds), by the fragment as held.
-	readonly renamedHeld = new Map<Fragment, Fragment>()
+	// The ids the page being written gives source elements (an animated shape's, a targeted paragraph's): a source span
+	// copied into rewritten markup carries them (bytes()).
+	private given: GivenIds | undefined
+	// The shapes of the page being written and of held markup as their fragments read there, by element (reading()).
+	private readings = new WeakMap<Fragment, Reading>()
+	// The field texts of the page being written (a held shape's markup is held without the page's).
+	private fields: ShapeScope["text"]["fields"]
+	// Of the shapes of the page being written, the element each paragraph is written from (paragraphSource()).
+	private readonly paragraphSources = new WeakMap<ShapeNode, readonly (SourceRef | undefined)[]>()
 
-	// `spans`: the source pages the deck still has.
-	constructor(deck: Deck, parts: OdpParts, source: OdpWriteSource, names: Map<SlideRef, string>, spans: ReadonlyMap<SlideRef, PageSpan>) {
+	constructor(deck: Deck, parts: OdpParts, source: OdpWriteSource, names: Map<SlideRef, string>, lands: ReadonlyMap<string, SlideRef>) {
 		this.deck = deck
-		this.inUse = new NamesInUse(parts.content.bytes, spans)
 		this.parts = parts
 		this.source = source
 		this.names = names
+		this.lands = lands
 
 		const env: OdpWriteEnv = {
-			// With the styles earlier saves retired: a shape an undo put back names them, and its new style derives from them.
+			// Held markup names styles a save retired, and its new styles copy them.
 			context: source.heldContext(),
 			stylesFragment: parts.stylesFragment,
 			fragmentOf: document => this.fragments.get(document),
-			sourceFragment: src => this.fragmentOf(src),
+			sourceFragment: src => this.source.fragmentOf(src),
+			textScale: fragment => this.source.textScale(fragment),
 			pageName: ref => names.get(ref),
 			inFile: path => parts.opc.entry(path) !== undefined,
 			placeholderBoxes: source.placeholderBoxes,
@@ -675,10 +670,12 @@ class Splicer {
 			familyOf: emitFamilyOf
 		}
 		const prologue = readContentPrologue(parts.content.bytes)
-		const taken = takenInStreams(parts, prologue)
+		const had = styleNamesHad.get(deck) ?? new Set<string>()
 
-		// A retired style's name stays taken: held markup may name it again.
-		for (const name of source.retired.keys()) taken.add(name)
+		styleNamesHad.set(deck, had)
+		for (const name of takenInStreams(parts, prologue)) had.add(name)
+
+		const taken = new Set([...had, ...source.retired.keys()])
 
 		this.prologue = prologue
 		this.scope = prologue.namespaces.inScope(prologue.root)
@@ -715,13 +712,6 @@ class Splicer {
 		this.context = { deck, document: undefined, editor: undefined, styles: this.styles }
 	}
 
-	// The fragment a source ref names, as the page being written takes it.
-	private fragmentOf(src: SourceRef): Fragment | undefined {
-		const fragment = this.source.fragmentOf(src)
-
-		return fragment === undefined ? undefined : (this.renamedHeld.get(fragment) ?? fragment)
-	}
-
 	fragment(span: PageSpan): Fragment {
 		const fragment = this.source.fragment(span)
 
@@ -746,140 +736,66 @@ class Splicer {
 	bytes(pieces: readonly EmitPiece[], document: XmlDocument | undefined): Uint8Array {
 		for (const piece of pieces) if (typeof piece === "string") this.written.push(piece)
 
-		const given = this.given
+		const given = document === undefined || this.given?.has(document) !== true ? undefined : this.given
 		const out =
-			given === undefined || given.document !== document
+			given === undefined || document === undefined
 				? pieces
-				: pieces.map(piece =>
-						typeof piece === "object" && "hole" in piece ? withGivenIds(given.document, piece.hole, given.ids) : piece
-					)
+				: pieces.map(piece => (typeof piece === "object" && "hole" in piece ? sourceSpan(document, piece.hole, given) : piece))
 
 		return markupBytes({ kind: "markup", pieces: out }, document)
 	}
 
 	// A page written from its source: its start tag patched, its shapes and notes spliced against the pristine reading
-	// of the same markup. `span`: the source page it was read from (a page held by an undo has none).
+	// of the same markup. `span`: the source page it was read from (a page held by an undo has none); `replaced`: the page
+	// the file has of the slide.
 	async page(
 		node: SlideNode,
 		fragment: Fragment,
 		pristine: { readonly slide: SlideNode; readonly notes: SlideNode | undefined },
 		duplicate: boolean,
-		span: PageSpan | undefined
+		span: PageSpan | undefined,
+		replaced: PageSpan | undefined
 	): Promise<Uint8Array | undefined | Refused> {
-		const spliced = await this.splicedPage(node, fragment, pristine, duplicate)
-
-		this.renamedHeld.clear()
-
-		if (isRefused(spliced)) return spliced
-
-		let bytes = spliced
-		// What the page is in the file (a held page left as it was: its markup).
-		let written = spliced
-
-		if (duplicate && span !== undefined && bytes !== undefined) {
-			const renamed = this.renamed(bytes, span.inject, node.ref)
-
-			if (isRefused(renamed)) return renamed
-
-			bytes = renamed
-			written = renamed
-		} else if (span === undefined || (bytes !== undefined && this.holdsMarkup(node))) {
-			const document = fragment.document
-			const whole = bytes ?? document.raw(document.firstChildElement(document.documentElement()))
-			const renamed = this.renamed(whole, span?.inject, node.ref, this.inUse.page(node.ref))
-
-			if (isRefused(renamed)) return renamed
-
-			if (renamed !== whole) bytes = renamed
-
-			written = renamed
-		}
-
-		// A page written back as the bytes it was (a model the file reads in another form: a relative jump the file
-		// names by page) is copied.
-		if (
-			!duplicate &&
-			span !== undefined &&
-			bytes !== undefined &&
-			sameBytes(bytes, this.parts.content.bytes.subarray(span.start, span.end))
-		)
-			return undefined
-
-		if (written !== undefined) this.inUse.wrote(node.ref, written)
-
-		return bytes
-	}
-
-	// Whether anything of a page is written from markup an undo held.
-	holdsMarkup(node: SlideNode): boolean {
-		const notes = node.notes === undefined ? undefined : this.deck.nodes.get(node.notes)
-		let held = timeNodes(node.timing?.root).some(({ ctn }) => ctn.raw !== undefined)
-
-		forEachShape([...node.shapes, ...(notes?.shapes ?? [])], shape => {
-			if (shape.src !== undefined && isRawPart(shape.src.part)) held = true
-		})
-
-		return held
-	}
-
-	private async splicedPage(
-		node: SlideNode,
-		fragment: Fragment,
-		pristine: { readonly slide: SlideNode; readonly notes: SlideNode | undefined },
-		duplicate: boolean
-	): Promise<Uint8Array | undefined | Refused> {
-		this.fragments.set(fragment.document, fragment)
-		if (this.holdsMarkup(node)) this.heldIds(fragment, node)
-
 		const document = fragment.document
 		const page = document.firstChildElement(document.documentElement())
 
+		this.fragments.set(document, fragment)
+		this.readings = new WeakMap()
+		this.fields = this.parts.pageTextFields(fragment, page)
+		this.reading(fragment, pristine.slide.shapes)
+
+		// A page the file has not (its delete was saved): no id it has is free.
+		if (span === undefined) {
+			const ids = (this.ids ??= contentIds(this.parts.content.bytes))
+
+			for (const id of contentIds(document.bytes)) ids.add(id)
+		}
+
 		const name = this.names.get(node.ref) ?? node.name ?? ""
-		const targetIds = this.targetIds(fragment, node)
-		const own = pageAspects(node, pristine.slide, name)
-		const paragraphIds = this.paragraphIds(fragment, node, pristine.slide, own.timing === true)
+		const aspects = pageAspects(node, pristine.slide, name)
+		// The ids this save gives source elements, set on them below, and carried by any copy of them a rewrite makes.
+		const given = new Map<XmlDocument, Map<number, (readonly [string, string])[]>>()
+		const give = this.giver(given, fragment)
+		const timed = aspects.timing === true
+		const onPage = this.onPage(node, fragment, pristine.slide)
+		const own = this.ownIds(node, { fragment, onPage, timed }, replaced, give)
+		const targetIds = this.targetIds(fragment, node, onPage, timed, own.shapes, give)
+		const paragraphIds = this.paragraphIds(fragment, node, onPage, timed, own.paragraphs, give)
 
 		if (isRefused(paragraphIds)) return paragraphIds
 
-		// The shapes the page as written names by their own ids.
-		const glued = targetIds.size === 0 ? undefined : odpGlueTargets(node.shapes)
-		const animated = targetIds.size === 0 ? undefined : odpShapeTargets(node.timing)
-		// A shape or paragraph written under another id than the page's effects name it by has them written too.
-		const root = own.timing === true ? -1 : odpTimingRoot(fragment, page)
-		const effects = root < 0 ? "" : this.markupOf(fragment, root)
-		const named = [
-			...[...targetIds].flatMap(([id, given]) => (animated?.has(id) === true ? [given] : [])),
-			...[...paragraphIds.values()].map(given => given.name)
-		].every(given => effects.includes(`"${escapeAttribute(given)}"`))
-		const aspects = own.timing === true || named ? own : { ...own, timing: true as const }
-		const namedShapes = new Set([...targetIds.keys()].filter(id => glued?.has(id) === true || animated?.has(id) === true))
+		this.given = given.size === 0 ? undefined : given
+
 		const context: OdpEmitContext = {
 			...this.context,
 			document,
-			...(targetIds.size === 0 ? {} : { targetIds, namedShapes }),
-			...(paragraphIds.size === 0 ? {} : { paragraphIds: new Map([...paragraphIds].map(([key, given]) => [key, given.name])) })
+			...(targetIds.size === 0 ? {} : { targetIds }),
+			...(paragraphIds.size === 0 ? {} : { paragraphIds }),
+			...(given.size === 0 ? {} : { givenIds: given })
 		}
 		const attributes = pageChanges(this.deck, node, aspects, fragment.attributes(page), context)
 
 		if (isRefused(attributes)) return attributes
-
-		// The ids this save gives source elements, set on them below, and carried by any copy of them a rewrite makes.
-		const given = new Map<number, (readonly [string, string])[]>()
-
-		for (const [id, name] of targetIds) {
-			const src = namedShapes.has(id) ? shapeById(node.shapes, id)?.src : undefined
-
-			if (src?.format === "odp" && src.part === fragment.part && src.fragment === fragment.offset)
-				given.set(src.node, [
-					["xml:id", name],
-					["draw:id", name]
-				])
-		}
-
-		if (aspects.timing === true)
-			for (const entry of paragraphIds.values()) if (entry.node >= 0) given.set(entry.node, [["xml:id", entry.name]])
-
-		this.given = given.size === 0 ? undefined : { document, ids: given }
 
 		const editor = new XmlEditor(document)
 		const slideEdits = this.container(editor, fragment, page, node, node.shapes, pristine.slide.shapes, context)
@@ -908,22 +824,22 @@ class Splicer {
 		// An element still in place takes its ids here; one a rewrite covers has them in the new markup already (its copy
 		// through bytes(), a shape's rewritten tag in emit/shape.ts, a paragraph the text family wrote). A paragraph target is
 		// the text:p's own xml:id, as LibreOffice writes it.
-		for (const [at, ids] of given)
+		for (const [at, ids] of given.get(document) ?? [])
 			if (!editor.covered(at)) for (const [attribute, value] of ids) editor.setAttribute(at, attribute, value)
 
 		this.given = undefined
 
-		const placed =
-			aspects.timing === true ? this.timing(editor, fragment, page, node, context, aspects.transition === true, par) : false
+		const placed = timed ? this.timing(editor, fragment, page, node, context, aspects.transition === true, par) : false
 
 		if (isRefused(placed)) return placed
 		if (aspects.transition === true && !placed) placeTransitionPar(editor, fragment, page, par)
 
 		const notesNode = node.notes === undefined ? undefined : this.deck.nodes.get(node.notes)
+		const notesContext = odpNotesContext(context)
+
+		this.fields = undefined
 
 		if (notesNode?.src?.format === "odp" && pristine.notes !== undefined) {
-			// The page's timing names its own shapes: the notes' shapes number apart and take none of its ids.
-			const { targetIds: _targetIds, namedShapes: _namedShapes, paragraphIds: _paragraphIds, ...notesContext } = context
 			const notesEdits = this.container(
 				editor,
 				fragment,
@@ -945,7 +861,7 @@ class Splicer {
 				fragment,
 				page,
 				editor,
-				context
+				notesContext
 			)
 
 			if (made !== undefined) return made
@@ -953,218 +869,471 @@ class Splicer {
 
 		spliceOdpComments(this.deck, node, fragment, page, editor)
 
-		if (attributes.size === 0 && !editor.changed && !duplicate) return undefined
+		const edited = editor.changed ? editor.serialize() : document.bytes
+		const out = notesNode === undefined ? edited : this.notesText(edited, fragment)
 
-		const out = editor.changed ? editor.serialize() : document.bytes
-		const head = startTag(fragment, page, attributes, document.isSelfClosing(page))
+		if (attributes.size === 0 && out === document.bytes && !duplicate) return undefined
+
+		// An empty element the edits gave content is written with an end tag, as the editor wrote it.
+		const selfClosing = document.isSelfClosing(page)
+		const filled = selfClosing && out !== document.bytes
+		const empty = selfClosing && !filled
+		const head = startTag(fragment, page, attributes, empty)
+		const close = empty ? "" : `</${document.name(page)}>`
 		// The page's content as edited: everything between its start and end tags (edits stay inside the page).
-		const tailLength = document.bytes.length - document.contentEnd(page)
-		const contentStart = document.contentStart(page)
-		const content = document.isSelfClosing(page) ? new Uint8Array(0) : out.subarray(contentStart, out.length - tailLength)
-		const close = document.isSelfClosing(page) ? "" : `</${document.name(page)}>`
+		const contentStart = filled ? document.openEnd(page) - 1 : document.contentStart(page)
+		const tailLength = document.bytes.length - (filled ? document.end(page) - encodeUtf8(close).length : document.contentEnd(page))
+		const content = empty ? new Uint8Array(0) : out.subarray(contentStart, out.length - tailLength)
 
 		this.written.push(head)
 
-		return concatBytes([encodeUtf8(head), content, encodeUtf8(close)])
+		let bytes = concatBytes([encodeUtf8(head), content, encodeUtf8(close)])
+
+		// A page written back as the bytes it was (a model the file reads in another form: a relative jump the file
+		// names by page) is copied.
+		if (!duplicate && span !== undefined && sameBytes(bytes, this.parts.content.bytes.subarray(span.start, span.end))) return undefined
+
+		if (duplicate && span !== undefined) {
+			const renamed = this.renamed(bytes, span.inject, node.ref)
+
+			if (isRefused(renamed)) return renamed
+
+			bytes = renamed
+		}
+
+		return bytes
 	}
 
-	// The ids the markup held of a page's shapes and effects brings are taken; one two of its shapes have (a copy is read
-	// from its original's markup) stays the one's the page holds, else the first's, and the other's markup is read under a
-	// new one. `fragment`: the page's (none for one an op made, whose shapes take no id the document has).
-	heldIds(fragment: Fragment | undefined, node: SlideNode): void {
-		const ids = (this.ids ??= contentIds(this.parts.content.bytes))
-		const take = (bytes: Uint8Array): void => {
-			for (const id of contentIds(bytes)) ids.add(id)
-		}
-		const own: ShapeNode[] = []
-		const others = new Map<Fragment, ShapeNode[]>()
+	// A page's notes naming a style of styles.xml that a scaled size change scales: they keep their size, so they name
+	// copies that state what it stated. A styles.xml an undo put back is written as it was, not scaled; markup it put back
+	// from before the change means the styles as the scale leaves them.
+	private notesText(page: Uint8Array, fragment: Fragment): Uint8Array {
+		if (textScaleOf(this.deck) === 1 || heldStyles(this.deck) !== undefined || this.source.textScale(fragment) === 1) return page
 
-		if (fragment !== undefined) take(fragment.document.bytes)
+		let changed = false
+		const whole = decodeUtf8(page)
+		const master = /\sdraw:master-page-name="([^"]*)"/u.exec(whole.slice(0, whole.indexOf(">")))?.[1]
+		const text = whole.replace(/<presentation:notes\b.*<\/presentation:notes>/su, markup => {
+			const notes = odpNotesTextMarkup(markup, this.styles, this.notesNames, master)
 
-		for (const { ctn } of timeNodes(node.timing?.root)) if (ctn.raw !== undefined) take(ctn.raw)
+			changed = notes !== markup
 
-		forEachShape(node.shapes, shape => {
-			if (shape.src === undefined) return
+			if (changed) this.written.push(notes)
 
-			const from = this.source.fragmentOf(shape.src)
-
-			if (from !== undefined && from === fragment) own.push(shape)
-			else if (from !== undefined) others.set(from, [...(others.get(from) ?? []), shape])
+			return notes
 		})
 
-		if (others.size === 0) return
+		return changed ? encodeUtf8(text) : page
+	}
 
-		const claimed = new Set(fragment === undefined ? ids : own.flatMap(shape => shapeIds(shape, fragment)))
+	// Sets the ids given to a source element, by the document it is in.
+	private giver(given: Map<XmlDocument, Map<number, GivenIdList>>, page?: Fragment): Give {
+		return (at, ids) => {
+			const held = at?.format !== "odp" ? undefined : page?.holds(at) === true ? page : this.source.fragmentOf(at)
 
-		for (const [held, shapes] of others) {
-			take(held.document.bytes)
+			if (at === undefined || held === undefined) return
 
-			const defined = new Set(shapes.flatMap(shape => shapeIds(shape, held)))
-			const renames = new Map([...defined].filter(id => claimed.has(id)).map(id => [id, this.newId(id)]))
+			const nodes = given.get(held.document) ?? new Map<number, GivenIdList>()
 
-			for (const id of defined) claimed.add(renames.get(id) ?? id)
-
-			const document = held.document
-			const editor = withRenamedIds(document, document.documentElement(), renames, canonicalIn(held.namespaces), at => held.name(at))
-
-			if (editor === undefined) continue
-
-			// The same elements at the same places: refs into the one read the other.
-			const renamed = parseXml(editor.serialize())
-
-			this.renamedHeld.set(
-				held,
-				new Fragment(renamed, new Namespaces(renamed, { lenient: true }), held.part, held.offset, held.scope, held.epoch)
-			)
+			given.set(held.document, nodes.set(at.node, ids))
 		}
 	}
 
-	// Every shape the page's timing targets or its connectors are glued to that has no id of its own gets one unique in
-	// the document; one written from markup an undo held is named by the id it has there.
-	private targetIds(fragment: Fragment, node: SlideNode): Map<number, string> {
-		const out = new Map<number, string>()
+	// The shapes of the page (`pristine`) that those written from markup of their own are, by the ids of these: the one whose
+	// element has the id theirs has, else the one of their number, unless another shape is it. (The page numbers its shapes as
+	// it reads: once a group is gone or new, a number may be another's, so one of the same name and kind goes before it.)
+	private onPage(node: SlideNode, fragment: Fragment, pristine: SlideNode): ReadonlyMap<number, ShapeNode> {
+		const out = new Map<number, ShapeNode>()
+		const held: ShapeNode[] = []
+		const written = new Set<number>()
 
-		this.ids ??= contentIds(this.parts.content.bytes)
+		forEachShape(node.shapes, shape => {
+			if (shape.src?.format === "odp" && fragment.holds(shape.src)) written.add(shape.src.node)
+			else held.push(shape)
+		})
 
-		for (const id of odpNamedShapes(node)) {
-			const shape = shapeById(node.shapes, id)
+		if (held.length === 0) return out
 
-			if (shape === undefined) continue
+		const free = new Map<number, ShapeNode>()
+		const byId = new Map<string, ShapeNode>()
+		const byName = new Map<string, ShapeNode | undefined>()
+		const nameOf = (shape: ShapeNode): string => `${shape.kind} ${shape.name}`
 
-			if (shape.src?.format === "odp" && shape.src.part === fragment.part && shape.src.fragment === fragment.offset) {
-				const a = fragment.attributes(shape.src.node)
+		forEachShape(pristine.shapes, shape => {
+			if (shape.src?.format !== "odp" || written.has(shape.src.node)) return
 
-				if (a.has("xml:id") || a.has("draw:id")) continue
-			} else if (shape.src !== undefined) {
-				const held = this.fragmentOf(shape.src)?.attributes(shape.src.node)
-				const own = held?.get("xml:id") ?? held?.get("draw:id")
+			const id = this.elementId(shape, fragment)
 
-				if (own !== undefined) {
-					out.set(id, own)
+			free.set(shape.id, shape)
+			if (id !== undefined) byId.set(id, shape)
+			if (shape.name !== "") byName.set(nameOf(shape), byName.has(nameOf(shape)) ? undefined : shape)
+		})
 
-					continue
+		const take = (shape: ShapeNode, found: ShapeNode | undefined): void => {
+			if (out.has(shape.id) || found === undefined || free.get(found.id) !== found) return
+
+			free.delete(found.id)
+			out.set(shape.id, found)
+		}
+
+		for (const shape of held) {
+			const id = this.elementId(shape, fragment)
+
+			if (id !== undefined) take(shape, byId.get(id))
+		}
+
+		for (const shape of held) {
+			const numbered = free.get(shape.id)
+
+			if (numbered !== undefined && nameOf(numbered) === nameOf(shape)) take(shape, numbered)
+		}
+
+		for (const shape of held) take(shape, byName.get(nameOf(shape)))
+		for (const shape of held) take(shape, free.get(shape.id))
+
+		return out
+	}
+
+	// The ids given to shapes of a page written from markup of their own (a paste, one an undo put back), to their
+	// paragraphs and to what else in them has one (a list), other than the ones they come with: where another element has
+	// that (a shape beside its original, or of another page), or the page's timing or a connector names their element on the
+	// page (`onPage`) by another. A timing written as the page has it (not `timed`) names a paragraph by its place alone.
+	private ownIds(
+		node: SlideNode,
+		page: { readonly fragment: Fragment; readonly onPage: ReadonlyMap<number, ShapeNode>; readonly timed: boolean } | undefined,
+		replaced: PageSpan | undefined,
+		give: Give
+	): { readonly shapes: ReadonlyMap<number, string>; readonly paragraphs: ReadonlyMap<string, string> } {
+		const out = { shapes: new Map<number, string>(), paragraphs: new Map<string, string>() }
+		const held: { readonly shape: ShapeNode; readonly fragment: Fragment }[] = []
+		const taken = new Set<string>()
+		// Shapes of the page by their element: a copy no save has written yet names its original's.
+		const byElement = new Map<number, ShapeNode[]>()
+
+		forEachShape(node.shapes, shape => {
+			const { src } = shape
+
+			if (src?.format !== "odp") return
+
+			if (page?.fragment.holds(src) === true) {
+				byElement.set(src.node, [...(byElement.get(src.node) ?? []), shape])
+
+				return
+			}
+
+			const fragment = this.source.fragmentOf(src)
+
+			if (fragment !== undefined) held.push({ shape, fragment })
+		})
+
+		for (const same of byElement.values())
+			for (const copy of same.sort((a, b) => a.id - b.id).slice(1)) {
+				const id = page === undefined ? undefined : this.elementId(copy, page.fragment)
+
+				// (A copy is written moved: its start tag takes the id.)
+				if (id !== undefined) out.shapes.set(copy.id, this.newId(id))
+			}
+
+		if (held.length === 0) return out
+
+		const ids = (this.ids ??= contentIds(this.parts.content.bytes))
+		const here = page === undefined ? undefined : contentIds(page.fragment.document.bytes)
+		const content = this.parts.content.bytes
+		const own = replaced === undefined ? undefined : contentIds(content.subarray(replaced.start, replaced.end))
+
+		// (The page its page was read from may have it still, from before the shape was put back or the page copied; the page
+		// written in place of `replaced` has what is written of it alone.)
+		for (const id of (this.fileIds ??= contentIds(content))) if (here?.has(id) !== true && own?.has(id) !== true) taken.add(id)
+		for (const id of this.ownTaken) if (here?.has(id) !== true) taken.add(id)
+
+		// Markup of its own may have ids the file has not.
+		for (const { document } of new Set(held.map(({ fragment }) => fragment))) for (const id of contentIds(document.bytes)) ids.add(id)
+
+		const pageIds = new Set<string>()
+
+		if (page !== undefined)
+			forEachShape(node.shapes, shape => {
+				if (shape.src === undefined || !page.fragment.holds(shape.src)) return
+
+				const id = this.elementId(shape, page.fragment)
+
+				if (id !== undefined) taken.add(id)
+
+				// (A group's members, by themselves: one taken out may still be in its element.)
+				if (shape.kind !== "grpSp" && shape.src?.format === "odp")
+					for (const [, ids] of idAttributes(page.fragment, shape.src.node))
+						for (const [name, value] of ids) if (name !== CONTINUED_LIST) pageIds.add(value)
+			})
+
+		for (const id of pageIds) taken.add(id)
+
+		const named = odpNamedShapes(node)
+		const targeted = new Set(odpParagraphTargets(node.timing).map(({ shape, paragraph }) => odpParagraphKey(shape, paragraph)))
+		// The id for an element with `own`, `was` the one its element on the page has; undefined: it keeps its own.
+		const chosen = (own: string, isNamed: boolean, was: () => string | undefined): string | undefined => {
+			const before = isNamed || taken.has(own) ? was() : undefined
+			const id = before !== undefined && !taken.has(before) ? before : taken.has(own) ? this.newId(own) : own
+
+			taken.add(id)
+			this.ownTaken.add(id)
+
+			return id === own ? undefined : id
+		}
+
+		// By the document of their markup, the ids its elements go by now, and what else in each shape has one.
+		const names = new Map<XmlDocument, Map<string, string>>()
+		const others = new Map<ShapeNode, ReadonlyMap<number, GivenIdList>>()
+
+		// (Those something names first: a copy never takes the name of its original.)
+		for (const { shape, fragment } of [...held].sort((a, b) => Number(named.has(b.shape.id)) - Number(named.has(a.shape.id)))) {
+			const own = this.elementId(shape, fragment)
+			const before = page?.onPage.get(shape.id)
+			const id =
+				own === undefined
+					? undefined
+					: chosen(own, named.has(shape.id), () =>
+							before === undefined || page === undefined ? undefined : this.elementId(before, page.fragment)
+						)
+
+			if (id !== undefined) {
+				out.shapes.set(shape.id, id)
+				give(shape.src, [
+					["xml:id", id],
+					["draw:id", id]
+				])
+			}
+
+			if (shape.kind === "grpSp" || shape.src?.format !== "odp") continue
+
+			const was =
+				before === undefined || (page?.timed === true && !sameParagraphs(shape, before)) ? undefined : before.text?.paragraphs
+			const renamed = names.get(fragment.document) ?? new Map<string, string>()
+			const done = new Set([shape.src.node])
+
+			names.set(fragment.document, renamed)
+
+			for (const at of shape.text?.paragraphs.keys() ?? []) {
+				const src = this.paragraphSource(fragment, shape, at)
+				const each = src === undefined ? undefined : paragraphId(fragment, src.node)
+
+				if (src === undefined || each === undefined) continue
+
+				done.add(src.node)
+
+				const key = odpParagraphKey(shape.id, at)
+				const name = chosen(each, targeted.has(key), () => {
+					const element = was?.[at]?.src
+
+					return page === undefined || element === undefined ? undefined : paragraphId(page.fragment, element.node)
+				})
+
+				renamed.set(each, name ?? each)
+
+				if (name === undefined) continue
+
+				out.paragraphs.set(key, name)
+				give(src, [["xml:id", name], ...(fragment.attributes(src.node).has("text:id") ? ([["text:id", name]] as const) : [])])
+			}
+
+			// (Its other paragraphs are not written: their ids are free, for the ones written anew in their place too.)
+			for (const { src } of this.reading(fragment).byNode.get(shape.src.node)?.text?.paragraphs ?? [])
+				if (src?.format === "odp") done.add(src.node)
+
+			const rest = new Map([...idAttributes(fragment, shape.src.node)].filter(([element]) => !done.has(element)))
+			const seen = new Set<string>()
+
+			others.set(shape, rest)
+
+			for (const ids of rest.values())
+				for (const [name, value] of ids) {
+					if (name === CONTINUED_LIST || seen.has(value)) continue
+
+					seen.add(value)
+					renamed.set(value, chosen(value, false, () => undefined) ?? value)
 				}
+		}
+
+		// A list continues the one of its own markup, else (that in a shape copied with it) the last before it on the page,
+		// unless a shape of the page itself has that id.
+		const last = new Map<string, string>()
+
+		for (const { shape, fragment } of held) {
+			const renamed = names.get(fragment.document)
+
+			for (const [element, ids] of others.get(shape) ?? []) {
+				const now = ids.map(([name, value]) => {
+					const id = renamed?.get(value) ?? (pageIds.has(value) ? value : last.get(value)) ?? value
+
+					if (name !== CONTINUED_LIST) last.set(value, id)
+
+					return [name, id] as const
+				})
+
+				if (now.some(([, id], k) => id !== ids[k]?.[1])) give(fragment.src(element), now)
 			}
-
-			const key = `${String(fragment.offset)}:${String(fragment.epoch)}:${String(id)}`
-			let name = this.givenIds.get(key)
-
-			if (name === undefined) {
-				name = `id${String(id)}`
-
-				for (let n = 2; this.ids.has(name); n++) name = `id${String(id)}_${String(n)}`
-
-				this.ids.add(name)
-				this.givenIds.set(key, name)
-			}
-
-			out.set(id, name)
 		}
 
 		return out
 	}
 
+	// The id each shape the page's timing targets or its connectors are glued to is named by: the one it was given
+	// (`given`), its element's own, else (one written from markup an undo held, from before it had an id) the one its
+	// element on the page has, which source spans name it by, else one unique in the document, which `give` sets.
+	private targetIds(
+		fragment: Fragment,
+		node: SlideNode,
+		counterparts: ReadonlyMap<number, ShapeNode>,
+		timed: boolean,
+		given: ReadonlyMap<number, string>,
+		give: Give
+	): Map<number, string> {
+		const out = new Map(given)
+		const named = odpNamedShapes(node)
+
+		if (named.size === 0) return out
+
+		const taken = new Set<string>()
+
+		forEachShape(node.shapes, shape => {
+			const own = out.get(shape.id) ?? this.elementId(shape, fragment)
+
+			if (own === undefined) return
+
+			taken.add(own)
+
+			if (named.has(shape.id)) out.set(shape.id, own)
+		})
+
+		// A shape a connector is glued to is named whether or not the page's timing is written.
+		const glued = odpGlueTargets(node.shapes)
+		const timedShapes = odpShapeTargets(node.timing)
+
+		for (const id of named) {
+			const shape = out.has(id) ? undefined : shapeById(node.shapes, id)
+
+			if (shape === undefined) continue
+
+			const src = shape.src
+			const onPage = src !== undefined && fragment.holds(src)
+
+			// (One written from markup it has gets no id nothing written names it by.)
+			if (src !== undefined && !glued.has(id) && !timedShapes.has(id)) continue
+
+			const before = src === undefined || onPage ? undefined : counterparts.get(id)
+			const was = before === undefined ? undefined : this.elementId(before, fragment)
+			const name = was === undefined || taken.has(was) ? this.givenName(fragment, id) : was
+
+			taken.add(name)
+			out.set(id, name)
+
+			if (!onPage || timed || glued.has(id))
+				give(src, [
+					["xml:id", name],
+					["draw:id", name]
+				])
+		}
+
+		return out
+	}
+
+	// The id of the element a shape is written from: the page's, or that of markup of its own.
+	private elementId(shape: ShapeNode, fragment: Fragment): string | undefined {
+		const src = shape.src?.format === "odp" ? shape.src : undefined
+		const held = src === undefined ? undefined : fragment.holds(src) ? fragment : this.source.fragmentOf(src)
+		const attributes = src === undefined ? undefined : held?.attributes(src.node)
+
+		return attributes?.get("xml:id") ?? attributes?.get("draw:id")
+	}
+
 	// Every text:p the page's timing targets on its own that has no id gets one unique in the document: a source
-	// paragraph on its element (node), a paragraph the save writes new (of a shape inserted or a body edited since) by
-	// the text family as it writes it (node -1). A paragraph the shape does not have refuses a timing `written` anew.
+	// paragraph on its element (`give`), a paragraph the save writes new (of a shape inserted or a body edited since) by
+	// the text family as it writes it. A paragraph the shape does not have refuses. With the timing as the page has it
+	// (`timed` false), each keeps the name its element on the page has, one written anew too.
 	private paragraphIds(
 		fragment: Fragment,
 		node: SlideNode,
-		pristine: SlideNode,
-		written: boolean
-	): Map<string, GivenParagraph> | Refused {
-		const out = new Map<string, GivenParagraph>()
+		counterparts: ReadonlyMap<number, ShapeNode>,
+		timed: boolean,
+		given: ReadonlyMap<string, string>,
+		give: Give
+	): Map<string, string> | Refused {
+		const out = new Map(given)
+
+		// Of a shape written from `home`, its paragraphs as the page has them and the ids its own come with.
+		const onPageOf = (shape: ShapeNode, home: Fragment) => {
+			const { src } = shape
+			const own = src !== undefined && fragment.holds(src) ? this.reading(fragment).byNode.get(src.node) : undefined
+			const before = own ?? counterparts.get(shape.id)
+			const taken = new Set<string>()
+
+			for (const at of shape.text?.paragraphs.keys() ?? []) {
+				const from = this.paragraphSource(home, shape, at)
+				const name = given.get(odpParagraphKey(shape.id, at)) ?? (from === undefined ? undefined : paragraphId(home, from.node))
+
+				if (name !== undefined) taken.add(name)
+			}
+
+			return {
+				before: before === undefined || (timed && !sameParagraphs(shape, before)) ? undefined : before.text?.paragraphs,
+				taken
+			}
+		}
+		const pages = new Map<ShapeNode, { readonly before: readonly Paragraph[] | undefined; readonly taken: ReadonlySet<string> }>()
+		// The id the page names a paragraph by, unless another paragraph of the shape comes with it or another shape has it.
+		const named = (shape: ShapeNode, paragraph: number, home: Fragment): string | undefined => {
+			let page = pages.get(shape)
+
+			if (page === undefined) pages.set(shape, (page = onPageOf(shape, home)))
+
+			const element = page.before?.[paragraph]?.src
+			const name = element === undefined ? undefined : paragraphId(fragment, element.node)
+
+			return name === undefined || page.taken.has(name) || this.ownTaken.has(name) ? undefined : name
+		}
 
 		for (const { shape: id, paragraph } of odpParagraphTargets(node.timing)) {
 			const shape = shapeById(node.shapes, id)
 
 			if (shape === undefined || (shape.src !== undefined && shape.src.format !== "odp")) continue
 
-			const own = shape.text?.paragraphs[paragraph]
+			const onPage = shape.src === undefined || fragment.holds(shape.src)
 
-			if (own === undefined) {
-				if (!written) continue
+			if (shape.text?.paragraphs[paragraph] === undefined) {
+				if (onPage && !timed) continue
 
 				return refused("malformed", `a paragraph target past the text of shape ${String(id)}`)
 			}
 
-			// A shape written from markup an undo held: a paragraph of that markup is named by its own id there, any other
-			// is given one (its body is written anew, with the ids given here).
-			if (shape.src !== undefined && (shape.src.part !== fragment.part || shape.src.fragment !== fragment.offset)) {
-				const held = this.fragmentOf(shape.src)
+			const key = odpParagraphKey(id, paragraph)
 
-				if (held === undefined) continue
+			if (given.has(key)) continue
 
-				const from = odpOwnParagraphSource(shape, paragraph)
-				// As below: a paragraph whose ref is from an earlier file is the one at its place, in the same text.
-				const at = held.holds(from) ? from.node : this.sameHeldText(shape, held) ? paragraphElement(held, shape, paragraph) : -1
-				const a = at < 0 ? undefined : held.attributes(at)
-				const has = a?.get("xml:id") ?? a?.get("text:id")
+			// The markup the shape is written from: the page's, else what an undo or a paste holds.
+			const home = shape.src === undefined || onPage ? fragment : this.source.fragmentOf(shape.src)
 
-				out.set(odpParagraphKey(id, paragraph), {
-					node: -1,
-					name: has ?? this.paragraphName(fragment, id, paragraph)
-				})
+			if (home === undefined) continue
 
-				continue
-			}
+			const src = this.paragraphSource(home, shape, paragraph)
+			const own = src === undefined ? undefined : paragraphId(home, src.node)
+			const name = own ?? named(shape, paragraph, home) ?? (timed || !onPage ? this.givenName(fragment, id, paragraph) : undefined)
 
-			const src = odpOwnParagraphSource(shape, paragraph)
-			const sourced = fragment.holds(src)
-			// The paragraph's element on this page: its source's, else (a paragraph an undo put back, its ref from an earlier
-			// file) the shape's paragraph element at its place, where the page holds the same paragraphs in order.
-			const element = sourced
-				? src.node
-				: sameParagraphs(shape, shapeById(pristine.shapes, id))
-					? paragraphElement(fragment, shape, paragraph)
-					: -1
+			if (name === undefined) continue
 
-			if (element >= 0) {
-				const a = fragment.attributes(element)
-				const existing = a.get("xml:id") ?? a.get("text:id")
-
-				if (existing !== undefined) {
-					// Named already: the timing names it so (its ref cannot say which element it is).
-					if (!sourced) out.set(odpParagraphKey(id, paragraph), { node: -1, name: existing })
-
-					continue
-				}
-			}
-
-			out.set(odpParagraphKey(id, paragraph), { node: element, name: this.paragraphName(fragment, id, paragraph) })
+			out.set(key, name)
+			if (own === undefined) give(src, [["xml:id", name]])
 		}
 
 		return out
 	}
 
-	// Whether the markup a shape is held as reads with the paragraphs it has.
-	private sameHeldText(shape: ShapeNode, held: Fragment): boolean {
-		const node = held.holds(shape.src) ? shape.src.node : -1
-		const { slide, notes } = this.source.readHeld(held)
-		let same = false
-
-		forEachShape([...slide.shapes, ...(notes?.shapes ?? [])], each => {
-			if (each.src?.format === "odp" && each.src.node === node) same = sameParagraphs(shape, each)
-		})
-
-		return same
-	}
-
-	// The id a save gives paragraph `paragraph` of shape `id` on a page (the same for the page however often it asks),
+	// The id a save gives shape `id` on a page, or its paragraph `paragraph` (the same for the page however often it asks),
 	// unique in the content.
-	private paragraphName(fragment: Fragment, id: number, paragraph: number): string {
-		const ids = (this.ids ??= contentIds(this.parts.content.bytes))
-		const key = `${String(fragment.offset)}:${String(fragment.epoch)}:${String(id)}p${String(paragraph)}`
-		let name = this.givenIds.get(key)
+	private givenName(fragment: Fragment, id: number, paragraph?: number): string {
+		const base = `id${String(id)}${paragraph === undefined ? "" : `p${String(paragraph)}`}`
+		const key = `${fragment.part}:${String(fragment.offset)}:${String(fragment.epoch)}:${base}`
+		const name = this.givenIds.get(key) ?? this.newId(base)
 
-		if (name === undefined) {
-			name = `id${String(id)}p${String(paragraph)}`
-
-			for (let n = 2; ids.has(name); n++) name = `id${String(id)}p${String(paragraph)}_${String(n)}`
-
-			ids.add(name)
-			this.givenIds.set(key, name)
-		}
+		this.givenIds.set(key, name)
 
 		return name
 	}
@@ -1210,7 +1379,7 @@ class Splicer {
 		transition = false,
 		par: string | undefined = undefined
 	): boolean | Refused {
-		const own = timingPieces(withNamedEffects(node, context), context)
+		const own = timingPieces(node, context)
 
 		if (isRefused(own)) return own
 
@@ -1267,9 +1436,14 @@ class Splicer {
 	// A copied page's xml:id and draw:id values made unique in the document, and each chart object its frames name from
 	// the package copied to one of the page's own (emit/chart.ts copyObject): two pages never share a chart the session
 	// may edit (other objects, a chart that cannot be drawn too, are kept as the file has them, shared: nothing edits
-	// them). `held`: of a page that is no copy but holds markup an undo held, only the names that markup brought from
-	// another page (namesInUse.ts).
-	private renamed(bytes: Uint8Array, inject: Uint8Array | undefined, ref: SlideRef, held?: HeldNames): Uint8Array | Refused {
+	// them). `held`: for a page that keeps the names only it has, which of its names another page has (all of them when not
+	// given), and the page as the file has it.
+	private renamed(
+		bytes: Uint8Array,
+		inject: Uint8Array | undefined,
+		ref: SlideRef,
+		held?: { readonly shared: (name: string) => boolean; readonly own: MarkupNames | undefined }
+	): Uint8Array | Refused {
 		const content = this.parts.content
 
 		this.ids ??= contentIds(content.bytes)
@@ -1278,21 +1452,25 @@ class Splicer {
 			concatBytes([content.rootOpen, inject === undefined ? bytes : withInjection(bytes, inject), content.rootClose])
 		)
 		const namespaces = new Namespaces(document, { lenient: true })
-		const canonical = canonicalIn(namespaces)
+		const canonical = (node: number, name: string): string => {
+			const colon = name.indexOf(":")
+
+			return colon < 0 || name.startsWith("xml:")
+				? name
+				: canonicalName(namespaces.uri(node, name.slice(0, colon)), name.slice(colon + 1))
+		}
 		const page = document.firstChildElement(document.documentElement())
 		const elementName = (node: number): string => canonicalName(namespaces.elementUri(node), document.localName(node))
-		let editor: XmlEditor | undefined
-
-		if (held === undefined) editor = renameIds(document, page, this.ids, canonical, elementName)
-		else {
-			const { defined, referenced } = idsIn(document, page, canonical, elementName)
-			const renames = held.renames(defined, referenced, id => this.newId(id))
-
-			editor = withRenamedIds(document, page, renames, canonical, elementName)
-
-			for (const id of defined) this.ids.add(id)
-		}
-
+		let editor =
+			held === undefined
+				? renameIds(document, page, this.ids, canonical, elementName)
+				: withRenamedIds(
+						document,
+						page,
+						heldIdRenames(idsIn(document, page, canonical, elementName), held.own, held.shared, id => this.newId(id)),
+						canonical,
+						elementName
+					)
 		const objects: number[] = []
 		const stack = [page]
 
@@ -1303,6 +1481,7 @@ class Splicer {
 		}
 
 		const rewritten = new Set(this.styles.replaced().map(entry => entry.path))
+		const entries = new Set(objects.length === 0 ? [] : this.parts.odf.archive.entries.map(entry => entry.name))
 
 		for (const object of objects) {
 			const attribute = document.attributes(object).find(each => canonical(object, each.name) === XLINK_HREF)
@@ -1314,10 +1493,11 @@ class Splicer {
 				path === undefined ||
 				!isChartObject(this.parts, path) ||
 				this.parts.isUndrawn(path) ||
-				held?.sharesObject(path) === false ||
 				rewritten.has(`${path}/content.xml`)
 			)
 				continue
+			// One only this page names is its own (one a save let go of comes back whole).
+			if (held?.shared(path) === false || (!entries.has(`${path}/content.xml`) && this.parts.heldEntries(path).length === 0)) continue
 
 			const copy = copyObject(this.context, this.parts, path, `${String(ref)} ${path}`)
 
@@ -1337,9 +1517,112 @@ class Splicer {
 		return inject === undefined ? edited.slice() : withoutInjection(edited, inject)
 	}
 
-	// The shapes held markup (other than the page's own fragment) reads as, for each held fragment `target` names, with
-	// the page's field texts.
-	private heldPristine(target: readonly ShapeNode[], page?: Fragment, fields?: ShapeScope["text"]["fields"]): ShapeNode[] {
+	// Whether anything of a page is written from markup an undo or a paste held.
+	holdsMarkup(node: SlideNode): boolean {
+		const notes = node.notes === undefined ? undefined : this.deck.nodes.get(node.notes)
+		let held = timeNodes(node.timing?.root).some(({ ctn }) => ctn.raw !== undefined)
+
+		forEachShape([...node.shapes, ...(notes?.shapes ?? [])], shape => {
+			if (shape.src !== undefined && isRawPart(shape.src.part)) held = true
+		})
+
+		return held
+	}
+
+	// The pages written from held markup, or with shapes that are (`held`, each with its page in the file), that share an id
+	// or a chart object with another page (a copy whose page was written since it was made) given ones of their own, in place:
+	// a page keeps those it has in the file.
+	separateHeld(pages: WrittenPage[], held: ReadonlyMap<SlideRef, PageSpan | undefined>): Refused | undefined {
+		const content = this.parts.content.bytes
+		const bytesOf = (page: WrittenPage): Uint8Array =>
+			page.kind === "written" ? page.bytes : content.subarray(page.span.start, page.span.end)
+		const mine = new Map<SlideRef, { readonly names: ReadonlySet<string>; readonly own: MarkupNames | undefined }>()
+		// Of the names the held pages have, those of their pages in the file, by page.
+		const owners = new Map<string, SlideRef>()
+
+		for (const page of pages) {
+			if (!held.has(page.ref)) continue
+
+			const bytes = bytesOf(page)
+			const names = new Set([...contentIds(bytes), ...chartObjects(this.parts, bytes)])
+
+			if (names.size === 0) continue
+
+			const span = held.get(page.ref)
+			const own = span === undefined ? undefined : markupNames(content.subarray(span.start, span.end))
+
+			mine.set(page.ref, { names, own })
+
+			if (own !== undefined)
+				for (const name of names) if ((own.ids.has(name) || own.objects.has(name)) && !owners.has(name)) owners.set(name, page.ref)
+		}
+
+		if (mine.size === 0) return undefined
+
+		const others = new Set<string>()
+
+		for (const page of pages) {
+			if (mine.has(page.ref)) continue
+			for (const id of contentIds(bytesOf(page))) others.add(id)
+			for (const object of chartObjects(this.parts, bytesOf(page))) others.add(object)
+		}
+
+		const ids = (this.ids ??= contentIds(content))
+
+		for (const names of [others, ...[...mine.values()].map(each => each.names)]) for (const name of names) ids.add(name)
+
+		for (const [index, page] of pages.entries()) {
+			const { names, own } = mine.get(page.ref) ?? {}
+
+			if (names === undefined || page.kind !== "written") continue
+
+			const shared = (name: string): boolean =>
+				own?.ids.has(name) !== true &&
+				own?.objects.has(name) !== true &&
+				(others.has(name) || (owners.get(name) ?? page.ref) !== page.ref)
+
+			if ([...names].some(shared)) {
+				const renamed = this.renamed(page.bytes, undefined, page.ref, { shared, own })
+
+				if (isRefused(renamed)) return renamed
+
+				pages[index] = { ...page, bytes: renamed }
+				for (const id of contentIds(renamed)) others.add(id)
+			}
+
+			for (const name of names) others.add(name)
+		}
+
+		return undefined
+	}
+
+	// A page an op made: its shapes put there from held markup (a paste, a delete undone) are written from it, edited as
+	// they differ from what it reads as.
+	made(node: SlideNode, name: string, replaced: PageSpan | undefined): string | Refused {
+		this.readings = new WeakMap()
+		this.fields = this.parts.declFields(node.odpHeaderFooter)
+
+		const compared = this.heldPristine(node.shapes)
+		const familyRefusal = familyContent(node.shapes, compared)
+
+		if (familyRefusal !== undefined) return familyRefusal
+
+		const aspects = shapeAspects(node.shapes, compared)
+		const givenIds = new Map<XmlDocument, Map<number, GivenIdList>>()
+		const own = this.ownIds(node, undefined, replaced, this.giver(givenIds))
+
+		return newPage(
+			this.deck,
+			node,
+			name,
+			{ ...this.context, targetIds: own.shapes, paragraphIds: own.paragraphs, givenIds },
+			base => this.newId(base),
+			shape => aspects.get(shape)
+		)
+	}
+
+	// The shapes held markup (other than the page's own fragment) reads as, for each held fragment `target` names.
+	private heldPristine(target: readonly ShapeNode[], page?: Fragment): ShapeNode[] {
 		const out: ShapeNode[] = []
 		const seen = new Set<string>()
 
@@ -1352,21 +1635,53 @@ class Splicer {
 
 			const held = this.source.fragmentOf(src)
 
-			if (held === undefined) return
-
-			const read = this.source.readHeld(held, fields)
-
-			out.push(...read.slide.shapes, ...(read.notes?.shapes ?? []))
+			if (held !== undefined) out.push(...this.reading(held).shapes)
 		})
 
 		return out
 	}
 
-	// What of each shape of a page an op made differs from the held markup it was read from.
-	heldAspects(node: SlideNode): ReadonlyMap<ShapeNode, Aspects> | Refused {
-		const compared = this.heldPristine(node.shapes)
+	// What a fragment's shapes read as: the page being written as `shapes` of its source, held markup read once.
+	private reading(fragment: Fragment, shapes?: readonly ShapeNode[]): Reading {
+		let reading = shapes === undefined ? this.readings.get(fragment) : undefined
 
-		return familyContent(node.shapes, compared) ?? shapeAspects(node.shapes, compared)
+		if (reading === undefined) {
+			const byNode = new Map<number, ShapeNode>()
+
+			if (shapes === undefined) {
+				const { slide, notes } = this.source.readHeld(fragment, this.lands, this.fields)
+
+				shapes = [...slide.shapes, ...(notes?.shapes ?? [])]
+			}
+
+			reading = { shapes, byNode }
+			forEachShape(reading.shapes, shape => {
+				if (shape.src?.format === "odp" && fragment.holds(shape.src)) byNode.set(shape.src.node, shape)
+			})
+			this.readings.set(fragment, reading)
+		}
+
+		return reading
+	}
+
+	// The element of `fragment` (its shape's) a paragraph is written from; undefined: it is written new.
+	private paragraphSource(fragment: Fragment, shape: ShapeNode, index: number): SourceRef | undefined {
+		let sources = this.paragraphSources.get(shape)
+
+		if (sources === undefined) {
+			const was =
+				shape.src === undefined || !fragment.holds(shape.src) ? undefined : this.reading(fragment).byNode.get(shape.src.node)
+			const written = was === undefined || !keepsText(shape, was)
+
+			sources = (shape.text?.paragraphs ?? []).map((_, at) => {
+				const src = odpParagraphSource(shape, at, was, written)
+
+				return src !== undefined && fragment.holds(src) ? src : undefined
+			})
+			this.paragraphSources.set(shape, sources)
+		}
+
+		return sources[index]
 	}
 
 	// The shapes of one container (a page or its notes) spliced into `editor`.
@@ -1380,8 +1695,7 @@ class Splicer {
 		context: OdpEmitContext
 	): Refused | undefined {
 		// Shapes an undo put back from held markup compare with what that markup reads as.
-		const fields = node.kind === "slide" ? this.parts.pageTextFields(fragment, container) : undefined
-		const compared = [...pristine, ...this.heldPristine(target, fragment, fields)]
+		const compared = [...pristine, ...this.heldPristine(target, fragment)]
 		const familyRefusal = familyContent(target, compared)
 
 		if (familyRefusal !== undefined) return familyRefusal
@@ -1411,7 +1725,7 @@ class Splicer {
 				const shape = targetShapes[k] as ShapeNode
 				const outer = targetOuter[k] as number
 
-				if (!hasAspects(aspects.get(shape)) && (shape.kind !== "grpSp" || !groupChanged(shape, aspects, fragment))) continue
+				if (!hasAspects(aspects.get(shape)) && (shape.kind !== "grpSp" || !writer.membersChanged(shape))) continue
 
 				const pieces = writer.element(shape, IDENTITY)
 
@@ -1515,66 +1829,10 @@ function leadingSpaces(document: XmlDocument, nodes: readonly number[]): (number
 	})
 }
 
-// Whether a group's members are written anew: one differs from what it was read as, is new (no aspects), was read
-// from other markup than the page's (an undo put it back from markup it held: the page's bytes do not have it), or the
-// group or one in it no longer holds the members it was read with, in their order.
-function groupChanged(group: ShapeNode, aspects: ReadonlyMap<ShapeNode, Aspects>, fragment: Fragment): boolean {
-	let changed = !sameMembers(group, aspects.get(group)?.pristine)
-
-	forEachShape(group.children ?? [], shape => {
-		const src = shape.src
-
-		if (shape.kind === "grpSp" && !sameMembers(shape, aspects.get(shape)?.pristine)) changed = true
-		if (hasAspects(aspects.get(shape))) changed = true
-		if (src?.format === "odp" && (src.part !== fragment.part || src.fragment !== fragment.offset || src.epoch !== fragment.epoch))
-			changed = true
-	})
-
-	return changed || (group.children ?? []).some(child => !aspects.has(child))
-}
-
-function sameMembers(group: ShapeNode, was: ShapeNode | undefined): boolean {
-	const now = group.children ?? []
-	const before = was?.children ?? []
-
-	return now.length === before.length && now.every((shape, k) => sourceKey(shape) === sourceKey(before[k] as ShapeNode))
-}
-
 function withInjection(bytes: Uint8Array, inject: Uint8Array): Uint8Array {
 	const end = startTagEnd(bytes)
 
 	return concatBytes([bytes.subarray(0, end), inject, bytes.subarray(end)])
-}
-
-// A source span with the ids this save gives elements in it added to their start tags (each lacks the attribute).
-function withGivenIds(document: XmlDocument, hole: number, ids: ReadonlyMap<number, readonly (readonly [string, string])[]>): EmitPiece {
-	const start = document.start(hole)
-	const end = document.end(hole)
-	const inserts: { readonly at: number; readonly text: string }[] = []
-
-	for (const [node, attributes] of ids) {
-		if (document.start(node) < start || document.end(node) > end) continue
-
-		const at = document.openEnd(node) - (document.isSelfClosing(node) ? 2 : 1)
-
-		inserts.push({ at, text: attributes.map(([name, value]) => ` ${name}="${escapeAttribute(value)}"`).join("") })
-	}
-
-	if (inserts.length === 0) return { hole }
-
-	inserts.sort((a, b) => a.at - b.at)
-
-	const chunks: Uint8Array[] = []
-	let from = start
-
-	for (const insert of inserts) {
-		chunks.push(document.bytes.subarray(from, insert.at), encodeUtf8(insert.text))
-		from = insert.at
-	}
-
-	chunks.push(document.bytes.subarray(from, end))
-
-	return concatBytes(chunks)
 }
 
 function withoutInjection(bytes: Uint8Array, inject: Uint8Array): Uint8Array {
@@ -1612,7 +1870,13 @@ export function copiedPageDiffers(
 ): string | undefined {
 	const at = deck.slides.indexOf(node.ref)
 	const index = deck.slides.indexOf.bind(deck.slides)
-	const differs = slideDiffers(node, pristine.slide, name, { at, count: deck.slides.length, expected: index, read: index })
+	const differs = slideDiffers(
+		node,
+		pristine.slide,
+		name,
+		{ at, count: deck.slides.length, expected: index, read: index },
+		scaledTolerance(deck)
+	)
 
 	if (differs !== undefined) return differs
 
@@ -1642,13 +1906,31 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 			return own !== undefined && own === (deck.nodes.get(ref)?.name ?? own)
 		}
 	)
-	const inDeck = new Set(deck.slides)
-	const spans = new Map(
-		content.pages.flatMap((span, index) => (inDeck.has(base[index] as SlideRef) ? [[base[index] as SlideRef, span]] : []))
+	const lands = landings(
+		deck,
+		names,
+		base.map(ref => parts.pageName(ref))
 	)
-	const splicer = new Splicer(deck, parts, source, names, spans)
+	// Pages that link by its name in the file (the first page of that name) to one the save writes under another, or not
+	// (a slide added and undone, that a link to the next slide was written to).
+	const named = new Map([...base].reverse().map(ref => [parts.pageName(ref) ?? "", ref]))
+	const renamed = [...named].filter(([name, ref]) => name !== "" && lands.get(name) !== ref)
+	const relinked = new Set(
+		await source.linkingTo(
+			renamed.map(([, ref]) => ref),
+			deck
+		)
+	)
+	const splicer = new Splicer(deck, parts, source, names, lands)
 	const pages: WrittenPage[] = []
-	const baselines = new Map<SlideRef, PageBaseline>()
+	const baselines = new Map<SlideRef, SavedPage>()
+	// The pages written with markup an undo or a paste held, each with its page in the file.
+	const heldPages = new Map<SlideRef, PageSpan | undefined>()
+	const spanOf = (ref: SlideRef): PageSpan | undefined => {
+		const at = baseIndex.get(ref)
+
+		return at === undefined ? undefined : content.pages[at]
+	}
 	let structural = deck.slides.length !== base.length
 	// A page copied where it was keeps its bytes; one that moved has its notes thumbnail name its new place.
 	const copied = (ref: SlideRef, span: PageSpan, index: number): WrittenPage =>
@@ -1661,8 +1943,7 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 			if (base[index] !== ref) structural = true
 
 			if (node === undefined) {
-				const at = baseIndex.get(ref)
-				const span = at === undefined ? undefined : content.pages[at]
+				const span = spanOf(ref)
 
 				if (span === undefined) return refused("notFound", `slide ${String(ref)} is neither parsed nor in the source`)
 
@@ -1673,23 +1954,7 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 
 			if (node.src === undefined) {
 				const name = names.get(ref) ?? ""
-
-				if (splicer.holdsMarkup(node)) splicer.heldIds(undefined, node)
-
-				const aspects = splicer.heldAspects(node)
-
-				if (isRefused(aspects)) return aspects
-
-				const page = newPage(
-					deck,
-					node,
-					name,
-					splicer.context,
-					base => splicer.newId(base),
-					shape => aspects.get(shape)
-				)
-
-				splicer.renamedHeld.clear()
+				const page = splicer.made(node, name, spanOf(ref))
 
 				if (isRefused(page)) return page
 
@@ -1707,21 +1972,28 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 			const baseline = source.baselines.get(ref)
 
 			// Read before the page is: an edit made while it is written moves the node past what the file will hold.
-			const read: PageBaseline = { node, revision: node.revision, notes, notesRevision: notes?.revision ?? 0 }
-
-			const saved = (): PageBaseline => ({ ...read, saved: savedPage(node, notes) })
+			baselines.set(ref, {
+				node,
+				src: node.src,
+				background: node.background,
+				revision: node.revision,
+				notes,
+				notesRevision: notes?.revision ?? 0,
+				shapes: outlineOf(node.shapes),
+				notesShapes: outlineOf(notes?.shapes ?? []),
+				timing: timeOutlineOf(timeNodes(node.timing?.root))
+			})
 
 			const held = isRawPart(node.src.part) ? source.fragmentOf(node.src) : undefined
 
 			if (held !== undefined) {
-				baselines.set(ref, saved())
-
 				// A page an undo held (deleted, saved, then restored): written from the held markup.
 				const name = names.get(ref) ?? ""
-				const bytes = await splicer.page(node, held, source.readHeldPage(held), false, undefined)
+				const bytes = await splicer.page(node, held, source.readHeldPage(held, lands), false, undefined, spanOf(ref))
 
 				if (isRefused(bytes)) return bytes
 
+				heldPages.set(ref, spanOf(ref))
 				// The declarations it carried to be read on its own that the content's root makes come off again.
 				pages.push({
 					kind: "written",
@@ -1753,22 +2025,19 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 				baseline !== undefined && baseline.node === node && baseline.notes === notes
 					? node.revision !== baseline.revision || (notes?.revision ?? 0) !== baseline.notesRevision
 					: node.revision > 0 || (notes?.revision ?? 0) > 0
-			const touched = duplicate || edited || names.get(ref) !== parts.pageName(ref)
+			const touched = duplicate || edited || names.get(ref) !== parts.pageName(ref) || relinked.has(ref)
 
 			if (!touched) {
-				baselines.set(ref, read)
 				pages.push(copied(ref, span, index))
 
 				continue
 			}
 
-			baselines.set(ref, saved())
-
-			const pristine = await source.pristine(baseRef)
+			const pristine = await source.pristine(baseRef, lands)
 
 			if (pristine === undefined) return refused("notFound", "the page's source")
 
-			const bytes = await splicer.page(node, splicer.fragment(span), pristine, duplicate, span)
+			const bytes = await splicer.page(node, splicer.fragment(span), pristine, duplicate, span, spanOf(ref))
 
 			if (isRefused(bytes)) return bytes
 
@@ -1780,8 +2049,16 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 					return refused("failed", `page ${String(index + 1)} (${node.part}) differs from its source unwritten: ${differs}`)
 
 				pages.push(copied(ref, span, index))
-			} else pages.push({ kind: "written", ref, bytes: withPageNumber(bytes, index + 1), name: names.get(ref) ?? "", source: span })
+			} else {
+				if (!duplicate && splicer.holdsMarkup(node)) heldPages.set(ref, span)
+
+				pages.push({ kind: "written", ref, bytes: withPageNumber(bytes, index + 1), name: names.get(ref) ?? "", source: span })
+			}
 		}
+
+		const shared = splicer.separateHeld(pages, heldPages)
+
+		if (shared !== undefined) return shared
 	} catch (error) {
 		if (error instanceof PresentationError) return refused(error.reason, error.message)
 
@@ -1797,33 +2074,31 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 	const settingsChanged = structural || changes.presentation.has("customShows") || show !== undefined
 	const rewritten = pages.some(page => page.kind === "written")
 	// styles.xml: a slide size change (page layouts, moved master shapes), the drawing resources the written pages
-	// name, and the gallery master pages (emit/design.ts). Two size changes may end at the file's size with the masters
-	// moved and scaled.
-	const resized = changes.presentation.has("size") || boxesMovedSinceBase(deck)
-	const sized = odpDesignStyles(deck, parts.stylesFragment, splicer.styles, resized)
-
-	if (isRefused(sized)) return sized
-
-	const stylesReplaced = sized === undefined ? [] : [{ name: "styles.xml", bytes: utf8Declared(sized) }]
-
+	// name, and the gallery master pages (emit/design.ts).
+	// A size change that moved or scaled the content is in styles.xml also where another one put the size itself back.
+	const { dx, dy } = pageMappingSinceBase(deck)
+	const scaled = textScaleOf(deck) !== 1 || Math.round(dx) !== 0 || Math.round(dy) !== 0
 	// Nothing of content.xml changed: unchanged, unless styles.xml did (written with content.xml as it is).
-	if (
-		!rewritten &&
-		!structural &&
-		!settingsChanged &&
-		splicer.styles.empty &&
-		splicer.styles.replaced().length === 0 &&
-		stylesReplaced.length === 0
-	)
-		return { revision: input.revision, content: undefined, pages, names, baselines, replace: stylesReplaced, add: [] }
-
-	const whole = assemble(parts, pages, splicer, structural, settingsChanged, show)
+	const same = !rewritten && !structural && !settingsChanged && splicer.styles.empty && splicer.styles.replaced().length === 0
+	const whole = same ? parts.content.bytes : assemble(parts, pages, splicer, structural, settingsChanged, show)
 
 	if (isRefused(whole)) return whole
 
-	const assembled = utf8Declared(
-		withRetired(withoutOrphans(parts.content.bytes, whole, source.retired, source.retiredAfter), source.retired, source.retiredAfter)
-	)
+	const assembled = same
+		? whole
+		: utf8Declared(
+				withRetired(
+					withoutOrphans(parts.content.bytes, whole, source.retired, source.retiredAfter),
+					source.retired,
+					source.retiredAfter
+				)
+			)
+	const sized = odpDesignStyles(deck, parts.stylesFragment, scaled || changes.presentation.has("size"), assembled)
+
+	if (isRefused(sized)) return sized
+	if (same && sized === undefined) return { revision: input.revision, content: undefined, pages, names, baselines, replace: [], add: [] }
+
+	const stylesReplaced = sized === undefined ? [] : [{ name: "styles.xml", bytes: utf8Declared(sized) }]
 
 	// Entries the written pages added (an inserted picture), each with its manifest entry.
 	const added = splicer.styles.added()

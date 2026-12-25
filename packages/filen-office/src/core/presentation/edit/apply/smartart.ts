@@ -39,6 +39,9 @@ import { sameBytes } from "../../../docx/write/bytes"
 export interface SmartArtSourceReading {
 	// A diagram part's document: a package part read before the op, or one an earlier op held. Undefined when not read.
 	diagramDocument(part: string): XmlDocument | undefined
+	// Whether a part `diagramDocument` answers for is one the slide can go on naming: the package's, or held for the
+	// slide itself (not for another's undo, which lets go of it).
+	namesDiagramPart?(slide: SlideRef, part: string): boolean
 	// Holds a document an op made under a new name the renderer, later ops and the writer resolve; under `name` when
 	// that is a held name nothing holds now (an undo's restore holds its part under the name it had).
 	holdDiagram(document: XmlDocument, name?: string): string
@@ -235,7 +238,7 @@ function inverseOf(target: ShapeRef, parts: readonly RawPart[]): { ops: DeckOp[]
 	return { ops: [{ family: "smartart", kind: "restore", target, parts }], bytes }
 }
 
-function hold(reading: SmartArtSourceReading, bytes: Uint8Array, name?: string): string | Refused {
+function hold(reading: Pick<SmartArtSourceReading, "holdDiagram">, bytes: Uint8Array, name?: string): string | Refused {
 	try {
 		return reading.holdDiagram(parseXml(bytes), name)
 	} catch {
@@ -243,7 +246,7 @@ function hold(reading: SmartArtSourceReading, bytes: Uint8Array, name?: string):
 	}
 }
 
-function holdData(reading: SmartArtSourceReading, bytes: Uint8Array): string | Refused {
+function holdData(reading: Pick<SmartArtSourceReading, "holdDiagram">, bytes: Uint8Array): string | Refused {
 	try {
 		return hold(reading, detachDrawingCache(parseXml(bytes)))
 	} catch {
@@ -383,28 +386,54 @@ export function packageDrawingRel(deck: Deck, data: string): string | undefined 
 	return packageDrawingRels.get(deck)?.get(data.toLowerCase())
 }
 
-// The diagram frames (by object) a save's snapshot saw: the rebase binds those it wrote to the parts written; one an
-// edit replaced since is the edit's.
-const snapshotFrames = new WeakMap<Deck, WeakSet<object>>()
+// The shapes and diagram frames (by object) a save's snapshot saw: the rebase binds those it wrote to what was written;
+// one an edit or an undo put in since is not in the file written, but for the frame a redo of an insert made again
+// (`inserts`: the tokens of those it saw as inserted).
+// `frames`: what each frame of the package's parts named, by its slide and shape.
+const snapshotObjects = new WeakMap<
+	Deck,
+	{ readonly objects: WeakSet<object>; readonly inserts: ReadonlySet<string>; readonly frames: ReadonlyMap<string, DiagramFrame> }
+>()
 
 export function noteSnapshotFrames(deck: Deck): void {
-	const frames = new WeakSet<object>()
-	const visit = (shapes: readonly ShapeNode[], depth: number): void => {
+	const seen = new WeakSet<object>()
+	const inserts = new Set<string>()
+	const frames = new Map<string, DiagramFrame>()
+	const visit = (slide: SlideRef, shapes: readonly ShapeNode[], depth: number): void => {
 		if (depth > MAX_GROUP_DEPTH) return
 
 		for (const shape of shapes) {
-			if (shape.frame?.kind === "smartart") frames.add(shape.frame)
-			if (shape.children !== undefined) visit(shape.children, depth + 1)
+			seen.add(shape)
+
+			if (shape.frame?.kind === "smartart") {
+				const token = asInserted.get(shape.frame)
+
+				seen.add(shape.frame)
+				if (token !== undefined) inserts.add(token)
+				if (!isRawPart(shape.frame.data)) frames.set(diagramKey(slide, shape.id), shape.frame)
+			}
+
+			if (shape.children !== undefined) visit(slide, shape.children, depth + 1)
 		}
 	}
 
-	for (const node of deck.nodes.values()) visit(node.shapes, 0)
+	for (const node of deck.nodes.values()) visit(node.ref, node.shapes, 0)
 
-	snapshotFrames.set(deck, frames)
+	snapshotObjects.set(deck, { objects: seen, inserts, frames })
 }
 
-export function frameInSnapshot(deck: Deck, frame: object): boolean {
-	return snapshotFrames.get(deck)?.has(frame) ?? false
+// Whether the last snapshot saw this shape or frame.
+export function inSnapshot(deck: Deck, object: object): boolean {
+	const seen = snapshotObjects.get(deck)
+
+	return seen !== undefined && (seen.objects.has(object) || seen.inserts.has(asInserted.get(object) ?? ""))
+}
+
+// Whether the last snapshot saw shape `id` of `slide` name the very parts `frame` does (an edit undone since).
+export function namedInSnapshot(deck: Deck, slide: SlideRef, id: number, frame: DiagramFrame): boolean {
+	const seen = snapshotObjects.get(deck)?.frames.get(diagramKey(slide, id))
+
+	return seen !== undefined && DIAGRAM_PARTS.every(role => seen[role] === frame[role])
 }
 
 // The parts a held data's own relationships name (by relationship id, through its owner's relationships), for a writer
@@ -688,6 +717,71 @@ function setPicture(deck: Deck, op: SmartArtSetPicture, context: ApplyContext): 
 	return { kind: "applied", inverse: inverseOf(op.target, back), op: { ...op, inserted } }
 }
 
+// A package data part's bytes as they were before a save rewrote it, held. With its drawing back too, the data keeps its
+// bytes (the frame names the drawing, and the writer puts both back into the parts they were); without one its drawing
+// cache is detached (the relationship it names holds another drawing now).
+function holdPackageData(
+	deck: Deck,
+	reading: Pick<SmartArtSourceReading, "holdDiagram">,
+	part: string,
+	bytes: Uint8Array,
+	drawn: boolean
+): string | Refused {
+	const name = drawn ? hold(reading, bytes) : holdData(reading, bytes)
+
+	if (isRefused(name)) return name
+
+	// It keeps its relationships through that part (one a later save dropped: the writer relates its pictures from parts
+	// of its own, by the targets it read that part's relationships as).
+	noteOwner(deck, name, part)
+	noteAsItWas(deck, name)
+
+	return name
+}
+
+// The diagrams of `shapes` an undo put back while a save that rewrote their parts was on its way, or one deleted after
+// that: they name package parts that hold the edit now. Their parts are held as they were, as a restore after the save
+// holds them. `lost`: the document of a package part a shape names that the file written does not hold as it was
+// (`rewritten`: it has the part, with other bytes).
+export function holdRewrittenDiagrams(
+	deck: Deck,
+	shapes: Iterable<ShapeNode>,
+	lost: (part: string, shape: ShapeNode) => { readonly document: XmlDocument; readonly rewritten: boolean } | undefined,
+	reading: Pick<SmartArtSourceReading, "holdDiagram">
+): void {
+	for (const shape of shapes) {
+		const frame = shape.frame
+
+		if (frame?.kind !== "smartart" || inSnapshot(deck, frame)) continue
+
+		const of = (role: DiagramPart): ReturnType<typeof lost> => {
+			const part = frame[role]
+
+			return part === undefined || part === "" || isRawPart(part) ? undefined : lost(part, shape)
+		}
+
+		// (Held data, an edit's or put back by an undo, names the other parts of the package it was held over.)
+		if (!DIAGRAM_PARTS.some(role => (isRawPart(frame.data) ? of(role) !== undefined : of(role)?.rewritten === true))) continue
+
+		const names: Partial<Record<DiagramPart, string>> = {}
+
+		for (const role of DIAGRAM_PARTS) {
+			const document = of(role)?.document
+
+			if (document === undefined) continue
+
+			const name =
+				role === "data"
+					? holdPackageData(deck, reading, frame.data, document.bytes, frame.drawing !== undefined)
+					: hold(reading, document.bytes)
+
+			if (!isRefused(name)) names[role] = name
+		}
+
+		shape.frame = { ...frame, ...names }
+	}
+}
+
 function restore(deck: Deck, op: SmartArtOp & { readonly kind: "restore" }, context: ApplyContext): ApplyResult<SmartArtOp> {
 	const reading = readingOf(context)
 
@@ -713,7 +807,10 @@ function restore(deck: Deck, op: SmartArtOp & { readonly kind: "restore" }, cont
 
 		const live = reading.diagramDocument(part.name)
 
-		if ((live !== undefined && sameBytes(live.bytes, part.bytes)) || (role === "drawing" && part.bytes.length === 0)) {
+		if (
+			(live !== undefined && sameBytes(live.bytes, part.bytes) && reading.namesDiagramPart?.(op.target.slide, part.name) !== false) ||
+			(role === "drawing" && part.bytes.length === 0)
+		) {
 			names[role] = part.name
 
 			continue
@@ -735,17 +832,10 @@ function restore(deck: Deck, op: SmartArtOp & { readonly kind: "restore" }, cont
 	}
 
 	if (rewritten !== undefined) {
-		// With its drawing back too, the data keeps its bytes (the frame names the drawing, and the writer puts both
-		// back into the parts they were); without one its drawing cache is detached (the relationship it names holds
-		// another drawing now).
-		const name = names.drawing === undefined ? holdData(reading, rewritten.bytes) : hold(reading, rewritten.bytes)
+		const name = holdPackageData(deck, reading, rewritten.name, rewritten.bytes, names.drawing !== undefined)
 
 		if (isRefused(name)) return name
 
-		// A package data part held again keeps its relationships through that part (one a later save dropped: the
-		// writer relates its pictures from parts of its own, by the targets it read that part's relationships as).
-		noteOwner(deck, name, rewritten.name)
-		noteAsItWas(deck, name)
 		names.data = name
 	}
 
@@ -774,11 +864,14 @@ function galleryDefault(deck: Deck, reading: SmartArtSourceReading, kind: "style
 
 // Diagrams inserted by an op, by the op as applied (its slide and shape), and those a committed save wrote: the frame
 // naming the parts written. A redo of the op after that save names those parts again instead of adding new ones.
-// Each insert as applied has a token of its own (a later insert may take the same slide and shape id once the first
-// is undone); the shape a slide holds at an id is the latest insert's there.
+// Each insert as applied has a token of its own, a redo of it the same (a later insert may take the same slide and shape
+// id once the first is undone); the shape a slide holds at an id is the latest insert's there.
 const insertedBy = new WeakMap<object, string>()
-const writtenDiagrams = new WeakMap<Deck, Map<string, Extract<NonNullable<ShapeNode["frame"]>, { kind: "smartart" }>>>()
+// `data`: the bytes of its data part as inserted (an edit saved since is not what the insert made).
+const writtenDiagrams = new WeakMap<Deck, Map<string, { readonly frame: DiagramFrame; readonly data: Uint8Array }>>()
 const insertedAt = new WeakMap<Deck, Map<string, string>>()
+// The frames (by object: an edit makes a new one) inserts made, by their token.
+const asInserted = new WeakMap<object, string>()
 let inserts = 0
 
 function diagramKey(slide: SlideRef, id: number): string {
@@ -796,13 +889,13 @@ function noteInsertedAt(deck: Deck, slide: SlideRef, id: number, token: string):
 	at.set(diagramKey(slide, id), token)
 }
 
-// The rebase after a save: the inserted diagram `id` of `slide` is the frame the save wrote.
-export function noteDiagramWritten(
-	deck: Deck,
-	slide: SlideRef,
-	id: number,
-	frame: Extract<NonNullable<ShapeNode["frame"]>, { kind: "smartart" }>
-): void {
+// The rebase after a save: the inserted diagram `id` of `slide`, whose frame was `before`, is `frame` in the file, its data
+// part `data`. (One edited before the save is not what a redo of its insert makes.)
+export function noteDiagramWritten(deck: Deck, slide: SlideRef, id: number, before: object, frame: DiagramFrame, data: Uint8Array): void {
+	const token = asInserted.get(before)
+
+	if (token === undefined || insertedAt.get(deck)?.get(diagramKey(slide, id)) !== token) return
+
 	let written = writtenDiagrams.get(deck)
 
 	if (written === undefined) {
@@ -810,13 +903,13 @@ export function noteDiagramWritten(
 		writtenDiagrams.set(deck, written)
 	}
 
-	written.set(insertedAt.get(deck)?.get(diagramKey(slide, id)) ?? diagramKey(slide, id), frame)
+	written.set(token, { frame, data })
 }
 
 // The parts a committed save wrote for the diagram an insert op (as applied) made: what a redo of it names again.
 export function insertedDiagramParts(deck: Deck, op: object): readonly string[] {
 	const key = insertedBy.get(op)
-	const frame = key === undefined ? undefined : writtenDiagrams.get(deck)?.get(key)
+	const frame = key === undefined ? undefined : writtenDiagrams.get(deck)?.get(key)?.frame
 
 	return frame === undefined
 		? NONE
@@ -829,7 +922,9 @@ function insert(deck: Deck, op: SmartArtOp & { readonly kind: "insert" }, contex
 	if (reading === undefined) return refused("unsupported", "diagrams cannot be inserted in this format")
 
 	const key = insertedBy.get(op)
-	const saved = key === undefined ? undefined : writtenDiagrams.get(deck)?.get(key)
+	const written = key === undefined ? undefined : writtenDiagrams.get(deck)?.get(key)
+	const now = written === undefined ? undefined : reading.diagramDocument(written.frame.data)?.bytes
+	const saved = written === undefined || (now !== undefined && !sameBytes(now, written.data)) ? undefined : written.frame
 
 	if (saved !== undefined) {
 		const result = applyShape.apply(
@@ -888,7 +983,10 @@ function insert(deck: Deck, op: SmartArtOp & { readonly kind: "insert" }, contex
 	const id = result.op.kind === "insert" ? result.op.shape.id : op.shape.id
 	const applied = id === op.shape.id ? op : { ...op, shape: { ...op.shape, id } }
 
-	const token = `${diagramKey(op.slide, id)}#${String(++inserts)}`
+	const token = applied === op && key !== undefined ? key : `${diagramKey(op.slide, id)}#${String(++inserts)}`
+	const frame = findShape(deck.nodes.get(op.slide)?.shapes ?? [], id)?.shape.frame
+
+	if (frame !== undefined) asInserted.set(frame, token)
 
 	insertedBy.set(applied, token)
 	noteInsertedAt(deck, op.slide, id, token)

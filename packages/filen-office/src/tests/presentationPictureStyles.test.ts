@@ -13,7 +13,7 @@ import {
 } from "../core/presentation/edit/commands/picture"
 import { pictureFillOf } from "../core/presentation/edit/apply/picture"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import type { EdgeFractions, ShapeNode, Xfrm } from "../core/presentation/model"
+import type { EdgeFractions, Effect, ShapeNode, ShapePropsEdit, SlideRef, Xfrm } from "../core/presentation/model"
 import type { SlideRender } from "../core/presentation/output"
 import { pictureFormat } from "../dom/presentation/engine/picture"
 import { ShapeDrag, handleAt } from "../react/presentation/edit/handles"
@@ -21,8 +21,9 @@ import { createShapeSelection } from "../react/presentation/edit/selection"
 import { odpBytes } from "./odpFixtures"
 import { changes, entriesOf, odpApplier, openOdpDeck, saveDeck, slideAt, text as odpText } from "./odpWriteFixtures"
 import { image, pictureDeck, png } from "./presentationObjectsFixtures"
+import { driveSession } from "./odpWriteDrive"
 import { editHarness, shapeById } from "./presentationEditFixtures"
-import { partsOf, saveEdits, text } from "./pptxWriteFixtures"
+import { openDeck, partsOf, saveEdits, slideNode, text } from "./pptxWriteFixtures"
 
 // Picture tools: a crop handle's drag (the image keeps its place while the box's edge moves over it), Fill, Fit and an
 // aspect-ratio crop as one step of crop and box, and a picture's border, effects, outline and recolour saved.
@@ -367,5 +368,154 @@ describe("picture border, effects, outline and colour", () => {
 
 		expect(back?.xfrm?.cx).toBe(back?.xfrm?.cy)
 		expect(pictureFillOf(back as ShapeNode)?.crop).toMatchObject({ l: 25_000, r: 25_000 })
+	})
+})
+
+const SHADOW: Effect = {
+	kind: "outerShdw",
+	blurRad: 50_800,
+	dist: 38_100,
+	dir: 2_700_000,
+	algn: "tl",
+	rotWithShape: false,
+	color: { kind: "srgb", rgb: "000000", mods: [{ name: "alpha", value: 40_000 }] }
+}
+const FRAME = (rgb: string, points: number): ShapePropsEdit["ln"] => ({
+	w: points * 12_700,
+	fill: { kind: "solid", color: { kind: "srgb", rgb } },
+	join: "miter"
+})
+const OUTLINE = (preset: string): ShapePropsEdit["geometry"] => ({ kind: "preset", preset, guides: [] })
+const REFLECTION: Effect = {
+	kind: "reflection",
+	blurRad: 6350,
+	stA: 50_000,
+	endA: 300,
+	endPos: 55_000,
+	dist: 0,
+	dir: 5_400_000,
+	sy: -100_000
+}
+
+describe("a picture the session inserted", () => {
+	const shape = (): ShapeNode => ({
+		id: 0,
+		name: "New",
+		hidden: false,
+		kind: "pic",
+		xfrm: box({ x: 720_000, cx: 7_200_000, cy: 3_600_000 })
+	})
+	const picture = (shapes: readonly ShapeNode[] | undefined): ShapeNode => {
+		const found = shapes?.find(each => each.name === "New")
+
+		if (found === undefined) throw new Error("no picture")
+
+		return found
+	}
+
+	async function inserted(source: Uint8Array, format: "pptx" | "odp") {
+		const d = await driveSession(source, format)
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		expect(await d.command({ family: "picture", kind: "insert", slide, shape: shape(), image: image(200, 100) })).toMatchObject({
+			ok: true
+		})
+
+		return { d, target: { slide, id: picture(d.session.deck.nodes.get(slide)?.shapes).id } }
+	}
+
+	// What the gallery's styles and the picture tools set.
+	const STYLES: readonly (readonly [string, ShapePropsEdit, readonly string[]])[] = [
+		[
+			"a white frame",
+			{ ln: FRAME("FFFFFF", 7), effects: { effects: [] }, geometry: OUTLINE("rect") },
+			['<a:ln w="88900">', "<a:effectLst"]
+		],
+		["a shadow, no line", { ln: "none", effects: { effects: [SHADOW] }, geometry: OUTLINE("rect") }, ["<a:noFill/>", "<a:outerShdw"]],
+		["a soft edge", { ln: "none", effects: { effects: [{ kind: "softEdge", rad: 127_000 }] } }, ['<a:softEdge rad="127000"']],
+		[
+			"a reflection, rounded",
+			{ ln: "none", effects: { effects: [REFLECTION] }, geometry: OUTLINE("roundRect") },
+			["<a:reflection", '"roundRect"']
+		],
+		[
+			"rounded corners",
+			{ ln: FRAME("FFFFFF", 7), effects: { effects: [] }, geometry: OUTLINE("round2DiagRect") },
+			['"round2DiagRect"']
+		],
+		[
+			"an oval",
+			{ ln: FRAME("FFFFFF", 3), effects: { effects: [SHADOW] }, geometry: OUTLINE("ellipse") },
+			['"ellipse"', "<a:outerShdw"]
+		],
+		["a bevel", { bevel: { prst: "circle", w: 76_200, h: 76_200 } }, ["<a:scene3d>", '<a:bevelT w="76200" h="76200"']]
+	]
+
+	it.each(STYLES)("saves %s given to it before the first save and after one", async (_name, props, markup) => {
+		for (const saveFirst of [false, true]) {
+			const { d, target } = await inserted(pictureDeck(), "pptx")
+
+			if (saveFirst) expect((await d.save()).result).toMatchObject({ kind: "written" })
+
+			expect(await d.command({ family: "shape", kind: "setProps", target, props })).toMatchObject({ ok: true })
+
+			const { result, bytes } = await d.save()
+
+			expect(result).toMatchObject({ kind: "written" })
+
+			const slide = text((await partsOf(bytes as Uint8Array)).get("ppt/slides/slide1.xml"))
+			const spPr = /name="New".*?(<p:spPr>.*?<\/p:spPr>)/su.exec(slide)?.[1] ?? ""
+
+			for (const each of markup) expect(spPr).toContain(each)
+
+			// CT_ShapeProperties' order, one outline, and no fill of the picture's behind it.
+			const order = ["<a:xfrm>", "<a:prstGeom", "<a:ln", "<a:effectLst", "<a:scene3d>", "<a:sp3d"]
+				.map(each => spPr.indexOf(each))
+				.filter(at => at >= 0)
+
+			expect(order).toEqual([...order].sort((a, b) => a - b))
+			expect(spPr.split("<a:prstGeom")).toHaveLength(2)
+			expect(spPr).not.toContain("blipFill")
+			expect(picture(slideNode(await openDeck(bytes as Uint8Array), 0).shapes).xfrm).toMatchObject({ x: 720_000, cx: 7_200_000 })
+		}
+	})
+
+	const ODP = odpBytes({ body: '<draw:page draw:name="One" draw:master-page-name="M"></draw:page>' })
+
+	it("saves its border, dashes and shadow in an ODP deck, before the first save and after one", async () => {
+		for (const saveFirst of [false, true]) {
+			const { d, target } = await inserted(ODP, "odp")
+
+			if (saveFirst) expect((await d.save()).result).toMatchObject({ kind: "written" })
+
+			expect(
+				await d.command({
+					family: "shape",
+					kind: "setProps",
+					target,
+					props: {
+						ln: { w: 25_400, fill: { kind: "solid", color: { kind: "srgb", rgb: "FF0000" } }, dash: "dash" },
+						effects: { effects: [SHADOW] }
+					}
+				})
+			).toMatchObject({ ok: true })
+
+			const { result, bytes } = await d.save()
+
+			expect(result).toMatchObject({ kind: "written" })
+
+			const back = picture(slideAt(await openOdpDeck(bytes as Uint8Array), 0).shapes)
+
+			expect(back.props?.ln).toMatchObject({ fill: { kind: "solid", color: { rgb: "FF0000" } } })
+			expect((back.props?.ln as { custDash?: unknown }).custDash).toBeDefined()
+			expect(back.props?.effects?.effects).toHaveLength(1)
+		}
+	})
+
+	it("has no border in an ODP deck unless it was given one", async () => {
+		const { d } = await inserted(ODP, "odp")
+		const { bytes } = await d.save()
+
+		expect(picture(slideAt(await openOdpDeck(bytes as Uint8Array), 0).shapes).props?.ln).toBe("none")
 	})
 })

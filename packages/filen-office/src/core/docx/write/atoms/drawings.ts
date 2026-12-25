@@ -1,4 +1,5 @@
 import type { Node } from "prosemirror-model"
+import { PICTURE_EXTENSIONS, SVG_BLIP_EXTENSION } from "../../../drawingml/picture"
 import { parseFraction } from "../../../drawingml/reader"
 import { VML_RELATIVE_FROM_H, VML_RELATIVE_FROM_V } from "../../../vml/index"
 import { NodeKind, decodeUtf8, escapeAttribute, type XmlDocument } from "../../../xml/index"
@@ -72,8 +73,6 @@ const WPS_URI = "http://schemas.microsoft.com/office/word/2010/wordprocessingSha
 const C_URI = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 const DGM_URI = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
 const WPG_URI = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
-// The a:blip extension holding an SVG picture's own bytes ([MS-ODRAWXML] 2.3.10 svgBlip).
-const SVG_EXTENSION = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"
 const EMU_PER_POINT = 12700
 // Word's distance from text of a floating picture: 0.125 in left and right.
 const FLOAT_DISTANCE = 114300
@@ -847,9 +846,6 @@ function pictureRelationship(w: StoryWriting, handle: number): string {
 	return parts === undefined ? pendingMediaRelationship(handle) : mediaRelationship(parts, w.part.name, handle)
 }
 
-// Extensions of a blip about its picture, gone with it: the SVG it stands for, artistic effects of it.
-const PICTURE_EXTENSIONS = new Set([SVG_EXTENSION, "{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}"])
-
 // A source picture whose picture Change Picture swapped (its overrides' media): its a:blip anew (the new
 // picture's relationship, an SVG's PNG with the SVG as Word writes it; the blip's own attributes, effects and
 // other extensions kept) and the a:srcRect of the new picture's own crop, none when it has none. The relationship the
@@ -902,7 +898,7 @@ function pictureEdits(
 	}
 
 	if (image.format === "svg")
-		extensions += `<${qa("ext")} uri="${SVG_EXTENSION}"><asvg:svgBlip xmlns:asvg="${SVG_URI}" ${r}:embed="${pictureRelationship(w, media)}"/></${qa("ext")}>`
+		extensions += `<${qa("ext")} uri="${SVG_BLIP_EXTENSION}"><asvg:svgBlip xmlns:asvg="${SVG_URI}" ${r}:embed="${pictureRelationship(w, media)}"/></${qa("ext")}>`
 
 	const kept = keptAttributes(document, blip, new Set(["r:embed", "r:link", `${r}:embed`, `${r}:link`]))
 	const content = inner + (extensions === "" ? "" : `<${qa("extLst")}>${extensions}</${qa("extLst")}>`)
@@ -1002,7 +998,7 @@ function newPictureElement(w: StoryWriting, node: Node, state: DrawingState, nam
 		parts === undefined ? pendingMediaRelationship(handle) : mediaRelationship(parts, part.name, handle)
 	const descr = descrMarkup(state.descr)
 	const blip = svg
-		? `<a:blip ${r}:embed="${relationship(fallback as number)}"><a:extLst><a:ext uri="${SVG_EXTENSION}"><asvg:svgBlip xmlns:asvg="${SVG_URI}" ${r}:embed="${relationship(media)}"/></a:ext></a:extLst></a:blip>`
+		? `<a:blip ${r}:embed="${relationship(fallback as number)}"><a:extLst><a:ext uri="${SVG_BLIP_EXTENSION}"><asvg:svgBlip xmlns:asvg="${SVG_URI}" ${r}:embed="${relationship(media)}"/></a:ext></a:extLst></a:blip>`
 		: `<a:blip ${r}:embed="${relationship(media)}"/>`
 
 	return (

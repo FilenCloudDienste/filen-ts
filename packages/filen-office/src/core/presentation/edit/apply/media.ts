@@ -5,10 +5,10 @@ import { mediaPlayEffect } from "../../../anim/presets/effects/index"
 import type { ByteChunks } from "../../../opc/index"
 import { refused, type Deck, type MediaRef, type Refused, type ShapeNode, type SlideNode } from "../../model"
 import type { ApplyContext, ApplyFamily, ApplyResult, Inverse, Touch } from "../apply"
-import { cloneModel, findShape } from "../changes"
+import { cloneModel, findShape, type ShapeAt } from "../changes"
 import type { DeckOp, InsertedImage, MediaOp, MediaPlayback, OpOf } from "../ops"
-import { insertedImage, pictureFillOf, registerInsertedImage } from "./picture"
-import { applyShape, restoringProps } from "./shape"
+import { fillInverse, insertedImage, pictureFillOf, registerInsertedImage, type PictureFill, type PictureReading } from "./picture"
+import { applyShape } from "./shape"
 import { applyTiming } from "./timing"
 import { isRefused } from "../../refusal"
 
@@ -117,9 +117,8 @@ function checkPoster(poster: InsertedImage | undefined): InsertedImage | Refused
 	return poster
 }
 
-interface Found {
+interface Found extends ShapeAt {
 	readonly node: SlideNode
-	readonly shape: ShapeNode
 	readonly media: MediaRef
 }
 
@@ -128,16 +127,17 @@ function mediaShape(deck: Deck, target: { readonly slide: SlideNode["ref"]; read
 
 	if (node === undefined) return refused("notFound", `slide ${String(target.slide)} is not parsed`)
 
-	const shape = findShape(node.shapes, target.id)?.shape
+	const at = findShape(node.shapes, target.id)
 
-	if (shape === undefined) return refused("notFound", `shape ${String(target.id)}`)
+	if (at === undefined) return refused("notFound", `shape ${String(target.id)}`)
 
+	const shape = at.shape
 	const media = shape.media ?? (shape.frame?.kind === "media" ? shape.frame.media : undefined)
 
 	if (media === undefined) return refused("unsupported", `shape ${String(target.id)} plays no medium`)
 	if (shape.lock !== undefined) return refused("locked", shape.lock)
 
-	return { node, shape, media }
+	return { node, ...at, media }
 }
 
 function insert(deck: Deck, op: OpOf<"media"> & { kind: "insert" }, context: ApplyContext): ApplyResult<typeof op> {
@@ -189,7 +189,19 @@ function insert(deck: Deck, op: OpOf<"media"> & { kind: "insert" }, context: App
 	return { kind: "applied", inverse: result.inverse, op: { ...op, shape: { ...shape, id } } }
 }
 
-function setPoster(deck: Deck, op: OpOf<"media"> & { kind: "setPoster" }): ApplyResult<typeof op> {
+// The fill a new poster starts from: the medium's typed fill, else its source's; a plain one when the source names no
+// image to read.
+function posterFill(found: Found, context: ApplyContext): PictureFill {
+	const typed = pictureFillOf(found.shape)
+
+	if (typed !== undefined) return typed
+
+	const read = "pictureFill" in context ? (context as PictureReading).pictureFill(found.node, found.shape) : undefined
+
+	return read === undefined || isRefused(read) ? { kind: "picture" } : read
+}
+
+function setPoster(deck: Deck, op: OpOf<"media"> & { kind: "setPoster" }, context: ApplyContext): ApplyResult<typeof op> {
 	const poster = checkPoster(op.poster)
 
 	if (isRefused(poster)) return poster
@@ -199,19 +211,23 @@ function setPoster(deck: Deck, op: OpOf<"media"> & { kind: "setPoster" }): Apply
 	if (isRefused(found)) return found
 	if (found.shape.kind !== "pic") return refused("unsupported", "the poster of a medium in a frame")
 
-	const prior = pictureFillOf(found.shape)
-	const back = restoringProps(op.target, { fill: prior === undefined ? undefined : cloneModel(prior) })
-	const { part: _part, inserted, ...rest } = prior ?? { kind: "picture" as const }
+	const inverse = fillInverse(op.target, found, context)
+
+	if (isRefused(inverse)) return inverse
+
+	// As Change Picture: the source's other fill facts kept, its crop reset; stretched to the box unless tiled.
+	const { part: _part, inserted, crop: _crop, ...rest } = posterFill(found, context)
+	const placed = rest.stretch === undefined && rest.tile === undefined ? { ...rest, stretch: { l: 0, t: 0, r: 0, b: 0 } } : rest
 	const id = registerInsertedImage(
 		deck,
 		poster,
 		inserted !== undefined && insertedImage(deck, inserted) === poster ? inserted : undefined
 	)
 
-	found.shape.props = { ...found.shape.props, fill: { ...rest, kind: "picture", inserted: id } }
+	found.shape.props = { ...found.shape.props, fill: { ...placed, inserted: id } }
 	found.node.revision++
 
-	return { kind: "applied", inverse: { ops: [back], bytes: 0 }, op }
+	return { kind: "applied", inverse, op }
 }
 
 const VOLUME_MAX = 100_000
@@ -440,7 +456,7 @@ export const applyMedia: ApplyFamily<MediaOp> = {
 			case "insert":
 				return insert(deck, op, context)
 			case "setPoster":
-				return setPoster(deck, op)
+				return setPoster(deck, op, context)
 			case "setPlayback":
 				return setPlayback(deck, op, context)
 			case "insertNarration":
