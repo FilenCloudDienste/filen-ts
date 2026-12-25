@@ -1,6 +1,7 @@
 import { CellError, EmptyValue, FunctionArgumentType, SimpleRangeValue, type ImplementedFunctions } from "hyperformula"
 import { CALL_FUNCTION } from "../../functions/engineNames"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
+import { holdArray } from "../heldArrays"
 import { noteNamedArray, noteNamedPart, type Plugin } from "./blankTails"
 import { areaReference } from "./indirect"
 import {
@@ -421,7 +422,7 @@ function install(interpreter: object): void {
 			if (bound === OMITTED) return EmptyValue
 			// A LAMBDA read as a value: Excel's #CALC!.
 			if (bound instanceof Lambda) return calcError()
-			if (bound !== undefined) return bound
+			if (bound !== undefined) return holdArray(bound)
 		}
 
 		if (depth === 0) return evaluate(ast, state)

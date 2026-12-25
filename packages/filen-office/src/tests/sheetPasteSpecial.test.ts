@@ -159,7 +159,7 @@ describe("sheet session: paste special", () => {
 		await pasteSpecial(session, range(0, 0, 0, 0), { row: 1, col: 1 }, { paste: "formats" })
 
 		expect(await shown(session, [[1, 1]])).toEqual(["700.00%"])
-		expect((await session.query("cell", { sheet: 0, row: 1, col: 1 })).input).toBe("7")
+		expect((await session.query("cell", { sheet: 0, row: 1, col: 1 })).input).toBe("700%")
 	})
 
 	it("adds, subtracts, multiplies and divides into the cells pasted over", async () => {

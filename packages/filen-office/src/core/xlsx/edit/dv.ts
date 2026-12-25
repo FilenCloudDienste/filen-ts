@@ -16,7 +16,7 @@ import { refState } from "../refs/state"
 import { rootTag } from "../write/markup"
 import { xstringAttribute } from "../model/strings"
 import type { XlsxSheetModel, XlsxWorkbookModel } from "../model/types"
-import { readEntry } from "./cells"
+import { entryYear, readEntry } from "./cells"
 import type { XlsxDocument } from "./document"
 
 // Data validations set on cells and cleared (ECMA-376 Part 1 §18.3.1.32): the cells leave the validations they had
@@ -229,13 +229,13 @@ function extSection(markup: string, cuts: readonly SheetRange[], added: readonly
 export type Bound = { readonly formula: string } | { readonly refused: "formula" | "tooLarge" }
 
 // A bound as typed into the dialog (in the session's locale), as the file writes it: "=" starts a formula; a number,
-// date or time is its serial; anything else is refused.
-function bound(value: string, date1904: boolean, locale: SheetLocale | undefined): Bound {
+// date or time is its serial (one without a year in `year`); anything else is refused.
+function bound(value: string, date1904: boolean, locale: SheetLocale | undefined, year: number): Bound {
 	const text = value.trim()
 
 	if (text.startsWith("=")) return typedFormula(text.slice(1), locale)
 
-	const entry = readEntry(text, false, date1904, locale)
+	const entry = readEntry(text, false, date1904, locale, year)
 
 	return entry.type === "number" ? { formula: numberText(entry.value) } : { refused: "formula" }
 }
@@ -270,6 +270,7 @@ function ruleMarkup(
 	at: { readonly row: number; readonly col: number },
 	date1904: boolean,
 	locale: SheetLocale | undefined,
+	year: number,
 	prefix: string
 ): { readonly markup: string } | { readonly refused: "formula" | "tooLarge" | "unsupported" } {
 	// The titles and messages escape what XML cannot hold; a formula has no escape for it.
@@ -304,7 +305,7 @@ function ruleMarkup(
 		const two = rule.operator === "between" || rule.operator === "notBetween"
 
 		for (const value of two ? [rule.value1, rule.value2] : [rule.value1]) {
-			const parsed = bound(value, date1904, locale)
+			const parsed = bound(value, date1904, locale, year)
 
 			if ("refused" in parsed) return parsed
 
@@ -394,7 +395,7 @@ export async function setValidation(
 	let added: string | null = null
 
 	if (rule !== null) {
-		const made = ruleMarkup(rule, ranges, at ?? anchorOf(ranges), document.date1904, locale, prefix)
+		const made = ruleMarkup(rule, ranges, at ?? anchorOf(ranges), document.date1904, locale, entryYear(document), prefix)
 
 		if ("refused" in made) return { refused: { reason: made.refused, detail: "dataValidation" } }
 

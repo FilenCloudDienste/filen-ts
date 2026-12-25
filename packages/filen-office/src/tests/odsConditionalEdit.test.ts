@@ -576,6 +576,41 @@ describe("ODS rules the model cannot show, beside edits", () => {
 		expect(formats((await saved(session)).content)).toBe(all(format("A", foreign)))
 		session.close()
 	})
+
+	it("moves an unedited rule's formula with its ranges' first cell, past the first row to the last", async () => {
+		const formula =
+			'<calcext:conditional-formats><calcext:conditional-format calcext:target-range-address="S.A4:S.A6">' +
+			'<calcext:condition calcext:apply-style-name="Bad" calcext:value="formula-is([.A4]&lt;&gt;[.A3])" calcext:base-cell-address="S.A4"/>' +
+			"</calcext:conditional-format></calcext:conditional-formats>"
+		const { session, sheet } = await open({ styles: STYLES, body: table("S", ROWS + formula, COLUMNS) })
+		const [listed] = (await session.query("conditionalFormat.rules", { sheet }))?.rules ?? []
+
+		if (listed === undefined) throw new Error("no rule")
+
+		await ok(session, {
+			type: "conditionalFormat.manage",
+			sheet,
+			rules: [{ id: listed.id, ranges: [A], stopIfTrue: listed.stopIfTrue, rule: null }]
+		})
+
+		const { bytes } = await saved(session)
+
+		session.close()
+
+		const again = await inThreadSheetHost().open(bytes, { kind: "ods", slicing: IMMEDIATE }, () => undefined)
+
+		if (again.kind !== "opened") throw new Error(again.kind)
+
+		const read = await again.session.query("conditionalFormat.rules", {
+			sheet: again.info.sheets[0]?.id ?? 0,
+			at: { row: 3, col: 0 }
+		})
+
+		expect(read?.rules.map(entry => [entry.ranges, entry.rule?.kind === "expression" ? entry.rule.formula : null])).toEqual([
+			[[A], "=A4<>A3"]
+		])
+		again.session.close()
+	})
 })
 
 describe("common styles added to styles.xml", () => {

@@ -1,9 +1,10 @@
 import { XmlEditor, XmlError, parseXml, type Markup, type XmlDocument } from "../../xml/index"
 import type { SheetRange } from "../../sheet/protocol"
 import { preimageCell, shiftIndex, type AxisShift } from "./axis"
+import type { BandRule } from "./bandRules"
 import { refuse, type RefConstruct } from "./catalogue"
 import type { FormulaShift } from "./formulas"
-import { formatSqref, parseRef, parseSqref, shiftRangeList, shiftRanges, topLeft } from "./sqref"
+import { formatSqref, listPieces, parseRef, parseSqref, shiftRangeList, shiftRanges, topLeft } from "./sqref"
 
 // What one sheet's (or part's) rewrite needs: the edit as it applies here, and where to report.
 export interface RefJob {
@@ -121,20 +122,15 @@ export function* descendants(document: XmlDocument, node: number): Generator<num
 
 // Formulas written relative to a range list's top-left cell (the rectangle around its ranges: conditional formats,
 // validations) are written again for the cell that is the top-left after the edit: `rows`/`cols` from the old
-// top-left to where that cell was.
-export interface RangeAnchor {
-	readonly rows: number
-	readonly cols: number
-	// The cell that is the top-left after the edit: where it was, and where it is. Absent where nothing moves.
-	readonly cell?: AnchorCell
-}
-
-export interface AnchorCell {
-	readonly was: { readonly row: number; readonly col: number }
-	readonly now: { readonly row: number; readonly col: number }
-}
-
-const STILL: RangeAnchor = { rows: 0, cols: 0 }
+// top-left (`from`) to where that cell was. Where cells were shifted in a band, only some of the ranges' cells or of
+// what they read may have moved: they are written as is right for most (BandRule).
+export type RangeAnchor =
+	| {
+			readonly from: { readonly row: number; readonly col: number }
+			readonly rows: number
+			readonly cols: number
+	  }
+	| BandRule
 
 // A range list attribute (sqref) moved. Returns the moved ranges (empty: all deleted) and the anchor move, or null
 // when the attribute is absent. Unreadable lists refuse. `mode`: how the list follows cells shifted in a band
@@ -165,12 +161,15 @@ export function shiftSqrefText(
 
 	if (ranges === null) refuse("structureLocked", `${construct}: range "${text}"`)
 
-	const first = ranges[0]
+	const before = topLeft(ranges)
+	const { op } = job.formulas
+	const banded = ranges.length > 0 && op.kind === "axis" && op.shift.band !== undefined ? op.shift : null
+	const still: RangeAnchor =
+		banded === null ? { from: before, rows: 0, cols: 0 } : { shift: banded, moves: false, pieces: ranges, from: before, to: before }
 
-	if (job.shift === null || first === undefined) return { ranges, anchor: STILL }
+	if (job.shift === null || ranges.length === 0) return { ranges, anchor: still }
 
 	const next = shiftRangeList(ranges, job.shift, mode)
-	const head = next[0]
 
 	if (next !== ranges) {
 		job.touch(construct)
@@ -178,14 +177,21 @@ export function shiftSqrefText(
 		if (next.length > 0) write(formatSqref(next))
 	}
 
-	if (head === undefined) return { ranges: next, anchor: STILL }
+	if (next.length === 0) return { ranges: next, anchor: still }
 
-	// The cell now at the new top-left was at its preimage before.
-	const before = topLeft(ranges)
 	const after = topLeft(next)
-	const was = preimageCell(after.row, after.col, job.shift)
 
-	return { ranges: next, anchor: { rows: was.row - before.row, cols: was.col - before.col, cell: { was, now: after } } }
+	if (banded !== null)
+		return {
+			ranges: next,
+			anchor: { shift: banded, moves: true, pieces: listPieces(ranges, banded, mode), from: before, to: after }
+		}
+
+	// The cell now at the new top-left was at its preimage before; a new one was nowhere.
+	const preimage = preimageCell(after.row, after.col, job.shift)
+	const was = preimage.row < 0 || preimage.col < 0 ? after : preimage
+
+	return { ranges: next, anchor: { from: before, rows: was.row - before.row, cols: was.col - before.col } }
 }
 
 // A single range attribute (ref) moved: false when the range was deleted (the caller drops the element), true
@@ -249,9 +255,11 @@ export function shiftFormulaAttribute(
 }
 
 function anchoredShift(text: string, job: RefJob, anchor: RangeAnchor | null): string {
-	return anchor === null
-		? job.formulas.shift(text, job.own)
-		: job.formulas.shiftAnchored(text, job.own, anchor.rows, anchor.cols, anchor.cell)
+	if (anchor === null) return job.formulas.shift(text, job.own)
+
+	return "pieces" in anchor
+		? job.formulas.shiftRule(text, job.own, anchor)
+		: job.formulas.shiftAnchored(text, job.own, anchor.rows, anchor.cols, anchor.from)
 }
 
 // A zero-based index held as text or attribute on the shifted axis: -1 when deleted.

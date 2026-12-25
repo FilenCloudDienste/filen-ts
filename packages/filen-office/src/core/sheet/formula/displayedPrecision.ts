@@ -1,9 +1,11 @@
 import { HyperFormula, SimpleRangeValue } from "hyperformula"
+import { holdArray, installHeldArrays } from "./heldArrays"
 
 // Excel's "Set precision as displayed" (calcPr fullPrecision="0", LibreOffice's "Precision as shown"): a formula's
 // number is kept as its cell's format shows it, so what reads it calculates with that; an array's each as the cell it
 // goes into shows it (a dynamic array's spilled values: formulaEngine.ts). The engine's evaluation of a
 // formula's value is wrapped once, its evaluator found from a throwaway engine (HyperFormula is pinned exactly).
+// An array it gives is kept from then on (heldArrays.ts).
 
 // The number a formula cell keeps (engine sheet id, row, col): `value` as the cell's format shows it.
 export type DisplayedNumber = (sheet: number, row: number, col: number, value: number) => number
@@ -91,6 +93,8 @@ export function installDisplayedPrecision(licenseKey: string): void {
 	const probe = HyperFormula.buildEmpty({ licenseKey })
 
 	try {
+		installHeldArrays(probe)
+
 		const prototype = Object.getPrototypeOf(probe.evaluator) as { evaluateAstToCellValue?: Evaluate }
 		const evaluate = prototype.evaluateAstToCellValue
 
@@ -100,12 +104,12 @@ export function installDisplayedPrecision(licenseKey: string): void {
 			const value = evaluate.call(this, ast, state)
 			const displayed = active
 
-			if (displayed === null) return value
+			if (displayed === null) return holdArray(value)
 
 			const { sheet, row, col } = state.formulaAddress
 
 			return value instanceof SimpleRangeValue
-				? displayedArray(displayed, sheet, row, col, value)
+				? holdArray(displayedArray(displayed, sheet, row, col, value))
 				: displayedScalar(displayed, sheet, row, col, value)
 		}
 	} finally {

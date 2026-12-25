@@ -22,6 +22,9 @@ import { libreOfficeNumber, type LibreOfficeNumber } from "./libreOffice"
 //   x:bool, else the cell's text, read as typed;
 // - formulas: Google Sheets' data-sheets-formula (R1C1, relative to the cell), and this app's own data-filen-formula
 //   (A1, as written in the cell data-filen-origin names);
+//   an array formula's data-filen-array (the rows and columns a Ctrl+Shift+Enter block fills) and, on each other cell
+//   it fills, data-filen-result (how many rows above and columns left of it the formula is): other apps read its value;
+//   and data-filen-ordinary on one written before dynamic arrays, which reads one value from a range;
 // - formats: inline style, the style element's td and .class rules (Excel's), inherited table and row styles and their
 //   backgrounds, and the presentational attributes (bgcolor, align, valign); number formats from Excel's
 //   mso-number-format, LibreOffice's sdnum (in its locale's syntax: libreOffice.ts) and Google Sheets'
@@ -95,6 +98,12 @@ export interface ClipCell {
 	// Null when the HTML says nothing of the cell's format.
 	readonly format: SheetFormatPatch | null
 	readonly borders: ClipBorders | null
+	// The formula is entered over that many rows and columns as one array formula.
+	readonly array?: { readonly rows: number; readonly cols: number }
+	// The cell of the table whose array formula gives this one its value.
+	readonly resultOf?: { readonly row: number; readonly col: number }
+	// The formula reads one value from a range, as one written before dynamic arrays does.
+	readonly ordinary?: true
 }
 
 export interface ClipTable {
@@ -1149,12 +1158,19 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 		const format: SheetFormatPatch = numFmt === undefined || numFmt === "General" ? patch : { ...patch, numFmt }
 		const sheetsFormula = open.attributes.get("data-sheets-formula")
 		const ownFormula = open.attributes.get("data-filen-formula")
-		const origin = /^(\d+),(\d+)$/.exec(open.attributes.get("data-filen-cell") ?? "")
+		const pair = (name: string): readonly [number, number] | null => {
+			const match = /^(\d{1,7}),(\d{1,5})$/.exec(open.attributes.get(name) ?? "")
+
+			return match === null ? null : [Number(match[1]), Number(match[2])]
+		}
+		const origin = pair("data-filen-cell")
+		const array = pair("data-filen-array")
+		const result = pair("data-filen-result")
 		const formula: ClipFormula | null =
 			sheetsFormula !== undefined && sheetsFormula.startsWith("=")
 				? { kind: "r1c1", text: sheetsFormula }
 				: ownFormula !== undefined && ownFormula.startsWith("=") && origin !== null
-					? { kind: "a1", text: ownFormula, row: Number(origin[1]), col: Number(origin[2]) }
+					? { kind: "a1", text: ownFormula, row: origin[0], col: origin[1] }
 					: null
 		const rowSpan = Math.max(1, Math.min(SHEET_MAX_ROWS, Number.parseInt(open.attributes.get("rowspan") ?? "1", 10) || 1))
 		const colSpan = Math.max(1, Math.min(SHEET_MAX_COLS, Number.parseInt(open.attributes.get("colspan") ?? "1", 10) || 1))
@@ -1168,7 +1184,10 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 				...(libreOffice?.foreignDate === true && { foreignDate: true }),
 				formula,
 				format: Object.keys(format).length === 0 ? null : format,
-				borders: Object.keys(borders).length === 0 ? null : borders
+				borders: Object.keys(borders).length === 0 ? null : borders,
+				...(array !== null && { array: { rows: array[0], cols: array[1] } }),
+				...(result !== null && { resultOf: { row: open.row - result[0], col: open.col - result[1] } }),
+				...(open.attributes.has("data-filen-ordinary") && { ordinary: true })
 			})
 		)
 			return
@@ -1379,6 +1398,12 @@ export interface ClipOutCell {
 	readonly formula: string | null
 	readonly style: SheetRenderStyle
 	readonly numFmt: string
+	// The rows and columns a Ctrl+Shift+Enter formula fills, all of them copied.
+	readonly array?: { readonly rows: number; readonly cols: number }
+	// How many rows above and columns left of it a copied array formula is that gives it its value.
+	readonly resultOf?: { readonly up: number; readonly left: number }
+	// The formula, written before dynamic arrays, reads one value from a range (it is shown with an @ left out here).
+	readonly ordinary?: boolean
 }
 
 function escapeText(text: string): string {
@@ -1521,6 +1546,11 @@ export function clipboardHtml(
 			if (found.value.kind === "number") attributes += ` x:num="${String(found.value.value)}"`
 			if (found.formula !== null)
 				attributes += ` data-filen-formula="${escapeAttribute(found.formula)}" data-filen-cell="${String(sourceRows?.[row] ?? origin.row + row)},${String(origin.col + col)}"`
+
+			if (found.ordinary === true) attributes += ' data-filen-ordinary="1"'
+			if (found.array !== undefined) attributes += ` data-filen-array="${String(found.array.rows)},${String(found.array.cols)}"`
+			if (found.resultOf !== undefined)
+				attributes += ` data-filen-result="${String(found.resultOf.up)},${String(found.resultOf.left)}"`
 
 			line += `<td${attributes}>${escapeText(found.text).replaceAll("\r\n", "<br>").replaceAll("\n", "<br>")}</td>`
 		}

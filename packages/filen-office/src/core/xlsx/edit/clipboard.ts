@@ -23,41 +23,228 @@ import {
 } from "../../sheet/clipboard/html"
 import { r1c1ToA1 } from "../../sheet/clipboard/r1c1"
 import { sheetText } from "../../sheet/readText"
-import { clipRows, parseTsv, pastedCells, pasteRepeats, type GridClip } from "../../sheet/clipboard/tsv"
-import { cellKey } from "../../sheet/model/model"
+import { clipRowAt, clipRows, parseTsv, pastedCells, pasteRepeats, type GridClip } from "../../sheet/clipboard/tsv"
+import { sheetFunction } from "../../sheet/functions/catalogue"
+import { cellKey, cellKeyCol, cellKeyRow } from "../../sheet/model/model"
+import type { CellPosition } from "../../sheet/refs/cellRef"
 import { rowHidden, visibleRanges, type RowSpan } from "../../sheet/visibleRows"
-import { formulaTranslator, rewriteFormula, sameSheet } from "../../sheet/refs/formulaRefs"
+import {
+	callsUnknown,
+	engineLacks,
+	engineSpelledName,
+	externalReferenceSpans,
+	formulaInputs,
+	formulaSheets,
+	formulaTranslator,
+	holdsBracket,
+	isOpenDocumentCall,
+	prefixParameters,
+	rewriteFormula,
+	sameSheet,
+	shownFormula
+} from "../../sheet/refs/formulaRefs"
 import { sliceClock, type Slicing } from "../../slicing"
 import type { SheetStore } from "../model/store"
-import { CellKind, FormulaKind, XfApply, type XlsxDefinedName, type XlsxSheetModel, type XlsxSourceCell } from "../model/types"
+import {
+	CellKind,
+	FormulaKind,
+	XfApply,
+	type XlsxDefinedName,
+	type XlsxSheetModel,
+	type XlsxSourceCell,
+	type XlsxStyleRuns
+} from "../model/types"
 import { planMove, type MovePlan } from "../refs/move"
 import { moveReference, type CellMove } from "../refs/moveRefs"
 import { nameWithFormula } from "../refs/plan"
 import { parseRef } from "../refs/sqref"
 import type { XlsxDocument } from "./document"
-import { readEntry, setCells, splitsArray, unshare, type CellInputs } from "./cells"
+import { entryYear, readEntry, setCells, splitsArray, unshare, type CellInputs } from "./cells"
 import { filteredOutRows } from "./filter"
-import { appendXf, patchXf, StyleLimitError } from "./format"
+import { appendXf, formatPlan, patchXf, StyleLimitError, type FormatPlanEntry } from "./format"
 import { mergeCells, mergeRefusal } from "./merge"
+import { namedRanges } from "./nameRanges"
+import { styledRows, wholeAxis } from "./formatAxes"
 import { changedBorder } from "./formatBorders"
 import { ABSENT, type CellLog } from "./history"
+import { Steps } from "./steps"
 
 // The TSV clipboard: a copy is the cells' text as other spreadsheets paste it, with the session's own record of
 // what the cells held (formulas, values a format dresses up, formats); a paste of that same text back writes what
 // they held, a cut moving its cells.
 
+// The formats copied rows and columns show where no cell is stored.
+interface AxisLook {
+	// What the cell at an offset in the copy (cellKey) shows.
+	readonly cell: (offset: number) => number
+	// The formats rows of the copied sheet have of their own, by row.
+	readonly rows: ReadonlyMap<number, number>
+	// A copied column's own format.
+	readonly column: (clipCol: number) => number
+	// The copied sheet's runs of formatted empty cells, none of which is a row's or column's format.
+	readonly runs: XlsxStyleRuns | undefined
+	// The columns from which a copied row may show another format than before them, in no order, where the copy's first is
+	// pasted on column `at`. Rows with the same ones share an array.
+	readonly edges: (clipRow: number, at: number) => readonly number[]
+}
+
 export interface XlsxClip {
 	readonly id: number
 	readonly sheet: SheetId
 	readonly grid: GridClip
-	// Each copied cell's format, by offset in the range (cellKey).
+	// The formats of the copied cells by offset in the range (cellKey), where not the default one; another shows its row's
+	// or column's (axes). Read both with clipStyle.
 	readonly styles: ReadonlyMap<number, number>
+	readonly axes: AxisLook
 	// The source cells of copied cells holding markup the model does not (a picture in the cell, rich runs), by
 	// offset: a paste of this clip carries it (a cut moves it, a copy shares it), a paste of other text does not.
 	readonly sources: ReadonlyMap<number, XlsxSourceCell>
 	// What a values paste writes for numbers and formula results, by offset (a string is text): the value, not the
 	// text a format shows. Other cells paste their entry or text.
 	readonly values: ReadonlyMap<number, number | boolean | string>
+	// The formulas, numbers, booleans and errors copied from cells in the Text format, by offset: pasted with their
+	// format they stay what they are, where an entry typed there is text.
+	readonly literal: ReadonlySet<number>
+	// The array formulas copied that fill more than their own cell, or were entered as one (Ctrl+Shift+Enter).
+	readonly arrays: readonly ClipArray[]
+	// The rows and columns of the copy that held anything (writtenPart).
+	readonly used: { readonly rows: number; readonly cols: number }
+}
+
+// The format a copied cell showed.
+export function clipStyle(clip: XlsxClip, offset: number): number {
+	return clip.styles.get(offset) ?? clip.axes.cell(offset)
+}
+
+interface ClipArray {
+	// The formula's cell in the clip.
+	readonly offset: number
+	// The rows and columns of the array.
+	readonly rows: number
+	readonly cols: number
+	// Entered with Ctrl+Shift+Enter, and all its cells copied: pasted as such a formula. Any other spills.
+	readonly block: boolean
+	// The offsets of the copied cells holding its results, which the formula fills again where it is pasted.
+	readonly results: readonly number[]
+	// The formula, in the file's own syntax (no "=").
+	readonly formula: string
+	// The engine did not calculate it when it was copied: its results are the file's.
+	readonly held: boolean
+}
+
+type ClipArraySize = Pick<ClipArray, "rows" | "cols">
+
+interface ArrayAnchor {
+	readonly row: number
+	readonly col: number
+	readonly ref: SheetRange
+	readonly legacy: boolean
+	readonly formula: string
+	readonly held: boolean
+}
+
+// The array formula whose first cell is `row`, `col` (`flags`: the cell's as shown), unless it is a dynamic one of that
+// cell alone.
+function anchorAt(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	slot: number,
+	row: number,
+	col: number,
+	flags: number
+): ArrayAnchor | null {
+	const store = model.store as SheetStore
+	const id = store.formula(slot)
+
+	if (id < 0 || store.formulas.kind(id) !== FormulaKind.ARRAY) return null
+
+	const { ref, cellMetadata } = store.formulas.formula(id)
+
+	if (ref === null || ref.startRow !== row || ref.startCol !== col) return null
+
+	const legacy = cellMetadata < 0
+
+	if (!legacy && ref.endRow === row && ref.endCol === col) return null
+
+	const formula = document.formulaText(model, id, row, col)
+
+	return {
+		row,
+		col,
+		ref,
+		legacy,
+		formula,
+		held: (flags & CellFlag.CACHED) !== 0 || (document.engine === null && lacks(document, formula))
+	}
+}
+
+// Whether the engine lacks a function a formula calls, as far as its text tells.
+function lacks({ workbook }: XlsxDocument, formula: string): boolean {
+	return engineLacks(formula, undefined, namedRanges(workbook).names, workbook.format === "ods")
+}
+
+// What tells whether an array formula copied from elsewhere, or a while ago, shows an error here in place of its values:
+// it names a sheet, name, table, other workbook or function this workbook does not have.
+function missingReads(document: XlsxDocument): (formula: string) => Promise<boolean> {
+	const { workbook } = document
+	const { names: defined } = namedRanges(workbook)
+	const sheets = new Set(workbook.sheets.map(entry => entry.name.toUpperCase()))
+	let known: Set<string> | null = null
+
+	return async formula => {
+		if (lacks(document, formula) || formulaSheets(formula).some(name => !sheets.has(name.toUpperCase()))) return true
+
+		const { names, tables } = formulaInputs(prefixParameters(formula))
+
+		const externals = externalReferenceSpans(formula)
+		const elsewhere = (name: string): boolean => externals.some(span => span.name?.toUpperCase() === name)
+
+		if (names.some(name => !/^(?:_XLPM\..*|TRUE|FALSE)$/.test(name) && !defined.has(name) && !elsewhere(name))) return true
+		if (!holdsBracket(formula)) return false
+
+		if (known === null) {
+			known = new Set()
+
+			for (const entry of workbook.sheets) for (const table of await document.sheetTables(entry.id)) known.add(table.name)
+		}
+
+		const there = known
+
+		return (
+			tables.some(name => name !== "" && !there.has(name)) || externals.some(span => document.externalBooks?.has(span.book) !== true)
+		)
+	}
+}
+
+// The copied arrays of these first cells, with where their results lie in the copy.
+function copiedArrays(
+	store: SheetStore,
+	grid: Pick<GridClip, "range" | "sourceRows">,
+	anchors: readonly ArrayAnchor[]
+): readonly ClipArray[] {
+	const { range } = grid
+
+	return anchors.map(({ row, col, ref, legacy, formula, held }) => {
+		const clipRow = clipRowAt(grid, row)
+		const rows = ref.endRow - ref.startRow + 1
+		const results: number[] = []
+
+		store.forEachCell({ ...ref, endCol: Math.min(ref.endCol, range.endCol) }, (r, c, slot) => {
+			const at = (r === row && c === col) || store.formula(slot) >= 0 ? -1 : clipRowAt(grid, r)
+
+			if (at >= 0) results.push(cellKey(at, c - range.startCol))
+		})
+
+		return {
+			offset: cellKey(clipRow, col - range.startCol),
+			rows,
+			cols: ref.endCol - ref.startCol + 1,
+			block: legacy && ref.endCol <= range.endCol && clipRowAt(grid, ref.endRow) === clipRow + rows - 1,
+			results,
+			formula,
+			held
+		}
+	})
 }
 
 function field(text: string): string {
@@ -186,6 +373,60 @@ function forEachCopied(
 	}
 }
 
+// The formats the rows and columns of a copied range show where no cell is stored (XlsxDocument.startingStyle), as they
+// are now.
+function axisLook(model: XlsxSheetModel, range: SheetRange, sourceRows: ArrayLike<number> | undefined): AxisLook {
+	const { styleRuns } = model
+	const cols = model.cols.filter(col => col.style >= 0 && col.last >= range.startCol && col.first <= range.endCol)
+	const rows = styledRows(model.store as SheetStore)
+	const sheetRow = (clipRow: number): number => sourceRows?.[clipRow] ?? range.startRow + clipRow
+	const columnStyle = (col: number): number => cols.find(entry => col >= entry.first && col <= entry.last)?.style ?? 0
+	const edges = new Set<number>()
+	const edge = (first: number, last: number): void => {
+		if (first > range.startCol) edges.add(first - range.startCol)
+		if (last < range.endCol) edges.add(last + 1 - range.startCol)
+	}
+
+	for (const col of cols) if (col.style > 0) edge(col.first, col.last)
+
+	const colEdges = [...edges]
+	const shared = new Map<string, readonly number[]>()
+	const placed = (own: readonly number[], at: number): readonly number[] => {
+		const key = `${String(at)}:${own.join(",")}`
+		let known = shared.get(key)
+
+		if (known === undefined) shared.set(key, (known = own.map(edge => edge + at)))
+
+		return known
+	}
+
+	return {
+		cell: offset => {
+			const row = sheetRow(cellKeyRow(offset))
+			const col = range.startCol + cellKeyCol(offset)
+			const run = styleRuns?.styleAt(row, col) ?? -1
+
+			return run >= 0 ? run : (rows.get(row) ?? columnStyle(col))
+		},
+		rows,
+		column: clipCol => columnStyle(range.startCol + clipCol),
+		runs: styleRuns,
+		edges: (clipRow, at) => {
+			const row = sheetRow(clipRow)
+			const own = rows.has(row) ? [] : colEdges
+
+			if (styleRuns === undefined) return placed(own, at)
+
+			edges.clear()
+			styleRuns.forEach({ ...range, startRow: row, endRow: row }, (_top, startCol, _bottom, endCol) => edge(startCol, endCol))
+
+			return placed(edges.size === 0 ? own : [...own, ...edges], at)
+		}
+	}
+}
+
+const VALUE_FLAGS = CellFlag.BOOLEAN | CellFlag.ERROR
+
 // The record a copy of `range` makes (its text, entries, formats and markup), held nowhere: a copy keeps it as the
 // session's latest, a drag of the cells (cells.move) pastes it at once and leaves the clipboard's alone. `visibleOnly`:
 // the rows a filter hides are left out.
@@ -213,31 +454,47 @@ export async function clipOf(
 	const styles = new Map<number, number>()
 	const sources = new Map<number, XlsxSourceCell>()
 	const values = new Map<number, number | boolean | string>()
+	const literal = new Set<number>()
+	const anchors: ArrayAnchor[] = []
+	const axes = axisLook(model, range, sourceRows)
 	const { dateBase } = document
 	const locale = document.settings.locale
+	const year = entryYear(document)
 
 	forEachCopied(store, runs, (row, col, slot, clipRow) => {
 		const view = document.cellView(sheet, row, col)
 		const offset = cellKey(clipRow, col - range.startCol)
 		const line = lines[clipRow]
 		const value = copiedValue(document, model, sheet, row, col, view.text)
-		const formula = store.formula(slot) >= 0
+		const id = store.formula(slot)
+		// A data table is no formula an entry can write: its cells are copied as their results.
+		const dataTable = id >= 0 && store.formulas.kind(id) === FormulaKind.DATA_TABLE
+		const formula = id >= 0 && !dataTable
 
 		if (line !== undefined) line[col - range.startCol] = field(view.text)
 
 		if (!formula && value.kind === "text") {
 			// Text is pasted as text: quoted where it would read as a number, date, boolean or error (as the paste reads
 			// it, in the session's locale), so "007" stays "007".
-			const read = readEntry(value.text, false, dateBase, locale)
+			const read = readEntry(value.text, false, dateBase, locale, year)
 			const entry = read.type === "text" && read.text === value.text ? value.text : `'${value.text}`
 
 			if (entry !== view.text) inputs.set(offset, entry)
-		} else if (view.input !== null) inputs.set(offset, view.input)
+		} else if (view.input !== null && !dataTable) inputs.set(offset, view.input)
 
 		if (value.kind === "number" || (formula && (value.kind === "boolean" || value.kind === "text")))
 			values.set(offset, value.kind === "text" ? value.text : value.value)
 
-		if (view.xf !== 0) styles.set(offset, view.xf)
+		if (view.xf !== 0 || axes.cell(offset) !== 0) styles.set(offset, view.xf)
+
+		if ((view.flags & CellFlag.TEXT_FORMAT) !== 0 && (formula || value.kind === "number" || (view.flags & VALUE_FLAGS) !== 0))
+			literal.add(offset)
+
+		// One whose formula is hidden is copied as its values.
+		const anchor =
+			formula && (view.flags & CellFlag.FORMULA_HIDDEN) === 0 ? anchorAt(document, model, slot, row, col, view.flags) : null
+
+		if (anchor !== null) anchors.push(anchor)
 
 		if (store.carriesMarkup(slot)) {
 			const source = store.sourceCell(slot, model.part)
@@ -248,14 +505,19 @@ export async function clipOf(
 
 	const text = lines.map(line => line.join("\t")).join("\r\n")
 	const entry = document.workbook.sheet(sheet)
+	const rows = { range, ...(sourceRows !== undefined && { sourceRows }) }
 
 	return {
 		id,
 		sheet,
-		grid: { tsv: text, sheet: entry?.name ?? "", range, cut, inputs, ...(sourceRows !== undefined && { sourceRows }) },
+		grid: { tsv: text, sheet: entry?.name ?? "", cut, inputs, ...rows },
 		styles,
+		axes,
 		sources,
-		values
+		values,
+		literal,
+		arrays: copiedArrays(store, rows, anchors),
+		used: { rows: textRows, cols: textCols }
 	}
 }
 
@@ -265,6 +527,8 @@ export async function clipOf(
 // follow the cut cells; one wholly to cells the paste writes over becomes #REF!), and so do the formulas of sections
 // and parts, with the formats, validations, hyperlinks and merges of the cut cells (refs/move.ts). Its source is
 // cleared as cells.clear clears it, and checked the same way first.
+
+const BUILT_IN = /^_xlnm\./i
 
 interface Repoint {
 	readonly sheet: SheetId
@@ -416,13 +680,17 @@ async function planCut(
 		destination
 	}
 
-	// Names move like formulas (their attributes kept).
+	// Names move like formulas (their attributes kept). A sheet's built-in ones (its print titles, its print area) are
+	// places on that sheet: they stay when the cells go to another one, and where others are written over them.
 	const before = workbook.definedNames.slice()
 	const after: XlsxDefinedName[] = []
 
 	for (const defined of before) {
 		const own = defined.sheet === null ? null : (workbook.sheet(defined.sheet)?.name ?? null)
-		const formula = mayMeet(defined.formula, own, move) ? moved(defined.formula, own, move) : defined.formula
+		const builtIn = own !== null && BUILT_IN.test(defined.name)
+		const stays = (builtIn && cut.sheet !== sheet) || !mayMeet(defined.formula, own, move)
+		const followed = stays ? defined.formula : moved(defined.formula, own, move)
+		const formula = builtIn && followed.includes("#REF!") ? defined.formula : followed
 		const next = formula === defined.formula ? defined : nameWithFormula(defined, formula)
 
 		if (next === null) return { refused: { reason: "structureLocked", detail: "definedNames" } }
@@ -599,6 +867,165 @@ function valuesGrid(clip: XlsxClip): GridClip {
 	return { ...clip.grid, cut: false, inputs }
 }
 
+// The cells an array entered at `row`, `col` fills.
+export function arrayRange(row: number, col: number, array: { readonly rows: number; readonly cols: number }): SheetRange {
+	return { startRow: row, startCol: col, endRow: row + array.rows - 1, endCol: col + array.cols - 1 }
+}
+
+export interface PastedArrays {
+	// The offsets of the cells pasted empty: an array pasted with them fills them.
+	readonly filled: ReadonlySet<number>
+	// The arrays pasted as Ctrl+Shift+Enter formulas, by their first cell's offset.
+	readonly blocks: ReadonlyMap<number, ClipArray>
+}
+
+export const NO_ARRAYS: PastedArrays = { filled: new Set(), blocks: new Map() }
+
+// How a paste of the clip's formulas takes its arrays: those the engine calculates fill their cells again, where their
+// results would stand in their way (#SPILL!); another keeps the results beside its formula, which may be all there is
+// of them once its own cell changed.
+export async function pastedArrays(document: XlsxDocument, clip: XlsxClip, changes: SheetChangeSink): Promise<PastedArrays> {
+	if (clip.arrays.length === 0) return NO_ARRAYS
+
+	await document.engineBeforeRows(changes)
+
+	const filled = new Set<number>()
+	const blocks = new Map<number, ClipArray>()
+
+	if (document.engine === null) return NO_ARRAYS
+
+	const model = document.model(clip.sheet)
+	const missing = missingReads(document)
+
+	for (const array of clip.arrays) {
+		const clipRow = cellKeyRow(array.offset)
+		const row = clip.grid.sourceRows?.[clipRow] ?? clip.grid.range.startRow + clipRow
+		const col = clip.grid.range.startCol + cellKeyCol(array.offset)
+
+		const { formula } = document.state(clip.sheet, row, col)
+		// Judged again by the engine while the copied cell still holds the formula.
+		const held =
+			model !== null && formula >= 0 && document.formulaText(model, formula, row, col) === array.formula
+				? (document.cellView(clip.sheet, row, col).flags & CellFlag.CACHED) !== 0
+				: array.held
+
+		if (held || (await missing(array.formula))) continue
+
+		for (const offset of array.results) filled.add(offset)
+
+		if (array.block) blocks.set(array.offset, array)
+	}
+
+	return { filled, blocks }
+}
+
+// The part of each repeat a paste of the clip writes: of whole columns (rows), as many rows (columns) as the copy or
+// the sheet it lands on uses, whose old cells it empties.
+export function writtenPart(clip: XlsxClip, store: SheetStore, at: { readonly row: number; readonly col: number }) {
+	const { range } = clip.grid
+	const rows = clipRows(clip.grid)
+	const cols = range.endCol - range.startCol + 1
+
+	return {
+		rows:
+			range.startRow === 0 && range.endRow === SHEET_MAX_ROWS - 1
+				? Math.min(rows, Math.max(clip.used.rows, store.rowExtent - at.row))
+				: rows,
+		cols:
+			range.startCol === 0 && range.endCol === SHEET_MAX_COLS - 1
+				? Math.min(cols, Math.max(clip.used.cols, store.colExtent - at.col))
+				: cols
+	}
+}
+
+// The sheet row a clip's row was copied from.
+export function sourceRowOf(held: XlsxClip, clipRow: number): number {
+	return held.grid.sourceRows?.[clipRow] ?? held.grid.range.startRow + clipRow
+}
+
+// What whole rows or columns copied show past their cells, pasted whole on `range`: each column's own format, alike ones
+// as one range; each row's, or for a row without one what its cells show through the copied sheet's columns, so that it
+// stays without one where the columns it lands on show the same. A whole sheet starts plain, which clears the formats of
+// the rows there, and takes its columns' formats, then those of its rows. Whole columns and sheets bring the runs of
+// formatted empty cells an OpenDocument sheet keeps apart from both.
+export function axisFormats(
+	held: XlsxClip,
+	range: SheetRange,
+	clipCell: (row: number, col: number) => CellPosition,
+	skipped: readonly RowSpan[]
+): FormatPlanEntry[] {
+	const whole = wholeAxis(range)
+
+	// Cells repeated to the sheet's edge, or a whole sheet's visible rows, are pasted cell by cell alone.
+	if (whole === null || wholeAxis(held.grid.range) !== whole) return []
+
+	const { axes } = held
+
+	if (whole === "rows") {
+		const rows: number[] = []
+
+		for (let row = range.startRow; row <= range.endRow; row++) if (!rowHidden(skipped, row)) rows.push(row)
+
+		return rows.length === 0
+			? []
+			: [
+					{
+						range,
+						patch: (_xf, row, col) => axes.cell(cellKey(clipCell(row, range.startCol).row, col - range.startCol)),
+						lines: { rows, splits: row => axes.edges(clipCell(row, range.startCol).row, range.startCol) }
+					}
+				]
+	}
+
+	const out: FormatPlanEntry[] = whole === "all" ? [{ range, patch: () => 0 }] : []
+	let start = range.startCol
+	let style = axes.column(clipCell(range.startRow, start).col)
+
+	for (let col = start + 1; col <= range.endCol + 1; col++) {
+		const next = col > range.endCol ? -1 : axes.column(clipCell(range.startRow, col).col)
+
+		if (next === style) continue
+
+		const own = style
+
+		out.push({ range: { ...range, startCol: start, endCol: col - 1 }, patch: () => own })
+		start = col
+		style = next
+	}
+
+	if (whole === "all" && axes.rows.size > 0) {
+		// The whole sheet lands on itself: each row on its own.
+		const rows = [...axes.rows.keys()].sort((a, b) => a - b)
+
+		out.push({
+			range: { ...range, startRow: rows[0] ?? 0, endRow: rows[rows.length - 1] ?? 0 },
+			patch: (_xf, row) => axes.rows.get(row) ?? 0,
+			lines: { rows }
+		})
+	}
+
+	// Over those formats, the runs of empty cells with others.
+	if (axes.runs !== undefined) {
+		const cols: number[] = []
+		const width = held.grid.range.endCol - held.grid.range.startCol + 1
+
+		for (let col = range.startCol; col <= range.endCol; col += width) cols.push(col)
+
+		out.push({ range, patch: xf => xf, runs: { from: axes.runs, range: held.grid.range, cols } })
+	}
+
+	return out
+}
+
+// The format axisFormats gave the cell a copied one at `cell` is pasted on, where whole ones are pasted.
+export function axisGiven(held: XlsxClip, cell: CellPosition): number {
+	const whole = wholeAxis(held.grid.range)
+
+	if (whole === "rows") return held.axes.cell(cellKey(cell.row, cell.col))
+
+	return (whole === "all" ? held.axes.rows.get(cell.row) : undefined) ?? held.axes.column(cell.col)
+}
+
 // clipboard.paste: the session's own copy when `clip` names it and the text is still its text, else the text read
 // as tab-separated values. `values` pastes the copy's values alone (Paste Values): no formats, formulas or markup, and
 // a cut is a copy. Repeated over the paste area `area` as pasteRepeats says, each copy with its own formats and markup.
@@ -640,9 +1067,20 @@ export async function pasteClip(
 
 	// The paste area's merges: a copy that would cut through one is pasted once.
 	const model = await document.ready(sheet)
-	const block = pastedCells(text, grid, at, target.name, SHEET_MAX_EDIT_CELLS, area, area === undefined ? undefined : model.merges)
+	const cut = own?.grid.cut === true ? own : null
+	const block = pastedCells(
+		text,
+		grid,
+		at,
+		target.name,
+		SHEET_MAX_EDIT_CELLS,
+		area,
+		area === undefined ? undefined : model.merges,
+		held === null ? undefined : writtenPart(held, model.store as SheetStore, at)
+	)
 
-	if (block === null || block.cells.length === 0) return block === null ? { refused: { reason: "tooLarge" } } : null
+	if (block === null || at.row + block.rows > SHEET_MAX_ROWS || at.col + block.cols > SHEET_MAX_COLS)
+		return { refused: { reason: "tooLarge" } }
 
 	const range = { startRow: at.row, startCol: at.col, endRow: at.row + block.rows - 1, endCol: at.col + block.cols - 1 }
 	// A pasted cell's offset in the clip (the same in every copy of it).
@@ -652,88 +1090,139 @@ export async function pasteClip(
 		cellKey((cell.row - at.row) % heldRows, (cell.col - at.col) % clipCols)
 	// One row repeated down a filtered area lands on its visible rows only, as Excel pastes it.
 	const skipped = block.rows > 1 ? repeatSkips(document, model, () => (grid === null ? parseTsv(text).length : heldRows)) : NO_ROWS
+	// Whole columns or rows bring their own formats, on a protected sheet those of the cells written alone.
+	const axes =
+		own === null || model.protection !== null
+			? []
+			: axisFormats(own, range, (row, col) => ({ row: (row - at.row) % heldRows, col: (col - at.col) % clipCols }), skipped)
+
+	// A cut moves what refers to its cells, though none of them holds anything.
+	if (block.cells.length === 0 && cut === null && axes.length === 0) return null
+
+	const cells = skipped.length === 0 ? block.cells : block.cells.filter(cell => !rowHidden(skipped, cell.row))
+	const styles = own === null ? undefined : Int32Array.from(cells, cell => clipStyle(own, offsetOf(cell)))
 	const store = model.store as SheetStore
-	const visible = skipped.length === 0 ? block.cells : block.cells.filter(cell => !rowHidden(skipped, cell.row))
-	// A copy of whole rows is blank past its used cells: past the sheet's too, such a cell has nothing to clear and is
-	// neither written nor held for undo.
-	const cells =
-		held === null || held.grid.cut || clipCols < SHEET_MAX_COLS || model.protection !== null
-			? visible
-			: visible.filter(
-					cell =>
-						cell.col < store.colExtent ||
-						cell.input !== "" ||
-						held.styles.has(offsetOf(cell)) ||
-						held.sources.has(offsetOf(cell))
-				)
-	const styles = own === null ? undefined : Int32Array.from(cells, cell => own.styles.get(offsetOf(cell)) ?? 0)
 	// A values paste's own entries are in the file's own syntax; what the cells show is read in the session's locale.
 	const canonical = values && grid !== null ? Uint8Array.from(cells, cell => (grid.inputs.has(offsetOf(cell)) ? 1 : 0)) : undefined
-	const cut = own?.grid.cut === true ? own : null
 	const plan = cut === null ? null : await planCut(document, cut, sheet, range, slicing)
 
 	if (plan !== null && "refused" in plan) return plan
 
+	const { filled, blocks } = own === null ? NO_ARRAYS : await pastedArrays(document, own, changes)
 	// Cells of this clip that hold markup the model does not carry their source cells (the writer keeps that markup).
 	const origins =
 		own === null || own.sources.size === 0
 			? undefined
 			: Float64Array.from(cells, cell => {
-					const source = own.sources.get(offsetOf(cell))
+					const offset = offsetOf(cell)
+					const source = filled.has(offset) ? undefined : own.sources.get(offset)
 
 					return source === undefined ? -1 : store.carry(source)
 				})
+	// Numbers as they are: an entry shows a date to the second.
+	const numbers =
+		own === null
+			? undefined
+			: Float64Array.from(cells, cell => {
+					const offset = offsetOf(cell)
+					const value = filled.has(offset) ? undefined : own.values.get(offset)
+
+					return typeof value === "number" && own.grid.inputs.get(offset)?.startsWith("=") !== true ? value : Number.NaN
+				})
+	const entered = new Map<number, SheetRange>()
+
+	if (blocks.size > 0)
+		cells.forEach((cell, i) => {
+			const array = blocks.get(offsetOf(cell))
+
+			if (array !== undefined) entered.set(i, arrayRange(cell.row, cell.col, array))
+		})
+
 	const inputs: CellInputs = {
 		rows: Uint32Array.from(cells, cell => cell.row),
 		cols: Uint32Array.from(cells, cell => cell.col),
-		inputs: cells.map(cell => cell.input),
+		inputs: filled.size === 0 ? cells.map(cell => cell.input) : cells.map(cell => (filled.has(offsetOf(cell)) ? "" : cell.input)),
 		...(styles !== undefined && { styles }),
 		...(origins !== undefined && { origins }),
-		...(canonical !== undefined && { canonical })
+		...(canonical !== undefined && { canonical }),
+		...(numbers !== undefined && { numbers }),
+		...(own !== null && own.literal.size > 0 && { literal: Uint8Array.from(cells, cell => (own.literal.has(offsetOf(cell)) ? 1 : 0)) }),
+		...(entered.size > 0 && { arrays: entered }),
+		...(cut !== null && cut.sheet === sheet && { cleared: cut.grid.range }),
+		...(plan !== null && { merges: plan.parts.merges })
 	}
 
-	const handled = await setCells(
-		document,
-		sheet,
-		inputs,
-		changes,
-		cut === null || plan === null ? undefined : log => applyCut(document, cut, plan, log, changes),
-		slicing
-	)
+	const write = async (): Promise<SheetHandled> => {
+		const handled = await setCells(
+			document,
+			sheet,
+			inputs,
+			changes,
+			cut === null || plan === null ? undefined : log => applyCut(document, cut, plan, log, changes),
+			slicing
+		)
 
-	if (handled === null || "refused" in handled) return handled
+		if (handled === null || "refused" in handled) return handled
 
-	const move = {}
+		const move = {}
 
-	if (cut !== null) document.cellsLeft(cut.sheet, cut.grid.range, move)
-	if (latest && cut !== null && block.clip !== null) document.placeCopy({ ...cut, sheet, grid: block.clip })
+		if (cut !== null) document.cellsLeft(cut.sheet, cut.grid.range, move)
+		if (latest && cut !== null && block.clip !== null) document.placeCopy({ ...cut, sheet, grid: block.clip })
 
-	changes.select(sheet, { activeRow: at.row, activeCol: at.col, ranges: [range] })
+		if (cut === null || plan === null) return handled
 
-	if (cut === null || plan === null) return handled
+		const { parts, names } = plan
 
-	const { parts, names } = plan
+		return {
+			bytes: handled.bytes,
+			// The cells first: what the names give the engine is compared with them (syncEngine, not storing).
+			undo: async sink => {
+				parts.revert()
+				await handled.undo(sink)
 
-	return {
-		bytes: handled.bytes,
-		undo: async sink => {
-			parts.revert()
+				if (names !== null) setNames(document, names.before, null, sink)
 
-			// The names first: the cells' undo then puts back what the edit logged as it was.
-			if (names !== null) setNames(document, names.before, null, sink)
+				document.cellsLeft(sheet, range, move)
+			},
+			redo: async sink => {
+				parts.apply()
+				await handled.redo(sink)
 
-			await handled.undo(sink)
-			document.cellsLeft(sheet, range, move)
-		},
-		redo: async sink => {
-			parts.apply()
+				if (names !== null) setNames(document, names.after, null, sink)
 
-			if (names !== null) setNames(document, names.after, null, sink)
-
-			await handled.redo(sink)
-			document.cellsLeft(cut.sheet, cut.grid.range, move)
+				document.cellsLeft(cut.sheet, cut.grid.range, move)
+			}
 		}
 	}
+
+	const pasted = await formattedFirst(document, sheet, axes, changes, slicing, write)
+
+	if (pasted !== null && !("refused" in pasted)) changes.select(sheet, { activeRow: at.row, activeCol: at.col, ranges: [range] })
+
+	return pasted
+}
+
+// A paste's cells written over the formats its whole rows or columns bring (axisFormats), as one step. Where those
+// would write more cells than an edit may, the cells are pasted alone.
+export async function formattedFirst(
+	document: XlsxDocument,
+	sheet: SheetId,
+	axes: readonly FormatPlanEntry[],
+	changes: SheetChangeSink,
+	slicing: Slicing | undefined,
+	write: () => Promise<SheetHandled>
+): Promise<SheetHandled> {
+	if (axes.length === 0) return write()
+
+	const formatted = await formatPlan(document, sheet, axes, changes, slicing)
+
+	if (formatted !== null && "refused" in formatted)
+		return formatted.refused.reason === "tooLarge" ? ((await write()) ?? formatted) : formatted
+
+	const steps = new Steps()
+	const refusal = (await steps.add(formatted, changes)) ?? (await steps.add(await write(), changes))
+
+	return refusal === null ? steps.step() : { refused: refusal }
 }
 
 // --- HTML ---
@@ -788,23 +1277,48 @@ export async function copyHtml(
 	const model = await document.ready(sheet)
 	const store = model.store as SheetStore
 	const cells = new Map<number, ClipOutCell>()
+	const anchors: ArrayAnchor[] = []
 	// The rows copyCells takes, so the HTML and the text hold the same cells.
 	const { runs, sourceRows } = copiedRows(document, model, range, !cut)
 
 	forEachCopied(store, runs, (row, col, slot, clipRow) => {
 		const view = document.cellView(sheet, row, col)
 		const formula = store.formula(slot)
+		const anchor = (view.flags & CellFlag.FORMULA_HIDDEN) === 0 ? anchorAt(document, model, slot, row, col, view.flags) : null
+
+		if (anchor?.held === false) anchors.push(anchor)
+
+		const text =
+			formula < 0 || (view.flags & CellFlag.FORMULA_HIDDEN) !== 0 || store.formulas.kind(formula) === FormulaKind.DATA_TABLE
+				? null
+				: document.formulaText(model, formula, row, col)
 
 		cells.set(cellKey(clipRow, col - range.startCol), {
 			text: view.text,
 			value: copiedValue(document, model, sheet, row, col, view.text),
 			// In the file's own syntax, whatever the session's locale shows (a paste reads it so).
-			formula:
-				formula < 0 || (view.flags & CellFlag.FORMULA_HIDDEN) !== 0 ? null : `=${document.formulaText(model, formula, row, col)}`,
+			formula: text === null ? null : `=${text}`,
+			ordinary: text !== null && document.shownFormulaText(model, formula, row, col) !== shownFormula(text),
 			style: document.styles.renderStyle(view.xf),
 			numFmt: document.styles.numFmtCode(view.xf)
 		})
 	})
+
+	for (const array of copiedArrays(store, { range, ...(sourceRows !== undefined && { sourceRows }) }, anchors)) {
+		const out = cells.get(array.offset)
+
+		if (array.block && out !== undefined) cells.set(array.offset, { ...out, array: { rows: array.rows, cols: array.cols } })
+
+		for (const offset of array.results) {
+			const result = cells.get(offset)
+
+			if (result !== undefined)
+				cells.set(offset, {
+					...result,
+					resultOf: { up: cellKeyRow(offset) - cellKeyRow(array.offset), left: cellKeyCol(offset) - cellKeyCol(array.offset) }
+				})
+		}
+	}
 
 	return {
 		html: clipboardHtml(
@@ -824,6 +1338,103 @@ function canonicalInput(cell: ClipCell): boolean {
 	return cell.formula !== null || (cell.value.kind !== "typed" && cell.value.kind !== "empty")
 }
 
+function errorText(text: string): boolean {
+	return text.startsWith("#") && readEntry(text, false, false).type === "error"
+}
+
+// Whether a pasted cell's entry is no text in the Text format either: a formula, or a value of another kind.
+function literalInput(cell: ClipCell): boolean {
+	const { value } = cell
+
+	return cell.formula !== null || value.kind === "number" || value.kind === "boolean" || (value.kind === "typed" && errorText(value.text))
+}
+
+// The cells of a pasted table, a formula calling a function neither this app nor Excel has (Google Sheets' QUERY,
+// ARRAYFORMULA) left out where the table says its result: it could only show #NAME?.
+function knownFormulas(document: XlsxDocument, cells: readonly ClipCell[]): readonly ClipCell[] {
+	if (!cells.some(cell => cell.formula !== null)) return cells
+
+	const { workbook } = document
+	const names = new Set(workbook.definedNames.map(defined => defined.name.toUpperCase()))
+	const known = (name: string): boolean =>
+		sheetFunction(name) !== undefined ||
+		engineSpelledName(name) !== undefined ||
+		names.has(name.toUpperCase()) ||
+		(workbook.format === "ods" && isOpenDocumentCall(name))
+
+	return cells.map(cell =>
+		cell.formula !== null &&
+		cell.value.kind !== "typed" &&
+		cell.value.kind !== "empty" &&
+		callsUnknown(cell.formula.text.slice(1), known)
+			? { ...cell, formula: null }
+			: cell
+	)
+}
+
+// The arrays of a pasted table (copyHtml's marks) whose formula it keeps: the cells they fill, pasted empty, and those
+// entered with Ctrl+Shift+Enter, by cell. One whose marks do not add up spills; one not calculated here keeps the
+// results beside its formula.
+async function tableArrays(
+	document: XlsxDocument,
+	cells: readonly ClipCell[],
+	changes: SheetChangeSink
+): Promise<{ filled: ReadonlySet<ClipCell>; blocks: ReadonlyMap<ClipCell, ClipArraySize> }> {
+	const formulas = new Map<number, ClipCell>()
+	const results = new Map<number, ClipCell[]>()
+
+	for (const cell of cells) {
+		if (cell.formula !== null) formulas.set(cellKey(cell.row, cell.col), cell)
+		else if (cell.resultOf !== undefined && cell.resultOf.row >= 0 && cell.resultOf.col >= 0) {
+			const key = cellKey(cell.resultOf.row, cell.resultOf.col)
+			const found = results.get(key)
+
+			if (found === undefined) results.set(key, [cell])
+			else found.push(cell)
+		}
+	}
+
+	const filled = new Set<ClipCell>()
+	const blocks = new Map<ClipCell, ClipArraySize>()
+	const arrays = [...formulas].filter(([key, anchor]) => anchor.array !== undefined || results.has(key))
+
+	if (arrays.length === 0) return { filled, blocks }
+
+	// As a write of formulas does (writeEntries): a workbook without any has no engine yet.
+	if (document.engine === null && document.allReady) {
+		await document.loadTables()
+		await document.buildEngineSliced(changes, document.hostClock())
+	}
+
+	if (document.engine === null) return { filled, blocks }
+
+	const missing = missingReads(document)
+
+	for (const [key, anchor] of arrays) {
+		const own = results.get(key) ?? []
+		const { array } = anchor
+
+		if (await missing(anchor.formula?.text.slice(1) ?? "")) continue
+
+		for (const cell of own) filled.add(cell)
+
+		if (
+			array !== undefined &&
+			array.rows * array.cols === own.length + 1 &&
+			own.every(
+				cell =>
+					cell.row < anchor.row + array.rows &&
+					cell.col < anchor.col + array.cols &&
+					cell.row >= anchor.row &&
+					cell.col >= anchor.col
+			)
+		)
+			blocks.set(anchor, array)
+	}
+
+	return { filled, blocks }
+}
+
 // The entry a pasted cell is typed as at `row`, `col`: its formula moved there, else its value as this app reads it
 // back exactly (text as text, numbers in full).
 function pastedInput(cell: ClipCell, row: number, col: number): string {
@@ -841,8 +1452,8 @@ function pastedInput(cell: ClipCell, row: number, col: number): string {
 
 	switch (value.kind) {
 		case "typed":
-			// Text formatted as Text stays text.
-			return cell.format?.numFmt === "@" ? `'${value.text}` : value.text
+			// Text formatted as Text stays text; an error is one in any format.
+			return cell.format?.numFmt === "@" && !errorText(value.text) ? `'${value.text}` : value.text
 		case "text":
 			return `'${value.text}`
 		case "number":
@@ -857,12 +1468,19 @@ function pastedInput(cell: ClipCell, row: number, col: number): string {
 // The cell format a pasted cell takes: the workbook's default with the HTML's format (and borders), plus the number
 // format its entry implies when the HTML names none (a date typed as text). -1 for the format typing gives, when the
 // table says nothing of formats at all. Each distinct format is made once.
-function pastedXf(document: XlsxDocument, cell: ClipCell, input: string, formatted: boolean, made: Map<string, number>): number {
+function pastedXf(
+	document: XlsxDocument,
+	cell: ClipCell,
+	input: string,
+	formatted: boolean,
+	made: Map<string, number>,
+	year: number
+): number {
 	if (!formatted) return -1
 
 	const implied =
 		cell.format?.numFmt === undefined && cell.formula === null
-			? readEntry(input, false, document.date1904, canonicalInput(cell) ? undefined : document.settings.locale)
+			? readEntry(input, false, document.date1904, canonicalInput(cell) ? undefined : document.settings.locale, year)
 			: null
 	const format =
 		implied?.type === "number" && implied.format !== undefined ? { ...cell.format, numFmt: implied.format } : (cell.format ?? {})
@@ -941,7 +1559,9 @@ export async function pasteHtml(
 
 	if (mergeRefused !== null) return { refused: mergeRefused }
 
-	const formatted = table.cells.some(cell => cell.format !== null || cell.borders !== null)
+	const pasted = knownFormulas(document, table.cells)
+	const { filled, blocks } = await tableArrays(document, pasted, changes)
+	const formatted = pasted.some(cell => cell.format !== null || cell.borders !== null)
 	const made = new Map<string, number>()
 	const count = table.cells.length * copies
 	const rows = new Uint32Array(count)
@@ -949,21 +1569,30 @@ export async function pasteHtml(
 	const inputs: string[] = []
 	const styles = new Int32Array(count)
 	const canonical = new Uint8Array(count)
+	const literal = new Uint8Array(count)
+	const ordinary = new Uint8Array(count)
+	const arrays = new Map<number, SheetRange>()
+	const year = entryYear(document)
 	let i = 0
 
 	try {
 		for (let tileRow = 0; tileRow < down; tileRow++)
 			for (let tileCol = 0; tileCol < across && !skips(tileRow); tileCol++)
-				for (const cell of table.cells) {
+				for (const cell of pasted) {
 					const row = at.row + tileRow * table.rows + cell.row
 					const col = at.col + tileCol * table.cols + cell.col
-					const input = pastedInput(cell, row, col)
+					const input = filled.has(cell) ? "" : pastedInput(cell, row, col)
+					const array = blocks.get(cell)
+
+					if (array !== undefined) arrays.set(i, arrayRange(row, col, array))
 
 					rows[i] = row
 					cols[i] = col
 					inputs.push(input)
-					styles[i] = pastedXf(document, cell, input, formatted, made)
+					styles[i] = pastedXf(document, cell, input, formatted, made, year)
 					canonical[i] = canonicalInput(cell) ? 1 : 0
+					literal[i] = literalInput(cell) ? 1 : 0
+					ordinary[i] = cell.ordinary === true ? 1 : 0
 					i++
 				}
 	} catch (error) {
@@ -972,7 +1601,15 @@ export async function pasteHtml(
 		throw error
 	}
 
-	const written = { rows: rows.subarray(0, i), cols: cols.subarray(0, i), inputs, canonical: canonical.subarray(0, i) }
+	const written = {
+		rows: rows.subarray(0, i),
+		cols: cols.subarray(0, i),
+		inputs,
+		canonical: canonical.subarray(0, i),
+		literal: literal.subarray(0, i),
+		ordinary: ordinary.subarray(0, i),
+		...(arrays.size > 0 && { arrays })
+	}
 	const handled = await setCells(
 		document,
 		sheet,

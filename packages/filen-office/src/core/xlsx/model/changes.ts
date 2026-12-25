@@ -35,6 +35,7 @@ export class ChangeLog implements XlsxChangeLog {
 	styles = false
 	dropCalcChain = false
 	fullCalcOnLoad = false
+	namesVersion = 0
 	// Some edit began (editBegun) or marked rows (sheetRows): results the engine stores or shows since may follow from it.
 	private editing = false
 	// Where those results lie, by sheet (calculatedIn), widened in place.
@@ -140,6 +141,8 @@ export class ChangeLog implements XlsxChangeLog {
 	}
 
 	workbookSection(section: XlsxWorkbookSection | (string & {}), writer?: XlsxWorkbookSectionWriter): void {
+		if (section === "definedNames") this.namesVersion++
+
 		this.mark(workbookMark(section), this.workbookSections.has(section))
 		this.workbookSections.set(section, writer ?? null)
 	}

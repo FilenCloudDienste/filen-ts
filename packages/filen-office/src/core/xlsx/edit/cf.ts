@@ -40,7 +40,7 @@ import { RefRefused } from "../refs/catalogue"
 import { formatSqref, parseSqref } from "../refs/sqref"
 import { refState } from "../refs/state"
 import type { XlsxDxf, XlsxSheetModel } from "../model/types"
-import { readEntry } from "./cells"
+import { entryYear, readEntry } from "./cells"
 import type { XlsxDocument } from "./document"
 import { anchorOf, elementPrefix, moved, rangesFit, typedFormula, without, type Bound } from "./dv"
 
@@ -129,7 +129,7 @@ function valueOf(typed: string, writing: Writing): Bound {
 	if (text.startsWith("=")) return formulaOf(text, writing)
 	if (text === "") return { refused: "formula" }
 
-	const entry = readEntry(text, false, writing.document.date1904, writing.locale)
+	const entry = readEntry(text, false, writing.document.date1904, writing.locale, entryYear(writing.document))
 
 	if (entry.type === "number") return { formula: numberText(entry.value) }
 	if (entry.type === "boolean") return { formula: entry.value ? "TRUE" : "FALSE" }
@@ -146,7 +146,7 @@ function thresholdValue(threshold: SheetCfThreshold, writing: Writing): Bound | 
 
 	if (threshold.kind === "formula" || text.startsWith("=")) return formulaOf(text, writing)
 
-	const entry = readEntry(text, false, writing.document.date1904, writing.locale)
+	const entry = readEntry(text, false, writing.document.date1904, writing.locale, entryYear(writing.document))
 
 	if (entry.type !== "number") return { refused: "formula" }
 	if ((threshold.kind === "percent" || threshold.kind === "percentile") && (entry.value < 0 || entry.value > 100))
@@ -480,13 +480,26 @@ function newGuid(): string {
 	return `{${globalThis.crypto.randomUUID().toUpperCase()}}`
 }
 
+// How far the first cell of a rule's ranges moves.
+interface Shift {
+	readonly rows: number
+	readonly cols: number
+}
+
+// null for ranges whose first cell stays, or that had none.
+function shiftOf(from: readonly SheetRange[], to: readonly SheetRange[]): Shift | null {
+	if (from.length === 0 || to.length === 0) return null
+
+	const first = anchorOf(from)
+	const next = anchorOf(to)
+
+	return first.row === next.row && first.col === next.col ? null : { rows: next.row - first.row, cols: next.col - first.col }
+}
+
 // A rule as written again: attributes set (null removes one) and, where its ranges' first cell moved, its formulas
-// and formula thresholds moved with it. Its bytes as they were when nothing changes.
-function editedRule(
-	raw: string,
-	set: ReadonlyMap<string, string | null>,
-	shift: { readonly rows: number; readonly cols: number } | null
-): string {
+// and formula thresholds moved with it, wrapping round the sheet's edges as rules read them. Its bytes as they were
+// when nothing changes.
+function editedRule(raw: string, set: ReadonlyMap<string, string | null>, shift: Shift | null): string {
 	if (set.size === 0 && shift === null) return raw
 
 	const document = parseXml(encodeUtf8(raw))
@@ -652,17 +665,22 @@ class CfMarkup {
 	}
 
 	// The parts a rule as it is keeps: its own and a data bar's Excel 2010 half, which keeps its block's ranges while
-	// the rule's are unchanged (several bars may name one half over ranges of its own) and follows them otherwise.
-	parts(node: CfRuleNode, markup: string, sqref: string): Part[] {
+	// the rule's are unchanged (several bars may name one half over ranges of its own) and follows them otherwise, to
+	// `ranges`, its formulas moved from its own first cell.
+	parts(node: CfRuleNode, markup: string, sqref: string, ranges: readonly SheetRange[] = []): Part[] {
 		const parts: Part[] = [{ x14: node.x14, origin: { block: node.block, node: node.node }, markup, sqref }]
 
-		if (node.linked !== null && this.ext !== null)
+		if (node.linked !== null && this.ext !== null) {
+			const follows = sqref !== this.sqref(node.x14, node.block)
+			const raw = rawOf(this.ext, node.linked.node)
+
 			parts.push({
 				x14: true,
 				origin: node.linked,
-				markup: rawOf(this.ext, node.linked.node),
-				sqref: sqref === this.sqref(node.x14, node.block) ? this.sqref(true, node.linked.block) : sqref
+				markup: follows ? editedRule(raw, new Map(), shiftOf(this.ranges(true, node.linked.block), ranges)) : raw,
+				sqref: follows ? sqref : this.sqref(true, node.linked.block)
 			})
+		}
 
 		return parts
 	}
@@ -1032,7 +1050,7 @@ export async function clearConditionalFormats(
 	if (cuts === null) return commit(loaded, document, sheet, markup.write([], prefix), markup.bounds(markup.nodes), changes)
 
 	const moved = { main: new Map<number, string>(), x14: new Map<number, string>() }
-	const shifts = new Map<string, { rows: number; cols: number }>()
+	const shifts = new Map<string, Shift>()
 	const removed = new Set<string>()
 	// Blocks the cuts miss, each checked once: several 2007 data bars may name one Excel 2010 block.
 	const kept = new Set<string>()
@@ -1056,12 +1074,11 @@ export async function clearConditionalFormats(
 			return
 		}
 
-		const from = anchorOf(ranges)
-		const to = anchorOf(left)
+		const shift = shiftOf(ranges, left)
 
 		;(x14 ? moved.x14 : moved.main).set(block, formatSqref(left))
 
-		if (from.row !== to.row || from.col !== to.col) shifts.set(key, { rows: to.row - from.row, cols: to.col - from.col })
+		if (shift !== null) shifts.set(key, shift)
 	}
 
 	for (const node of markup.nodes) {
@@ -1108,8 +1125,8 @@ export async function clearConditionalFormats(
 }
 
 // The sheet's rules as the Rules Manager leaves them, in priority order: rules it does not list are deleted, a rule
-// whose ranges changed goes to a block of its own, and an edited rule is written again (keeping its dxf while its
-// format is unchanged).
+// whose ranges changed goes to a block of its own (its formulas moved with their first cell), and an edited rule is
+// written again (keeping its dxf while its format is unchanged).
 export async function manageConditionalFormats(
 	document: XlsxDocument,
 	sheet: SheetId,
@@ -1175,10 +1192,10 @@ export async function manageConditionalFormats(
 					["priority", String(priority)],
 					["stopIfTrue", change.stopIfTrue ? "1" : null]
 				]),
-				null
+				sqref === markup.sqref(node.x14, node.block) ? null : shiftOf(markup.ranges(node.x14, node.block), change.ranges)
 			)
 
-			parts.push(...markup.parts(node, own, sqref))
+			parts.push(...markup.parts(node, own, sqref, change.ranges))
 
 			continue
 		}
@@ -1247,6 +1264,7 @@ export function conditionalRuleEntries(
 
 	const rules = readCfRules(markup.nodes, extDocument, workbook.styles.dxfs)
 	const rgbOf = (color: Parameters<typeof document.styles.color>[0]): number => document.styles.color(color)
+	const year = entryYear(document)
 
 	return byPriority(markup.nodes).map(id => {
 		const node = markup.nodes[id] as CfRuleNode
@@ -1260,7 +1278,7 @@ export function conditionalRuleEntries(
 			ranges,
 			stopIfTrue:
 				node.document.attribute(node.node, "stopIfTrue") === "1" || node.document.attribute(node.node, "stopIfTrue") === "true",
-			rule: rule === null ? null : cfSpecOf(rule, rgbOf, { locale, anchor, at: at ?? anchor }),
+			rule: rule === null ? null : cfSpecOf(rule, rgbOf, { locale, anchor, at: at ?? anchor, year }),
 			type: rule?.type ?? null,
 			format: highlight ? cfFormatOf(rule.dxf, rgbOf) : null
 		}

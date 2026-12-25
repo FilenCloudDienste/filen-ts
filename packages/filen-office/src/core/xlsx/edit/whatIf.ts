@@ -31,10 +31,11 @@ import { childElements } from "../read/styleRecords"
 import { RefRefused } from "../refs/catalogue"
 import { refState } from "../refs/state"
 import { parseCellRef } from "../write/text"
-import { readEntry, setCells, splitsArray, writeLogged } from "./cells"
+import { cellEmptier, entryYear, readEntry, setCells, splitsArray, writeLogged } from "./cells"
 import type { XlsxDocument } from "./document"
 import { elementPrefix } from "./dv"
-import { ABSENT, CellLog, type CellState } from "./history"
+import { StyleLimitError } from "./format"
+import { CellLog, type CellState } from "./history"
 
 // What-If Analysis over a workbook: Goal Seek (a search the engine runs without writing anything, its answer kept by
 // writing the value), data tables made over a range (ECMA-376 Part 1 §18.3.1.40, t="dataTable"; the engine then
@@ -180,22 +181,24 @@ async function dataTable(
 		...(twoD && { r2: cellName(colInput.row, colInput.col) })
 	})
 	const states: CellState[] = []
+	const emptied = cellEmptier(document, model)
 
-	for (let i = 0; i < rows.length; i++) {
-		const row = rows[i] ?? 0
-		const col = cols[i] ?? 0
-		const existing = document.state(sheet, row, col)
+	try {
+		for (let i = 0; i < rows.length; i++) {
+			const row = rows[i] ?? 0
+			const col = cols[i] ?? 0
+			const existing = document.state(sheet, row, col)
 
-		if (i === 0) {
-			const style = existing.present ? existing.style : document.startingStyle(model, row, col)
+			if (i === 0) {
+				const style = existing.present ? existing.style : document.startingStyle(model, row, col)
 
-			states.push({ present: true, kind: CellKind.EMPTY, value: 0, style, formula, shown: undefined })
-		} else
-			states.push(
-				existing.present && existing.style !== 0
-					? { present: true, kind: CellKind.EMPTY, value: 0, style: existing.style, formula: -1, shown: undefined }
-					: ABSENT
-			)
+				states.push({ present: true, kind: CellKind.EMPTY, value: 0, style, formula, shown: undefined })
+			} else states.push(emptied(row, col, existing))
+		}
+	} catch (error) {
+		if (error instanceof StyleLimitError) return { refused: { reason: "styleLimit" } }
+
+		throw error
 	}
 
 	const step = await writeLogged(document, sheet, rows, cols, states, new CellLog(), changes, slicing)
@@ -356,7 +359,7 @@ function guarded(model: XlsxSheetModel): boolean {
 
 // A value as the file writes it: a number in its en-US form, text as it is.
 function storedValue(document: XlsxDocument, input: string, locale: SheetLocale | undefined): string | null {
-	const entry = readEntry(input, false, document.dateBase, locale)
+	const entry = readEntry(input, false, document.dateBase, locale, entryYear(document))
 
 	switch (entry.type) {
 		case "empty":

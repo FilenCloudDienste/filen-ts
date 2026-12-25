@@ -15,6 +15,7 @@ import type {
 } from "../../sheet/protocol"
 import type { Markup } from "../../xml/editor"
 import type { Slicing } from "../../slicing"
+import type { RowSpan } from "../../sheet/visibleRows"
 import type { AxisShift } from "../refs/axis"
 
 // The lossless workbook model the reader builds, edits change and the splice writer saves. Untouched parts stay
@@ -375,16 +376,35 @@ export interface XlsxStyleRuns {
 	// Past the last row and column a run covers.
 	readonly rowExtent: number
 	readonly colExtent: number
+	// How many runs of columns the runs of rows hold.
+	readonly cellRuns: number
 	// The cellXfs index of an empty cell at (row, col), -1 for none.
 	styleAt(row: number, col: number): number
+	// The last of the rows from `row` on whose runs are its own, -1 for a row of none.
+	lastAlike(row: number): number
 	// The runs crossing `range`, clipped to it, in row then column order.
 	forEach(range: SheetRange, visit: (startRow: number, startCol: number, endRow: number, endCol: number, style: number) => void): void
 	estimateBytes(): number
-	// The runs with those inside `range` restyled: `restyle` gives a format's new one from it and its place, which tells
-	// only the range's first and last row and column apart. The same runs where nothing changes.
-	restyled(range: SheetRange, restyle: (xf: number, row: number, col: number) => number): XlsxStyleRuns
 	// The runs after rows or columns inserted or deleted, as ranges move (refs/axis.ts); undefined when none is left.
 	shifted(shift: AxisShift): XlsxStyleRuns | undefined
+	// The runs with each format as `style` gives it for the cells of `spans` (ascending, apart); null when none changed.
+	restyled(spans: readonly XlsxStyleSpan[], style: (xf: number, row: number, col: number) => number): XlsxRestyledRuns | null
+	// `over` with these runs' part in `range` put over it, on the same rows, once from each of `cols` (ascending, at least
+	// the range's width apart); null when that changes nothing.
+	placed(range: SheetRange, cols: readonly number[], over: XlsxStyleRuns | undefined): XlsxRestyledRuns | null
+}
+
+// Runs an edit gave other formats, and the rows where (ascending, apart).
+export interface XlsxRestyledRuns {
+	readonly runs: XlsxStyleRuns
+	readonly rows: readonly RowSpan[]
+}
+
+// Rows whose empty cells take new formats alike, from column to column as far as the next of `cuts` (ascending).
+export interface XlsxStyleSpan {
+	readonly first: number
+	readonly last: number
+	readonly cuts: readonly number[]
 }
 
 // The first <sheetView> (the others are kept as written).
@@ -473,6 +493,12 @@ export interface XlsxSheetModel {
 	// Rows the store does not hold, alike in runs (an OpenDocument source's hidden or resized rows without cells, which
 	// can reach the grid's end): ascending, apart from each other and from the store's rows. None for SpreadsheetML.
 	rowRuns?: readonly XlsxRowRun[] | undefined
+	// An OpenDocument source's: its rows whose empty cells an edit gave other formats (ascending, apart), written again
+	// whatever their source.
+	restyledRows?: readonly RowSpan[]
+	// Which rows of such a source hold empty cells naming the format their column had, in any of the columns `cols`
+	// (both ascending, apart).
+	rowsNaming?(cols: readonly RowSpan[]): readonly RowSpan[]
 	// What else of the sheet moves with its rows and columns (an OpenDocument source's runs and where its rows and
 	// columns came from): the step a structure edit applies and reverts, null when nothing moves.
 	shiftSource?(shift: AxisShift): { readonly apply: () => void; readonly revert: () => void } | null
@@ -843,6 +869,8 @@ export interface XlsxChangeLog {
 	readonly dropCalcChain: boolean
 	// A dependent result could not be calculated here: calcPr fullCalcOnLoad="1".
 	readonly fullCalcOnLoad: boolean
+	// Goes up whenever the defined names are marked changed: what is read of them holds while it stays.
+	readonly namesVersion: number
 
 	sheetRows(sheet: SheetId): void
 	// An edit is about to run: results stored from now on may follow from it, whether or not it writes cells (a name

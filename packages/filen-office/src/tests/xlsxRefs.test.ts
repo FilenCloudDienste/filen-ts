@@ -50,6 +50,54 @@ describe("formula text", () => {
 		expect(shift.shiftAnchored("A2>1", "Data", 1, 0)).toBe("A2>1")
 	})
 
+	it("keeps an anchored formula's references round the sheet's edge at their distance from the anchor", () => {
+		const first = { row: 0, col: 0 }
+		const below = new FormulaShift(axisOp("insert", "rows", 20, 1))
+		const above = new FormulaShift(axisOp("insert", "rows", 0, 2))
+		const deleted = new FormulaShift(axisOp("delete", "rows", 0, 1))
+
+		expect(below.shiftAnchored("A1<>A1048576", "Data", 0, 0, first)).toBe("A1<>A1048576")
+		expect(below.shiftAnchored("A1<>Data!A1048576", "Other", 0, 0, first)).toBe("A1<>Data!A1048576")
+		// The anchor moves down, off the edge.
+		expect(above.shiftAnchored("A1<>A1048576", "Data", 0, 0, first)).toBe("A3<>A2")
+		expect(above.shiftAnchored("COUNTIF(A1048575:A1,A1)", "Data", 0, 0, first)).toBe("COUNTIF(A1:A3,A3)")
+		// The first row goes, and the anchor is the row after it.
+		expect(deleted.shiftAnchored("A1<>A1048576", "Data", 1, 0, first)).toBe("A1<>A1048576")
+		expect(deleted.shiftAnchored("COUNTIF(A1048575:A1,A1)", "Data", 1, 0, first)).toBe("COUNTIF(A1048575:A1,A1)")
+		expect(deleted.shiftAnchored("SUM($A$1:A1048576)+$B$9", "Data", 1, 0, first)).toBe("SUM($A$1:A1048576)+$B$8")
+		// Columns alike, and cells shifted in a band across the reference alone.
+		expect(new FormulaShift(axisOp("insert", "cols", 5, 1)).shiftAnchored("A1<>XFD1", "Data", 0, 0, first)).toBe("A1<>XFD1")
+
+		const band = { ...axisOp("insert", "rows", 0, 1), shift: { ...axisOp("insert", "rows", 0, 1).shift, band: { start: 0, end: 0 } } }
+
+		expect(new FormulaShift(band).shiftAnchored("A1<>A1048576", "Data", 0, 0, first)).toBe("A2<>A1")
+	})
+
+	it("keeps an anchored formula's range across the whole sheet whole when its first cell is deleted", () => {
+		const first = { row: 0, col: 0 }
+		const row = new FormulaShift(axisOp("delete", "rows", 0, 1))
+		const second = new FormulaShift(axisOp("delete", "rows", 1, 1))
+
+		expect(row.shiftAnchored("COUNTIF(A1:A1048576,A1)>1", "Data", 1, 0, first)).toBe("COUNTIF(A1:A1048575,A1)>1")
+		expect(row.shiftAnchored("COUNTIF(1:1048576,A1)>1", "Data", 1, 0, first)).toBe("COUNTIF(1:1048575,A1)>1")
+		expect(row.shiftAnchored("COUNTIF(Other!A1:A1048576,A1)>1", "Data", 1, 0, first)).toBe("COUNTIF(Other!A2:A1048576,A1)>1")
+		expect(second.shiftAnchored("COUNTIF(A2:A1048576,A2)>1", "Data", 1, 0, { row: 1, col: 0 })).toBe("COUNTIF(A2:A1048575,A2)>1")
+		expect(new FormulaShift(axisOp("delete", "cols", 0, 1)).shiftAnchored("COUNTIF(A1:XFD1,A1)>1", "Data", 0, 1, first)).toBe(
+			"COUNTIF(A1:XFC1,A1)>1"
+		)
+	})
+
+	it("moves an anchored formula's other references as any formula's", () => {
+		const first = { row: 0, col: 0 }
+		const above = new FormulaShift(axisOp("insert", "rows", 0, 1))
+
+		// A range across the whole sheet does not wrap, nor do absolute references to its last rows.
+		expect(above.shiftAnchored("COUNTIF(A1:A1048576,A1)", "Data", 0, 0, first)).toBe("COUNTIF(A2:A1048576,A2)")
+		expect(above.shiftAnchored("A1=$A$1048575", "Data", 0, 0, first)).toBe("A2=$A$1048576")
+		expect(above.shiftAnchored("A1=$A$1048576", "Data", 0, 0, first)).toBe("A2=#REF!")
+		expect(new FormulaShift(axisOp("delete", "rows", 1, 1)).shiftAnchored("A5<>A2", "Data", 0, 0, { row: 4, col: 0 })).toBe("A4<>#REF!")
+	})
+
 	it("deletes, renames and moves sheets", () => {
 		const order = ["Jan", "Feb", "Mar", "Apr"]
 		const deleteFeb = new FormulaShift({ kind: "deleteSheet", target: "Feb", order })

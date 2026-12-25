@@ -41,6 +41,18 @@ function arrayBlocks(formulas: XlsxFormulaTable): readonly number[] {
 	return known.ids
 }
 
+// The ranges of the live arrays and data tables over more than one cell, dynamic arrays too: their first cell still
+// holds them.
+export function arrayRefs(model: XlsxSheetModel): SheetRange[] {
+	const store = model.store as SheetStore
+
+	return arrayBlocks(store.formulas).flatMap(id => {
+		const ref = blockOf(store.formulas, id)
+
+		return ref !== null && store.formula(store.locate(ref.startRow, ref.startCol)) === id ? [ref] : []
+	})
+}
+
 // The live legacy arrays over more than one cell whose range meets `range`: their first cell still holds them.
 export function legacyArraysIn(model: XlsxSheetModel, range: SheetRange): LegacyArray[] {
 	const store = model.store as SheetStore
@@ -80,7 +92,7 @@ export function legacyArrayAt(model: XlsxSheetModel, row: number, col: number): 
 export class ArrayResults {
 	private readonly formulas: XlsxFormulaTable
 	// By first row.
-	private readonly ranges: SheetRange[] = []
+	private readonly ranges: readonly SheetRange[]
 	// The first of `ranges` below the rows asked about.
 	private next = 0
 	// The ranges meeting every row of [from, until), by first column, and how far right each or one before it reaches.
@@ -90,17 +102,8 @@ export class ArrayResults {
 	private until = 0
 
 	constructor(model: XlsxSheetModel) {
-		const store = model.store as SheetStore
-
-		this.formulas = store.formulas
-
-		for (const id of arrayBlocks(this.formulas)) {
-			const ref = blockOf(this.formulas, id)
-
-			if (ref !== null && store.formula(store.locate(ref.startRow, ref.startCol)) === id) this.ranges.push(ref)
-		}
-
-		this.ranges.sort((a, b) => a.startRow - b.startRow)
+		this.formulas = model.store.formulas
+		this.ranges = arrayRefs(model).sort((a, b) => a.startRow - b.startRow)
 	}
 
 	// `formula`: the cell's own (-1 for none). A dynamic array's own cell is an entry.

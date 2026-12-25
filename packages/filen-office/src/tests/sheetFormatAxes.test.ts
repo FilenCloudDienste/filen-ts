@@ -548,4 +548,131 @@ describe("formatting whole columns and rows", () => {
 		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toMatch(/<c r="D6" s="\d+"\/>/u)
 		session.close()
 	})
+
+	// Column D and row 6 italic, D2 and B6 of the default format with a value of their own.
+	async function plainCells() {
+		const opened = await open(FIXTURE)
+		const { session, sheet } = opened
+
+		ok(
+			await session.command({
+				type: "format.apply",
+				sheet,
+				ranges: [
+					{ startRow: 0, startCol: 3, endRow: LAST_ROW, endCol: 3 },
+					{ startRow: 5, startCol: 0, endRow: 5, endCol: LAST_COL }
+				],
+				patch: { italic: true }
+			})
+		)
+
+		for (const [row, col] of [
+			[1, 3],
+			[5, 1]
+		] as const) {
+			ok(await session.command({ type: "cells.set", sheet, cells: cells([[row, col, "1"]]) }))
+			ok(await session.command({ type: "format.clear", sheet, ranges: [{ startRow: row, startCol: col, endRow: row, endCol: col }] }))
+		}
+
+		return opened
+	}
+
+	it.each(["clear", "empty entry", "splice"] as const)(
+		"keeps a cell's default format once emptied in a formatted column or row (%s)",
+		async way => {
+			const opened = await plainCells()
+			const { session, sheet } = opened
+
+			if (way === "splice") {
+				ok(
+					await session.command({
+						type: "cells.set",
+						sheet,
+						cells: cells([
+							[1, 3, "word"],
+							[5, 1, "word"]
+						])
+					})
+				)
+
+				for (const [row, col] of [
+					[1, 3],
+					[5, 1]
+				] as const)
+					ok(await session.command({ type: "spelling.change", sheet, row, col, from: 0, to: 4, word: "word", replacement: "" }))
+			} else if (way === "clear")
+				ok(
+					await session.command({
+						type: "cells.clear",
+						sheet,
+						ranges: [
+							{ startRow: 1, startCol: 3, endRow: 2, endCol: 3 },
+							{ startRow: 5, startCol: 1, endRow: 5, endCol: 1 }
+						],
+						what: "contents"
+					})
+				)
+			else
+				ok(
+					await session.command({
+						type: "cells.set",
+						sheet,
+						cells: cells([
+							[1, 3, ""],
+							[5, 1, ""]
+						])
+					})
+				)
+
+			expect((await look(opened, 1, 3)).italic).toBeUndefined()
+			expect((await look(opened, 5, 1)).italic).toBeUndefined()
+			expect((await look(opened, 3, 3)).italic).toBe(true)
+
+			const xml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+			expect(xml).toMatch(/<c r="D2" s="\d+"\/>/u)
+			expect(xml).toMatch(/<c r="B6" s="\d+"\/>/u)
+			// A value typed there and undone leaves it as it was.
+			ok(await session.command({ type: "cells.set", sheet, cells: cells([[1, 3, "2"]]) }))
+			await session.undo()
+			expect((await look(opened, 1, 3)).italic).toBeUndefined()
+			session.close()
+		}
+	)
+
+	it("adds no cell for one emptied where nothing is formatted, and gives an array's cells back their column's format", async () => {
+		const opened = await open(FIXTURE)
+		const { session, sheet } = opened
+
+		ok(
+			await session.command({
+				type: "cells.clear",
+				sheet,
+				ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 1 }],
+				what: "contents"
+			})
+		)
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).not.toMatch(/<c r="[AB]1"/u)
+		ok(
+			await session.command({
+				type: "format.apply",
+				sheet,
+				ranges: [{ startRow: 0, startCol: 3, endRow: LAST_ROW, endCol: 3 }],
+				patch: { italic: true }
+			})
+		)
+		ok(await session.command({ type: "cells.set", sheet, cells: cells([[4, 3, "=SEQUENCE(3)"]]) }))
+		ok(
+			await session.command({
+				type: "cells.clear",
+				sheet,
+				ranges: [{ startRow: 4, startCol: 3, endRow: 6, endCol: 3 }],
+				what: "contents"
+			})
+		)
+
+		for (const row of [4, 5, 6]) expect((await look(opened, row, 3)).italic).toBe(true)
+
+		session.close()
+	})
 })

@@ -1,4 +1,4 @@
-import { landedSelection, overlaps, planCellMove, runParts, splitsMerge, usedExtent, usedPart } from "../../sheet/move/plan"
+import { landedSelection, overlaps, planCellMove, runParts, splitsMerge } from "../../sheet/move/plan"
 import type { SheetCommandOf, SheetRange } from "../../sheet/protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
 import type { Slicing } from "../../slicing"
@@ -62,20 +62,21 @@ async function moveCells(
 	if (insert !== null) parts.push(() => shiftCells(document, sheet, insert, "insert", axis, changes, slicing))
 
 	parts.push(async () => {
-		// Whole rows (columns) move the cells there are; merges count, as they move with a cut.
-		const used = usedExtent(store, (document.model(sheet) ?? model).merges)
-		const from = usedPart(plan.from, used.rows, used.cols)
-
-		if (from === null) return null
-
-		const at = {
-			row: plan.to.startRow + from.startRow - plan.from.startRow,
-			col: plan.to.startCol + from.startCol - plan.from.startCol
-		}
 		// A moved block is cut, so what refers to it follows it (also when the Delete Cells after closes its gap).
-		const clip = await clipOf(document, sheet, from, !command.copy, -1)
+		const clip = await clipOf(document, sheet, plan.from, !command.copy, -1)
 
-		return pasteClip(document, sheet, at, clip.grid.tsv, clip, changes, slicing, false, undefined, false)
+		return pasteClip(
+			document,
+			sheet,
+			{ row: plan.to.startRow, col: plan.to.startCol },
+			clip.grid.tsv,
+			clip,
+			changes,
+			slicing,
+			false,
+			undefined,
+			false
+		)
 	})
 
 	if (close !== null) parts.push(() => shiftCells(document, sheet, close, "delete", axis, changes, slicing))

@@ -8,7 +8,7 @@ import {
 } from "../../sheet/protocol"
 import type { SheetChangeSink, SheetHandled } from "../../sheet/registry"
 import { combinedEntry, transposedFormula, type PasteOperand } from "../../sheet/clipboard/special"
-import { clipRows, parseTsv, pasteRepeats } from "../../sheet/clipboard/tsv"
+import { clipRowAt, clipRows, parseTsv, pasteRepeats } from "../../sheet/clipboard/tsv"
 import { delocalizeFormula } from "../../sheet/input/locale"
 import { cellKey } from "../../sheet/model/model"
 import { formulaTranslator, referenceText, rewriteFormula, sameSheet } from "../../sheet/refs/formulaRefs"
@@ -17,14 +17,30 @@ import { rowHidden, visibleRanges } from "../../sheet/visibleRows"
 import type { Slicing } from "../../slicing"
 import type { SheetStore } from "../model/store"
 import { CellKind } from "../model/types"
-import { readEntry, setCells } from "./cells"
-import { NO_ROWS, ownClip, repeatSkips, type XlsxClip } from "./clipboard"
+import { entryYear, readEntry, setCells } from "./cells"
+import {
+	arrayRange,
+	axisFormats,
+	axisGiven,
+	clipStyle,
+	formattedFirst,
+	NO_ARRAYS,
+	NO_ROWS,
+	ownClip,
+	pastedArrays,
+	repeatSkips,
+	sourceRowOf,
+	writtenPart,
+	type XlsxClip
+} from "./clipboard"
 import type { XlsxDocument } from "./document"
 import { formatPlan, type FormatPlanEntry } from "./format"
 import { wholeAxis, type PositionedPatch, type WholeAxis } from "./formatAxes"
 import { copyColumnWidths } from "./resize"
-import { pasteAnnotations, type AnnotationPaste } from "../comments/paste"
+import { annotatedCells, pasteAnnotations, type AnnotationPaste } from "../comments/paste"
 import { RefRefused } from "../refs/catalogue"
+import { intersects } from "../refs/moveRefs"
+import { overlapRange } from "../refs/sqref"
 import { refState } from "../refs/state"
 import {
 	anchorOf,
@@ -106,21 +122,7 @@ function heldOperand(document: XlsxDocument, sheet: SheetId, row: number, col: n
 
 // The clip row copied from sheet row `row` (a filtered copy holds its visible rows only); -1 when the copy left it out.
 export function clipRowOf(held: XlsxClip, row: number): number {
-	const { range, sourceRows } = held.grid
-
-	if (sourceRows === undefined) return row >= range.startRow && row <= range.endRow ? row - range.startRow : -1
-
-	let low = 0
-	let high = sourceRows.length
-
-	while (low < high) {
-		const mid = (low + high) >>> 1
-
-		if ((sourceRows[mid] ?? 0) < row) low = mid + 1
-		else high = mid
-	}
-
-	return sourceRows[low] === row ? low : -1
+	return clipRowAt(held.grid, row)
 }
 
 // A whole-axis paste area cut to the sheet's used rows (columns), in whole blocks, at least one.
@@ -133,10 +135,6 @@ function usedArea(store: SheetStore, area: SheetRange, whole: WholeAxis, blockRo
 		endRow: whole === "rows" ? area.endRow : fit(area.startRow, area.endRow, store.rowExtent, blockRows),
 		endCol: whole === "cols" ? area.endCol : fit(area.startCol, area.endCol, store.colExtent, blockCols)
 	}
-}
-
-function sourceRowOf(held: XlsxClip, clipRow: number): number {
-	return held.grid.sourceRows?.[clipRow] ?? held.grid.range.startRow + clipRow
 }
 
 export async function pasteSpecial(
@@ -189,13 +187,19 @@ export async function pasteSpecial(
 		return transpose ? { row: blockCol, col: blockRow } : { row: blockRow, col: blockCol }
 	}
 	const values = paste === "values"
+	// Combined with what is there, or transposed (its formula would fill the cells it does now), an array is its values:
+	// each cell takes its own.
+	const spread =
+		held === null || (special.operation === "none" && !transpose)
+			? null
+			: new Set(held.arrays.filter(array => array.results.length > 0).map(array => array.offset))
 	const sources = new Map<number, Source>()
 	const source = (cell: CellPosition): Source => {
 		const offset = cellKey(cell.row, cell.col)
 		let found = sources.get(offset)
 
 		if (found === undefined) {
-			found = sourceOf(document, held, fields, values, cell.row, cell.col)
+			found = sourceOf(document, held, fields, values || spread?.has(offset) === true, cell.row, cell.col)
 			sources.set(offset, found)
 		}
 
@@ -223,21 +227,22 @@ export async function pasteSpecial(
 			const patch: PositionedPatch = (xf, row, col) => {
 				const cell = clipCell(row, col)
 
-				return skipBlanks && source(cell).kind === "blank" ? xf : (held.styles.get(cellKey(cell.row, cell.col)) ?? 0)
+				return skipBlanks && source(cell).kind === "blank" ? xf : clipStyle(held, cellKey(cell.row, cell.col))
 			}
-			// A patch may differ only at a range's edges: a block wider (taller) than one cell gives each of its
-			// columns (rows) a range of its own.
-			const ranges: SheetRange[] = []
-
-			if (whole === "cols" && blockCols > 1)
-				for (let col = area.startCol; col <= area.endCol; col++) ranges.push({ ...area, startCol: col, endCol: col })
-			else if (whole === "rows" && blockRows > 1)
-				for (let row = area.startRow; row <= area.endRow; row++) ranges.push({ ...area, startRow: row, endRow: row })
-			else ranges.push(area)
-
 			// One row repeated down a filtered area lands on its visible rows only, as a paste does.
 			const hidden = repeats.down > 1 ? repeatSkips(document, model, () => blockRows) : NO_ROWS
-			const entries = visibleRanges(ranges, hidden).map((range): FormatPlanEntry => ({ range, patch }))
+			const entries: FormatPlanEntry[] = []
+
+			// A patch may differ only at a range's edges: a block wider than one cell gives each of its columns a range of
+			// its own, a taller one names its rows.
+			if (whole === "cols" && blockCols > 1) {
+				for (let col = area.startCol; col <= area.endCol; col++)
+					for (const range of visibleRanges([{ ...area, startCol: col, endCol: col }], hidden)) entries.push({ range, patch })
+			} else if (whole === "rows" && blockRows > 1) {
+				const rows = Array.from({ length: area.endRow - area.startRow + 1 }, (_, i) => area.startRow + i)
+
+				entries.push({ range: area, patch, lines: { rows } })
+			} else for (const range of visibleRanges([area], hidden)) entries.push({ range, patch })
 
 			if (entries.length === 0) return null
 
@@ -254,26 +259,71 @@ export async function pasteSpecial(
 	const { down, across } = pasteRepeats(blockRows, blockCols, at, pasteArea, pasteArea === undefined ? undefined : model.merges)
 	const height = blockRows * down
 	const width = blockCols * across
+	const store = model.store as SheetStore
+	const block = { rows: blockRows, cols: blockCols }
 
-	if (at.row + height > SHEET_MAX_ROWS || at.col + width > SHEET_MAX_COLS || height * width > SHEET_MAX_EDIT_CELLS)
-		return { refused: { reason: "tooLarge" } }
+	if (at.row + height > SHEET_MAX_ROWS || at.col + width > SHEET_MAX_COLS) return { refused: { reason: "tooLarge" } }
 
+	// Whole columns or rows are pasted as far as anything is in them; their notes and validations may lie further.
+	let written = held === null || transpose ? block : writtenPart(held, store, at)
 	const range = { startRow: at.row, startCol: at.col, endRow: at.row + height - 1, endCol: at.col + width - 1 }
 	// One row repeated down a filtered area lands on its visible rows only, as a paste does.
 	const skipped = down > 1 ? repeatSkips(document, model, () => blockRows) : NO_ROWS
+	let partial = written.rows < blockRows || written.cols < blockCols
+
+	if (partial && held !== null && paste === "comments") {
+		for (const cell of await annotatedCells(document, held.sheet)) {
+			const row = clipRowOf(held, cell.row - live.rows)
+			const col = cell.col - live.cols - held.grid.range.startCol
+
+			if (row >= 0 && col >= 0 && col < blockCols)
+				written = { rows: Math.max(written.rows, row + 1), cols: Math.max(written.cols, col + 1) }
+		}
+	} else if (partial && held !== null && !skipBlanks && paste === "validation") {
+		if (skipped.length === 0 && held.grid.sourceRows === undefined) {
+			const handled = await pasteValidationCopies(document, sheet, held, live, [], clipCell, null, changes, { range, ...block })
+
+			if (handled !== null && !("refused" in handled))
+				changes.select(sheet, { activeRow: at.row, activeCol: at.col, ranges: [range] })
+
+			return handled
+		}
+
+		written = block
+	} else if (partial && paste === "formats" && model.protection !== null) {
+		written = block
+		partial = false
+	}
+
+	if (written.rows * down * written.cols * across > SHEET_MAX_EDIT_CELLS) return { refused: { reason: "tooLarge" } }
+
 	const pasted: CellPosition[] = []
 
-	for (let row = range.startRow; row <= range.endRow; row++) {
+	for (let i = 0; i < written.rows * down; i++) {
+		const row = at.row + Math.floor(i / written.rows) * blockRows + (i % written.rows)
+
 		if (skipped.length > 0 && rowHidden(skipped, row)) continue
 
-		for (let col = range.startCol; col <= range.endCol; col++) {
+		for (let k = 0; k < written.cols * across; k++) {
+			const col = at.col + Math.floor(k / written.cols) * blockCols + (k % written.cols)
+
 			if (skipBlanks && source(clipCell(row, col)).kind === "blank") continue
 
 			pasted.push({ row, col })
 		}
 	}
 
-	if (pasted.length === 0) return null
+	// Whole rows or columns bring their own formats, on a protected sheet those of the cells written alone.
+	const axes =
+		held !== null &&
+		partial &&
+		!skipBlanks &&
+		model.protection === null &&
+		(paste === "formats" || (paste === "all" && special.operation === "none"))
+			? axisFormats(held, range, clipCell, skipped)
+			: []
+
+	if (pasted.length === 0 && axes.length === 0) return null
 
 	// A note is no cell content: a locked cell takes one as it takes a note added to it, where the sheet's protection
 	// allows editing objects, as every note and thread command needs.
@@ -307,13 +357,36 @@ export async function pasteSpecial(
 		const patch: PositionedPatch = (xf, row, col) => {
 			const cell = clipCell(row, col)
 
-			return skipBlanks && source(cell).kind === "blank" ? xf : (held.styles.get(cellKey(cell.row, cell.col)) ?? 0)
+			return skipBlanks && source(cell).kind === "blank" ? xf : clipStyle(held, cellKey(cell.row, cell.col))
 		}
-		const entries: FormatPlanEntry[] =
-			skipped.length === 0 && !skipBlanks
-				? [{ range, patch }]
-				: pasted.map(cell => ({ range: { startRow: cell.row, startCol: cell.col, endRow: cell.row, endCol: cell.col }, patch }))
-		const handled = await formatPlan(document, sheet, entries, changes, slicing, true)
+		// The patch differs from cell to cell: a range over whole rows would take it for its axes, so it goes in two.
+		const entries = (cells: readonly CellPosition[]): FormatPlanEntry[] =>
+			cellRanges(cells)
+				.flatMap(cut =>
+					cut.startCol === 0 && cut.endCol === SHEET_MAX_COLS - 1
+						? [
+								{ ...cut, endCol: cut.endCol - 1 },
+								{ ...cut, startCol: cut.endCol }
+							]
+						: [cut]
+				)
+				.map(cut => ({ range: cut, patch }))
+		let handled: SheetHandled = null
+
+		if (axes.length > 0) {
+			// The rows' or columns' formats, then those of the cells that showed another.
+			const others = pasted.filter(({ row, col }) => {
+				const cell = clipCell(row, col)
+
+				return clipStyle(held, cellKey(cell.row, cell.col)) !== axisGiven(held, cell)
+			})
+
+			handled = await formatPlan(document, sheet, [...axes, ...entries(others)], changes, slicing, true)
+		}
+
+		// Where the formats past the cells would write more cells than an edit may, the cells take theirs alone.
+		if (axes.length === 0 || (pasted.length > 0 && handled !== null && "refused" in handled && handled.refused.reason === "tooLarge"))
+			handled = await formatPlan(document, sheet, entries(pasted), changes, slicing, true)
 
 		if (handled !== null && !("refused" in handled)) changes.select(sheet, { activeRow: at.row, activeCol: at.col, ranges: [range] })
 
@@ -375,12 +448,20 @@ export async function pasteSpecial(
 	const origins: number[] = []
 	const styled = paste === "all" && held !== null
 	const carried = styled && operation === null && held.sources.size > 0
-	const store = model.store as SheetStore
+	const literal: number[] = []
+	const arrays = new Map<number, SheetRange>()
+	const { filled, blocks } =
+		held === null || values || transpose || paste === "link" || operation !== null
+			? NO_ARRAYS
+			: await pastedArrays(document, held, changes)
+	const year = entryYear(document)
 
 	for (const { row, col } of pasted) {
 		const cell = clipCell(row, col)
+		const offset = cellKey(cell.row, cell.col)
 		let input: string
 		let exact = true
+		let combined = false
 
 		if (paste === "link" && held !== null) {
 			const sourceRow = sourceRowOf(held, cell.row) + live.rows
@@ -412,7 +493,7 @@ export async function pasteSpecial(
 							? { value: from.value }
 							: from.kind === "blank"
 								? { value: 0 }
-								: otherOperand(document, from)
+								: otherOperand(document, from, year)
 
 			if (operation !== null && operand !== null) {
 				// Adding or subtracting a blank changes nothing.
@@ -423,7 +504,9 @@ export async function pasteSpecial(
 				if (heldNow === null) continue
 
 				input = combinedEntry(heldNow, operand, operation)
-			} else if (from.kind === "formula") input = `=${moved(from.text, cell, row, col)}`
+				combined = true
+			} else if (filled.has(offset)) input = ""
+			else if (from.kind === "formula") input = `=${moved(from.text, cell, row, col)}`
 			else if (from.kind === "number") input = String(from.value)
 			else if (from.kind === "blank") input = ""
 			else {
@@ -432,36 +515,46 @@ export async function pasteSpecial(
 			}
 		}
 
+		const array = blocks.get(offset)
+
+		if (array !== undefined) arrays.set(inputs.length, arrayRange(row, col, array))
+
 		rows.push(row)
 		cols.push(col)
 		inputs.push(input)
 		canonical.push(exact ? 1 : 0)
+		// Pasted with its format; without one, the cell it lands on says how it is read.
+		literal.push(styled && (combined || held.literal.has(offset)) ? 1 : 0)
 
-		if (styled) cellStyles.push(held.styles.get(cellKey(cell.row, cell.col)) ?? 0)
+		if (styled) cellStyles.push(clipStyle(held, offset))
 
 		if (carried) {
-			const markup = held.sources.get(cellKey(cell.row, cell.col))
+			const markup = filled.has(offset) ? undefined : held.sources.get(offset)
 
 			origins.push(markup === undefined ? -1 : store.carry(markup))
 		}
 	}
 
-	if (inputs.length === 0) return null
+	if (inputs.length === 0 && axes.length === 0) return null
 
-	const handled = await setCells(
-		document,
-		sheet,
-		{
-			rows,
-			cols,
-			inputs,
-			canonical,
-			...(styled && { styles: cellStyles }),
-			...(carried && { origins })
-		},
-		changes,
-		undefined,
-		slicing
+	const handled = await formattedFirst(document, sheet, axes, changes, slicing, () =>
+		setCells(
+			document,
+			sheet,
+			{
+				rows,
+				cols,
+				inputs,
+				canonical,
+				literal,
+				...(arrays.size > 0 && { arrays }),
+				...(styled && { styles: cellStyles }),
+				...(carried && { origins })
+			},
+			changes,
+			undefined,
+			slicing
+		)
 	)
 
 	if (handled !== null && !("refused" in handled)) changes.select(sheet, { activeRow: at.row, activeCol: at.col, ranges: [range] })
@@ -542,7 +635,8 @@ function relativeKey(formulas: readonly string[], at: CellPosition): string {
 // Validation: each pasted cell takes the validation of the cell it is pasted from (none when that has none), a
 // validation's formulas following its cells as a copied formula does: moved by the cells' displacement, or
 // transposed with them (`transposed`, which writes a copied formula for the cell at `row`, `col`). Pasted cells
-// taking one validation alike are one validation.
+// taking one validation alike are one validation. Whole rows or columns take the validations by their ranges (`blocks`),
+// `pasted` left empty.
 async function pasteValidationCopies(
 	document: XlsxDocument,
 	sheet: SheetId,
@@ -551,7 +645,8 @@ async function pasteValidationCopies(
 	pasted: readonly CellPosition[],
 	clipCell: (row: number, col: number) => CellPosition,
 	transposed: ((formula: string, cell: CellPosition, row: number, col: number) => string) | null,
-	changes: SheetChangeSink
+	changes: SheetChangeSink,
+	blocks?: ValidationBlocks
 ): Promise<SheetHandled> {
 	const from = await document.ready(held.sheet)
 	let rules: SheetValidationCopy[]
@@ -620,32 +715,71 @@ async function pasteValidationCopies(
 	const ext: string[] = []
 	const prefix = await elementPrefix(document.workbook, await document.ready(sheet))
 
-	for (const { rule, cells, formulas } of groups.values()) {
-		const ranges = cellRanges(cells)
+	const written =
+		blocks === undefined
+			? [...groups.values()].map(group => ({ ...group, ranges: cellRanges(group.cells) }))
+			: over.map(rule => ({ rule, cells: [], formulas: [], ranges: repeatedRanges(rule.ranges, copied, blocks) }))
 
+	for (const { rule, cells: taking, formulas, ranges } of written) {
 		if (ranges.length > MAX_RANGES) return { refused: { reason: "tooLarge" } }
 
 		const anchor = anchorOf(ranges)
-		const first = cells[0] ?? anchor
+		const first = taking[0] ?? anchor
 		// Formulas are written for the top-left cell around their ranges.
-		const written =
+		const texts =
 			transposed === null
 				? rule.formulas.map(formula => movedFormula(formula.text, anchorOf(rule.ranges), anchor))
 				: formulas.map(formula => movedFormula(formula, first, anchor))
 
-		const markup = validationCopyMarkup(rule, ranges, written, prefix)
+		const markup = validationCopyMarkup(rule, ranges, texts, prefix)
 
 		if (rule.ext) ext.push(markup)
 		else main.push(markup)
 	}
 
-	return pasteValidations(document, sheet, cellRanges(pasted), main, ext, changes)
+	return pasteValidations(document, sheet, blocks === undefined ? cellRanges(pasted) : [blocks.range], main, ext, changes)
+}
+
+interface ValidationBlocks {
+	readonly range: SheetRange
+	readonly rows: number
+	readonly cols: number
+}
+
+// Where the parts of `ranges` inside `copied` land in each block; one over all of a block's rows (columns) is one range
+// down (across) them.
+function repeatedRanges(ranges: readonly SheetRange[], copied: SheetRange, blocks: ValidationBlocks): SheetRange[] {
+	const { range, rows, cols } = blocks
+	const spans = (start: number, end: number, size: number, from: number, to: number): { start: number; end: number }[] => {
+		if (start === 0 && end === size - 1) return [{ start: from, end: to }]
+
+		const out: { start: number; end: number }[] = []
+
+		for (let at = from; at <= to; at += size) out.push({ start: at + start, end: at + end })
+
+		return out
+	}
+
+	return ranges
+		.filter(part => intersects(part, copied))
+		.flatMap(part => {
+			const inside = overlapRange(part, copied)
+			const across = spans(inside.startCol - copied.startCol, inside.endCol - copied.startCol, cols, range.startCol, range.endCol)
+
+			return spans(inside.startRow - copied.startRow, inside.endRow - copied.startRow, rows, range.startRow, range.endRow).flatMap(
+				row => across.map(col => ({ startRow: row.start, startCol: col.start, endRow: row.end, endCol: col.end }))
+			)
+		})
 }
 
 // Text pasted with an operation: a number it reads as (in the session's locale) is an operand; other text replaces
 // the cell.
-function otherOperand(document: XlsxDocument, from: { readonly input: string; readonly canonical: boolean }): PasteOperand | null {
-	const read = readEntry(from.input, false, document.dateBase, from.canonical ? undefined : document.settings.locale)
+function otherOperand(
+	document: XlsxDocument,
+	from: { readonly input: string; readonly canonical: boolean },
+	year: number
+): PasteOperand | null {
+	const read = readEntry(from.input, false, document.dateBase, from.canonical ? undefined : document.settings.locale, year)
 
 	return read.type === "number" ? { value: read.value } : null
 }

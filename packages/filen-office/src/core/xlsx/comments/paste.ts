@@ -1,5 +1,5 @@
 import { relativeTarget } from "../../opc/partNames"
-import type { SheetId, SheetRefusal } from "../../sheet/protocol"
+import { SHEET_MAX_COLS, type SheetId, type SheetRefusal } from "../../sheet/protocol"
 import type { SheetChangeSink, SheetHandled } from "../../sheet/registry"
 import { parseXml } from "../../xml/index"
 import type { XlsxDocument } from "../edit/document"
@@ -37,6 +37,22 @@ export interface AnnotationPaste {
 
 function unavailable(detail: string): { readonly refused: SheetRefusal } {
 	return { refused: { reason: "notesUnavailable", detail } }
+}
+
+// The cells of a sheet holding a note or a threaded comment (none where they cannot be read, as pasteAnnotations then
+// says).
+export async function annotatedCells(document: XlsxDocument, sheet: SheetId): Promise<{ readonly row: number; readonly col: number }[]> {
+	const store = annotationStore(document.workbook)
+
+	try {
+		await store.load(document, sheet)
+	} catch {
+		return []
+	}
+
+	const keys = new Set([...(store.commentsOf(sheet)?.notes.keys() ?? []), ...(store.threadedOf(sheet)?.threads.keys() ?? [])])
+
+	return Array.from(keys, key => ({ row: Math.floor(key / SHEET_MAX_COLS), col: key % SHEET_MAX_COLS }))
 }
 
 export async function pasteAnnotations(

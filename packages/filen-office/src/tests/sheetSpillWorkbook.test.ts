@@ -1292,3 +1292,273 @@ describe("a spill range read while viewing, before the other sheets are read", (
 		)
 	})
 })
+
+describe("typed formulas over a defined name of a range", () => {
+	const DATA =
+		"<sheetData>" +
+		[2, 2, 3, 4, 5]
+			.map(
+				(price, i) =>
+					`<row r="${String(i + 1)}"><c r="A${String(i + 1)}"><v>${String(price)}</v></c><c r="B${String(i + 1)}"><v>${String((i + 1) * 10)}</v></c></row>`
+			)
+			.join("") +
+		"</sheetData>"
+	const NAMES =
+		'<definedName name="Price">S!$A$1:$A$5</definedName><definedName name="Qty">S!$B$1:$B$5</definedName>' +
+		'<definedName name="Rate">S!$B$1</definedName><definedName name="Alias">Price</definedName>' +
+		'<definedName name="Whole">S!$A:$A</definedName><definedName name="Twice">_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)</definedName>' +
+		'<definedName name="Scoped">S!$B$1</definedName><definedName name="Scoped" localSheetId="0">S!$A$1:$A$5</definedName>' +
+		'<definedName name="Grown">OFFSET(S!$A$1,0,0,COUNT(S!$A:$A),1)</definedName><definedName name="Vat">0.5</definedName>' +
+		// Read from the cell of each formula: the two cells left of it.
+		'<definedName name="Lefts">S!XFC1:XFD1</definedName>'
+	const read = async (session: SheetSessionApi, sheet: number, row: number, col: number) => {
+		const { tiles } = await session.tiles(sheet, Uint32Array.of(0, 0))
+
+		return tileEntry(tiles[0] as SheetTile, row, col)?.text
+	}
+	const xmlOf = async (session: SheetSessionApi): Promise<string> => {
+		const saved = await session.save()
+
+		if (!saved.ok) throw new Error(saved.reason)
+
+		return strFromU8(unzipSync(saved.bytes)["xl/worksheets/sheet1.xml"] as Uint8Array)
+	}
+
+	it("are arrays, as over the range itself", async () => {
+		const { session, sheet } = await open(workbook(DATA, undefined, NAMES))
+
+		for (const [formula, value] of [
+			["=SUM(Price*Qty)", "560"],
+			["=MAX(IF(Price>2,Qty))", "50"],
+			["=SUM(LEN(Price))", "5"],
+			["=SUM(Alias*Qty)", "560"],
+			["=SUM(Scoped*2)", "32"],
+			["=SUM(Whole*2)", "32"]
+		] as const) {
+			await set(session, sheet, "E8", formula)
+			expect([formula, await read(session, sheet, 7, 4)]).toEqual([formula, value])
+			expect(await xmlOf(session)).toMatch(/<c r="E8"[^>]* cm="1"[^>]*><f t="array" ref="E8">/u)
+		}
+
+		await set(session, sheet, "E2", "=Price")
+		await set(session, sheet, "F2", "=Price*Rate")
+		await set(session, sheet, "G2", "=Grown")
+		expect(await Promise.all([1, 2, 3, 4, 5].map(row => read(session, sheet, row, 4)))).toEqual(["2", "2", "3", "4", "5"])
+		expect(await Promise.all([1, 2, 3, 4, 5].map(row => read(session, sheet, row, 5)))).toEqual(["20", "20", "30", "40", "50"])
+		expect(await read(session, sheet, 5, 6)).toBe("5")
+		await set(session, sheet, "D2", "=SUM(Lefts*2)")
+		expect(await read(session, sheet, 1, 3)).toBe("40")
+		session.close()
+	})
+
+	it.each([
+		["{0.2,0.3,0.5}", ["20", "30", "50"], "1", "2"],
+		["SEQUENCE(3)", ["100", "", ""], "6", "12"],
+		["TRANSPOSE(S!$A$1:$A$3)", ["200", "200", "300"], "7", "14"]
+	])("leave the array of a name (%s) as it is", async (definition, first, sum, twice) => {
+		const names = `<definedName name="Weights">${definition}</definedName>`
+		const { session, sheet } = await open(workbook(DATA, undefined, names))
+		const row = (at: number) => Promise.all([3, 4, 5].map(col => read(session, sheet, at, col).then(text => text ?? "")))
+
+		await set(session, sheet, "D1", "=SUM(Weights)")
+
+		for (const cell of ["D7", "D12"]) await set(session, sheet, cell, "=Weights*100")
+
+		await set(session, sheet, "H1", "=SUM(Weights)")
+		await set(session, sheet, "H2", "=SUM(Weights*2)")
+		expect([await row(6), await row(11)]).toEqual([first, first])
+
+		// Calculated again with what they read, and copied.
+		await set(session, sheet, "A5", "9")
+
+		const copy = await session.query("copy", { sheet, range: { startRow: 6, startCol: 3, endRow: 8, endCol: 5 }, cut: false })
+
+		if (!("clip" in copy)) throw new Error("copy refused")
+
+		await session.command({ type: "clipboard.paste", sheet, at: { row: 16, col: 3 }, text: copy.text, clip: copy.clip })
+		expect(await row(16)).toEqual(first)
+		expect(
+			await Promise.all(
+				[
+					[0, 3],
+					[0, 7],
+					[1, 7]
+				].map(([r = 0, c = 0]) => read(session, sheet, r, c))
+			)
+		).toEqual([sum, sum, twice])
+		session.close()
+	})
+
+	it("fill, sort and go into a table where they give one value", async () => {
+		const { session, sheet } = await open(
+			workbook(DATA, undefined, `${NAMES}<definedName name="Second">INDEX(S!$B$1:$B$3,2)</definedName>`)
+		)
+		const column = async (col: string) =>
+			texts(
+				session,
+				sheet,
+				[1, 2, 3, 4, 5].map(row => `${col}${String(row)}`)
+			)
+		const area = (startCol: number, endCol: number) => ({ startRow: 0, startCol, endRow: 4, endCol })
+
+		await set(session, sheet, "C1", "=A1*Second")
+		await set(session, sheet, "D1", "=SUMPRODUCT((Price=A1)*Qty)")
+		changeOf(await session.command({ type: "fill.copy", sheet, ranges: [area(2, 2)], direction: "down" }))
+		changeOf(
+			await session.command({
+				type: "fill.auto",
+				sheet,
+				source: { ...area(3, 3), endRow: 0 },
+				target: area(3, 3),
+				mode: "auto"
+			})
+		)
+		expect([await column("C"), await column("D")]).toEqual([
+			["40", "40", "60", "80", "100"],
+			["30", "30", "30", "40", "50"]
+		])
+		expect(await xmlOf(session)).toMatch(/<c r="D5"[^>]* cm="1"[^>]*><f t="array" ref="D5">SUMPRODUCT\(\(Price=A5\)\*Qty\)<\/f>/u)
+		changeOf(
+			await session.command({
+				type: "sort.apply",
+				sheet,
+				range: area(0, 3),
+				orientation: "rows",
+				header: false,
+				caseSensitive: false,
+				keys: [{ index: 0, descending: true }]
+			})
+		)
+		expect([await column("C"), await column("D")]).toEqual([
+			["200", "160", "120", "80", "80"],
+			["50", "40", "30", "30", "30"]
+		])
+		expect(await xmlOf(session)).toMatch(/<c r="C1"[^>]* cm="1"[^>]*><f t="array" ref="C1">A1\*Second<\/f>/u)
+		changeOf(await session.undo())
+		expect(await column("C")).toEqual(["40", "40", "60", "80", "100"])
+		changeOf(await session.command({ type: "table.create", sheet, range: area(0, 3), header: false }))
+		changeOf(await session.undo())
+		// One over more than its cell is left where it is.
+		await set(session, sheet, "F1", "=Price*2")
+		expect((await session.command({ type: "fill.copy", sheet, ranges: [area(5, 5)], direction: "down" })).ok).toBe(false)
+		session.close()
+	})
+
+	it("stay ordinary where the name is read whole, is one cell, a constant or a function", async () => {
+		const { session, sheet } = await open(workbook(DATA, undefined, NAMES))
+
+		for (const [formula, value] of [
+			["=SUM(Price)", "16"],
+			["=Rate*2", "20"],
+			["=Vat*2", "1"],
+			['=SUMIF(Price,">2",Qty)', "120"],
+			["=VLOOKUP(3,Price,1,FALSE)", "3"],
+			["=Twice(4)", "8"],
+			['="Price*Qty"&1', "Price*Qty1"],
+			["=LET(Price,3,Price*2)", "6"]
+		] as const) {
+			await set(session, sheet, "E8", formula)
+			expect([formula, await read(session, sheet, 7, 4)]).toEqual([formula, value])
+			expect(await xmlOf(session)).not.toContain('t="array"')
+		}
+
+		session.close()
+	})
+
+	it("stay as an older file has them, shown with the @ that keeps them so", async () => {
+		const row = DATA.replace('<c r="B2"><v>20</v></c>', '<c r="B2"><v>20</v></c><c r="C2"><f>Price*Qty</f><v>40</v></c>')
+		const { session, sheet } = await open(workbook(row, undefined, NAMES))
+		const { tiles } = await session.tiles(sheet, Uint32Array.of(0, 0))
+
+		expect(tileEntry(tiles[0] as SheetTile, 1, 2)?.input).toBe("=@Price*@Qty")
+		await set(session, sheet, "C2", "=@Price*@Qty")
+		await set(session, sheet, "C3", "=@Price*@Qty")
+		expect([await read(session, sheet, 1, 2), await read(session, sheet, 2, 2)]).toEqual(["40", "90"])
+		expect(await xmlOf(session)).toContain("<f>Price*Qty</f>")
+		expect(await xmlOf(session)).not.toContain('t="array"')
+		session.close()
+	})
+
+	it("keep the values of an older file over names that grow, copied and dragged", async () => {
+		const older = (formula: string): string =>
+			DATA.replace(/(<c r="B(\d)"><v>\d+<\/v><\/c>)/gu, `$1<c r="C$2"><f>${formula}</f><v>0</v></c>`)
+		const names =
+			NAMES +
+			'<definedName name="Until">S!$A$1:INDEX(S!$A:$A,COUNT(S!$A:$A))</definedName><definedName name="Doubled">Grown*2</definedName>' +
+			'<definedName name="Picked">IF(S!$B$1=10,S!$A$1:$A$5,S!$B$1:$B$5)</definedName>' +
+			'<definedName name="Total">SUM(S!$A:$A)/COUNT(Grown)</definedName>'
+		const column = (session: SheetSessionApi, sheet: number, col: number) =>
+			Promise.all([0, 1, 2, 3, 4].map(row => read(session, sheet, row, col)))
+
+		for (const [formula, shown, values] of [
+			["Grown*2", "=@Grown*2", ["6", "6", "8", "10", "12"]],
+			["Until*2", "=@Until*2", ["6", "6", "8", "10", "12"]],
+			["Doubled+1", "=@Doubled+1", null],
+			["Picked*2", "=@Picked*2", null],
+			["Total*2", "=Total*2", ["8.4", "8.4", "8.4", "8.4", "8.4"]],
+			["SUM(Grown)", "=SUM(Grown)", ["21", "21", "21", "21", "21"]]
+		] as const) {
+			const { session, sheet } = await open(workbook(older(formula), undefined, names))
+			const { tiles } = await session.tiles(sheet, Uint32Array.of(0, 0))
+
+			expect(tileEntry(tiles[0] as SheetTile, 0, 2)?.input).toBe(shown)
+
+			// Calculated here first, as an edit of the cells they read has them.
+			for (const [i, price] of [3, 3, 4, 5, 6].entries()) await set(session, sheet, `A${String(i + 1)}`, String(price))
+
+			const before = await column(session, sheet, 2)
+
+			// The others show an error here, which stays too.
+			if (values !== null) expect(before).toEqual(values)
+
+			const source = { startRow: 0, startCol: 2, endRow: 4, endCol: 2 }
+			const copy = await session.query("copy", { sheet, range: source, cut: false })
+
+			if (!("clip" in copy)) throw new Error("copy refused")
+
+			await session.command({ type: "clipboard.paste", sheet, at: { row: 0, col: 4 }, text: copy.text, clip: copy.clip })
+			expect([formula, await column(session, sheet, 4)]).toEqual([formula, before])
+			await session.command({ type: "cells.move", sheet, range: source, to: { row: 0, col: 6 }, copy: false })
+			expect([formula, await column(session, sheet, 6)]).toEqual([formula, before])
+			expect(await xmlOf(session)).not.toContain('t="array"')
+			session.close()
+		}
+	})
+
+	it("keep the one value of an older file copied to another session", async () => {
+		const names = '<definedName name="Price">S!$A$1:$A$5</definedName>'
+		const row = DATA.replace('<c r="B2"><v>20</v></c>', '<c r="B2"><v>20</v></c><c r="C2"><f>Price*2</f><v>4</v></c>')
+		const { session, sheet } = await open(workbook(row, undefined, names))
+		const { html } = await session.query("copyHtml", { sheet, range: { startRow: 1, startCol: 2, endRow: 1, endCol: 2 } })
+		const other = await open(workbook(DATA, undefined, names))
+
+		await other.session.command({ type: "clipboard.pasteHtml", sheet: other.sheet, at: { row: 2, col: 4 }, html: html ?? "", text: "" })
+		expect(await Promise.all([2, 3].map(at => read(other.session, other.sheet, at, 4)))).toEqual(["6", undefined])
+		expect(await xmlOf(other.session)).not.toContain('t="array"')
+		other.session.close()
+		session.close()
+	})
+
+	it("are read by the names as they are after an edit of them", async () => {
+		const row = DATA.replace('<c r="B2"><v>20</v></c>', '<c r="B2"><v>20</v></c><c r="C2"><f>Rate*2</f><v>20</v></c>')
+		const { session, sheet } = await open(workbook(row, undefined, NAMES))
+		const input = async () => {
+			const { tiles } = await session.tiles(sheet, Uint32Array.of(0, 0))
+
+			return tileEntry(tiles[0] as SheetTile, 1, 2)?.input
+		}
+
+		expect(await input()).toBe("=Rate*2")
+		await session.command({
+			type: "names.define",
+			name: "Rate",
+			scope: null,
+			formula: "=S!$B$1:$B$5",
+			replaces: { name: "Rate", scope: null }
+		})
+		expect(await input()).toBe("=@Rate*2")
+		await session.undo()
+		expect(await input()).toBe("=Rate*2")
+		session.close()
+	})
+})

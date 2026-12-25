@@ -1,5 +1,5 @@
 import { rangeCols, rangeRows, type CellPosition } from "../refs/cellRef"
-import { formulaTranslator, rewriteFormula, sameSheet, type FormulaRef } from "../refs/formulaRefs"
+import { areaCells, formulaTranslator, movedArea, rewriteFormula, sameSheet, type FormulaRef, type RefArea } from "../refs/formulaRefs"
 import type { CellEntry } from "../grid/gridEdits"
 import { cellKey, MAX_COLUMNS, MAX_ROWS, type CellRange } from "../model/model"
 
@@ -17,6 +17,15 @@ export interface GridClip {
 	sourceRows?: ArrayLike<number>
 }
 
+// Whether a reference follows a cut of `range`: it names only cells of it.
+function movesWith(area: RefArea, range: CellRange): boolean {
+	const cells = areaCells(area)
+
+	return (
+		cells.startRow >= range.startRow && cells.endRow <= range.endRow && cells.startCol >= range.startCol && cells.endCol <= range.endCol
+	)
+}
+
 // How many rows the clip holds.
 export function clipRows(clip: GridClip): number {
 	return clip.sourceRows?.length ?? rangeRows(clip.range)
@@ -25,6 +34,25 @@ export function clipRows(clip: GridClip): number {
 // The row clip row `offset` was copied from.
 function sourceRow(clip: GridClip, offset: number): number {
 	return clip.sourceRows === undefined ? clip.range.startRow + offset : (clip.sourceRows[offset] ?? clip.range.startRow + offset)
+}
+
+// The clip row copied from sheet row `row` (a filtered copy holds its visible rows only); -1 when the copy left it out.
+export function clipRowAt(clip: Pick<GridClip, "range" | "sourceRows">, row: number): number {
+	const { range, sourceRows } = clip
+
+	if (sourceRows === undefined) return row >= range.startRow && row <= range.endRow ? row - range.startRow : -1
+
+	let low = 0
+	let high = sourceRows.length
+
+	while (low < high) {
+		const mid = (low + high) >>> 1
+
+		if ((sourceRows[mid] ?? 0) < row) low = mid + 1
+		else high = mid
+	}
+
+	return sourceRows[low] === row ? low : -1
 }
 
 // A cut formula's references as spreadsheets move them: one into the cut range follows its cells to
@@ -42,25 +70,11 @@ function movedFormula(formula: string, clip: GridClip, to: CellPosition, sheet: 
 			return undefined
 		}
 
-		const inside =
-			area !== null &&
-			area.kind === "cell" &&
-			Math.min(area.startRow, area.endRow) >= clip.range.startRow &&
-			Math.max(area.startRow, area.endRow) <= clip.range.endRow &&
-			Math.min(area.startCol, area.endCol) >= clip.range.startCol &&
-			Math.max(area.startCol, area.endCol) <= clip.range.endCol
-
-		if (!inside) {
+		if (area === null || !movesWith(area, clip.range)) {
 			return otherSheet && ref.sheet === null ? { ...ref, sheet: clip.sheet } : undefined
 		}
 
-		const next = {
-			...area,
-			startRow: area.startRow + rows,
-			endRow: area.endRow + rows,
-			startCol: area.startCol + cols,
-			endCol: area.endCol + cols
-		}
+		const next = movedArea(area, rows, cols)
 
 		if (Math.max(next.startRow, next.endRow) >= MAX_ROWS || Math.max(next.startCol, next.endCol) >= MAX_COLUMNS) {
 			return null
@@ -164,7 +178,8 @@ export function pasteRepeats(
 // pasteRepeats says (a cut never repeats: Excel moves its cells once). `clip` is the grid's own, given only while
 // `text` is its clipboard text: its range is then filled whole, since the text drops a trailing row of blanks (and a
 // lone blank cell altogether) while a cell showing nothing may still hold a formula; each repeat moves its formulas'
-// relative references to its own origin. Null past `limit` entries, before any is built.
+// relative references to its own origin. Null past `limit` entries, before any is built. `written`: how many of the
+// clip's rows and columns are given in each repeat (a whole column's or row's used ones), the rest left out.
 export function pastedCells(
 	text: string,
 	clip: GridClip | null,
@@ -172,7 +187,8 @@ export function pastedCells(
 	sheet: string,
 	limit: number,
 	target?: CellRange,
-	merges?: ArrayLike<number>
+	merges?: ArrayLike<number>,
+	written?: { readonly rows: number; readonly cols: number }
 ): PastedBlock | null {
 	const fields = parseTsv(text)
 	const cells: CellEntry[] = []
@@ -208,16 +224,18 @@ export function pastedCells(
 
 	const rows = clipRows(clip)
 	const cols = rangeCols(clip.range)
+	const writtenRows = Math.min(rows, written?.rows ?? rows)
+	const writtenCols = Math.min(cols, written?.cols ?? cols)
 
 	if (clip.cut) {
-		if (rows * cols > limit) {
+		if (writtenRows * writtenCols > limit) {
 			return null
 		}
 
 		const inputs = pastedInputs(clip, to, sheet)
 
-		for (let rowOffset = 0; rowOffset < rows; rowOffset++) {
-			for (let colOffset = 0; colOffset < cols; colOffset++) {
+		for (let rowOffset = 0; rowOffset < writtenRows; rowOffset++) {
+			for (let colOffset = 0; colOffset < writtenCols; colOffset++) {
 				cells.push({
 					row: to.row + rowOffset,
 					col: to.col + colOffset,
@@ -242,7 +260,7 @@ export function pastedCells(
 
 	const { down, across } = pasteRepeats(rows, cols, to, target, merges)
 
-	if (rows * cols * down * across > limit) {
+	if (writtenRows * writtenCols * down * across > limit) {
 		return null
 	}
 
@@ -255,11 +273,13 @@ export function pastedCells(
 		}
 	}
 
-	for (let row = 0; row < rows * down; row++) {
-		const rowOffset = row % rows
+	for (let i = 0; i < writtenRows * down; i++) {
+		const rowOffset = i % writtenRows
+		const row = Math.floor(i / writtenRows) * rows + rowOffset
 
-		for (let col = 0; col < cols * across; col++) {
-			const colOffset = col % cols
+		for (let k = 0; k < writtenCols * across; k++) {
+			const colOffset = k % writtenCols
+			const col = Math.floor(k / writtenCols) * cols + colOffset
 			const offset = cellKey(rowOffset, colOffset)
 			const formula = formulas.get(offset)
 

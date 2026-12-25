@@ -204,11 +204,12 @@ export function sameCfFormat(a: SheetCfFormat, b: SheetCfFormat): boolean {
 }
 
 // Where a rule's formulas are typed: the active cell, with the cell they are written for (the top-left cell around
-// the rule's ranges).
+// the rule's ranges). `year` is the clock's, which a date typed without one takes.
 export interface CfTyping {
 	readonly locale: SheetLocale | undefined
 	readonly anchor: { readonly row: number; readonly col: number }
 	readonly at: { readonly row: number; readonly col: number }
+	readonly year: number
 }
 
 // A formula written for the anchor, as typed for the active cell ("=" first).
@@ -220,10 +221,10 @@ function typedFormula(formula: string, typing: CfTyping): string {
 
 // Whether `text`, typed as a value a rule compares with, reads back as that text (not trimmed, nor a formula, a
 // number, a date, a truth value or apostrophe-prefixed text).
-function readsAsText(text: string, locale: SheetLocale | undefined): boolean {
+function readsAsText(text: string, typing: CfTyping): boolean {
 	if (text === "" || text !== text.trim() || text.startsWith("=") || text.startsWith("'")) return false
 
-	const parsed = parseCellInput(text, locale)
+	const parsed = parseCellInput(text, typing.locale, typing.year)
 
 	return parsed.type === "value" && typeof parsed.value === "string"
 }
@@ -240,7 +241,7 @@ export function typedCfValue(formula: string | undefined, typing: CfTyping): str
 	if (/^"(?:[^"]|"")*"$/u.test(text)) {
 		const unquoted = text.slice(1, -1).replace(/""/gu, '"')
 
-		if (readsAsText(unquoted, typing.locale)) return unquoted
+		if (readsAsText(unquoted, typing)) return unquoted
 	}
 
 	return typedFormula(text, typing)

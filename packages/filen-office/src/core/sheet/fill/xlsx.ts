@@ -1,4 +1,14 @@
-import { changesTableHeader, readEntry, setCells, sharedString, splitsArray, writeLogged } from "../../xlsx/edit/cells"
+import {
+	addFormulaCopy,
+	changesTableHeader,
+	entryYear,
+	readEntry,
+	setCells,
+	sharedString,
+	singleDynamicArray,
+	splitsArray,
+	writeLogged
+} from "../../xlsx/edit/cells"
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import { ABSENT, CellLog, type CellState } from "../../xlsx/edit/history"
 import type { SheetStore } from "../../xlsx/model/store"
@@ -40,15 +50,16 @@ import {
 // Fill over an xlsx sheet: each target takes its source cell as it is (its value of whatever type, its format), a
 // formula moved by the target's offset, so a copy is exact where a typed entry would be read again. Refused where a
 // paste would be: locked cells, part of an array formula, a table header's text; and where merged cells are in the
-// way, or the source holds an array formula or a dynamic array (whose range a copy cannot carry).
+// way, or the source holds an array formula or a dynamic array over more than its cell (a range a copy cannot carry).
 
 function intersects(a: SheetRange, startRow: number, startCol: number, endRow: number, endCol: number): boolean {
 	return a.startRow <= endRow && startRow <= a.endRow && a.startCol <= endCol && startCol <= a.endCol
 }
 
-// Whether a source holds a formula a copy cannot carry: an array formula's, a data table's or a dynamic array's.
+// Whether a source holds a formula a copy cannot carry: an array formula's, a data table's or a dynamic array's of more
+// than one cell.
 function arraySource(model: XlsxSheetModel, formula: number): boolean {
-	if (formula < 0) return false
+	if (formula < 0 || singleDynamicArray(model.store.formulas, formula)) return false
 
 	const kind = model.store.formulas.kind(formula)
 
@@ -151,7 +162,7 @@ function copied(
 	}
 
 	const text = translate(row - sourceRow, col - sourceCol)
-	const formula = formulas.add({ kind: FormulaKind.NORMAL, text, sharedIndex: -1, ref: null, flags: 0, cellMetadata: -1 })
+	const formula = addFormulaCopy(formulas, source.formula, text, row, col, 0)
 
 	return { present: true, kind: CellKind.EMPTY, value: 0, style: source.style, formula, shown: undefined }
 }
@@ -305,7 +316,7 @@ export const xlsxFillFeature = defineSheetFeature<XlsxDocument>({
 				const stop =
 					command.options.stop === null
 						? null
-						: readEntry(command.options.stop.trim(), false, document.date1904, document.settings.locale)
+						: readEntry(command.options.stop.trim(), false, document.date1904, document.settings.locale, entryYear(document))
 
 				if (stop !== null && stop.type !== "number") return { refused: { reason: "unsupported", detail: "stop" } }
 

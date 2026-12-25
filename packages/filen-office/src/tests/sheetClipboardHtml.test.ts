@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest"
 import { SHEET_CLIPBOARD_BLOCK_TAGS } from "@filen/shared/dom/sheetClipboardSanitizer"
 import { clipboardHtml, parseClipboardHtml, type ClipCell, type ClipTable } from "../core/sheet/clipboard/html"
 import { r1c1ToA1 } from "../core/sheet/clipboard/r1c1"
-import { SHEET_MAX_EDIT_CELLS, type SheetSessionApi } from "../core/sheet/protocol"
+import { CellFlag, SHEET_MAX_EDIT_CELLS, type SheetSessionApi } from "../core/sheet/protocol"
 import { firstTile, openFixture, savedBytes, tileEntry } from "./sheetSessionFixtures"
 import { openKeys, sheetBody } from "./sheetKeysFixtures"
 import { budget } from "./timing"
@@ -410,7 +410,7 @@ describe("clipboard HTML in sessions", () => {
 			{ text: "Name & <id>", input: null },
 			{ text: "1,234.57", input: "1234.5678" },
 			{ text: "2024-01-15", input: null },
-			{ text: "12.5%", input: "0.125" },
+			{ text: "12.5%", input: null },
 			{ text: "007", input: null },
 			{ text: "2469.1356", input: "=B1*2" },
 			{ text: "TRUE", input: null }
@@ -638,6 +638,96 @@ describe("clipboard HTML in sessions", () => {
 			tileEntry(tile, 1, 2)?.input,
 			tileEntry(tile, 2, 0)?.input
 		]).toEqual(["1.5", "2.5", "=A2+0.5", "=SUM(1,2.5)"])
+	})
+
+	it("shows a date typed without a year as one beside formatted cells", async () => {
+		const { session } = await openKeys({ sheets: [{ name: "S", body: sheetBody([]) }] })
+
+		session.configure({ locale: { decimal: ".", group: ",", argument: ",", dateOrder: "mdy" }, clock: () => Date.UTC(2026, 5, 1) })
+		await session.command({
+			type: "clipboard.pasteHtml",
+			sheet: 0,
+			at: { row: 0, col: 0 },
+			html: '<table><tr><td style="font-weight:bold">Due</td><td>3/15</td></tr></table>',
+			text: ""
+		})
+
+		expect((await texts(session, [[0, 1]]))[0]?.text).toBe("15-Mar")
+	})
+
+	it("keeps a formula, a number and an error another session copies from Text-format cells", async () => {
+		const body =
+			'<sheetData><row r="1"><c r="A1"><v>5</v></c><c r="B1"><f>A1*2</f><v>10</v></c><c r="C1" t="e"><v>#N/A</v></c>' +
+			'<c r="D1" t="inlineStr"><is><t>7</t></is></c></row></sheetData>'
+		const source = await openFixture({ sheets: [{ name: "S", body }] })
+		const range = { startRow: 0, startCol: 0, endRow: 0, endCol: 3 }
+
+		await source.session.command({ type: "format.apply", sheet: 0, ranges: [range], patch: { numFmt: "@" } })
+
+		const { html } = await source.session.query("copyHtml", { sheet: 0, range })
+		const target = await openKeys({ sheets: [{ name: "T", body: sheetBody([]) }] })
+
+		await target.session.command({ type: "clipboard.pasteHtml", sheet: 0, at: { row: 1, col: 0 }, html: html ?? "", text: "" })
+
+		const tile = await firstTile(target.session, 0)
+		const kinds = CellFlag.NUMBER | CellFlag.FORMULA | CellFlag.ERROR
+
+		expect([0, 1, 2, 3].map(col => (tileEntry(tile, 1, col)?.flags ?? 0) & kinds)).toEqual([
+			CellFlag.NUMBER,
+			CellFlag.NUMBER | CellFlag.FORMULA,
+			CellFlag.ERROR,
+			0
+		])
+		expect(tileEntry(tile, 1, 1)?.input).toBe("=A2*2")
+	})
+
+	it("pastes the value of a formula calling a function neither this app nor Excel has, and keeps every other formula", async () => {
+		const { session } = await openKeys({ sheets: [{ name: "S", body: sheetBody([]) }] })
+		const cell = (formula: string, value: string): string =>
+			`<td data-sheets-formula="${formula.replaceAll('"', "&quot;")}"${value === "" ? "" : ` data-sheets-value="${value.replaceAll('"', "&quot;")}"`}>shown</td>`
+		const row = [
+			cell("=ARRAYFORMULA(R[0]C[4]*2)", '{"1":3,"3":2.5}'),
+			cell('=QUERY(R[1]C[0]:R[9]C[0],"select A")', '{"1":2,"2":"007"}'),
+			cell("=IFERROR(IMPORTRANGE(R1C1),0)", '{"1":4,"4":1}'),
+			// No result to take: an error, or a table that gives none.
+			cell("=GOOGLEFINANCE(R1C1)", ""),
+			cell("=Prices!R1C1", '{"1":3,"3":9.99}'),
+			cell("=LET(f,LAMBDA(x,x+1),f(2))", '{"1":3,"3":3}'),
+			cell("=_xlfn.FUTURE(1)", '{"1":3,"3":1}'),
+			cell('=IF(TRUE,"QUERY(1)",0)', '{"1":2,"2":"QUERY(1)"}'),
+			cell('=CELL("row")', '{"1":3,"3":1}'),
+			cell("=Twice(4)", '{"1":3,"3":8}')
+		]
+
+		await session.command({ type: "names.define", name: "Twice", scope: null, formula: "=LAMBDA(x,x*2)" })
+		await session.command({
+			type: "clipboard.pasteHtml",
+			sheet: 0,
+			at: { row: 0, col: 0 },
+			html: `<table><tr>${row.join("")}</tr></table>`,
+			text: "",
+			target: { startRow: 0, startCol: 0, endRow: 1, endCol: 9 }
+		})
+
+		const pasted = await texts(
+			session,
+			row.map((_, col): readonly [number, number] => [1, col])
+		)
+
+		expect(pasted.slice(0, 3)).toEqual([
+			{ text: "2.5", input: null },
+			{ text: "007", input: "'007" },
+			{ text: "TRUE", input: null }
+		])
+		expect(pasted.slice(3).map(found => found.input?.replaceAll("@", ""))).toEqual([
+			"=GOOGLEFINANCE($A$1)",
+			"=Prices!$A$1",
+			"=LET(f,LAMBDA(x,x+1),f(2))",
+			"=_xlfn.FUTURE(1)",
+			'=IF(TRUE,"QUERY(1)",0)',
+			'=CELL("row")',
+			"=Twice(4)"
+		])
 	})
 
 	it("copies formulas in the file's syntax under a session locale", async () => {

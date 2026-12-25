@@ -115,6 +115,63 @@ describe("dynamic arrays typed in an ODS", () => {
 		])
 	})
 
+	it("leave ordinary formulas reading one value from a range so, copied or typed with the @ they show", async () => {
+		const formula = (text: string): string =>
+			`<table:table-cell table:formula="of:=${text}" office:value-type="float" office:value="2"><text:p>2</text:p></table:table-cell>`
+		const rowsXml = SOURCE.replace(cell(10), `${cell(10)}${formula("Price*2")}${formula("[.A1:.A3]*2")}`)
+		const { session, sheet } = await open(
+			odsBytes({
+				body:
+					rowsXml +
+					'<table:named-expressions><table:named-range table:name="Price" table:base-cell-address="$One.$A$1" table:cell-range-address="$One.$A$1:.$A$3"/></table:named-expressions>'
+			})
+		)
+		const copy = await session.query("copy", { sheet, range: { startRow: 0, startCol: 2, endRow: 0, endCol: 3 }, cut: false })
+
+		if (!("clip" in copy)) throw new Error("copy refused")
+
+		const pasted = await session.command({
+			type: "clipboard.paste",
+			sheet,
+			at: { row: 1, col: 4 },
+			text: copy.text,
+			clip: copy.clip
+		})
+
+		expect(pasted.ok).toBe(true)
+		expect((await session.command(set(sheet, 2, 4, "=@A1:A3+1"))).ok).toBe(true)
+
+		const written = await saved(session)
+
+		session.close()
+		expect((await rows(written)).map(shown => shown.slice(4))).toEqual([[], ["4", "0"], ["4"]])
+
+		const xml = strFromU8(unzipSync(written)["content.xml"] ?? new Uint8Array(0))
+
+		expect(xml.match(/table:formula="of:=Price\*2"/gu)).toHaveLength(2)
+		expect(xml).toContain('table:formula="of:=[.A1:.A3]+1"')
+		expect(xml).not.toContain("number-matrix")
+	})
+
+	it("take an ordinary formula copied from an older workbook as one, whatever its names are here", async () => {
+		const older = await openFixture({
+			sheets: [{ name: "One", body: '<sheetData><row r="1"><c r="B1"><f>Price*2+A1:A3</f><v>4</v></c></row></sheetData>' }],
+			workbookTail: '<definedNames><definedName name="Price">One!$A$1:$A$3</definedName></definedNames>'
+		})
+		const range = { startRow: 0, startCol: 1, endRow: 0, endCol: 1 }
+		const { html } = await older.session.query("copyHtml", { sheet: older.info.sheets[0]?.id ?? 0, range })
+		const { session, sheet } = await open(odsBytes({ body: SOURCE }))
+		const pasted = await session.command({ type: "clipboard.pasteHtml", sheet, at: { row: 0, col: 2 }, html: html ?? "", text: "" })
+
+		expect(pasted.ok).toBe(true)
+
+		const written = await saved(session)
+
+		session.close()
+		older.session.close()
+		expect(strFromU8(unzipSync(written)["content.xml"] ?? new Uint8Array(0))).toContain('table:formula="of:=Price*2+[.B1:.B3]"')
+	})
+
 	it("convert to SpreadsheetML as array formulas without cell metadata the package lacks", async () => {
 		const { session, sheet } = await open(odsBytes({ body: SOURCE }))
 

@@ -20,8 +20,8 @@ import type { XlsxDocument } from "./document"
 import { advancedFilterInPlace, advancedRows, readCell } from "./filter"
 
 // Consolidate and Advanced Filter over a workbook. Both read cells as a filter does (a formula's result, a date's
-// serial) and write values as en-US entries: numbers as numbers, everything else as text, as one undo step. Advanced
-// Filter's copy keeps each cell's format; shown in place, it filters as filter.ts keeps it.
+// serial) and write values as en-US entries: numbers, booleans and errors as such, everything else as text, as one undo
+// step. Advanced Filter's copy keeps each cell's format; shown in place, it filters as filter.ts keeps it.
 
 function cellAt(document: XlsxDocument, model: XlsxSheetModel, row: number, col: number): FilterCell {
 	return readCell(document, model, row, col, (model.store as SheetStore).locate(row, col), true)
@@ -44,6 +44,8 @@ function cellEntry(cell: FilterCell): string {
 			return entryOf(cell.number !== 0)
 		case SortType.BLANK:
 			return ""
+		case SortType.ERROR:
+			return cell.text
 		default:
 			return entryOf(cell.text)
 	}
@@ -111,7 +113,9 @@ async function writeBlock(
 			cols: Uint16Array.from(out.cols),
 			inputs: out.inputs,
 			styles: Int32Array.from(out.styles),
-			canonical: new Uint8Array(out.inputs.length).fill(1)
+			canonical: new Uint8Array(out.inputs.length).fill(1),
+			// Text is quoted, so what is not keeps its kind in a Text-format cell copied with its format.
+			literal: Uint8Array.from(out.styles, style => (style < 0 ? 0 : 1))
 		},
 		changes,
 		undefined,

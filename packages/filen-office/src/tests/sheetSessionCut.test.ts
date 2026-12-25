@@ -717,3 +717,98 @@ describe("sheet session: ordinary cuts", () => {
 		plain.session.close()
 	})
 })
+
+// D1:D3 =$A$1*2 and E1:E3 =A1*2, each a shared group.
+const GROUPS: Fixture = {
+	sheets: [
+		{
+			name: "One",
+			body:
+				'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="D1"><f t="shared" ref="D1:D3" si="0">$A$1*2</f><v>2</v></c>' +
+				'<c r="E1"><f t="shared" ref="E1:E3" si="1">A1*2</f><v>2</v></c></row>' +
+				'<row r="2"><c r="A2"><v>2</v></c><c r="D2"><f t="shared" si="0"/><v>2</v></c><c r="E2"><f t="shared" si="1"/><v>4</v></c></row>' +
+				'<row r="3"><c r="A3"><v>3</v></c><c r="D3"><f t="shared" si="0"/><v>2</v></c><c r="E3"><f t="shared" si="1"/><v>6</v></c></row></sheetData>'
+		},
+		{
+			name: "Two",
+			body:
+				'<sheetData><row r="1"><c r="E1"><f>A1*7</f><v>0</v></c></row><row r="2"><c r="E2"><f>A2*2</f><v>0</v></c></row>' +
+				'<row r="3"><c r="E3"><f>A3*2</f><v>0</v></c></row></sheetData>'
+		}
+	]
+}
+
+describe("a shared formula written over while a cell of its group keeps its text", () => {
+	async function groups() {
+		const { session, info, bytes } = await openFixture(GROUPS)
+		const one = info.sheets[0]!.id
+		const column = async (col: number, rows: number) => {
+			const tile = await firstTile(session, one)
+
+			return Array.from({ length: rows }, (_, row) => tileEntry(tile, row, col)?.input ?? null)
+		}
+		const xml = async () => parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+		return { session, one, two: info.sheets[1]!.id, bytes, column, xml }
+	}
+
+	it("leaves each its own formula, saved, undone and made again", async () => {
+		const { session, one, bytes, column, xml } = await groups()
+
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet: one,
+				cells: cells([
+					[0, 4, "=A1*7"],
+					[1, 4, "=A2*2"]
+				])
+			})
+		)
+		expect(await column(4, 3)).toEqual(["=A1*7", "=A2*2", "=A3*2"])
+		expect(await xml()).not.toContain('si="1"')
+		changeOf(await session.undo())
+		expect(equalBytes(await savedBytes(session), bytes)).toBe(true)
+		changeOf(await session.redo())
+		expect(await column(4, 3)).toEqual(["=A1*7", "=A2*2", "=A3*2"])
+		expect(await xml()).toContain("<f>A3*2</f>")
+		session.close()
+	})
+
+	it("does so for a block pasted from another sheet, and a constant over the first cell", async () => {
+		const { session, one, two, column, xml } = await groups()
+		const copy = await session.query("copy", { sheet: two, range: range(0, 4, 2, 4), cut: false })
+
+		if (!("clip" in copy)) throw new Error("copy refused")
+
+		changeOf(await session.command({ type: "clipboard.paste", sheet: one, at: { row: 0, col: 4 }, text: copy.text, clip: copy.clip }))
+		expect(await column(4, 3)).toEqual(["=A1*7", "=A2*2", "=A3*2"])
+		changeOf(await session.command({ type: "clipboard.paste", sheet: one, at: { row: 0, col: 3 }, text: "5\n=$A$1*2" }))
+		expect(await column(3, 3)).toEqual([null, "=$A$1*2", "=$A$1*2"])
+		expect(await xml()).not.toContain('t="shared"')
+		session.close()
+	})
+
+	it("does so where a cut lands on its own cells", async () => {
+		const { session, one, column, xml, bytes } = await groups()
+
+		changeOf(await cutPaste(session, one, range(0, 3, 1, 3), one, { row: 1, col: 3 }))
+		expect(await column(3, 3)).toEqual([null, "=$A$1*2", "=$A$1*2"])
+		expect(await xml()).not.toContain('si="0"')
+		changeOf(await session.undo())
+		expect(equalBytes(await savedBytes(session), bytes)).toBe(true)
+		changeOf(await cutPaste(session, one, range(0, 3), one, { row: 1, col: 3 }))
+		expect(await column(3, 3)).toEqual([null, "=$A$1*2", "=$A$1*2"])
+		await savedBytes(session)
+		session.close()
+	})
+
+	it("keeps the group for the same formulas pasted back", async () => {
+		const { session, one, xml } = await groups()
+
+		changeOf(await session.command({ type: "clipboard.paste", sheet: one, at: { row: 0, col: 4 }, text: "=A1*2\n=A2*2" }))
+		expect(await xml()).toContain('<f t="shared" ref="E1:E3" si="1">A1*2</f>')
+		expect((await xml()).match(/si="1"\/>/gu)).toHaveLength(2)
+		session.close()
+	})
+})

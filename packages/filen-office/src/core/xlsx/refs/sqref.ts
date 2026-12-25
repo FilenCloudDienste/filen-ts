@@ -157,22 +157,27 @@ export function subtractRange(range: SheetRange, cut: SheetRange): SheetRange[] 
 // - "cells" (validations, which belong to their cells): each range's part across the band moves, the rest stays.
 // LibreOffice's rules for the two (Microsoft's documentation is silent). The same array when nothing moved.
 export function shiftRangeList(ranges: readonly SheetRange[], shift: AxisShift, mode: "list" | "cells"): readonly SheetRange[] {
-	const band = shift.band
+	const pieces = listPieces(ranges, shift, mode)
+	const moved = shiftRanges(pieces, shift)
 
-	if (band === undefined) return shiftRanges(ranges, shift)
+	return moved === pieces && pieces === ranges ? ranges : moved
+}
 
-	let pieces: readonly SheetRange[] = ranges
+// The parts of a range list an edit moves each as a whole or leaves in place (shiftRangeList): the same array when
+// these are its ranges.
+export function listPieces(ranges: readonly SheetRange[], shift: AxisShift, mode: "list" | "cells"): readonly SheetRange[] {
+	if (shift.band === undefined) return ranges
 
 	if (mode === "list") {
 		const deleted = deletedCells(shift)
 
 		if (deleted !== null && ranges.some(range => intersects(range, deleted)))
-			pieces = ranges.flatMap(range => subtractRange(range, deleted))
+			return ranges.flatMap(range => subtractRange(range, deleted))
 	} else if (ranges.some(range => !inBand(range, shift) && intersects(range, strip(shift)))) {
 		const across = strip(shift)
 
 		// The piece holding the range's first cell first: formulas stay written from it.
-		pieces = ranges.flatMap(range => {
+		return ranges.flatMap(range => {
 			if (inBand(range, shift) || !intersects(range, across)) return [range]
 
 			const inside = overlapRange(range, across)
@@ -182,9 +187,7 @@ export function shiftRangeList(ranges: readonly SheetRange[], shift: AxisShift, 
 		})
 	}
 
-	const moved = shiftRanges(pieces, shift)
-
-	return moved === pieces && pieces === ranges ? ranges : moved
+	return ranges
 }
 
 // Every cell of the band, the whole length of the edited axis.

@@ -1,6 +1,6 @@
 import {
-	localizedDate,
 	localizedNumber,
+	parseCellInput,
 	type SheetCommand,
 	type SheetLocale,
 	type SheetRange,
@@ -33,17 +33,16 @@ export function seriesStep(text: string, locale: SheetLocale): number | null {
 	return value !== undefined && Number.isFinite(value) ? value : null
 }
 
-// Whether the stop field holds what the session reads: a number or a date in the locale, an ISO date and time, or a
-// time; empty is none.
+// Whether the stop field holds what the session reads as a number, as an entry in a cell is: a number, a date (one
+// without a year in the clock's) or a time; empty is none.
 export function seriesStopValid(text: string, locale: SheetLocale): boolean {
 	const trimmed = text.trim()
 
-	return (
-		trimmed === "" ||
-		seriesStep(trimmed, locale) !== null ||
-		localizedDate(trimmed, locale) !== null ||
-		/^(?:\d{4}-\d{2}-\d{2}[ T])?\d{1,2}:\d{2}(?::\d{2})?$/.test(trimmed)
-	)
+	if (trimmed === "") return true
+
+	const parsed = parseCellInput(trimmed, locale, new Date().getFullYear())
+
+	return parsed.type === "value" && (parsed.value instanceof Date || (typeof parsed.value === "number" && Number.isFinite(parsed.value)))
 }
 
 // The trend fits linear and growth series only, as Excel offers it.

@@ -1,8 +1,6 @@
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../sheet/protocol"
 import {
 	holdsRelativeReference,
 	pointsInto,
-	referenceSpans,
 	heldEnd,
 	heldOffsets,
 	relativeAxis,
@@ -14,11 +12,12 @@ import {
 	sameSheet,
 	shiftFormula,
 	shiftHeldEnd,
-	shiftSpan
+	type RefArea
 } from "../../sheet/refs/formulaRefs"
-import type { AxisShift } from "./axis"
+import { distance, movedSpan, movesArea, spanWithin } from "./areas"
+import { axisLimit, shiftCell, type AxisShift } from "./axis"
+import { bandRule, type BandRule } from "./bandRules"
 import { isWordChar } from "../../sheet/refs/scan"
-import type { AnchorCell } from "./markup"
 import { moveReference, type CellMove } from "./moveRefs"
 import { quickShift } from "./quick"
 import { rewriteStructured, type TableEdit } from "./structured"
@@ -37,6 +36,8 @@ import { rewriteStructured, type TableEdit } from "./structured"
 // - a defined name's relative references (shiftName) read from each formula's cell: rows or columns inserted,
 //   deleted or shifted leave their relative coordinates as written (the cell they read moves with the formula)
 //   while absolute ones move; cells moved leave any reference with a relative coordinate as written.
+// - a formula written for an anchor cell (shiftAnchored): a relative reference read round the sheet's edge keeps its
+//   distance from the anchor.
 // Structured references (Table1[Col]) name tables and columns, not cells: they become #REF! only when their
 // table or a column they name is deleted.
 
@@ -57,6 +58,11 @@ export type FormulaOp =
 			readonly hiding: readonly string[]
 	  }
 
+interface Cell {
+	readonly row: number
+	readonly col: number
+}
+
 // No sheet name holds U+0000 (XML 1.0 cannot carry it), so a reference given it as its sheet is one whose sheet
 // was deleted; the rendered `'\0'!` becomes `#REF!`.
 const DELETED = "\u0000"
@@ -69,10 +75,6 @@ function includesName(upper: string, name: string): boolean {
 
 	return upper.includes(target) || (target.includes("'") && upper.includes(target.replaceAll("'", "''")))
 }
-
-// What a formula naming a row or a column past the middle of the grid holds.
-const FAR_ROW = /\d{6}/
-const FAR_COLUMN = /[A-Z]{3}\$?[\d:]/i
 
 // Characters of a sheet name written without quotes (anything else is quoted): letters, digits, "_", "." and
 // characters past ASCII; ":" joins the ends of a 3-D span.
@@ -241,7 +243,11 @@ export class FormulaShift {
 	}
 
 	private shifted(text: string, own: string | null, table: string | null, offsets: boolean): string {
-		let out = this.mayChange(text, own) ? this.shiftReferences(text, own, offsets) : text
+		return this.shiftStructured(this.mayChange(text, own) ? this.shiftReferences(text, own, offsets) : text, table)
+	}
+
+	private shiftStructured(text: string, table: string | null): string {
+		let out = text
 
 		if (this.tables.size > 0 && out.includes("[")) {
 			const rewritten = rewriteStructured(out, table, this.tables)
@@ -254,37 +260,28 @@ export class FormulaShift {
 		return out
 	}
 
-	// A formula written relative to an anchor cell (conditional formats, validations): moved from the anchor to
-	// the cell `rows`/`cols` away first, then shifted. `cell`: that cell before and after rows or columns moved; a
-	// reference reaching it round the grid's edge (B1048576 from B1, the cell above) keeps its offset from it.
-	shiftAnchored(text: string, own: string | null, rows: number, cols: number, cell?: AnchorCell): string {
-		const written = ruleFormulaAt(text, rows, cols)
+	// A formula written relative to an anchor cell (conditional formats, validations): written again for the cell that
+	// becomes the anchor (`rows`/`cols` away) first, then shifted. `from`: the anchor before the edit, by which
+	// references that wrap are told (wrappedShift).
+	shiftAnchored(text: string, own: string | null, rows: number, cols: number, from?: Cell): string {
 		const op = this.op
+		const whole = from === undefined ? text : withinSheet(text, from, rows, cols)
+		const moved = ruleFormulaAt(whole, rows, cols)
+		const wrapped =
+			from !== undefined && op.kind === "axis" && this.mayChange(moved, own)
+				? wrappedShift(moved, own, op.target, op.shift, from, { row: from.row + rows, col: from.col + cols })
+				: null
 
-		if (cell === undefined || op.kind !== "axis" || own === null || !sameSheet(own, op.target)) return this.shift(written, own)
+		return wrapped === null ? this.shift(moved, own) : this.shiftStructured(wrapped, null)
+	}
 
-		const { axis } = op.shift
-		const wrapped = (axis === "rows" ? FAR_ROW : FAR_COLUMN).test(written)
-			? referenceSpans(written).filter(
-					({ sheet, area }) =>
-						(sheet === null || sameSheet(sheet, own)) &&
-						relativeEnds(area, axis) &&
-						(axis === "rows"
-							? area.startRow - cell.was.row > SHEET_MAX_ROWS / 2
-							: area.startCol - cell.was.col > SHEET_MAX_COLS / 2)
-				)
-			: []
-		let out = ""
-		let at = 0
+	// A formula of a rule after cells were shifted in a band (bandRule).
+	shiftRule(text: string, own: string | null, rule: BandRule): string {
+		if (!this.mayChange(text, own)) return text
 
-		for (const { start, end } of wrapped) {
-			out +=
-				this.shift(written.slice(at, start), own) +
-				ruleFormulaAt(written.slice(start, end), cell.now.row - cell.was.row, cell.now.col - cell.was.col)
-			at = end
-		}
+		const target = this.op.kind === "axis" ? this.op.target : NO_SHEET
 
-		return out + this.shift(written.slice(at), own)
+		return this.shiftStructured(bandRule(text, own !== null && sameSheet(own, target), target, rule), null)
 	}
 
 	// `offsets`: a defined name's formula holding relative references (shiftName).
@@ -364,44 +361,113 @@ export class FormulaShift {
 // A formula on `own` after cells of `target` were shifted in a band (shift.band set). `offsets`: as shiftFormula's.
 function bandShift(text: string, own: string | null, target: string, shift: AxisShift, offsets: boolean): string {
 	const onTarget = own !== null && sameSheet(own, target)
-	const band = shift.band
 
-	if (band === undefined || (!onTarget && !text.includes("!"))) return text
-
-	const rows = shift.axis === "rows"
+	if (!onTarget && !text.includes("!")) return text
 
 	return rewriteFormula(text, ref => {
 		const area = ref.area
 
-		if (area === null || area.kind !== "cell" || !pointsInto(ref, onTarget, target) || (offsets && relativeEnds(area, shift.axis)))
+		if (area === null || !pointsInto(ref, onTarget, target) || (offsets && relativeEnds(area, shift.axis)) || !movesArea(area, shift))
 			return undefined
 
-		const crossLow = rows ? Math.min(area.startCol, area.endCol) : Math.min(area.startRow, area.endRow)
-		const crossHigh = rows ? Math.max(area.startCol, area.endCol) : Math.max(area.startRow, area.endRow)
-
-		if (crossLow < band.start || crossHigh > band.end) return undefined
-
 		if (offsets && heldEnd(area, shift.axis)) {
-			const held = shiftHeldEnd(area, shift, rows ? SHEET_MAX_ROWS : SHEET_MAX_COLS)
+			const held = shiftHeldEnd(area, shift, axisLimit(shift.axis))
 
 			return held === area ? undefined : { ...ref, area: held }
 		}
 
-		const start = rows ? area.startRow : area.startCol
-		const end = rows ? area.endRow : area.endCol
-		const moved = shiftSpan(Math.min(start, end), Math.max(start, end), shift, rows ? SHEET_MAX_ROWS : SHEET_MAX_COLS, area.range)
+		const next = movedSpan(area, shift)
 
-		if (moved === null) return null
+		if (next === null) return null
 
-		const [nextStart, nextEnd] = start <= end ? moved : [moved[1], moved[0]]
-
-		if (nextStart === start && nextEnd === end) return undefined
-
-		const next = rows ? { ...area, startRow: nextStart, endRow: nextEnd } : { ...area, startCol: nextStart, endCol: nextEnd }
 		const held = offsets ? heldOffsets(area, next) : next
 
 		return held === area ? undefined : { ...ref, area: held }
 	})
+}
+
+// A formula written for `from` with its ranges across the whole sheet cut to stay on it `rows`/`cols` away.
+function withinSheet(text: string, from: Cell, rows: number, cols: number): string {
+	if (rows === 0 && cols === 0) return text
+
+	return rewriteFormula(text, ref => {
+		const area = ref.area
+
+		if (area === null || !area.range) return undefined
+
+		const [startRow, endRow] = relativeEnds(area, "rows")
+			? spanWithin(area.startRow, area.endRow, from.row, rows, axisLimit("rows"))
+			: [area.startRow, area.endRow]
+		const [startCol, endCol] = relativeEnds(area, "cols")
+			? spanWithin(area.startCol, area.endCol, from.col, cols, axisLimit("cols"))
+			: [area.startCol, area.endCol]
+
+		return startRow === area.startRow && endRow === area.endRow && startCol === area.startCol && endCol === area.endCol
+			? undefined
+			: { ...ref, area: { ...area, startRow, endRow, startCol, endCol } }
+	})
+}
+
+// An index past half an axis holds this: six digits of a row, three letters of a column.
+const FAR_ROW = /\d{6}/
+const FAR_COL = /[a-z]{3}/i
+
+// An anchored formula, written for `anchor` (the edit may have deleted `first`, the anchor before it), after rows or
+// columns of `target` were inserted or deleted, where a relative reference wraps: it is nearer to the anchor round the
+// sheet's edge than across the sheet (A1048576 read from A1 is the row above). What it names is that distance, so its
+// relative ends keep it from the anchor's new cell; its absolute ends, and every other reference, move as the edit
+// says. Null when no reference wraps.
+function wrappedShift(text: string, own: string | null, target: string, shift: AxisShift, first: Cell, anchor: Cell): string | null {
+	const rows = shift.axis === "rows"
+	const limit = axisLimit(shift.axis)
+	const from = rows ? first.row : first.col
+	const was = rows ? anchor.row : anchor.col
+
+	if (from === was && was < limit / 2 && !(rows ? FAR_ROW : FAR_COL).test(text)) return null
+
+	const onTarget = own !== null && sameSheet(own, target)
+	const moved = onTarget ? shiftCell(anchor.row, anchor.col, shift) : anchor
+	const by = moved === null ? 0 : (rows ? moved.row : moved.col) - was
+	const beyond = (by: number): boolean => Math.min(from, was) + by < 0 || Math.max(from, was) + by >= limit
+	const wraps = (area: RefArea): boolean => {
+		const start = distance(was, rows ? area.startRow : area.startCol, limit)
+		const end = distance(was, rows ? area.endRow : area.endCol, limit)
+
+		if (rows ? area.startRowAbs : area.startColAbs) return !(rows ? area.endRowAbs : area.endColAbs) && beyond(end)
+		if (rows ? area.endRowAbs : area.endColAbs) return beyond(start)
+
+		// Ends that cross read round the edge: a range across the whole sheet (A1:A1048576).
+		return start <= end && (beyond(start) || beyond(end))
+	}
+	const held = (index: number, absolute: boolean): number => (absolute ? index : (index + by + limit) % limit)
+	let wrapped = false
+
+	const out = rewriteFormula(text, ref => {
+		const area = ref.area
+
+		if (area === null || !pointsInto(ref, onTarget, target) || !movesArea(area, shift)) return undefined
+
+		if (wraps(area)) {
+			wrapped = true
+
+			const next = shiftHeldEnd(area, shift, limit)
+
+			return {
+				...ref,
+				area: rows
+					? { ...next, startRow: held(next.startRow, area.startRowAbs), endRow: held(next.endRow, area.endRowAbs) }
+					: { ...next, startCol: held(next.startCol, area.startColAbs), endCol: held(next.endCol, area.endColAbs) }
+			}
+		}
+
+		const next = movedSpan(area, shift)
+
+		if (next === null) return null
+
+		return next === area ? undefined : { ...ref, area: next }
+	})
+
+	return wrapped ? out : null
 }
 
 // Whether a defined name's formula has a reference without a sheet (relative to the sheet it is used on), which

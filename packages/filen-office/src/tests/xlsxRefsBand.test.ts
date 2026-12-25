@@ -192,4 +192,79 @@ describe("range lists' formulas", () => {
 
 		expect(band.sheet).toContain('<conditionalFormatting sqref="A3:A4"><cfRule type="expression" priority="1"><formula>$B5=1</formula>')
 	})
+
+	it("stay written for the cells an insert leaves in place when it puts a new cell at the top-left", async () => {
+		const rule = (formula: string, priority: number): string =>
+			`<cfRule type="expression" priority="${priority}"><formula>${formula}</formula></cfRule>`
+		const block = (sqref: string, formulas: readonly string[]): string =>
+			`<conditionalFormatting sqref="${sqref}">${formulas.map((formula, k) => rule(formula, k + 1)).join("")}</conditionalFormatting>`
+		const formulas = ["A1&gt;5", "A1&lt;&gt;A1048576", "COUNTIF(A1:XFD1,A1)&gt;1", "B1&gt;$A1", "$A$1=1"]
+		const { sheet } = await edited(sheetBody(`<sheetData/>${block("A5:A6 C1:C2", formulas)}`), down("insert", 0, 0, 0), [
+			"conditionalFormatting"
+		])
+
+		expect(sheet).toContain(block("A6:A7 C1:C2", ["A1&gt;5", "A1&lt;&gt;A1048576", "COUNTIF(A1:XFD1,A1)&gt;1", "B1&gt;$A2", "$A$2=1"]))
+
+		// A range reaching outside the band stays, its first cell new.
+		const outside = await edited(sheetBody(`<sheetData/>${block("A1:C5", ["A1&gt;5"])}`), down("insert", 0, 0, 1), [])
+
+		expect(outside.sheet).toContain(block("A1:C5", ["A1&gt;5"]))
+
+		const across = await edited(sheetBody(`<sheetData/>${block("A1:C5", ["A1&gt;$A$1"])}`), right("insert", 0, 0, 1), [
+			"conditionalFormatting"
+		])
+
+		expect(across.sheet).toContain(block("A1:C5", ["A1&gt;$B$1"]))
+	})
+
+	it("stay written for the cells left in place when cells from outside the ranges move to the top-left", async () => {
+		const block = (sqref: string, formula: string): string =>
+			`<conditionalFormatting sqref="${sqref}"><cfRule type="expression" priority="1"><formula>${formula}</formula></cfRule></conditionalFormatting>`
+		const rows = sheetBody(`<sheetData/>${block("A2:C10", "$B2&gt;5")}`)
+
+		expect((await edited(rows, down("insert", 0, 0, 0), [])).sheet).toContain(block("A2:C10", "$B2&gt;5"))
+		expect((await edited(rows, down("delete", 0, 0, 0), [])).sheet).toContain(block("A2:C10", "$B2&gt;5"))
+		expect((await edited(sheetBody(`<sheetData/>${block("B1:D10", "B1&lt;&gt;B2")}`), right("insert", 0, 0, 0), [])).sheet).toContain(
+			block("B1:D10", "B1&lt;&gt;B2")
+		)
+	})
+
+	it("change each reference as is right for most of the rule's cells", async () => {
+		const block = (sqref: string, formula: string): string =>
+			`<conditionalFormatting sqref="${sqref}"><cfRule type="expression" priority="1"><formula>${formula}</formula></cfRule></conditionalFormatting>`
+
+		for (const [edit, sqref, formula, nextSqref, next] of [
+			// The cells compared with the one left of them, their own column or the one before it shifted alone.
+			[down("insert", 1, 2, 2, 3), "C2:F10", "C2&gt;B2", "C2:F10", "C2&gt;B2"],
+			[down("insert", 0, 2, 2, 3), "C2:F10", "C2&gt;B2", "C2:F10", "C2&gt;B2"],
+			[down("insert", 1, 1, 1), "C2:F10", "C2&gt;B2", "C2:F10", "C2&gt;B2"],
+			// The row above, one row of the column read shifted.
+			[right("insert", 1, 1, 1), "A2:F20", "$F2&lt;&gt;$F1", "A2:F20", "$F2&lt;&gt;$F1"],
+			// One row's cells read deleted ones.
+			[right("delete", 5, 1, 1, 4), "C2:F7", "$F1", "C3:F7 C2:E2", "$F1"],
+			// Most cells read the shifted ones, or deleted ones.
+			[down("insert", 0, 0, 0, 2), "C2:F10", "$A2&gt;1", "C2:F10", "$A4&gt;1"],
+			[down("delete", 1, 0, 0, 8), "C2:F10", "$A2&gt;1", "C2:F10", "#REF!&gt;1"],
+			// Half of them each: as the first cell does.
+			[down("insert", 0, 1, 1), "C2:D10", "B2&gt;1", "C2:D10", "B3&gt;1"]
+		] as const)
+			expect((await edited(sheetBody(`<sheetData/>${block(sqref, formula)}`), edit)).sheet).toContain(block(nextSqref, next))
+	})
+
+	it("follow the cells they read on another sheet as is right for most of them", async () => {
+		const rule = (formula: string): string =>
+			`<conditionalFormatting sqref="C2:F10"><cfRule type="expression" priority="1"><formula>${formula}</formula></cfRule></conditionalFormatting>`
+		const fixture = (formula: string): Fixture => ({
+			sheets: [
+				{ name: "Data", body: "<sheetData/>" },
+				{ name: "Other", body: `<sheetData/>${rule(formula)}` }
+			]
+		})
+		const other = async (formula: string, edit: RefEdit): Promise<string> =>
+			(await edited(fixture(formula), edit)).files["xl/worksheets/sheet2.xml"] ?? ""
+
+		// The first cell alone reads the shifted column, then every cell does.
+		expect(await other("Data!C2&gt;1", down("insert", 0, 2, 2))).toContain(rule("Data!C2&gt;1"))
+		expect(await other("Data!$C2&gt;1", down("insert", 0, 2, 2))).toContain(rule("Data!$C3&gt;1"))
+	})
 })

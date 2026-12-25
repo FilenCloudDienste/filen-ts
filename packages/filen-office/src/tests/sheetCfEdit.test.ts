@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest"
-import type { SheetCommandResult, SheetRange, SheetRenderStyle, SheetStyleAppend, SheetTile } from "../core/sheet/protocol"
+import type {
+	SheetCommandResult,
+	SheetLocale,
+	SheetRange,
+	SheetRenderStyle,
+	SheetSessionSettings,
+	SheetStyleAppend,
+	SheetTile
+} from "../core/sheet/protocol"
 import { CF_NO_FORMAT, cfAppliesTo, parseCfAppliesTo, type SheetCfFormat, type SheetCfRuleSpec } from "../core/sheet/cf/edit"
 import { readConditionalFormats } from "../core/sheet/cf/rules"
 import { inThreadSheetHost } from "../dom/sheet/host"
@@ -27,10 +35,10 @@ class Looks {
 	}
 }
 
-async function open(fixture: Fixture | Uint8Array) {
+async function open(fixture: Fixture | Uint8Array, settings: SheetSessionSettings = {}) {
 	const result = await inThreadSheetHost().open(
 		fixture instanceof Uint8Array ? fixture : buildFixture(fixture),
-		{ kind: "xlsx", slicing: IMMEDIATE },
+		{ kind: "xlsx", slicing: IMMEDIATE, settings },
 		() => undefined
 	)
 
@@ -928,6 +936,232 @@ describe("conditional formats edited in a session, kept as written", () => {
 
 		expect(xml).toContain('<conditionalFormatting sqref="D2:D6">')
 		expect(xml).toContain('<conditionalFormatting sqref="B1:B5">')
+		session.close()
+	})
+})
+
+describe("rules moved to other cells in the Rules Manager", () => {
+	const rule = (type: string, formula: string, extra = ""): string =>
+		`<cfRule type="${type}" dxfId="0" priority="1"${extra}><formula>${formula}</formula></cfRule>`
+	const block = (sqref: string, rules: string): string => `<conditionalFormatting sqref="${sqref}">${rules}</conditionalFormatting>`
+
+	// The sheet with every rule over `ranges`, none of them edited.
+	async function widened(body: string, ranges: SheetRange[], values: readonly number[] = []) {
+		const opened = await open({
+			styles: STYLES_WITH([RED]),
+			sheets: [{ name: "One", body: `<sheetData>${column(values)}</sheetData>${body}` }]
+		})
+		const { session, sheet } = opened
+		const listed = (await session.query("conditionalFormat.rules", { sheet }))?.rules ?? []
+
+		ok(
+			await session.command({
+				type: "conditionalFormat.manage",
+				sheet,
+				rules: listed.map(entry => ({ id: entry.id, ranges, stopIfTrue: entry.stopIfTrue, rule: null }))
+			})
+		)
+
+		return { ...opened, xml: await sheetXml(session) }
+	}
+
+	it("moves a rule's formulas with its ranges' first cell, absolute references left alone", async () => {
+		const text = rule("containsText", 'NOT(ISERROR(SEARCH("late",A1)))', ' operator="containsText" text="late"')
+		const moved = await widened(block("A1:A3", text), [range(0, 2, 2, 2)])
+
+		expect(moved.xml).toContain(block("C1:C3", text.replace("A1", "C1")))
+		moved.session.close()
+
+		const up = await widened(block("A5:A10", rule("expression", "A5&gt;$B$2+A$5+$C5")), [range(0, 0, 9, 0)])
+
+		expect(up.xml).toContain(block("A1:A10", rule("expression", "A1&gt;$B$2+A$5+$C1")))
+		up.session.close()
+	})
+
+	it("highlights the cells the formula is true of after its ranges are widened up", async () => {
+		const { session, tile, looks, xml } = await widened(
+			block("A5:A10", rule("expression", "A5&gt;5")),
+			[range(0, 0, 9, 0)],
+			[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+		)
+		const shown = await tile()
+
+		expect(xml).toContain("<formula>A1&gt;5</formula>")
+		expect(Array.from({ length: 10 }, (_, row) => looks.of(shown, row, 0).fill === 0xffc7ce)).toEqual(
+			Array.from({ length: 10 }, (_, row) => row >= 5)
+		)
+		session.close()
+	})
+
+	it("keeps a reference to the cell above when the ranges reach the first row, and through later edits", async () => {
+		const { session, sheet, tile, looks, xml } = await widened(
+			block("A5:A10", rule("expression", "A5&lt;&gt;A4")),
+			[range(0, 0, 9, 0)],
+			[1, 1, 2, 2, 2, 3, 3, 3, 3, 4]
+		)
+		const shown = await tile()
+
+		// The cell above the first row is the last row's, as Excel keeps it.
+		expect(xml).toContain("<formula>A1&lt;&gt;A1048576</formula>")
+		expect(Array.from({ length: 10 }, (_, row) => looks.of(shown, row, 0).fill === 0xffc7ce)).toEqual([
+			true,
+			false,
+			true,
+			false,
+			false,
+			true,
+			false,
+			false,
+			false,
+			true
+		])
+
+		// Listed for the active cell, and edited from it.
+		const at = { row: 4, col: 0 }
+		const listed = (await session.query("conditionalFormat.rules", { sheet, at }))?.rules[0]
+
+		expect(listed?.rule).toEqual({ kind: "expression", formula: "=A5<>A4", format: LIGHT_RED })
+		if (listed === undefined || listed.rule === null) throw new Error("no rule")
+
+		ok(
+			await session.command({
+				type: "conditionalFormat.manage",
+				sheet,
+				at,
+				rules: [{ id: listed.id, ranges: listed.ranges, stopIfTrue: true, rule: listed.rule }]
+			})
+		)
+		expect(await sheetXml(session)).toContain("<formula>A1&lt;&gt;A1048576</formula>")
+
+		ok(await session.command({ type: "conditionalFormat.clear", sheet, ranges: [range(0, 0, 3, 0)] }))
+		expect(await sheetXml(session)).toContain("<formula>A5&lt;&gt;A4</formula>")
+		session.close()
+	})
+
+	it("keeps that reference when rows are inserted and deleted", async () => {
+		const { session, sheet, tile, looks } = await widened(
+			block("A5:A10", rule("expression", "A5&lt;&gt;A4")),
+			[range(0, 0, 9, 0)],
+			[1, 1, 2, 2, 2, 3, 3, 3, 3, 4]
+		)
+		const highlighted = async (count: number): Promise<number[]> => {
+			const shown = await tile()
+
+			return Array.from({ length: count }, (_, row) => row).filter(row => looks.of(shown, row, 0).fill === 0xffc7ce)
+		}
+
+		await tile()
+		ok(await session.command({ type: "axis.insert", sheet, axis: "rows", at: 20, count: 1 }))
+		expect(await sheetXml(session)).toContain(block("A1:A10", rule("expression", "A1&lt;&gt;A1048576")))
+		expect(await highlighted(10)).toEqual([0, 2, 5, 9])
+
+		ok(await session.command({ type: "axis.delete", sheet, axis: "rows", at: 0, count: 1 }))
+		expect(await sheetXml(session)).toContain(block("A1:A9", rule("expression", "A1&lt;&gt;A1048576")))
+		expect(await highlighted(9)).toEqual([0, 1, 4, 8])
+
+		ok(await session.command({ type: "axis.insert", sheet, axis: "rows", at: 0, count: 1 }))
+		expect(await sheetXml(session)).toContain(block("A2:A10", rule("expression", "A2&lt;&gt;A1")))
+		expect(await highlighted(10)).toEqual([1, 2, 5, 9])
+		session.close()
+	})
+
+	it("keeps a rule's bytes where its ranges' first cell stays", async () => {
+		const written = '<cfRule  priority="1" type="expression" dxfId="0" ><formula> A5 &gt; 5 </formula></cfRule>'
+		const { session, xml } = await widened(block("A5:A10", written), [range(4, 0, 19, 0)])
+
+		expect(xml).toContain(block("A5:A20", written))
+		session.close()
+	})
+
+	it("moves a data bar's formula thresholds in both halves, its Excel 2010 one by its own ranges", async () => {
+		const id = "{11111111-2222-3333-4444-555555555555}"
+		const bar = (value: string): string =>
+			`<cfRule type="dataBar" priority="1"><dataBar><cfvo type="num" val="0"/><cfvo type="formula" val="${value}"/><color rgb="FF638EC6"/></dataBar>` +
+			`<extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" ${X14}><x14:id>${id}</x14:id></ext></extLst></cfRule>`
+		const half = (value: string): string =>
+			`<x14:cfRule type="dataBar" id="${id}"><x14:dataBar><x14:cfvo type="num"><xm:f>0</xm:f></x14:cfvo><x14:cfvo type="formula"><xm:f>${value}</xm:f></x14:cfvo>` +
+			'<x14:fillColor rgb="FF638EC6"/></x14:dataBar></x14:cfRule>'
+		const body = (sqref: string): string =>
+			`${block("A5:A10", bar("B5"))}<extLst><ext uri="{78C0D931-6437-407D-A8EE-F0AAD7539E65}" ${X14}><x14:conditionalFormattings>` +
+			`<x14:conditionalFormatting>${half("B5")}<xm:sqref>${sqref}</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>`
+		const same = await widened(body("A5:A10"), [range(0, 0, 9, 0)])
+
+		expect(same.xml).toContain(block("A1:A10", bar("B1")))
+		expect(same.xml).toContain(`${half("B1")}<xm:sqref>A1:A10</xm:sqref>`)
+		same.session.close()
+
+		const own = await widened(body("A4:A10"), [range(0, 0, 9, 0)])
+
+		expect(own.xml).toContain(block("A1:A10", bar("B1")))
+		expect(own.xml).toContain(`${half("B2")}<xm:sqref>A1:A10</xm:sqref>`)
+		own.session.close()
+
+		// The rule's ranges kept: the half keeps its own, and its bytes.
+		const kept = await widened(body("A4:A10"), [range(4, 0, 9, 0)])
+
+		expect(kept.xml).toContain(body("A4:A10"))
+		kept.session.close()
+	})
+})
+
+describe("dates typed without a year in a rule", () => {
+	const US: SheetLocale = { decimal: ".", group: ",", argument: ",", dateOrder: "mdy" }
+	const SETTINGS: SheetSessionSettings = { locale: US, clock: () => Date.UTC(2023, 5, 15, 12) }
+
+	it("take the clock's year, as compared values and thresholds", async () => {
+		const { session, sheet } = await open(FORMATTED, SETTINGS)
+		const ranges = [range(0, 1, 4, 1)]
+
+		ok(await session.command({ type: "conditionalFormat.add", sheet, ranges, rule: { ...GREATER, value1: "3/15" } }))
+		ok(
+			await session.command({
+				type: "conditionalFormat.add",
+				sheet,
+				ranges,
+				rule: {
+					kind: "colorScale",
+					points: [
+						{ threshold: { kind: "num", value: "3/15", gte: true }, color: 0xf8696b },
+						{ threshold: { kind: "max", value: "", gte: true }, color: 0x63be7b }
+					]
+				}
+			})
+		)
+
+		const xml = await sheetXml(session)
+
+		expect(xml).toContain("<formula>45000</formula>")
+		expect(xml).toContain('<cfvo type="num" val="45000"/>')
+		session.close()
+	})
+
+	it("keep the quotes of a text constant that would read as one", async () => {
+		const { session, sheet } = await open(
+			{
+				styles: STYLES_WITH([RED]),
+				sheets: [
+					{
+						name: "One",
+						body: '<sheetData/><conditionalFormatting sqref="A1:A5"><cfRule type="cellIs" dxfId="0" priority="1" operator="equal"><formula>"3/15"</formula></cfRule></conditionalFormatting>'
+					}
+				]
+			},
+			SETTINGS
+		)
+		const [listed] = (await session.query("conditionalFormat.rules", { sheet }))?.rules ?? []
+
+		if (listed?.rule?.kind !== "cellIs") throw new Error("no comparison")
+
+		expect(listed.rule.value1).toBe('="3/15"')
+
+		ok(
+			await session.command({
+				type: "conditionalFormat.manage",
+				sheet,
+				rules: [{ id: listed.id, ranges: listed.ranges, stopIfTrue: true, rule: listed.rule }]
+			})
+		)
+		expect(await sheetXml(session)).toContain('<formula>"3/15"</formula>')
 		session.close()
 	})
 })

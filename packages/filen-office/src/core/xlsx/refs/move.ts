@@ -34,13 +34,16 @@ import { readTable, rewriteTable } from "./tables"
 // table, real-time data, a pivot source wholly cut.
 
 export interface MovePlan {
+	// The merges of the paste's sheet once applied, as the model holds them.
+	readonly merges: Uint32Array
 	apply(): void
 	revert(): void
 }
 
 export type MovePlanResult = { readonly ok: true; readonly plan: MovePlan } | { readonly ok: false; readonly refusal: SheetRefusal }
 
-// Sections of the cut's and the paste's sheets whose ranges travel with the cells.
+// Sections of the cut's and the paste's sheets whose ranges travel with the cells. On another sheet a formula anchored to
+// its ranges changes as written.
 const TRAVELLING_SECTIONS: ReadonlySet<string> = new Set(["conditionalFormatting", "dataValidations", "hyperlinks", "extLst"])
 
 // One sheet's view of the move.
@@ -114,7 +117,7 @@ class SheetMove {
 	}
 }
 
-// The formulas below `node` of a range list, each written again by `shift`.
+// The formulas below `node`, each rewritten by `shift`.
 function moveFormulas(edited: Edited, node: number, shift: (text: string) => string, done: Set<number>): void {
 	const { document, editor } = edited
 
@@ -140,10 +143,6 @@ function moveFormulas(edited: Edited, node: number, shift: (text: string) => str
 	}
 }
 
-function cellCount(ranges: readonly SheetRange[]): number {
-	return ranges.reduce((sum, range) => sum + (range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1), 0)
-}
-
 // The parts of `ranges` before the end of `used`.
 function usedParts(ranges: readonly SheetRange[], used: RuleMove["used"]): SheetRange[] {
 	return ranges
@@ -160,44 +159,24 @@ function travel(edited: Edited, node: number, sheet: SheetMove, job: RefJob, wha
 
 	if (ranges === null || ranges.length === 0) refuse("structureLocked", `${what}: range`)
 
-	// A list the move leaves alone reads what moved as any formula does.
-	if (!ranges.some(range => sheet.touched.some(touched => intersects(range, touched)))) {
-		moveFormulas(edited, node, formula => job.formulas.shift(formula, job.own), done)
-
-		return true
-	}
-
-	const { kept, went } = sheet.split(ranges, what)
+	const changed = ranges.some(range => sheet.touched.some(touched => intersects(range, touched)))
+	const { kept, went } = changed ? sheet.split(ranges, what) : { kept: ranges, went: [] }
 	const next = [...kept, ...went.map(range => sheet.offset(range))]
 
 	if (next.length === 0) return false
 
-	if (child === undefined) editor.setAttribute(node, "sqref", formatSqref(next))
-	else editor.setText(child, formatSqref(next))
+	if (changed) {
+		if (child === undefined) editor.setAttribute(node, "sqref", formatSqref(next))
+		else editor.setText(child, formatSqref(next))
+	}
 
 	// Formulas are written for the top-left of the rectangle around the list's ranges.
 	const first = topLeft(ranges)
 	const now = topLeft(next)
-	const rows = now.row - first.row
-	const cols = now.col - first.col
-	// The cells that count: those of the sheet's used part, all of them where the list has none there.
 	const usedKept = usedParts(kept, sheet.used)
 	const usedWent = usedParts(went, sheet.used)
 	const [staying, going] = usedKept.length + usedWent.length > 0 ? [usedKept, usedWent] : [kept, went]
-	const read = [...staying, ...going]
-	const rule: RuleMove = {
-		rows,
-		cols,
-		cut: sheet.onSource && rows === sheet.rows && cols === sheet.cols,
-		reach: {
-			startRow: read.reduce((least, range) => Math.min(least, range.startRow), Infinity) - first.row,
-			startCol: read.reduce((least, range) => Math.min(least, range.startCol), Infinity) - first.col,
-			endRow: read.reduce((most, range) => Math.max(most, range.endRow), 0) - first.row,
-			endCol: read.reduce((most, range) => Math.max(most, range.endCol), 0) - first.col
-		},
-		used: sheet.used,
-		stays: cellCount(staying) >= cellCount(going)
-	}
+	const rule: RuleMove = { first, rows: now.row - first.row, cols: now.col - first.col, changed, staying, going, used: sheet.used }
 
 	moveFormulas(edited, node, formula => moveRuleFormula(formula, job.own, sheet.move, rule), done)
 
@@ -543,6 +522,7 @@ async function plan(workbook: XlsxWorkbookModel, move: CellMove, slicing: Slicin
 	}
 
 	return {
+		merges: mergeArray(destinationAfter),
 		apply: () => {
 			for (const step of steps) step.apply()
 		},

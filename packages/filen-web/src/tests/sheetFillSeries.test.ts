@@ -50,6 +50,19 @@ describe("the Series dialog", () => {
 		})
 	})
 
+	it("reads a stop date without a year, or with a time, as an entry in a cell", () => {
+		expect(seriesStopValid("3/15", EN)).toBe(true)
+		expect(seriesStopValid("20-Mar", EN)).toBe(true)
+		expect(seriesStopValid("1/15/2024 6:30 PM", EN)).toBe(true)
+		expect(seriesStopValid("15/3", GERMAN)).toBe(true)
+		expect(seriesStopValid("20-Soon", EN)).toBe(false)
+		expect(seriesStopValid("=A1", EN)).toBe(false)
+		expect(seriesStopValid("TRUE", EN)).toBe(false)
+		expect(seriesCommand({ ...seriesDefaults(COLUMN), type: "date", stop: "3/15" }, 0, COLUMN, EN)).toMatchObject({
+			options: { stop: "3/15" }
+		})
+	})
+
 	it("sends fill.series over the selection, the trend only for linear and growth", () => {
 		const form = {
 			...seriesDefaults(COLUMN),

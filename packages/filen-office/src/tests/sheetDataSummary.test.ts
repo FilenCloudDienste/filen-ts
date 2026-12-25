@@ -7,7 +7,7 @@ import { applyFlash, flashPattern, flashWrites } from "../core/sheet/fill/flash"
 import { RenderStyleTable } from "../core/sheet/session"
 import { bytesSource } from "../core/opc/index"
 import { DEFAULT_FILL_LISTS, fillListsOf, fillSeries, type FillValue } from "../core/sheet/fill/series"
-import { AxisFlag, type SheetCommandResult, type SheetOpened, type SheetTile } from "../core/sheet/protocol"
+import { AxisFlag, CellFlag, type SheetCommandResult, type SheetOpened, type SheetTile } from "../core/sheet/protocol"
 import { SortType } from "../core/sheet/sort/order"
 import { NUMFMT_EN_US, type NumFmtLocale } from "../core/sheet/numfmt/index"
 import { XlsxDocument } from "../core/xlsx/edit/document"
@@ -1721,6 +1721,46 @@ describe("filter.advanced with dates, its filter state and its copy's formats", 
 
 		expect(column(cells, 0, 7, 7)).toEqual([column(cells, 0, 1, 1)[0]])
 		expect(column(cells, 1, 6, 9)).toEqual(["Share", "50%", "25%", "75%"])
+		opened.session.close()
+	})
+
+	it("copies errors as errors, and numbers and booleans from Text-format cells as they are", async () => {
+		const opened = await openFixture({
+			sheets: [
+				{
+					name: "Data",
+					body:
+						"<sheetData>" +
+						`<row r="1">${s("A1", 0)}${s("B1", 1)}</row>` +
+						'<row r="2"><c r="A2" t="e"><v>#N/A</v></c><c r="B2"><v>5</v></c></row>' +
+						`<row r="3">${s("A3", 2)}<c r="B3" t="b"><v>1</v></c></row>` +
+						"</sheetData>"
+				}
+			],
+			sharedStrings: STRINGS(["One", "Two", "#N/A"])
+		})
+		const sheet = opened.info.sheets[0]!.id
+		const list = { ...range, endRow: 2 }
+
+		await opened.session.intent()
+		ok(await opened.session.command({ type: "format.apply", sheet, ranges: [list], patch: { numFmt: "@" } }))
+		ok(
+			await opened.session.command({
+				type: "filter.advanced",
+				sheet,
+				range: list,
+				criteria: null,
+				unique: false,
+				copyTo: { row: 6, col: 0 }
+			})
+		)
+
+		const tile = (await opened.session.tiles(sheet, Uint32Array.of(0, 0))).tiles[0] as SheetTile
+		const kind = (row: number, col: number): number =>
+			(tileEntry(tile, row, col)?.flags ?? 0) & (CellFlag.ERROR | CellFlag.NUMBER | CellFlag.BOOLEAN)
+
+		expect([kind(7, 0), kind(8, 0), kind(7, 1), kind(8, 1)]).toEqual([CellFlag.ERROR, 0, CellFlag.NUMBER, CellFlag.BOOLEAN])
+		expect(tileEntry(tile, 8, 0)?.text).toBe("#N/A")
 		opened.session.close()
 	})
 })

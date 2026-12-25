@@ -23,6 +23,13 @@ describe("LET", () => {
 
 	it("binds a range, which functions read as one", () => {
 		expect(calculate([[1, 2, 3, "=LET(r,A1:C1,SUM(r)*COUNT(r))"]])).toEqual({ D1: 18 })
+		// An array it holds stays what it is, however often it is calculated with.
+		expect(
+			calculate([["=LET(x,{1,2,3},SUMPRODUCT(x*2)+SUM(x))", "=SUM(MAP({1,2},LAMBDA(v,LET(w,{1,1},SUMPRODUCT(w*v)+SUM(w)))))"]])
+		).toEqual({
+			A1: 18,
+			B1: 10
+		})
 	})
 
 	it("reads a cell its value names, and refuses a missing calculation", () => {

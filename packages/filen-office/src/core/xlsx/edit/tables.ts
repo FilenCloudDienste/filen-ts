@@ -4,7 +4,6 @@ import { SHEET_MAX_ROWS, type SheetCommandMap, type SheetId, type SheetRange, ty
 import {
 	defineSheetFeature,
 	type SheetChangeSink,
-	type SheetEditStep,
 	type SheetHandled,
 	type SheetReadContext,
 	type SheetTileBuilder
@@ -33,13 +32,14 @@ import { tablePart, withoutTableParts, type TableInfo } from "../refs/tables"
 import { drawnSlicerCaches, partsOfType } from "../slicers/drawn"
 import { SLICER_CACHE_TYPE } from "../slicers/parts"
 import { namespacesOf, relationshipType } from "../write/namespaces"
-import { setCells } from "./cells"
+import { setCells, singleDynamicArray } from "./cells"
 import type { XlsxDocument } from "./document"
 import { filterOff, loadTables, sheetFilterRange, sheetTables, type FilterTable } from "./filter"
 import { usedIds } from "./sheetCopy"
 import { shiftCells } from "./shiftCells"
 import { hiddenRowsChanged, tableStylesTile } from "./tableLook"
 import { meetsPivot } from "./sort"
+import { Steps } from "./steps"
 
 // Excel's Format as Table (Ctrl+T, Insert > Table) and Table Design > Convert to Range (support.microsoft.com, "Create
 // and format tables", "Convert an Excel table to a range of data"); Calc's Define Range with an autofilter is the
@@ -59,51 +59,6 @@ const DEFAULT_STYLE = "TableStyleMedium2"
 
 function refused(reason: SheetRefusal["reason"], detail?: string): { refused: SheetRefusal } {
 	return { refused: detail === undefined ? { reason } : { reason, detail } }
-}
-
-// Steps run one after another as one: undone last first. Refused part way, what ran is undone.
-export class Steps {
-	private readonly list: SheetEditStep[] = []
-
-	async add(handled: SheetHandled, changes: SheetChangeSink): Promise<SheetRefusal | null> {
-		if (handled === null) return null
-
-		if ("refused" in handled) {
-			await this.rollback(changes)
-
-			return handled.refused
-		}
-
-		this.list.push(handled)
-
-		return null
-	}
-
-	push(step: SheetEditStep): void {
-		this.list.push(step)
-	}
-
-	async rollback(changes: SheetChangeSink): Promise<void> {
-		for (let k = this.list.length - 1; k >= 0; k--) await this.list[k]?.undo(changes)
-
-		this.list.length = 0
-	}
-
-	step(): SheetHandled {
-		const list = this.list.slice()
-
-		if (list.length === 0) return null
-
-		return {
-			bytes: list.reduce((sum, step) => sum + step.bytes, 0),
-			undo: async changes => {
-				for (let k = list.length - 1; k >= 0; k--) await list[k]?.undo(changes)
-			},
-			redo: async changes => {
-				for (const step of list) await step.redo(changes)
-			}
-		}
-	}
 }
 
 // An input cells.set reads as exactly `text`.
@@ -248,8 +203,7 @@ async function overlapRefusal(
 
 		if (kind !== FormulaKind.ARRAY && kind !== FormulaKind.DATA_TABLE) continue
 		if (formula.ref === null || !intersects(formula.ref, ref)) continue
-		// A dynamic array's spill may lie in a table only as one cell's result.
-		if (kind === FormulaKind.ARRAY && formula.cellMetadata >= 0) return { reason: "arrayFormula", detail: "table" }
+		// An array may lie in a table only as one cell's result.
 		if (formula.ref.startRow !== formula.ref.endRow || formula.ref.startCol !== formula.ref.endCol)
 			return { reason: "arrayFormula", detail: "table" }
 	}
@@ -596,7 +550,7 @@ export async function tableToRange(
 
 				const kind = store.formulas.kind(id)
 
-				if (kind === FormulaKind.ARRAY || kind === FormulaKind.DATA_TABLE) {
+				if ((kind === FormulaKind.ARRAY && !singleDynamicArray(store.formulas, id)) || kind === FormulaKind.DATA_TABLE) {
 					arrayRefusal = true
 
 					return

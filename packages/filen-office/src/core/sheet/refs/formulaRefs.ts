@@ -3,7 +3,7 @@ import { columnIndex, columnName } from "./cellRef"
 import { CELL, COLUMN, ROW, isWordChar, readWord, skipQuoted } from "./scan"
 import type { AxisEdit } from "../model/edits"
 import { builtInName } from "../definedNames"
-import { MAX_COLUMNS, MAX_ROWS } from "../model/model"
+import { MAX_COLUMNS, MAX_ROWS, type CellRange } from "../model/model"
 import {
 	ANCHOR_FUNCTION,
 	CALL_FUNCTION,
@@ -46,6 +46,30 @@ export interface RefArea {
 	startColAbs: boolean
 	endRowAbs: boolean
 	endColAbs: boolean
+}
+
+// The cells a reference names: whole columns reach every row, whole rows every column.
+export function areaCells(area: RefArea): CellRange {
+	return {
+		startRow: area.kind === "cols" ? 0 : Math.min(area.startRow, area.endRow),
+		startCol: area.kind === "rows" ? 0 : Math.min(area.startCol, area.endCol),
+		endRow: area.kind === "cols" ? MAX_ROWS - 1 : Math.max(area.startRow, area.endRow),
+		endCol: area.kind === "rows" ? MAX_COLUMNS - 1 : Math.max(area.startCol, area.endCol)
+	}
+}
+
+// A reference's area moved; the axis a whole-row or whole-column one does not name stays 0.
+export function movedArea(area: RefArea, rows: number, cols: number): RefArea {
+	const down = area.kind === "cols" ? 0 : rows
+	const right = area.kind === "rows" ? 0 : cols
+
+	return {
+		...area,
+		startRow: area.startRow + down,
+		endRow: area.endRow + down,
+		startCol: area.startCol + right,
+		endCol: area.endCol + right
+	}
 }
 
 export interface FormulaRef {
@@ -311,7 +335,8 @@ function operandEnd(formula: string, start: number): number {
 }
 
 // The implicit intersection operator as typed (@A1:A9, @INDEX(...)) as a file stores it: _xlfn.SINGLE(A1:A9).
-function storedIntersections(formula: string): string {
+// `keep` false: its operand alone.
+function storedIntersections(formula: string, keep = true): string {
 	let text = ""
 	let index = 0
 
@@ -349,7 +374,9 @@ function storedIntersections(formula: string): string {
 			const end = operandEnd(formula, index + 1)
 
 			if (end > index + 1) {
-				text += `${SINGLE_CALL}${storedIntersections(formula.slice(index + 1, end))})`
+				const operand = storedIntersections(formula.slice(index + 1, end), keep)
+
+				text += keep ? `${SINGLE_CALL}${operand})` : operand
 				index = end
 
 				continue
@@ -361,6 +388,11 @@ function storedIntersections(formula: string): string {
 	}
 
 	return text
+}
+
+// A typed formula without its implicit intersection operators.
+export function withoutIntersections(formula: string): string {
+	return storedIntersections(formula, false)
 }
 
 // _xlfn.SINGLE(x) of one operand as Excel shows it: @x.
@@ -1758,6 +1790,20 @@ export function engineLacks(
 	return false
 }
 
+// Whether a formula calls a name `known` does not know: neither a function a file stores with a prefix (_xlfn.) nor a
+// name its LET or LAMBDA binds.
+export function callsUnknown(formula: string, known: (name: string) => boolean): boolean {
+	let unknown = false
+
+	mapWords(prefixParameters(formula), (word, called) => {
+		if (called && !/^_xl/i.test(word) && !known(word)) unknown = true
+
+		return word
+	})
+
+	return unknown
+}
+
 // The functions a formula calls, as written but for _xlfn./_xlws. (a LAMBDA parameter's call left out).
 export function calledFunctions(formula: string): string[] {
 	const out: string[] = []
@@ -2519,7 +2565,7 @@ const ARRAY_CALLS = new Set([
 ])
 
 // Whether a reference names more than one cell.
-function manyCells(ref: FormulaRef): boolean {
+export function manyCells(ref: FormulaRef): boolean {
 	const area = ref.area
 
 	return area !== null && (area.kind !== "cell" || (area.range && (area.startRow !== area.endRow || area.startCol !== area.endCol)))
@@ -2530,13 +2576,15 @@ function manyCells(ref: FormulaRef): boolean {
 // before a range or a call that may give one (RANGE_CALLS, or a function `known` does not know) that is the whole
 // result, or in an argument that takes one value (`oneValue`), alone or in an operation (=@A1:A9*2, =LEN(@A1:A9)).
 // A range a function reads whole (SUM) is left as it is, as is anything inside an argument not known to take one
-// value. Shown as typed again, the formula means what it did.
+// value. Shown as typed again, the formula means what it did. A defined name `named` knows as such a range (told the
+// sheet qualifying it, null for none) takes its @ as the range does.
 export function legacyIntersections(
 	formula: string,
 	oneValue: (name: string, index: number) => boolean,
-	known: (name: string) => boolean
+	known: (name: string) => boolean,
+	named?: (name: string, sheet: string | null) => boolean
 ): string {
-	if (!formula.includes(":") && !formula.includes("(")) return formula
+	if (named === undefined && !formula.includes(":") && !formula.includes("(")) return formula
 
 	// One frame per open parenthesis: whether its current argument takes one value, and the call it belongs to; for a
 	// call of ARRAY_CALLS read for one value, where its name is in `text` (its @ goes there once a reference to more
@@ -2554,12 +2602,32 @@ export function legacyIntersections(
 	let call: string | null = null
 	// Where the last call's name was written, and whether it is one of ARRAY_CALLS read for one value.
 	let callAt = -1
+	const parts = formulaParts(formula)
+	// Whether the word ending at `end` of `part` names a range: not a call, a table or a range's end (Price:A9).
+	const ranges = (part: string, start: number, end: number, sheet: string | null): boolean => {
+		const next = part.charCodeAt(end)
 
-	for (const part of formulaParts(formula)) {
+		return (
+			end > start &&
+			next !== 40 &&
+			next !== BRACKET_OPEN &&
+			next !== 58 &&
+			part.charCodeAt(start - 1) !== 58 &&
+			named?.(part.slice(start, end), sheet) === true
+		)
+	}
+
+	for (const [at, part] of parts.entries()) {
 		const frame = frames.at(-1) ?? { one: false, call: null, argument: 0, at: -1, ranged: false }
+		const before = parts[at - 1]
 
 		if (typeof part !== "string") {
-			const many = !part.ref.external && manyCells(part.ref)
+			const after = parts[at + 1]
+			const many =
+				!part.ref.external &&
+				(part.ref.area === null
+					? typeof after === "string" && part.ref.lastSheet === null && ranges(after, 0, readWord(after, 0), part.ref.sheet)
+					: manyCells(part.ref))
 
 			if (many) for (const open of frames) open.ranged = true
 
@@ -2599,6 +2667,10 @@ export function legacyIntersections(
 					call = name
 					callAt = top.one && ARRAY_CALLS.has(name) ? text.length : -1
 					text += top.one && (RANGE_CALLS.has(name) || !known(word)) ? `@${word}` : word
+				} else if ((index > 0 || before === undefined || typeof before === "string") && ranges(part, index, end, null)) {
+					for (const open of frames) open.ranged = true
+
+					text += top.one ? `@${word}` : word
 				} else text += word
 
 				index = end

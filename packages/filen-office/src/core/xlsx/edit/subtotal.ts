@@ -19,7 +19,7 @@ import type { XlsxDocument } from "./document"
 import { applyFormat } from "./format"
 import { groupsOf, outlineAxis, rowPieces, type OutlineSpan } from "./outline"
 import { moveSpans } from "./structure-basic"
-import { Steps } from "./tables"
+import { Steps } from "./steps"
 
 // Subtotal and Remove All over a workbook, each one undo step: the rows inserted (or deleted) as axis.insert and
 // axis.delete move them, so references elsewhere follow; the SUBTOTAL formulas and labels written as typed en-US
