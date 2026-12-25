@@ -1,6 +1,12 @@
 import { openDocxPackage, type DocxPackage } from "../../docx/package"
+import { parseBackgroundColor } from "../../docx/props/parse"
+import { PropsReader } from "../../docx/props/reader"
+import { PAGE_MIN_TWIPS, PropertyResolver } from "../../docx/styles/resolve"
+import { styleSettings } from "../../docx/styles/settings"
+import { parseTheme } from "../../docx/theme/index"
 import { nativeDeflate, nativeDeflateChunks } from "../../docx/write/zip"
 import { OdfStyleResolver, readContentPrologue } from "../../odf/index"
+import { OdfNs } from "../../odf/namespaces"
 import { OdfStyleSheet } from "../../odf/styles"
 import { boxAttributes } from "../../odp/write/emit/shape"
 import {
@@ -29,6 +35,7 @@ import {
 	type TableStream
 } from "../../odt/write/emit"
 import { StyleChains } from "../../odt/write/meaning"
+import { COLUMN_SEPARATOR } from "../../odt/write/writer"
 import { RtfAborted, jobOf, turn, type RtfJob, type RtfTurns } from "../../rtf/turns"
 import { decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
 import { LOWERED_NAMESPACES, LoweredIds, Lowering, MAX_TABLE_COLUMNS, type PartLinks, type Theme, type TocEvent } from "./lower"
@@ -66,7 +73,9 @@ const NS = {
 	config: "urn:oasis:names:tc:opendocument:xmlns:config:1.0",
 	// Data styles (date and time fields), and the formula namespace a sequence's text:formula names (ODF 1.3 Part 3 §19.802).
 	number: "urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0",
-	ooow: "http://openoffice.org/2004/writer"
+	ooow: "http://openoffice.org/2004/writer",
+	// LibreOffice's own hyphenation attributes, foreign ones (ODF 1.3 Part 1 §3.17).
+	loext: OdfNs.loext
 } as const
 const ROOT_NAMESPACES = Object.entries(NS)
 	.map(([prefix, uri]) => `xmlns:${prefix}="${uri}"`)
@@ -75,6 +84,13 @@ const MEDIA_TYPE = "application/vnd.oasis.opendocument.text"
 const XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>'
 // Blocks the emitter writes at once (a list stays one list within a run); a run that refuses is written block by block.
 const RUN = 64
+
+// Whether a body's block is an empty element that becomes no paragraph (a range's or bookmark's mark).
+function isBare(document: XmlDocument, node: number): boolean {
+	const local = document.localName(node)
+
+	return local !== "p" && local !== "tbl" && document.firstChild(node) < 0
+}
 // A top-level table past so many rows is lowered and written that many rows at a time.
 const STREAMED_ROWS = 256
 // The most a conversion writes in all, charged per block and table row as it goes (so a hostile file is refused
@@ -180,7 +196,10 @@ const COMPATIBILITY_OPTIONS: Readonly<Record<string, readonly [name: string, val
 const BEFORE_WORD_2013 = ["AddFrameOffsets", "MsWordCompMinLineHeightByFly", "TabOverMargin"]
 const WORD_URI = "http://schemas.microsoft.com/office/word"
 
+const HYPHENS_UNSUPPRESSED = /<w:suppressAutoHyphens\b[^>]*?\sw:val="(?:0|false|off)"[^>]*\/>/gu
+
 const EMU_PER_PT = 12_700
+const EMU_PER_TWIP = 635
 
 function cm(emu: number): string {
 	return `${String(Math.round((emu / EMU_PER_CM) * 10_000) / 10_000)}cm`
@@ -332,9 +351,23 @@ interface StreamInputs {
 	readonly body: { readonly document: XmlDocument | undefined }
 }
 
+// A page's height and the parts of it its top margin (a gutter there included) and bottom margin take, in twips.
+interface PageMargins {
+	readonly height: number
+	readonly top: number
+	readonly bottom: number
+}
+
+// A lowered document being written, and the pages its nodes are on: each from its first node on, in document order.
+interface PlacedDocument {
+	document: XmlDocument | undefined
+	pages: readonly { readonly from: number; readonly page: PageMargins }[]
+}
+
 interface MasterPage {
 	readonly name: string
 	readonly layout: string
+	readonly page: PageMargins
 	// Each header or footer element, its part ("" for an empty one), and whether it shows.
 	readonly stories: readonly (readonly [string, string, boolean])[]
 }
@@ -393,6 +426,10 @@ class Converter {
 	}
 	// A table of contents is open in the body (its index body being written).
 	private tocOpen = false
+	// What is being written: the body's blocks, or a header or footer.
+	private placed: PlacedDocument = { document: undefined, pages: [] }
+	// Whether a drawing was placed by its page's margins since last reset: a header holding one differs by page style.
+	private placedByMargins = false
 
 	constructor(pkg: DocxPackage, lossy: LossyCounts, job: RtfJob | undefined) {
 		this.pkg = pkg
@@ -402,6 +439,11 @@ class Converter {
 
 	private async xml(part: string | undefined): Promise<XmlDocument | undefined> {
 		return part === undefined ? undefined : this.pkg.xml(part, this.job?.aborting)
+	}
+
+	// Lowered markup, without w:suppressAutoHyphens turned off where the document hyphenates nothing (as the styles).
+	private parsed(lowered: string): XmlDocument {
+		return parseXml(encodeUtf8(this.pkg.settings.autoHyphenation ? lowered : lowered.replace(HYPHENS_UNSUPPRESSED, "")))
 	}
 
 	// What the frames lowered since the last call need before they are written: cropped pictures' sizes, the parts
@@ -457,18 +499,25 @@ class Converter {
 				this.headerParts.set(relationship.id, relationship.partName)
 		}
 
+		const main = pkg.mainPart
+
+		if ((pkg.opc.entry(main)?.uncompressedSize ?? 0) > SOURCE_BUDGET)
+			throw new TextConversionError("tooLarge", `The document's body is past ${String(SOURCE_BUDGET)} bytes.`)
+
 		const settings = await this.xml(pkg.settingsPart)
 		const settingsRoot = settings?.documentElement() ?? -1
 		const defaultTab = Number(
 			settings === undefined ? Number.NaN : settings.attribute(child(settings, settingsRoot, "defaultTabStop"), "w:val")
 		)
-		const evenAndOdd = settings !== undefined && child(settings, settingsRoot, "evenAndOddHeaders") >= 0
 		const protection = this.protection(settings)
 		const tracking = protection.tracking || (settings !== undefined && isOn(settings, child(settings, settingsRoot, "trackRevisions")))
 		const theme = await themeOf(pkg, this.job?.aborting)
 		const lowering = new Lowering(lossy, this.ids, theme.fonts)
 
 		this.drawings.useTheme(theme.document)
+		lowering.useDrawingTheme(() => this.drawings.colors(pkg))
+
+		const pageColor = await this.pageColor(theme.document)
 
 		lowering.budget(LOWERED_BUDGET)
 		const normalized = async (kind: string): Promise<XmlDocument | undefined> => {
@@ -488,7 +537,9 @@ class Converter {
 			this.fonts,
 			this.names,
 			lossy,
-			Number.isFinite(defaultTab) && defaultTab > 0 ? defaultTab : 720
+			Number.isFinite(defaultTab) && defaultTab > 0 ? defaultTab : 720,
+			pkg.settings,
+			pageColor !== undefined
 		)
 		const lists = convertLists(numberingDocument, this.fonts, this.names, lossy)
 		// A table style's conditional formatting has no ODF form: the chains read the styles without it.
@@ -513,18 +564,13 @@ class Converter {
 
 			pkg.release(part)
 			await this.readDrawn()
-			this.lowered.set(kind, parseXml(encodeUtf8(lowered)))
+			this.lowered.set(kind, this.parsed(lowered))
 			await turn(this.job)
 		}
 
 		const extended = pkg.part("commentsExtended")
 
 		if (extended !== undefined) await this.commentThreads(extended)
-
-		const main = pkg.mainPart
-
-		if ((pkg.opc.entry(main)?.uncompressedSize ?? 0) > SOURCE_BUDGET)
-			throw new TextConversionError("tooLarge", `The document's body is past ${String(SOURCE_BUDGET)} bytes.`)
 
 		const source = await pkg.xml(main, this.job?.aborting)
 		const body = lowering.openBody(source, partLinks(mainRelationships))
@@ -548,10 +594,10 @@ class Converter {
 		)
 		const sheet = new OdfStyleSheet(sheetStyles, prologue)
 		const mapper = new StyleMapper(sheet, new OdfStyleResolver(sheet), { tabsRelativeToIndent: false })
-		const masters = this.masters(sections, body.blocks.length, evenAndOdd)
+		const masters = this.masters(sections, body.blocks.length, pageColor)
 		const notesConfiguration = this.notesConfiguration(settings, sections)
 		const masterOf = new Map<number, string>()
-		const run: { document: XmlDocument | undefined } = { document: undefined }
+		const run: PlacedDocument = { document: undefined, pages: [] }
 		const content = this.stream("content", { sheet, mapper, chains, styles, lists, masterOf, body: run })
 		const stylesStream = this.stream("styles", {
 			sheet,
@@ -578,6 +624,11 @@ class Converter {
 				formSections.set(section.first, formProt < 0 || isOn(section.sectPr, formProt))
 			}
 
+		// The page style the blocks being written are on.
+		let page: PageMargins | undefined
+
+		this.placed = run
+
 		let inSection = false
 		const sectionAt = (at: number): void => {
 			const wanted = formSections.get(at)
@@ -595,6 +646,11 @@ class Converter {
 			inSection = wanted
 		}
 
+		// The marks after the last block that can hold a paragraph: written with it, whose paragraph takes a comment's end.
+		let trailing = body.blocks.length
+
+		while (trailing > 0 && isBare(source, body.blocks[trailing - 1] ?? -1)) trailing--
+
 		for (let from = 0; from < body.blocks.length;) {
 			await turn(this.job)
 			sectionAt(from)
@@ -603,11 +659,21 @@ class Converter {
 			const table = body.blocks[from] ?? -1
 
 			if (this.streamed(source, table)) {
-				const name = masters.starts.get(from)
+				const start = masters.starts.get(from)
 
+				page = start?.page ?? page
+				run.pages = page === undefined ? [] : [{ from: 0, page }]
 				this.closeToc(written)
 
-				for await (const piece of this.streamTable(content, lowering, table, name, from + 1 >= body.blocks.length, run, masterOf)) {
+				for await (const piece of this.streamTable(
+					content,
+					lowering,
+					table,
+					start?.name,
+					from + 1 >= body.blocks.length,
+					run,
+					masterOf
+				)) {
 					collectReferences(piece, content.registry, referenced)
 					written.push(encodeUtf8(piece))
 					this.flushChanges(content.registry, referenced)
@@ -620,29 +686,40 @@ class Converter {
 
 			let to = from + 1
 
-			while (to < body.blocks.length && to - from < RUN && !this.streamed(source, body.blocks[to] ?? -1) && !formSections.has(to))
+			while (
+				to < body.blocks.length &&
+				(to - from < RUN || to >= trailing) &&
+				!this.streamed(source, body.blocks[to] ?? -1) &&
+				!formSections.has(to)
+			)
 				to++
 
 			const lowered = lowering.lowerBlocks(body.blocks.slice(from, to), to >= body.blocks.length)
 
 			await this.readDrawn()
 
-			const document = parseXml(encodeUtf8(lowered.xml))
+			const document = this.parsed(lowered.xml)
 			const nodes = children(document, child(document, document.documentElement(), "body"))
+			const pages = page === undefined ? [] : [{ from: 0, page }]
 
 			masterOf.clear()
 			lowered.firsts.forEach((first, k) => {
-				const name = masters.starts.get(from + k)
+				const start = masters.starts.get(from + k)
 
-				if (name === undefined) return
+				if (start === undefined) return
 
 				// A block that lowered to nothing: the page style starts with the next one that did.
 				const at = first >= 0 ? first : lowered.firsts.slice(k + 1).find(next => next >= 0)
 				const node = at === undefined ? undefined : nodes[at]
 
-				if (node !== undefined && !masterOf.has(node)) masterOf.set(node, name)
+				if (node === undefined || masterOf.has(node)) return
+
+				masterOf.set(node, start.name)
+				page = start.page
+				pages.push({ from: node, page })
 			})
 			run.document = document
+			run.pages = pages
 
 			const text = this.continuable(
 				this.resolved(
@@ -674,24 +751,29 @@ class Converter {
 		// Master pages with their headers and footers.
 		let masterStyles = ""
 		// A header or footer each master page holds a copy of (ODF master pages share no content): written once and
-		// copied where it names no unique id, each copy charged to the budget.
+		// copied where it names no unique id, each copy charged to the budget. One with a drawing placed by its page's
+		// margins is copied to pages of the same margins.
 		const copies = new Map<string, string>()
 
 		for (const master of masters.pages) {
 			await turn(this.job)
 
 			let inner = ""
+			const { height, top, bottom } = master.page
 
 			for (const [element, part, shown] of master.stories) {
 				const document =
 					part === "" ? undefined : await this.story(part, lowering, element.startsWith("style:header") ? "hdr" : "ftr")
-				const copy = copies.get(part)
+				const paged = `${part}\u0000${String(height)} ${String(top)} ${String(bottom)}`
+				const copy = copies.get(part) ?? copies.get(paged)
 				let markup: string
 
 				if (copy !== undefined) {
 					this.spend(copy.length)
 					markup = copy
 				} else {
+					this.placed = { document, pages: [{ from: 0, page: master.page }] }
+					this.placedByMargins = false
 					markup =
 						document === undefined ? "" : this.blocks(stylesStream, document, children(document, document.documentElement()))
 
@@ -701,7 +783,7 @@ class Converter {
 						this.pendingChanges = []
 					}
 
-					if (!/ (?:xml:id|office:name)="/u.test(markup)) copies.set(part, markup)
+					if (!/ (?:xml:id|office:name)="/u.test(markup)) copies.set(this.placedByMargins ? paged : part, markup)
 				}
 
 				inner += `<${element}${shown ? "" : ' style:display="false"'}>${markup === "" ? "<text:p/>" : markup}</${element}>`
@@ -876,6 +958,30 @@ class Converter {
 		return out
 	}
 
+	// The colour pages show (w:background, ECMA-376 Part 1 §17.2.1, shown with w:displayBackgroundShape, §17.15.1.25);
+	// undefined for none. A picture, gradient or pattern in it is counted.
+	private async pageColor(theme: XmlDocument | undefined): Promise<string | undefined> {
+		if (!this.pkg.settings.displayBackgroundShape) return undefined
+
+		const document = await this.pkg.xml(this.pkg.mainPart, this.job?.aborting)
+		const background = child(document, document.documentElement(), "background")
+
+		if (background < 0) return undefined
+
+		const fill = descendant(document, background, "fill")
+
+		if (child(document, background, "drawing") >= 0 || (fill >= 0 && (document.attribute(fill, "type") ?? "solid") !== "solid"))
+			this.lossy.add("sectionLayout")
+
+		const resolver = new PropertyResolver({
+			theme: theme === undefined ? undefined : parseTheme(theme),
+			settings: styleSettings(this.pkg.settings)
+		})
+		const color = resolver.color(parseBackgroundColor(PropsReader.for(document), background))
+
+		return color === undefined ? undefined : `#${color.toLowerCase()}`
+	}
+
 	private withoutConditional(document: XmlDocument): XmlDocument {
 		const text = decodeUtf8(document.bytes)
 
@@ -903,7 +1009,7 @@ class Converter {
 		if (this.pkg.has(part)) {
 			const source = await this.pkg.xml(part, this.job?.aborting)
 
-			document = parseXml(encodeUtf8(lowering.story(source, await this.links(part), root)))
+			document = this.parsed(lowering.story(source, await this.links(part), root))
 			this.pkg.release(part)
 			await this.readDrawn()
 		}
@@ -1109,7 +1215,7 @@ class Converter {
 		await this.readDrawn()
 
 		const lowered = (inner: string): XmlDocument =>
-			parseXml(encodeUtf8(`<w:document ${LOWERED_NAMESPACES}><w:body>${inner}</w:body></w:document>`))
+			this.parsed(`<w:document ${LOWERED_NAMESPACES}><w:body>${inner}</w:body></w:document>`)
 		const columns = Math.min(MAX_TABLE_COLUMNS, Math.max(1, parts.width))
 		let emitted: { readonly state: TableStream } | undefined
 		let held = ""
@@ -1226,7 +1332,7 @@ class Converter {
 
 			await this.readDrawn()
 
-			const document = parseXml(encodeUtf8(tail.xml))
+			const document = this.parsed(tail.xml)
 
 			yield this.continuable(
 				this.resolved(
@@ -1570,7 +1676,7 @@ class Converter {
 			anchor = ' text:anchor-type="char"'
 
 			const horizontal = this.axis(document, child(document, holder, "positionH"), "H")
-			const vertical = this.axis(document, child(document, holder, "positionV"), "V")
+			const vertical = this.byMargin(document, child(document, holder, "positionV"), height)
 
 			graphic.set("style:horizontal-pos", horizontal.pos)
 			graphic.set("style:horizontal-rel", horizontal.rel)
@@ -1645,11 +1751,15 @@ class Converter {
 
 			graphic.set("fo:border", document.attribute(child(document, holder, "line"), "value") ?? "none")
 
-			const fill = document.attribute(child(document, holder, "fill"), "color")
+			const look = child(document, holder, "fill")
+			const fill = document.attribute(look, "color")
+			const opacity = document.attribute(look, "opacity")
 
 			if (fill !== undefined) {
 				graphic.set("draw:fill", "solid")
 				graphic.set("draw:fill-color", fill)
+
+				if (opacity !== undefined) graphic.set("draw:opacity", opacity)
 			} else graphic.set("draw:fill", "none")
 
 			content = `<draw:text-box>${markup === "" ? "<text:p/>" : markup}</draw:text-box>`
@@ -1904,6 +2014,34 @@ class Converter {
 		return { pos: axis === "H" ? "from-left" : "from-top", rel, offset: Number.isFinite(value) ? value : 0 }
 	}
 
+	// A wp:positionV as `axis` gives it. One from the page's top or bottom margin (ST_RelFromV topMargin, bottomMargin,
+	// insideMargin, outsideMargin), which ODF has no relation for, as an offset from the page's top where the page's own
+	// edge says something else: `height` tall, inside and outside as on an odd page. A page not known is counted.
+	private byMargin(document: XmlDocument, node: number, height: number): { pos: string; rel: string; offset?: number } {
+		const placed = this.axis(document, node, "V")
+		const from = document.attribute(node, "relativeFrom") ?? ""
+		const below = from === "bottomMargin"
+
+		if (!below && from !== "topMargin" && from !== "insideMargin" && from !== "outsideMargin") return placed
+		if (placed.pos === (below ? "bottom" : "top") || (!below && placed.offset !== undefined)) return placed
+
+		const page = document === this.placed.document ? this.placed.pages.findLast(start => start.from <= node)?.page : undefined
+
+		if (page === undefined) {
+			this.lossy.add("drawing")
+
+			return placed
+		}
+
+		this.placedByMargins = true
+
+		const start = below ? (page.height - page.bottom) * EMU_PER_TWIP : 0
+		const room = (below ? page.bottom : page.top) * EMU_PER_TWIP - height
+		const offset = placed.offset ?? (placed.pos === "top" ? 0 : placed.pos === "middle" ? room / 2 : room)
+
+		return { pos: "from-top", rel: "page", offset: start + offset }
+	}
+
 	// Word's wrapping as style:wrap and style:run-through.
 	private wrap(document: XmlDocument, holder: number, graphic: Map<string, string>): void {
 		const behind = document.attribute(holder, "behindDoc") === "1"
@@ -1941,14 +2079,22 @@ class Converter {
 	private masters(
 		sections: readonly Section[],
 		blocks: number,
-		evenAndOdd: boolean
-	): { readonly layouts: string; readonly pages: readonly MasterPage[]; readonly starts: ReadonlyMap<number, string> } {
+		pageColor: string | undefined
+	): {
+		readonly layouts: string
+		readonly pages: readonly MasterPage[]
+		// The page style each block starting one starts.
+		readonly starts: ReadonlyMap<number, { readonly name: string; readonly page: PageMargins }>
+	} {
+		const { evenAndOddHeaders: evenAndOdd, mirrorMargins, gutterAtTop } = this.pkg.settings
 		const layouts = new Map<string, string>()
 		const pages = new Map<string, MasterPage>()
-		const starts = new Map<number, string>()
+		const starts = new Map<number, { readonly name: string; readonly page: PageMargins }>()
 		const inherited = new Map<string, string>()
 		let layoutMarkup = ""
 		let previous: string | undefined
+		// The size of the section before's pages.
+		let size: readonly [width: number, height: number] = [0, 0]
 
 		sections.forEach((section, k) => {
 			const { sectPr, root } = section
@@ -1991,25 +2137,37 @@ class Converter {
 
 				// Even and first-page headers Word does not show (no w:evenAndOddHeaders, no w:titlePg) are kept, not
 				// shown (style:display false, ODF 1.3 schema common-style-header-footer-attlist): their text stays in the file.
-				if (part("even") !== undefined) stories.push([`style:${kind}-left`, part("even") ?? "", evenAndOdd])
+				// Ones it shows that the section has none for are empty: without them ODF shows the main one.
+				if (part("even") !== undefined || (evenAndOdd && shown))
+					stories.push([`style:${kind}-left`, part("even") ?? "", evenAndOdd])
 				if (titlePage || part("first") !== undefined) stories.push([`style:${kind}-first`, part("first") ?? "", titlePage])
 			}
 
 			const header = stories.some(([element, , shown]) => shown && element.startsWith("style:header"))
 			const footer = stories.some(([element, , shown]) => shown && element.startsWith("style:footer"))
-			const top = Math.abs(number("pgMar", "top", 1440))
+			const width = number("pgSz", "w", 12_240)
+			const height = number("pgSz", "h", 15_840)
+			const gutter = number("pgMar", "gutter", 0)
 			const bottom = Math.abs(number("pgMar", "bottom", 1440))
-			const left = number("pgMar", "left", 1440) + number("pgMar", "gutter", 0)
+			const margin = Math.abs(number("pgMar", "top", 1440))
+			// A gutter at the top (w:gutterAtTop) as far as the page keeps a line of text, as the layout sets it.
+			const top = gutterAtTop
+				? margin + Math.min(Math.max(0, gutter), Math.max(0, height - margin - bottom - PAGE_MIN_TWIPS))
+				: margin
+			const left = number("pgMar", "left", 1440) + (gutterAtTop ? 0 : gutter)
 			const right = number("pgMar", "right", 1440)
-			const headerDistance = number("pgMar", "header", 720)
-			const footerDistance = number("pgMar", "footer", 720)
+			const headerDistance = Math.max(0, number("pgMar", "header", 720))
+			const footerDistance = Math.max(0, number("pgMar", "footer", 720))
 			const columns = number("cols", "num", 1)
 			const format = NUMBER_FORMATS[value("pgNumType", "fmt") ?? "decimal"]
 			// With a header, the page's top margin is the header's distance from the edge and the header area reaches down
-			// to where the body starts (dynamic spacing: a taller header pushes the body down, as in Word).
-			let properties = `fo:page-width="${pt(number("pgSz", "w", 12_240))}" fo:page-height="${pt(number("pgSz", "h", 15_840))}" style:print-orientation="${value("pgSz", "orient") === "landscape" ? "landscape" : "portrait"}"`
+			// to where the body starts (dynamic spacing: a taller header, or one starting below the body's top margin, pushes
+			// the body down, as in Word).
+			let properties = `fo:page-width="${pt(width)}" fo:page-height="${pt(height)}" style:print-orientation="${value("pgSz", "orient") === "landscape" ? "landscape" : "portrait"}"`
 
-			properties += ` fo:margin-top="${pt(header ? Math.min(headerDistance, top) : top)}" fo:margin-bottom="${pt(footer ? Math.min(footerDistance, bottom) : bottom)}" fo:margin-left="${pt(Math.max(0, left))}" fo:margin-right="${pt(Math.max(0, right))}"`
+			properties += ` fo:margin-top="${pt(header ? headerDistance : top)}" fo:margin-bottom="${pt(footer ? footerDistance : bottom)}" fo:margin-left="${pt(Math.max(0, left))}" fo:margin-right="${pt(Math.max(0, right))}"`
+
+			if (pageColor !== undefined) properties += ` fo:background-color="${pageColor}"`
 
 			if (format !== undefined) properties += ` style:num-format="${format}"`
 			else this.lossy.add("sectionLayout")
@@ -2023,9 +2181,10 @@ class Converter {
 
 			if (start !== undefined && (k > 0 || start !== "1")) this.lossy.add("sectionLayout")
 
+			const separator = columns > 1 && isOn(sectPr, child(sectPr, root, "cols"), "w:sep", false)
 			const columnsMarkup =
 				columns > 1
-					? `<style:columns fo:column-count="${String(Math.min(columns, 50))}" fo:column-gap="${pt(number("cols", "space", 720))}"/>`
+					? `<style:columns fo:column-count="${String(Math.min(columns, 50))}" fo:column-gap="${pt(number("cols", "space", 720))}"${separator ? `>${COLUMN_SEPARATOR}</style:columns>` : "/>"}`
 					: ""
 			const area = (distance: number, edge: number, side: "bottom" | "top"): string =>
 				`<style:header-footer-properties fo:min-height="${pt(Math.max(0, edge - distance))}" fo:margin-${side}="0pt" style:dynamic-spacing="true"/>`
@@ -2038,21 +2197,31 @@ class Converter {
 			if (layoutName === undefined) {
 				layoutName = this.names.name(`pm${String(layouts.size + 1)}`)
 				layouts.set(layout, layoutName)
-				layoutMarkup += `<style:page-layout style:name="${escapeAttribute(layoutName)}">${layout}</style:page-layout>`
+				layoutMarkup += `<style:page-layout style:name="${escapeAttribute(layoutName)}"${mirrorMargins ? ' style:page-usage="mirrored"' : ""}>${layout}</style:page-layout>`
 			}
 
 			const key = `${layoutName}\u0000${stories.map(([element, part, shown]) => `${element}=${part}=${String(shown)}`).join("\u0000")}`
+			const margins: PageMargins = { height, top, bottom }
 			let page = pages.get(key)
 
 			if (page === undefined) {
-				page = { name: this.names.name(pages.size === 0 ? "Standard" : `MP${String(pages.size + 1)}`), layout: layoutName, stories }
+				page = {
+					name: this.names.name(pages.size === 0 ? "Standard" : `MP${String(pages.size + 1)}`),
+					layout: layoutName,
+					page: margins,
+					stories
+				}
 				pages.set(key, page)
 			}
 
 			const type = value("type", "val") ?? "nextPage"
+			const sameSize = Math.abs(width - size[0]) < 1 && Math.abs(height - size[1]) < 1
 
-			// ODF changes page style at a page break only: a continuous section break keeps the page style it is in.
-			if (k > 0 && (type === "continuous" || type === "nextColumn")) {
+			size = [width, height]
+
+			// ODF changes page style at a page break only: a continuous section break keeps the page style it is in. One to
+			// pages of another size starts a page, as in Word.
+			if (k > 0 && sameSize && (type === "continuous" || type === "nextColumn")) {
 				if (page.name !== previous) this.lossy.add("sectionLayout")
 
 				return
@@ -2060,7 +2229,7 @@ class Converter {
 
 			if (type === "evenPage" || type === "oddPage") this.lossy.add("sectionLayout")
 
-			if (section.first < blocks) starts.set(section.first, page.name)
+			if (section.first < blocks) starts.set(section.first, { name: page.name, page: margins })
 
 			previous = page.name
 		})

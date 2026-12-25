@@ -38,8 +38,8 @@ export type DocxToOdtLossyKind =
 	// A block the emitter could not write as it was: written with its text and paragraph style only.
 	| "blockFormat"
 	// A shape, group, chart or diagram drawn in part (a fill, effect, turn or chart feature ODF has no form for), or not
-	// drawn (ink, a 3D model, a part that is missing: any text it holds is written after its paragraph), or a text box
-	// whose text could not stay in its frame.
+	// drawn (ink, a 3D model, a part that is missing: any text it holds is written after its paragraph), a text box
+	// whose text could not stay in its frame, or a drawing placed from the top or bottom margin of a page not known.
 	| "drawing"
 	// A complex or simple field without an ODF field of the same meaning (odtFields.ts), kept as its shown result.
 	| "field"
@@ -54,8 +54,9 @@ export type DocxToOdtLossyKind =
 	// An imported chunk (altChunk) or subdocument, which the package holds as another file.
 	| "altChunk"
 	| "subDocument"
-	// Section page setup ODF page styles cannot express (unequal columns, line numbers, page borders...), or a
-	// section break where ODF has none (in a table cell, header or note).
+	// Section page setup ODF page styles cannot express (unequal columns, line numbers, page borders...), a section
+	// break where ODF has none (in a table cell, header or note), or a page background's picture, gradient or pattern
+	// (the page keeps its colour).
 	| "sectionLayout"
 	// A style property without an ODF form: the style keeps the rest.
 	| "styleDefinition"

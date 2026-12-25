@@ -234,7 +234,7 @@ const MIN_GRID_COLUMN = 23
 // translation makes the document's whole styles part.
 const MAX_SPAN_WINDOWS = 16
 // The line between columns (style:column-sep) a w:sep writes.
-const COLUMN_SEPARATOR = '<style:column-sep style:width="0.0071in" style:color="#000000" style:height="100%"/>'
+export const COLUMN_SEPARATOR = '<style:column-sep style:width="0.0071in" style:color="#000000" style:height="100%"/>'
 
 // One write of the edited document.
 class OdtWrite {

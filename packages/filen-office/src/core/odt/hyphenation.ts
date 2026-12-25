@@ -6,10 +6,11 @@ import { twips } from "./wml"
 // OpenDocument hyphenates a paragraph whose text properties say fo:hyphenate="true" (ODF 1.3 Part 3 §20.209; off by
 // default), with its limits beside it: fo:hyphenation-remain-char-count and -push-char-count (§20.212, §20.211;
 // LibreOffice's default 2), fo:hyphenation-ladder-count (§20.210; no-limit), and LibreOffice's loext:hyphenation-zone
-// (0), -no-caps and -word-char-count (5). WordprocessingML hyphenates the whole document (w:autoHyphenation) unless a
-// paragraph suppresses it (w:suppressAutoHyphens, which the translation writes from fo:hyphenate, every paragraph
-// suppressed by default), with one set of limits: taken from the default paragraph style, else from the first
-// style that hyphenates. The character counts have no WordprocessingML setting (ODF_HYPHENATION).
+// (0, or a count of twips), -no-caps and -word-char-count (5). WordprocessingML hyphenates the whole document
+// (w:autoHyphenation) unless a paragraph suppresses it (w:suppressAutoHyphens, which the translation writes from
+// fo:hyphenate, every paragraph suppressed by default), with one set of limits: taken from the default paragraph
+// style, else from the first style that hyphenates. The character counts have no WordprocessingML setting
+// (ODF_HYPHENATION).
 
 type Attribute =
 	| "fo:hyphenation-remain-char-count"
@@ -84,7 +85,8 @@ export function hyphenationSettings(sheet: OdfStyleSheet): { readonly settings: 
 		return undefined
 	}
 	const ladder = count(value("fo:hyphenation-ladder-count"), 0)
-	const zone = Math.max(0, twips(parseLength(value("loext:hyphenation-zone")) ?? 0))
+	const zoneValue = value("loext:hyphenation-zone") ?? ""
+	const zone = /^\d+$/u.test(zoneValue) ? Number(zoneValue) : Math.max(0, twips(parseLength(zoneValue) ?? 0))
 	const chars = [
 		count(value("fo:hyphenation-remain-char-count"), 2),
 		count(value("fo:hyphenation-push-char-count"), 2),

@@ -23,7 +23,7 @@ import { budget } from "./timing"
 // - FILEN_OFFICE_OOXML_VALIDATOR (oracles/openXmlSdk.ts): the Open XML SDK finds no error in any .docx written;
 // - FILEN_OFFICE_ODFVALIDATOR=<odfvalidator jar>: no .odt written has an error;
 // - FILEN_OFFICE_JING=<jing jar> and FILEN_OFFICE_ODF_RNG=<OpenDocument-v1.3-schema.rng>: every part of every .odt
-//   written is valid ODF 1.3.
+//   written is valid ODF 1.3 but for LibreOffice's own attributes (foreign ones, ODF 1.3 Part 1 §3.17).
 
 const fetched = existsSync(join(CORPUS_DIR, "odt"))
 const ODF_VALIDATOR = process.env["FILEN_OFFICE_ODFVALIDATOR"] ?? ""
@@ -301,7 +301,7 @@ describe.skipIf(!fetched)("text conversions over the corpus", () => {
 			const errors: string[] = []
 
 			for (let start = 0; start < written.length; start += 50) {
-				const run = spawnSync("java", ["-jar", ODF_VALIDATOR, ...written.slice(start, start + 50)], {
+				const run = spawnSync("java", ["-jar", ODF_VALIDATOR, "-e", ...written.slice(start, start + 50)], {
 					encoding: "utf8",
 					maxBuffer: 1 << 28
 				})
@@ -327,7 +327,7 @@ describe.skipIf(!fetched)("text conversions over the corpus", () => {
 
 					if (bytes === undefined) continue
 
-					writeFileSync(join(directory, part), bytes)
+					writeFileSync(join(directory, part), decodeUtf8(bytes).replace(/ loext:[a-z-]+="[^"]*"/gu, ""))
 					parts.push(join(directory, part))
 				}
 

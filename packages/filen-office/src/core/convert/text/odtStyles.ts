@@ -3,6 +3,7 @@ import { effectiveTabs, paragraphAttributes, runAttributes, statedBy, tabStopsMa
 import { readProps, StyleChains, type PropertyValue, type Props } from "../../odt/write/meaning"
 import { levelStyle } from "../../odt/write/writer"
 import { symbolTable, symbolText } from "../../fonts/symbols"
+import type { DocxSettings } from "../../docx/model/settings"
 import type { ListTarget } from "../../odt/write/emit"
 import { escapeAttribute, type XmlDocument } from "../../xml/index"
 import type { LossyCounts } from "./report"
@@ -197,13 +198,42 @@ interface StyleEntry {
 	readonly basedOn: string | undefined
 }
 
-// `defaultTab`: settings' w:defaultTabStop in twips.
+// Automatic hyphenation (w:autoHyphenation) as the paragraph default style's properties, a paragraph's
+// w:suppressAutoHyphens written over it: fo:hyphenate (ODF 1.3 Part 3 §20.209; ODF hyphenates nothing without it) with
+// its limits, the most lines in a row ending in a hyphen (§20.210) and, as LibreOffice's own attributes, the
+// hyphenation zone in twips (0.25" when absent, ECMA-376 Part 1 §17.15.1.53) and words in capitals left whole.
+function hyphenation(settings: DocxSettings): { paragraph: [string, string][]; text: [string, string][] } {
+	if (!settings.autoHyphenation) return { paragraph: [], text: [] }
+
+	const lines = settings.consecutiveHyphenLimit ?? 0
+	const zone = Math.round(settings.hyphenationZone ?? 360)
+	const text: [string, string][] = [["fo:hyphenate", "true"]]
+
+	if (zone > 0) text.push(["loext:hyphenation-zone", String(zone)])
+	if (settings.doNotHyphenateCaps) text.push(["loext:hyphenation-no-caps", "true"])
+
+	return { paragraph: lines > 0 ? [["fo:hyphenation-ladder-count", String(lines)]] : [], text }
+}
+
+// Style paragraph properties without w:suppressAutoHyphens turned off where the document hyphenates nothing: it only takes
+// back one it inherits, fo:hyphenate="true" would hyphenate.
+function withoutHyphenation(properties: Props, settings: DocxSettings): Props {
+	if (!settings.autoHyphenation && properties.get("suppressAutoHyphens")?.attributes.get("val") === "off")
+		properties.delete("suppressAutoHyphens")
+
+	return properties
+}
+
+// `defaultTab`: settings' w:defaultTabStop in twips. `colored`: pages have a colour, on which text of no colour is
+// written as automatic (style:use-window-font-color): LibreOffice draws it black otherwise.
 export function convertStyles(
 	document: XmlDocument | undefined,
 	fonts: FontFaces,
 	names: StyleNames,
 	lossy: LossyCounts,
-	defaultTab: number
+	defaultTab: number,
+	settings: DocxSettings,
+	colored: boolean
 ): ConvertedStyles {
 	const paragraph = new Map<string, string>()
 	const character = new Map<string, string>()
@@ -219,7 +249,10 @@ export function convertStyles(
 			const local = document.localName(node)
 
 			if (local === "docDefaults") {
-				defaultsP = props(document, child(document, child(document, node, "pPrDefault"), "pPr"), PARAGRAPH_SKIPPED)
+				defaultsP = withoutHyphenation(
+					props(document, child(document, child(document, node, "pPrDefault"), "pPr"), PARAGRAPH_SKIPPED),
+					settings
+				)
 				defaultsR = props(document, child(document, child(document, node, "rPrDefault"), "rPr"))
 			} else if (local === "style") {
 				const id = document.attribute(node, "w:styleId") ?? ""
@@ -272,7 +305,9 @@ export function convertStyles(
 			children: ""
 		})
 
-	let out = `<style:default-style style:family="paragraph">${propertiesMarkup(defaultParagraphProps, defaultRun, fonts, defaultSize, lossy, { paragraph: [["style:tab-stop-distance", pt(defaultTab)]] })}</style:default-style>`
+	const hyphenated = hyphenation(settings)
+	const automatic: [string, string][] = colored && !defaultRun.has("color") ? [["style:use-window-font-color", "true"]] : []
+	let out = `<style:default-style style:family="paragraph">${propertiesMarkup(defaultParagraphProps, defaultRun, fonts, defaultSize, lossy, { paragraph: [["style:tab-stop-distance", pt(defaultTab)], ...hyphenated.paragraph], text: [...hyphenated.text, ...automatic] })}</style:default-style>`
 
 	const chains = new StyleChains(document)
 
@@ -287,7 +322,7 @@ export function convertStyles(
 		const parent = entry.basedOn === undefined ? undefined : map.get(entry.basedOn)
 		const next =
 			entry.type === "paragraph" ? paragraph.get(document.attribute(child(document, entry.node, "next"), "w:val") ?? "") : undefined
-		const pPr = props(document, child(document, entry.node, "pPr"), PARAGRAPH_SKIPPED)
+		const pPr = withoutHyphenation(props(document, child(document, entry.node, "pPr"), PARAGRAPH_SKIPPED), settings)
 		const rPr = props(document, child(document, entry.node, "rPr"))
 		const tabs = entry.type === "paragraph" ? pPr.get("tabs") : undefined
 
