@@ -90,12 +90,15 @@ function liveOn(container: HTMLElement): boolean {
 }
 
 describe("the file preview's markdown", () => {
-	it("opens an editable file in live preview, its syntax hidden", () => {
+	it("opens an editable file in live preview, its syntax hidden", async () => {
 		const { container } = renderViewer(true)
 
 		expect(liveOn(container)).toBe(true)
-		expect(container.querySelector(".cm-lp-h1")?.textContent).toBe("Title")
-		expect(container.querySelector("input.cm-lp-task")).not.toBeNull()
+		// The editor parses for a few milliseconds at once and the rest later.
+		await waitFor(() => {
+			expect(container.querySelector(".cm-lp-h1")?.textContent).toBe("Title")
+			expect(container.querySelector("input.cm-lp-task")).not.toBeNull()
+		})
 		expect(screen.getByRole("button", { name: "Editing view: Live preview" })).toBeTruthy()
 	})
 
