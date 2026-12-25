@@ -116,12 +116,22 @@ interface CustomRun {
 	readonly outer: CustomRun | undefined
 }
 
+// A custom show or zoom asked for: entered once the show goes to `position`, its first slide.
+interface PendingRun {
+	readonly position: ShowPosition
+	readonly show: CustomShow
+	readonly returnAfter: boolean
+}
+
 export class ShowNavigator {
 	private readonly slides: readonly ShowSlide[]
 	private readonly customShows: readonly CustomShow[]
 	private readonly options: ShowOptions
 	private custom: CustomRun | undefined
+	private pending: PendingRun | undefined
 	private sequence: number[]
+	// Whether the show went to a slide yet (`position` is the run's first before).
+	private shown = false
 	position: ShowPosition
 	// The slide shown before the current one ("last viewed" jumps).
 	lastViewed: number | undefined
@@ -188,47 +198,53 @@ export class ShowNavigator {
 		return { kind: "slide", position: { step, index: this.sequence[step] ?? 0 } }
 	}
 
-	// Moves to `position` (as following() or at() gave it); leaving a custom show past its end returns from it.
+	// Moves to `position` (as following(), at(), enterCustom() or enterZoom() gave it); leaving a custom show past its end
+	// returns from it.
 	go(position: ShowPosition): void {
-		if (this.custom?.returnTo !== undefined && position === this.custom.returnTo) {
+		const pending = this.pending
+
+		this.pending = undefined
+
+		if (pending !== undefined && position === pending.position) {
+			this.custom = pending.returnAfter
+				? { show: pending.show, returnTo: this.position, outer: this.custom }
+				: { show: pending.show, returnTo: undefined, outer: undefined }
+			this.sequence = this.run()
+		} else if (this.custom?.returnTo !== undefined && position === this.custom.returnTo) {
 			this.custom = this.custom.outer
 			this.sequence = this.run()
 		}
 
-		if (position.index !== this.position.index) this.lastViewed = this.position.index
+		if (this.shown && position.index !== this.position.index) this.lastViewed = this.position.index
 
+		this.shown = true
 		this.position = position
 	}
 
-	// Enters custom show `id` at its first slide; false when it has none.
-	enterCustom(id: number, returnAfter: boolean): boolean {
+	// The first slide of custom show `id`, which go() enters the show at; undefined when it has none.
+	enterCustom(id: number, returnAfter: boolean): ShowPosition | undefined {
 		const show = this.customShows.find(candidate => candidate.id === id)
 
-		if (show === undefined || showSequence(this.slides, show).length === 0) return false
-
-		this.enter(show, returnAfter)
-
-		return true
+		return show === undefined ? undefined : this.enter(show, returnAfter)
 	}
 
-	// Enters a zoom's slides (deck order, as a section lists them) at the first, returning to the current position
-	// after the last; false when none is in the deck.
-	enterZoom(slides: readonly SlideRef[]): boolean {
-		const show: CustomShow = { name: "", id: -1, slides: [...slides] }
-
-		if (showSequence(this.slides, show).length === 0) return false
-
-		this.enter(show, true)
-
-		return true
+	// The first of a zoom's slides (deck order, as a section lists them), which go() enters them at, to return to the slide
+	// left then after the last; undefined when none is in the deck.
+	enterZoom(slides: readonly SlideRef[]): ShowPosition | undefined {
+		return this.enter({ name: "", id: -1, slides: [...slides] }, true)
 	}
 
-	private enter(show: CustomShow, returnAfter: boolean): void {
-		const outer = this.custom
+	// Nothing changes until go(): the slide asked for may still be drawn, and another move can overtake it.
+	private enter(show: CustomShow, returnAfter: boolean): ShowPosition | undefined {
+		const index = showSequence(this.slides, show)[0]
 
-		this.custom = returnAfter ? { show, returnTo: this.position, outer } : { show, returnTo: undefined, outer: undefined }
-		this.sequence = this.run()
-		this.go(this.first())
+		if (index === undefined) return undefined
+
+		const position = { step: 0, index }
+
+		this.pending = { position, show, returnAfter }
+
+		return position
 	}
 
 	// The deck index the run shows after the current slide (the presenter's and the prefetch's "next"), or undefined

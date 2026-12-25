@@ -187,6 +187,8 @@ function crossFade(transition: Transition | undefined): Transition | undefined {
 // A renderer's preparation for a slide, held with the slide.
 interface TransitionPreparation {
 	readonly renderer: ShowTransitionRenderer
+	// The outgoing slide it is made against.
+	readonly outgoing: SlideRef | undefined
 	readonly signal: { aborted: boolean }
 	readonly promise: Promise<ShowTransitionPrepared | undefined>
 	result: ShowTransitionPrepared | undefined
@@ -201,8 +203,9 @@ export interface PlayerView {
 interface Prepared {
 	readonly index: number
 	readonly ref: SlideRef
-	// The stage width (CSS px) the layers were drawn for.
-	readonly width: number
+	// The stage width (CSS px) the layers were drawn for, and the one they are being drawn again for.
+	width: number
+	redrawing: number | undefined
 	readonly stage: StageSlide
 	readonly graph: CompiledTimegraph | undefined
 	readonly source: TimegraphSource | undefined
@@ -393,15 +396,13 @@ export class ShowPlayer implements ShowController {
 	private readonly document: Document
 	private readonly window: Window
 	private nav: ShowNavigator
-	private readonly cache = new Map<number, { readonly width: number; readonly promise: Promise<Prepared | undefined> }>()
+	private readonly cache = new Map<number, { width: number; readonly promise: Promise<Prepared | undefined> }>()
 	private readonly ready = new Map<number, Prepared>()
 	private playing: Playing | undefined
 	private run: TransitionRun | undefined
 	// The slide a navigation is about to show (prepared, not yet on stage): never evicted, by the navigation's
 	// generation.
 	private arriving: { readonly prepared: Prepared; readonly generation: number } | undefined
-	// The slide on stage drawn again at a new size while its transition played: swapped in when the transition ends.
-	private redrawn: { readonly playing: Playing; readonly prepared: Prepared } | undefined
 	private screenState: ShowScreen = "slide"
 	private ended = false
 	private disposed = false
@@ -421,6 +422,9 @@ export class ShowPlayer implements ShowController {
 	private restart: ReturnType<typeof setTimeout> | undefined
 	// Bumped by every navigation: an older navigation's preparation does not show its slide.
 	private generation = 0
+	// The slide a navigation goes to, from its start until that slide is on stage: it stays held meanwhile, and the slide
+	// being left arms no timed advance.
+	private navigating: number | undefined
 	private stageWidth = 0
 	private dpr = 1
 	private readonly blackout: HTMLDivElement
@@ -463,43 +467,97 @@ export class ShowPlayer implements ShowController {
 
 		if (!rendersChanged) return
 
+		const staged = this.playing?.prepared
+		const render = staged?.render
+
 		for (const prepared of this.ready.values()) this.place(prepared)
+
+		// A medium placed on the slide on stage just now has a command of the timeline waiting, which rests.
+		if (staged?.render !== render) this.wakeFrame()
 	}
 
 	// The stage's slide width on screen (CSS px) and the device pixel ratio.
 	resize(width: number, dpr: number): void {
-		const grew = this.stageWidth > 0 && width > this.stageWidth * REDRAW_RATIO
-
 		this.stageWidth = width
 		this.dpr = dpr
 
-		if (!grew) return
+		// Not laid out (yet, or hidden).
+		if (width <= 0) return
 
-		// Drawn again at the new size from the next preparation on; the slide on stage is swapped once redrawn.
+		const target = this.width()
+		const playing = this.playing
+		let evicted = false
+
+		// Drawn again at the new size from the next preparation on; the slide on stage at once.
 		for (const [index, entry] of this.cache) {
-			if (entry.width * REDRAW_RATIO < width && index !== this.playing?.prepared.index) this.evict(index)
+			if (entry.width * REDRAW_RATIO >= target || index === playing?.prepared.index) continue
+
+			this.evict(index)
+			evicted = true
 		}
 
-		const current = this.playing
+		this.redraw()
 
-		if (current === undefined || current.prepared.fallback) return
+		if (evicted && playing?.began === true && this.run === undefined) this.prefetch()
+	}
 
-		const generation = this.generation
+	// Draws the slide on stage again once the stage grew past REDRAW_RATIO of the width its layers are drawn for. Its
+	// canvases take the new drawing, so its media, click targets and timeline go on. A transition into it first ends
+	// (begin() asks again): its renderer may read the canvases.
+	private redraw(): void {
+		const session = this.props.session
+		const prepared = this.playing?.prepared
+		const width = this.width()
 
-		void this.prepare(current.prepared.index, true)
-			.then(prepared => {
-				if (prepared === undefined || generation !== this.generation || this.playing !== current) return
+		if (session === undefined || prepared === undefined || prepared.fallback || this.run !== undefined) return
+		if ((prepared.redrawing ?? prepared.width) * REDRAW_RATIO >= width) return
 
-				// The transition into it draws the stage it was prepared with until it ends.
-				if (this.run !== undefined) {
-					this.redrawn = { playing: current, prepared }
+		prepared.redrawing = width
+		void this.drawLayers(session, prepared.ref, width, prepared.source).then(
+			layers => {
+				this.redrawn(prepared, width, layers)
+			},
+			() => {
+				// It stays as it is, to be asked for again.
+				if (prepared.redrawing === width) prepared.redrawing = undefined
+			}
+		)
+	}
 
-					return
-				}
+	private redrawn(prepared: Prepared, width: number, layers: readonly ShowLayer[]): void {
+		const current = prepared.redrawing === width
+		const playing = this.playing
+		const staged = playing?.prepared === prepared
 
-				this.swap(current, prepared)
-			})
-			.catch(() => undefined)
+		if (current) prepared.redrawing = undefined
+
+		// A larger one was asked for since, the slide was let go, or a transition shows it.
+		const wanted =
+			current &&
+			!this.disposed &&
+			(staged || this.ready.get(prepared.index) === prepared) &&
+			this.run?.from !== prepared &&
+			this.run?.to !== prepared
+
+		if (wanted && prepared.stage.redraw(layers)) {
+			const held = this.cache.get(prepared.index)
+
+			prepared.width = width
+
+			if (held !== undefined && this.ready.get(prepared.index) === prepared) held.width = width
+
+			// Made for the old size; the slide on stage needs none.
+			if (staged) this.releasePreparation(prepared)
+
+			this.fitBudget()
+
+			return
+		}
+
+		// Not while a navigation is about to show this very slide again.
+		if (wanted && staged && this.arriving?.prepared !== prepared)
+			this.swap(playing, this.assemble(prepared.index, prepared.ref, width, prepared.graph, prepared.source, layers))
+		else for (const layer of layers) layer.bitmap.close()
 	}
 
 	private activatorOf(props: PlayerProps): PresentationActionActivator | undefined {
@@ -538,9 +596,14 @@ export class ShowPlayer implements ShowController {
 		}
 
 		if (from !== undefined && "customShow" in from) {
-			if (!this.nav.enterCustom(from.customShow, false)) return Promise.resolve({ kind: "refused", reason: "notFound" })
+			const first = this.nav.enterCustom(from.customShow, false)
 
-			return this.show(this.nav.position, { transition: true }).then(started)
+			if (first === undefined) return Promise.resolve({ kind: "refused", reason: "notFound" })
+
+			// Nothing is on stage yet: a move before its first slide shows is one within it.
+			this.nav.go(first)
+
+			return this.show(first, { transition: true }).then(started)
 		}
 
 		const index =
@@ -810,11 +873,17 @@ export class ShowPlayer implements ShowController {
 		else if (move.kind === "slide") void this.show(move.position, { transition: true })
 	}
 
+	// The last slide's media stop as when another slide follows, but those authored to play across slides.
 	private endScreen(): void {
 		if (this.advance !== undefined) clearTimeout(this.advance)
 
 		this.advance = undefined
 		this.setScreen("end")
+
+		const prepared = this.playing?.prepared
+
+		for (const [shape, handle] of prepared?.stage.media ?? [])
+			if ((prepared?.spans.get(shape) ?? 1) <= 1) handle.command({ command: "stop" })
 	}
 
 	private jump(target: PresentationJump): void {
@@ -853,8 +922,11 @@ export class ShowPlayer implements ShowController {
 
 				return
 			}
-			case "customShow":
-				if (this.nav.enterCustom(target.id, target.returnAfter)) void this.show(this.nav.position, { transition: true })
+			case "customShow": {
+				const first = this.nav.enterCustom(target.id, target.returnAfter)
+
+				if (first !== undefined) void this.show(first, { transition: true })
+			}
 		}
 	}
 
@@ -866,9 +938,11 @@ export class ShowPlayer implements ShowController {
 		const slides = section === undefined ? [slide] : section.slides.filter(ref => !hidden.has(ref))
 
 		if (zoom.returnAfter) {
-			if (!this.nav.enterZoom(slides)) return false
+			const position = this.nav.enterZoom(slides)
 
-			void this.show(this.nav.position, { transition: true })
+			if (position === undefined) return false
+
+			void this.show(position, { transition: true })
 
 			return true
 		}
@@ -895,8 +969,11 @@ export class ShowPlayer implements ShowController {
 
 		const playing = this.playing
 
-		// Back from the end screen the last slide stays (its timing already ran out).
-		if (screen === "slide" && from !== "end" && playing?.began === true) this.armAdvance(playing)
+		if (screen !== "slide") return
+
+		// Back from the end screen the last slide stays (its timing already ran out), and media commands held back there go.
+		if (from === "end") this.wakeFrame()
+		else if (playing?.began === true) this.armAdvance(playing)
 	}
 
 	private async show(position: ShowPosition, how: { readonly transition: boolean; readonly atEnd?: boolean }): Promise<void> {
@@ -904,10 +981,11 @@ export class ShowPlayer implements ShowController {
 		// Show without animation: every slide enters with its main sequence played through.
 		const atEnd = how.atEnd === true || this.props.options.withoutAnimation === true
 
-		// The slide on stage advances no more by its timing (a navigation is under way).
+		// The slide on stage advances no more by its timing.
 		if (this.advance !== undefined) clearTimeout(this.advance)
 
 		this.advance = undefined
+		this.navigating = position.index
 
 		const prepared = await this.prepare(position.index)
 
@@ -935,6 +1013,7 @@ export class ShowPlayer implements ShowController {
 
 		if (prepared === undefined) {
 			// Nothing could be drawn for it: the show goes on past it.
+			this.navigating = undefined
 			this.forward()
 
 			return
@@ -962,6 +1041,7 @@ export class ShowPlayer implements ShowController {
 			began: false
 		}
 
+		this.navigating = undefined
 		this.playing = playing
 		this.arriving = undefined
 
@@ -1086,6 +1166,7 @@ export class ShowPlayer implements ShowController {
 		const signal = { aborted: false }
 		const preparation: TransitionPreparation = {
 			renderer,
+			outgoing: outgoing?.ref,
 			signal,
 			result: undefined,
 			promise: renderer
@@ -1139,6 +1220,9 @@ export class ShowPlayer implements ShowController {
 	): ShowTransitionRun | undefined {
 		if (renderer === undefined) return undefined
 
+		// What the outgoing slide entered with is done with (made again when it is gone to again).
+		if (from !== undefined && from !== to) this.releasePreparation(from)
+
 		const size = {
 			w: this.props.size.cx / EMU_PER_PX,
 			h: this.props.size.cy / EMU_PER_PX
@@ -1190,6 +1274,8 @@ export class ShowPlayer implements ShowController {
 
 		playing.began = true
 		this.kick()
+		// The stage may have grown while it was drawn or its transition played.
+		this.redraw()
 		this.prefetch()
 	}
 
@@ -1268,17 +1354,17 @@ export class ShowPlayer implements ShowController {
 		from.stage.element.style.cssText += ";transform:;opacity:;clip-path:"
 	}
 
-	// The slide shown again with layers drawn at a new stage size; its timeline goes on.
+	// The slide shown again in other layers (its canvases could not take them); its timeline goes on.
 	private swap(playing: Playing, prepared: Prepared): void {
 		const old = playing.prepared
 
 		yieldFocus(old.stage.element)
 		this.host.replaceChild(prepared.stage.element, old.stage.element)
 		;(playing as { prepared: Prepared }).prepared = prepared
-		this.ready.delete(old.index)
 		this.ready.set(prepared.index, prepared)
+		this.cache.set(prepared.index, { width: prepared.width, promise: Promise.resolve(prepared) })
 		this.releasePrepared(old)
-		this.countBytes()
+		this.fitBudget()
 		this.applyAt(playing, this.now())
 	}
 
@@ -1292,19 +1378,28 @@ export class ShowPlayer implements ShowController {
 		return Math.max(16, Math.min(8192, Math.round(this.stageWidth > 0 ? this.stageWidth : this.window.innerWidth || 1280)))
 	}
 
-	private prepare(index: number, force = false): Promise<Prepared | undefined> {
+	private prepare(index: number): Promise<Prepared | undefined> {
 		const held = this.cache.get(index)
 
-		if (held !== undefined && !force) return held.promise
+		if (held !== undefined) return held.promise
 
 		const width = this.width()
-		const promise = this.build(index, width).then(prepared => {
+		const promise: Promise<Prepared | undefined> = this.build(index, width).then(prepared => {
 			if (prepared === undefined) return undefined
 
 			if (this.disposed) {
 				this.releasePrepared(prepared)
 
 				return undefined
+			}
+
+			const newer = this.cache.get(index)
+
+			// Dropped while it was drawn and asked for again: whoever waits for it gets that one.
+			if (newer !== undefined && newer.promise !== promise) {
+				this.releasePrepared(prepared)
+
+				return newer.promise
 			}
 
 			const previous = this.ready.get(index)
@@ -1329,10 +1424,6 @@ export class ShowPlayer implements ShowController {
 		if (slide === undefined) return undefined
 
 		const session = this.props.session
-		const size = {
-			w: this.props.size.cx / EMU_PER_PX,
-			h: this.props.size.cy / EMU_PER_PX
-		}
 		let graph: CompiledTimegraph | undefined
 		let source: TimegraphSource | undefined
 
@@ -1361,11 +1452,7 @@ export class ShowPlayer implements ShowController {
 
 		if (session !== undefined) {
 			try {
-				layers = await session.layers(
-					slide.ref,
-					width,
-					source === undefined ? { shapes: [], dpr: this.dpr } : layerPlanOf(source, this.dpr)
-				)
+				layers = await this.drawLayers(session, slide.ref, width, source)
 			} catch {
 				layers = undefined
 			}
@@ -1377,6 +1464,31 @@ export class ShowPlayer implements ShowController {
 			return undefined
 		}
 
+		return this.assemble(index, slide.ref, width, graph, source, layers)
+	}
+
+	private drawLayers(
+		session: PresentationSessionApi,
+		ref: SlideRef,
+		width: number,
+		source: TimegraphSource | undefined
+	): Promise<readonly ShowLayer[]> {
+		return session.layers(ref, width, source === undefined ? { shapes: [], dpr: this.dpr } : layerPlanOf(source, this.dpr))
+	}
+
+	// The slide of drawn layers (without: the SVG compositor's), its targets placed.
+	private assemble(
+		index: number,
+		ref: SlideRef,
+		width: number,
+		graph: CompiledTimegraph | undefined,
+		source: TimegraphSource | undefined,
+		layers: readonly ShowLayer[] | undefined
+	): Prepared {
+		const size = {
+			w: this.props.size.cx / EMU_PER_PX,
+			h: this.props.size.cy / EMU_PER_PX
+		}
 		const layerCount = source?.layers.shapes.length ?? 0
 		const fallback = layers === undefined
 		const stage =
@@ -1391,8 +1503,9 @@ export class ShowPlayer implements ShowController {
 
 		const prepared: Prepared = {
 			index,
-			ref: slide.ref,
+			ref,
 			width,
+			redrawing: undefined,
 			stage,
 			graph: fallback ? undefined : graph,
 			source: fallback ? undefined : source,
@@ -1514,9 +1627,11 @@ export class ShowPlayer implements ShowController {
 		this.kick()
 	}
 
-	// The slide after the current one, prepared while this one plays; slides beyond the neighbours are dropped.
+	// The slide after the current one, prepared while this one plays, its transition with it; slides beyond the neighbours
+	// are dropped.
 	private prefetch(): void {
-		const current = this.playing?.prepared.index
+		const playing = this.playing
+		const current = playing?.prepared.index
 		const next = this.nav.peek()
 		const previous = this.nav.following(-1)
 		const keep = new Set<number>()
@@ -1527,7 +1642,21 @@ export class ShowPlayer implements ShowController {
 
 		this.trim(keep)
 
-		if (next !== undefined) void this.prepare(next)
+		if (next === undefined) return
+
+		void this.prepare(next).then(prepared => {
+			// A navigation under way prepares its own.
+			if (prepared === undefined || this.disposed || this.playing !== playing || this.navigating !== undefined) return
+
+			const renderer = this.reducedMotion() ? undefined : rendererOf(prepared.authored)
+			const held = prepared.preparation
+
+			// A slide held from before (a loop of two) has none, or one made against another slide.
+			if (renderer === undefined || (held?.renderer === renderer && held.outgoing === playing?.prepared.ref)) return
+
+			this.releasePreparation(prepared)
+			this.requestPreparation(prepared, renderer, playing?.prepared)
+		})
 	}
 
 	// Drops every slide held but `keep`.
@@ -1535,14 +1664,14 @@ export class ShowPlayer implements ShowController {
 		for (const index of new Set([...this.cache.keys(), ...this.ready.keys()])) if (!keep.has(index)) this.evict(index)
 	}
 
-	// While the slides held pass SHOW_HELD_BYTES, the ones kept for a return go (the worker caps each slide at half of
-	// it, so the slide on stage and the next one fit; a navigation may be waiting for the next one).
+	// While the slides held pass SHOW_HELD_BYTES, the others go but the one shown next: the one a navigation waits for,
+	// else the one after the slide on stage (the worker caps each slide at half of it, so these two fit).
 	private fitBudget(): void {
 		let bytes = this.countBytes()
 
 		if (bytes <= SHOW_HELD_BYTES) return
 
-		const next = this.nav.peek()
+		const next = this.navigating ?? this.nav.peek()
 
 		for (const [index, prepared] of [...this.ready]) {
 			if (bytes <= SHOW_HELD_BYTES) break
@@ -1566,8 +1695,8 @@ export class ShowPlayer implements ShowController {
 	private evict(index: number): void {
 		const prepared = this.ready.get(index)
 
-		// The slide a navigation is about to show stays held for its index.
-		if (prepared !== undefined && this.arriving?.prepared === prepared) return
+		// The slide a navigation waits for or is about to show stays held for its index.
+		if (index === this.navigating || (prepared !== undefined && this.arriving?.prepared === prepared)) return
 
 		this.cache.delete(index)
 		this.ready.delete(index)
@@ -1606,6 +1735,10 @@ export class ShowPlayer implements ShowController {
 
 		if (playing?.began === true) this.armAdvance(playing)
 
+		this.wakeFrame()
+	}
+
+	private wakeFrame(): void {
 		if (this.raf !== 0 || this.disposed) return
 
 		if (this.wake !== undefined) {
@@ -1709,7 +1842,7 @@ export class ShowPlayer implements ShowController {
 	// time, once no finitely timed effect on it plays or waits to begin (indefinite repeats play on); probed again until
 	// then.
 	private armAdvance(playing: Playing, after = 0): void {
-		if (this.advance !== undefined) return
+		if (this.advance !== undefined || this.navigating !== undefined) return
 
 		const now = this.now()
 		const at = advanceAt(playing.prepared.transition, this.props.options, playing.shownAt, now)
@@ -1760,7 +1893,8 @@ export class ShowPlayer implements ShowController {
 	private mediaCommands(playing: Playing, states: readonly LayerState[]): void {
 		const media = playing.prepared.stage.media
 
-		if (media.size === 0) return
+		// Nothing starts behind the end screen: a command due there is sent back on the slide.
+		if (media.size === 0 || this.screenState === "end") return
 
 		const shapes = playing.prepared.source?.layers.shapes
 		const narration = playing.prepared.narration
@@ -1872,15 +2006,6 @@ export class ShowPlayer implements ShowController {
 
 		// Only a show without animation enters a slide at its end with a transition (show() played it through).
 		if (playing?.prepared === run.to) this.begin(playing, now, this.props.options.withoutAnimation === true)
-
-		const redrawn = this.redrawn
-
-		this.redrawn = undefined
-
-		// A redraw that finished during the transition. One a later preparation replaced was released by it.
-		if (redrawn !== undefined && redrawn.playing === playing && this.ready.get(redrawn.prepared.index) === redrawn.prepared) {
-			this.swap(redrawn.playing, redrawn.prepared)
-		}
 	}
 
 	private clearTransitionEnd(): void {
@@ -1974,7 +2099,6 @@ export class ShowPlayer implements ShowController {
 		this.playing = undefined
 		this.run = undefined
 		this.arriving = undefined
-		this.redrawn = undefined
 		this.blackout.remove()
 		this.carryHost?.remove()
 		this.carryHost = undefined

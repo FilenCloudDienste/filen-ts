@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { openPptx } from "../core/pptx/package"
 import type { Deck, ShapeNode, SlideNode } from "../core/presentation/model"
-import { DEFAULT_SHOW_OPTIONS, ShowNavigator } from "../react/presentation/show/timeline"
+import { DEFAULT_SHOW_OPTIONS, ShowNavigator, type ShowPosition } from "../react/presentation/show/timeline"
 import { presentationActions, type PresentationJump } from "../react/presentation/links"
 import { editHarness } from "./presentationEditFixtures"
 import { buildPptx, type FixtureOptions } from "./pptxFixtures"
@@ -217,12 +217,17 @@ describe("pptx zoom objects", () => {
 describe("a zoom in the show", () => {
 	const refs = [1, 2, 3, 4, 5].map(n => n as unknown as SlideNode["ref"])
 	const slides = refs.map((ref, index) => ({ ref, hidden: index === 3 }))
+	const enter = (nav: ShowNavigator, position: ShowPosition | undefined): void => {
+		if (position === undefined) throw new Error("no run")
+
+		nav.go(position)
+	}
 
 	it("plays the zoom's slides, then returns to the zoom's slide", () => {
 		const nav = new ShowNavigator(slides, [], DEFAULT_SHOW_OPTIONS)
 
 		nav.go(nav.at(0))
-		expect(nav.enterZoom([refs[2], refs[4]].flatMap(ref => (ref === undefined ? [] : [ref])))).toBe(true)
+		enter(nav, nav.enterZoom([refs[2], refs[4]].flatMap(ref => (ref === undefined ? [] : [ref]))))
 		expect(nav.position.index).toBe(2)
 
 		const next = nav.following(1)
@@ -243,9 +248,9 @@ describe("a zoom in the show", () => {
 		const custom = { name: "C", id: 7, slides: [refs[4], refs[0]].flatMap(ref => (ref === undefined ? [] : [ref])) }
 		const nav = new ShowNavigator(slides, [custom], DEFAULT_SHOW_OPTIONS)
 
-		expect(nav.enterCustom(7, false)).toBe(true)
+		enter(nav, nav.enterCustom(7, false))
 		expect(nav.position.index).toBe(4)
-		expect(nav.enterZoom(refs.slice(1, 2))).toBe(true)
+		enter(nav, nav.enterZoom(refs.slice(1, 2)))
 		expect(nav.position.index).toBe(1)
 
 		const back = nav.following(1)
@@ -260,7 +265,7 @@ describe("a zoom in the show", () => {
 	it("refuses a zoom with no slide in the deck", () => {
 		const nav = new ShowNavigator(slides, [], DEFAULT_SHOW_OPTIONS)
 
-		expect(nav.enterZoom([])).toBe(false)
+		expect(nav.enterZoom([])).toBeUndefined()
 		expect(nav.position.index).toBe(0)
 	})
 })

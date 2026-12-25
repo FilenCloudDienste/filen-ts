@@ -323,6 +323,58 @@ describe("end of the slide show", () => {
 		show.key("Escape")
 		expect(show.onEnd).toHaveBeenCalledTimes(1)
 	})
+
+	it("stops the last slide's medium, but for one that plays across slides; back on the slide it stays stopped", async () => {
+		const { mount: media, media: mounted } = fakeMedia()
+		const show = await mount(new Map([[slides[2]!.ref, { timing: narrated(new TimingBuilder()), media: true }]]), { media })
+
+		show.controller.goto(2)
+		await settle(500)
+		expect(mounted.at(-1)?.log).toEqual(["play"])
+		show.key("ArrowRight")
+		await settle(5000)
+		expect(show.stage.dataset["foScreen"]).toBe("end")
+		expect(mounted.at(-1)?.log).toEqual(["play", "stop"])
+		show.key("PageUp")
+		await settle(5000)
+		expect(show.stage.dataset["foScreen"]).toBe("slide")
+		expect(mounted.at(-1)?.log).toEqual(["play", "stop"])
+		expect(mounted.at(-1)?.released).toBe(false)
+
+		act(() => root.unmount())
+		root = createRoot(host)
+
+		const across = await mount(new Map([[slides[2]!.ref, { timing: background(new TimingBuilder(), 999), media: true }]]), { media })
+
+		across.controller.goto(2)
+		await settle(500)
+		act(() => mounted.at(-1)?.box.click())
+		across.key("ArrowRight")
+		await settle(500)
+		expect(across.stage.dataset["foScreen"]).toBe("end")
+		expect(mounted.at(-1)).toMatchObject({ playing: true, log: [] })
+	})
+
+	it("starts no medium behind the end screen: one that came due there plays once the show is back on the slide", async () => {
+		const { mount: media, media: mounted } = fakeMedia()
+		const cut: Transition = { kind: "cut", namespace: "p", options: {}, durationMs: 0, advance: { onClick: true, afterMs: 60_000 } }
+		const show = await mount(
+			new Map([[slides[2]!.ref, { timing: narrated(new TimingBuilder(), 3000), transition: cut, media: true }]]),
+			{ media, settings: PRESENT }
+		)
+
+		show.controller.goto(2)
+		await settle(500)
+		show.key("ArrowRight")
+		await settle(80_000)
+		expect(show.stage.dataset["foScreen"]).toBe("end")
+		expect(mounted.at(-1)?.log).toEqual(["stop"])
+		show.key("PageUp")
+		await settle(5000)
+		expect(mounted.at(-1)?.log).toEqual(["stop", "play"])
+		// Its advance time ran out before the end screen: the slide waits.
+		expect(show.stage.dataset["foScreen"]).toBe("slide")
+	})
 })
 
 describe("On Mouse Click off", () => {
@@ -417,25 +469,25 @@ describe("Play Across Slides", () => {
 	})
 })
 
+// Recorded narration as PowerPoint writes it: an after-previous playFrom(0.0) on the slide's audio shape starting with
+// the slide (`delay` ms into it), and that shape's p:audio isNarration beside the main sequence.
+function narrated(b: TimingBuilder, delay = 0): TimingTree {
+	const play = b.effect(4, { presetID: 1, presetClass: "mediacall", presetSubtype: 0, nodeType: "afterEffect" }, delay, [
+		b.behavior(
+			{ type: "cmd", common: { target: { kind: "shape", shape: 4 }, attrNames: [] }, cmdType: "call", cmd: "playFrom(0.0)" },
+			{ dur: 1 }
+		)
+	])
+	const probe = b.mainSeq([])
+	const group = b.click([[0, [play]]], [{ delay: "indefinite" }, { evt: "onBegin", delay: 0, tn: probe.ctn.id }])
+
+	return b.root([
+		{ kind: "seq", ctn: { ...probe.ctn, children: [group] } },
+		b.behavior({ type: "audio", target: { kind: "shape", shape: 4 }, isNarration: true }, { stCondLst: [{ delay: "indefinite" }] })
+	])
+}
+
 describe("Show without narration", () => {
-	// Recorded narration as PowerPoint writes it: an after-previous playFrom(0.0) on the slide's audio shape starting with
-	// the slide, and that shape's p:audio isNarration beside the main sequence.
-	function narrated(b: TimingBuilder): TimingTree {
-		const play = b.effect(4, { presetID: 1, presetClass: "mediacall", presetSubtype: 0, nodeType: "afterEffect" }, 0, [
-			b.behavior(
-				{ type: "cmd", common: { target: { kind: "shape", shape: 4 }, attrNames: [] }, cmdType: "call", cmd: "playFrom(0.0)" },
-				{ dur: 1 }
-			)
-		])
-		const probe = b.mainSeq([])
-		const group = b.click([[0, [play]]], [{ delay: "indefinite" }, { evt: "onBegin", delay: 0, tn: probe.ctn.id }])
-
-		return b.root([
-			{ kind: "seq", ctn: { ...probe.ctn, children: [group] } },
-			b.behavior({ type: "audio", target: { kind: "shape", shape: 4 }, isNarration: true }, { stCondLst: [{ delay: "indefinite" }] })
-		])
-	}
-
 	const absent: ShowSettings = { kind: "present", loop: false, showAnimation: true, useTimings: true, range: { kind: "all" } }
 
 	it.each([

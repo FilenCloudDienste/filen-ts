@@ -12,6 +12,7 @@ import {
 	DEFAULT_SHOW_OPTIONS,
 	hiddenAfter,
 	ShowNavigator,
+	type ShowPosition,
 	showOptionsOf,
 	showSequence
 } from "../react/presentation/show/timeline"
@@ -405,6 +406,13 @@ describe("link boxes", () => {
 	})
 })
 
+// Goes to the first slide of a custom show asked for.
+function enter(nav: ShowNavigator, position: ShowPosition | undefined): void {
+	if (position === undefined) throw new Error("no custom show")
+
+	nav.go(position)
+}
+
 describe("show navigation", () => {
 	const slides = [0, 1, 2, 3, 4].map(n => ({ ref: slideRef(256 + n), hidden: n === 2 }))
 	const custom: CustomShow = { name: "Short", id: 7, slides: [slideRef(260), slideRef(257)] }
@@ -449,7 +457,7 @@ describe("show navigation", () => {
 		const nav = new ShowNavigator(slides, [custom], DEFAULT_SHOW_OPTIONS)
 
 		nav.go(nav.at(1))
-		expect(nav.enterCustom(7, true)).toBe(true)
+		enter(nav, nav.enterCustom(7, true))
 		expect(nav.position).toEqual({ step: 0, index: 4 })
 
 		const last = nav.following(1)
@@ -473,7 +481,50 @@ describe("show navigation", () => {
 		expect(only.indices).toEqual([4, 1])
 		only.go(only.last())
 		expect(only.following(1)).toEqual({ kind: "end" })
-		expect(nav.enterCustom(99, false)).toBe(false)
+		expect(nav.enterCustom(99, false)).toBeUndefined()
+	})
+
+	it("enters a custom show when it goes to its first slide, once for however many asks, not when it goes elsewhere", () => {
+		const nav = new ShowNavigator(slides, [custom], DEFAULT_SHOW_OPTIONS)
+
+		nav.go(nav.at(1))
+		nav.enterCustom(7, true)
+		// Asked for, not gone to: the run is the deck's.
+		expect(nav.position.index).toBe(1)
+		expect(nav.peek()).toBe(3)
+		enter(nav, nav.enterCustom(7, true))
+		nav.go(nav.at(1))
+		expect(nav.following(1)).toEqual({ kind: "slide", position: { step: 1, index: 1 } })
+
+		const back = nav.following(1)
+
+		if (back.kind === "slide") nav.go(back.position)
+
+		expect(nav.indices).toEqual([0, 1, 3, 4])
+
+		const overtaken = nav.enterCustom(7, true)
+
+		nav.go(nav.at(3))
+
+		// Dropped by the move to another slide.
+		if (overtaken !== undefined) nav.go(overtaken)
+
+		expect(nav.indices).toEqual([0, 1, 3, 4])
+	})
+
+	it("has no slide viewed before the one the show began on", () => {
+		const nav = new ShowNavigator(slides, [custom], DEFAULT_SHOW_OPTIONS)
+
+		nav.go(nav.at(3))
+		expect(nav.lastViewed).toBeUndefined()
+		nav.go(nav.at(1))
+		expect(nav.lastViewed).toBe(3)
+
+		const short = new ShowNavigator(slides, [custom], DEFAULT_SHOW_OPTIONS)
+
+		enter(short, short.enterCustom(7, false))
+		short.go(short.first())
+		expect(short.lastViewed).toBeUndefined()
 	})
 
 	it("reads the deck's settings: kiosk loops and uses timings, a range and a custom show", () => {

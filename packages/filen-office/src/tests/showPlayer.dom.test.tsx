@@ -6,7 +6,7 @@ import type { CompiledTimegraph, TimeNode, TimingTree, Transition } from "../cor
 import { compileSource } from "../core/anim/timegraph"
 import { DrawingList } from "../core/drawingml/index"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../core/presentation/budget"
-import { slideRef, type Action, type ShowSettings, type SlideRef } from "../core/presentation/model"
+import { slideRef, type Action, type CustomShow, type ShowSettings, type SlideRef } from "../core/presentation/model"
 import { drawingDataOf } from "../core/drawingml/data"
 import type { BitmapLike, LayerPlan, PresentationSessionApi, ShowLayer, SlideLayer, SlideRender } from "../dom/presentation/protocol"
 import { layerParents, showLayerIndex } from "../dom/presentation/engine/show"
@@ -142,11 +142,27 @@ function renderOf(ref: SlideRef, spec: SlideSpec | undefined): SlideRender {
 	}
 }
 
+interface Drawing {
+	// How long the worker takes for a slide's layers (of a width).
+	readonly delayMs?: number | ((width: number) => number)
+	// The background's bitmap at the width asked for, as the worker draws it.
+	readonly toWidth?: true
+	// Asked for more than this width, a slide comes in one layer more.
+	readonly splitAbove?: number
+}
+
+interface LayerRequest {
+	readonly slide: SlideRef
+	readonly width: number
+}
+
 function session(
 	specs: ReadonlyMap<SlideRef, SlideSpec>,
-	background: readonly [number, number] = [640, 360]
-): { readonly api: PresentationSessionApi; readonly plans: LayerPlan[] } {
+	background: readonly [number, number] = [640, 360],
+	drawing: Drawing = {}
+): { readonly api: PresentationSessionApi; readonly plans: LayerPlan[]; readonly requests: LayerRequest[] } {
 	const plans: LayerPlan[] = []
+	const requests: LayerRequest[] = []
 	const api = {
 		timegraph: (ref: SlideRef): Promise<CompiledTimegraph> => {
 			const spec = specs.get(ref)
@@ -166,12 +182,22 @@ function session(
 
 			return Promise.resolve({ slide: ref, mainSteps: graph.mainSteps, interactive: graph.interactive, tracks: graph.tracks, source })
 		},
-		layers: (ref: SlideRef, _width: number, plan: LayerPlan): Promise<readonly ShowLayer[]> => {
+		layers: async (ref: SlideRef, width: number, plan: LayerPlan): Promise<readonly ShowLayer[]> => {
 			plans.push(plan)
+			requests.push({ slide: ref, width })
 
-			if (specs.get(ref)?.broken === true) return Promise.reject(new Error("no canvas"))
+			if (specs.get(ref)?.broken === true) throw new Error("no canvas")
 
-			const out: ShowLayer[] = [{ shape: -1, bitmap: new Bitmap(background[0], background[1]), x: 0, y: 0, width: 1280, height: 720 }]
+			const { delayMs } = drawing
+
+			if (delayMs !== undefined)
+				await new Promise(resolve => setTimeout(resolve, typeof delayMs === "number" ? delayMs : delayMs(width)))
+
+			const [w, h] = drawing.toWidth === true ? [width, Math.round((width * 9) / 16)] : background
+			const out: ShowLayer[] = [{ shape: -1, bitmap: new Bitmap(w, h), x: 0, y: 0, width: 1280, height: 720 }]
+
+			if (drawing.splitAbove !== undefined && width > drawing.splitAbove)
+				out.push({ shape: -1, bitmap: new Bitmap(10, 10), x: 0, y: 0, width: 10, height: 10 })
 
 			for (const id of [2, 3, 4]) {
 				const animated = plan.shapes.includes(id)
@@ -179,11 +205,11 @@ function session(
 				if (animated) out.push({ shape: id, bitmap: new Bitmap(50, 25), x: id * 150, y: 100, width: 100, height: 50 })
 			}
 
-			return Promise.resolve(out)
+			return out
 		}
 	}
 
-	return { api: api as unknown as PresentationSessionApi, plans }
+	return { api: api as unknown as PresentationSessionApi, plans, requests }
 }
 
 const painter: SlidePainter = vi.fn((render: SlideRender, context) => {
@@ -226,8 +252,11 @@ interface Mounted {
 	readonly onSlide: ReturnType<typeof vi.fn>
 	readonly onEnd: ReturnType<typeof vi.fn>
 	readonly plans: LayerPlan[]
+	readonly requests: LayerRequest[]
 	readonly stage: HTMLElement
 	key(key: string): void
+	// The page's renders from now on: those of `held` only.
+	hold(held: readonly SlideRef[]): void
 	layerOf(slide: number, layer: number): HTMLElement | null
 }
 
@@ -244,20 +273,24 @@ async function mount(
 		keepPointer?: true
 		bindings?: ShowKeyBindings
 		options?: Partial<ShowOptions>
+		customShows?: readonly CustomShow[]
+		// The slides the page holds a render of at first (all without it).
+		held?: readonly SlideRef[]
+		drawing?: Drawing
 	} = {}
 ): Promise<Mounted> {
-	const { api, plans } = session(specs, extra.background)
+	const { api, plans, requests } = session(specs, extra.background, extra.drawing)
 	const controller = createRef<ShowController>()
 	const onSlide = vi.fn()
 	const onEnd = vi.fn()
 	const renders = new Map(slides.map(slide => [slide.ref, renderOf(slide.ref, specs.get(slide.ref))]))
-
-	act(() =>
+	const customShows = extra.customShows ?? []
+	const paint = (held?: readonly SlideRef[]): void =>
 		root.render(
 			<SlideShow
 				slides={slides}
-				customShows={[]}
-				renders={renders}
+				customShows={customShows}
+				renders={held === undefined ? renders : new Map([...renders].filter(([ref]) => held.includes(ref)))}
 				size={SIZE}
 				painter={painter}
 				{...(extra.noSession === true ? {} : { session: api })}
@@ -277,7 +310,8 @@ async function mount(
 				ref={controller}
 			/>
 		)
-	)
+
+	act(() => paint(extra.held))
 
 	const events: ShowEvent[] = []
 
@@ -295,7 +329,11 @@ async function mount(
 		onSlide,
 		onEnd,
 		plans,
+		requests,
 		stage,
+		hold: held => {
+			act(() => paint(held))
+		},
 		key: key => {
 			act(() => {
 				stage.dispatchEvent(new KeyboardEvent("keydown", { key, code: codeOf(key), bubbles: true }))
@@ -343,6 +381,80 @@ function flyIn(): TimingTree {
 // The layer canvases of the slides on stage.
 function shown(): HTMLCanvasElement[] {
 	return [...host.querySelectorAll<HTMLCanvasElement>(".fo-show-slide-box canvas.fo-show-bitmap")]
+}
+
+// A call that plays a medium from its start, held for its length.
+function playing(b: TimingBuilder, shape: number, dur: number): TimeNode {
+	return b.behavior(
+		{ type: "cmd", common: { target: { kind: "shape", shape }, attrNames: [] }, cmdType: "call", cmd: "playFrom(0.0)" },
+		{ dur, fill: "hold" }
+	)
+}
+
+interface RecordedMedium {
+	mounts: number
+	readonly box: HTMLElement
+	readonly log: string[]
+	released: boolean
+	ended(): void
+}
+
+// Media that record what they are told, by shape id.
+function recorded(): { readonly mount: ShowMediaMount; readonly mounted: Record<number, RecordedMedium | undefined> } {
+	const mounted: Record<number, RecordedMedium | undefined> = {}
+
+	return {
+		mounted,
+		mount: {
+			mount: (box, layer, _session, events) => {
+				const id = layer.shape.id
+				const medium: RecordedMedium = {
+					mounts: (mounted[id]?.mounts ?? 0) + 1,
+					box,
+					log: [],
+					released: false,
+					ended: () => {
+						events.ended()
+					}
+				}
+
+				mounted[id] = medium
+
+				return {
+					command: command => {
+						medium.log.push(command.command)
+					},
+					click: () => {
+						medium.log.push("click")
+					},
+					playing: () => true,
+					release: () => {
+						medium.released = true
+					}
+				}
+			}
+		}
+	}
+}
+
+// A show whose slides are drawn at the width asked for, from a stage `width` px wide.
+async function sized(
+	width: number,
+	specs: ReadonlyMap<SlideRef, SlideSpec>,
+	extra: Parameters<typeof mount>[1] = {}
+): Promise<{ readonly player: ShowPlayer; readonly show: Mounted; readonly requests: LayerRequest[] }> {
+	const measured = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(width)
+	const tall = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(width)
+	const resize = vi.spyOn(ShowPlayer.prototype, "resize")
+	const show = await mount(specs, { drawing: { toWidth: true }, ...extra })
+	const player = resize.mock.contexts[0] as ShowPlayer
+
+	resize.mockRestore()
+	measured.mockRestore()
+	tall.mockRestore()
+	await settle(100)
+
+	return { player, show, requests: show.requests }
 }
 
 describe("SlideShow", () => {
@@ -1177,7 +1289,8 @@ describe("SlideView in the editor", () => {
 	it("swaps in a slide redrawn at a larger size during its transition once the transition ends, and begins it", async () => {
 		const fade: Transition = { kind: "fade", namespace: "p", options: {}, durationMs: 1000, advance: { onClick: true, afterMs: 500 } }
 		const resize = vi.spyOn(ShowPlayer.prototype, "resize")
-		const show = await mount(new Map([[slides[1]!.ref, { transition: fade }]]), { settings: TIMED })
+		// Drawn in other layers than before, so its canvases cannot take the redraw.
+		const show = await mount(new Map([[slides[1]!.ref, { transition: fade }]]), { settings: TIMED, drawing: { splitAbove: 1300 } })
 		const player = resize.mock.contexts[0] as ShowPlayer
 
 		await settle(0)
@@ -1189,7 +1302,7 @@ describe("SlideView in the editor", () => {
 		const before = shown()
 
 		// The stage grows past the redraw ratio mid-transition; the redraw lands before the transition ends.
-		player.resize(1200, 1)
+		player.resize(1400, 1)
 		await settle(0)
 		expect(shown()).toEqual(before)
 		await settle(1100)
@@ -1206,7 +1319,7 @@ describe("SlideView in the editor", () => {
 
 	it("releases the slide replaced by a redraw when it leaves without a transition", async () => {
 		const resize = vi.spyOn(ShowPlayer.prototype, "resize")
-		const show = await mount(new Map())
+		const show = await mount(new Map(), { drawing: { splitAbove: 1300 } })
 		const player = resize.mock.contexts[0] as ShowPlayer
 
 		player.resize(600, 1)
@@ -1214,8 +1327,8 @@ describe("SlideView in the editor", () => {
 
 		const first = shown()
 
-		// A redraw is under way when the presenter moves on (no transition), and lands while the next slide (dropped by
-		// the resize) is drawn again.
+		// A redraw in other layers is under way when the presenter moves on (no transition), and lands while the next
+		// slide (dropped by the resize) is drawn again.
 		player.resize(2000, 1)
 		show.controller.next()
 		await settle(0)
@@ -1229,6 +1342,356 @@ describe("SlideView in the editor", () => {
 		resize.mockRestore()
 	})
 
+	it("keeps the media, their events and the click targets of a slide drawn again as the stage grows", async () => {
+		const b = new TimingBuilder()
+		const afterEnd: TimeNode = {
+			kind: "par",
+			ctn: b.ctn({
+				fill: "hold",
+				stCondLst: [{ evt: "onEnd", delay: 0, tgtEl: { kind: "shape", shape: 3 } }],
+				children: [b.spin(4, "withEffect", 2000)]
+			})
+		}
+		const timing = startingWithSlide(b, [playing(b, 3, 30_000)], [afterEnd])
+		const { mount: media, mounted } = recorded()
+		const { player, show } = await sized(
+			900,
+			new Map([[slides[0]!.ref, { timing, media: [2, 3], actions: { 4: { kind: "internal", jump: "last" } } }]]),
+			{ media, policy: { link: { allow: () => true, open: vi.fn() } } }
+		)
+		const canvases = shown()
+		const targets = [...host.querySelectorAll(".fo-slide-hotspot, .fo-show-media")]
+
+		// Shape 3 plays by the timeline, shape 2 by a click.
+		await settle(200)
+		act(() => mounted[2]?.box.click())
+		expect(canvases[0]?.width).toBe(900)
+
+		player.resize(1600, 1)
+		await settle(200)
+		expect(shown()).toEqual(canvases)
+		expect([canvases[0]?.width, canvases[0]?.height]).toEqual([1600, 900])
+		expect(canvases[0]?.style.width).toBe("1280px")
+		expect([...host.querySelectorAll(".fo-slide-hotspot, .fo-show-media")]).toEqual(targets)
+		expect(mounted[3]).toMatchObject({ mounts: 1, log: ["play"], released: false })
+		expect(mounted[2]).toMatchObject({ mounts: 1, log: ["click"], released: false })
+
+		// The medium's end still begins the effect waiting for it.
+		act(() => mounted[3]?.ended())
+		await settle(500)
+		expect(show.layerOf(0, showLayerIndex(timing).shapes.indexOf(4))?.style.transform).not.toBe("")
+
+		show.controller.next()
+		await settle(200)
+		expect(mounted[3]?.log).toEqual(["play", "stop"])
+	})
+
+	it("draws the slide on stage and the next one again as the stage grows in small steps, few times", async () => {
+		const { player, requests, show } = await sized(400, new Map())
+
+		expect(shown()[0]?.width).toBe(400)
+
+		const before = requests.length
+
+		for (let width = 420; width <= 1600; width += 20) {
+			player.resize(width, 1)
+			await settle(16)
+		}
+
+		expect((shown()[0]?.width ?? 0) * 1.25).toBeGreaterThanOrEqual(1600)
+		expect(requests.length - before).toBeLessThanOrEqual(14)
+
+		const drawn = requests.length
+
+		// Smaller and back: drawn large enough already.
+		player.resize(500, 1)
+		await settle(16)
+		player.resize(1600, 1)
+		await settle(16)
+		expect(requests).toHaveLength(drawn)
+
+		show.controller.next()
+		await settle(100)
+		expect(show.onSlide).toHaveBeenLastCalledWith(1)
+		expect((shown()[0]?.width ?? 0) * 1.25).toBeGreaterThanOrEqual(1600)
+	})
+
+	it("keeps the largest of the redraws under way, whichever lands last", async () => {
+		const { player } = await sized(400, new Map(), {
+			drawing: { toWidth: true, delayMs: width => (width === 600 ? 300 : 50) }
+		})
+
+		player.resize(600, 1)
+		await settle(10)
+		player.resize(1600, 1)
+		await settle(100)
+		expect(shown()[0]?.width).toBe(1600)
+		await settle(500)
+		expect(shown()[0]?.width).toBe(1600)
+	})
+
+	it("draws a slide again that was still being drawn for a small stage when it grew, and keeps it for a return", async () => {
+		const resize = vi.spyOn(ShowPlayer.prototype, "resize")
+		const show = await mount(new Map(), { drawing: { toWidth: true, delayMs: 100 } })
+
+		const player = resize.mock.contexts[0] as ShowPlayer
+
+		resize.mockRestore()
+		expect(shown()).toHaveLength(0)
+		player.resize(2000, 1)
+		await settle(100)
+		await settle(200)
+		expect(shown()[0]?.width).toBe(2000)
+
+		show.controller.next()
+		await settle(300)
+		expect(show.onSlide).toHaveBeenLastCalledWith(1)
+
+		const drawn = show.requests.length
+
+		show.controller.prev()
+		await settle(300)
+		expect(show.onSlide).toHaveBeenLastCalledWith(0)
+		expect(shown()[0]?.width).toBe(2000)
+		expect(show.requests).toHaveLength(drawn)
+	})
+
+	it("lets go of the outgoing slide's own transition preparation before a renderer is given its budget", async () => {
+		const particles: Transition = { kind: "particles", namespace: "p14", options: {}, durationMs: 500, advance: { onClick: true } }
+		const spec = { transition: { ...particles, kind: "fade", namespace: "p" } as const, authored: particles }
+		const held = 50 * 1024 * 1024
+		const released: SlideRef[] = []
+		const budgets: { readonly bytes: number; readonly released: readonly SlideRef[] }[] = []
+		const draws = vi.spyOn(webglTransitions, "draws").mockImplementation(kind => kind === "particles")
+		const prepare = vi.spyOn(webglTransitions, "prepare").mockImplementation(request =>
+			Promise.resolve({
+				outgoing: request.outgoing,
+				bytes: held,
+				release: () => {
+					released.push(request.incoming)
+				}
+			})
+		)
+		const start = vi.spyOn(webglTransitions, "start").mockImplementation(context => {
+			budgets.push({ bytes: context.budgetBytes, released: [...released] })
+
+			return { frame: () => true, finish: () => undefined }
+		})
+
+		try {
+			const show = await mount(
+				new Map([
+					[slides[1]!.ref, spec],
+					[slides[3]!.ref, spec]
+				])
+			)
+
+			show.controller.next()
+			await settle(1000)
+			show.controller.next()
+			await settle(100)
+			expect(budgets).toHaveLength(2)
+			expect(budgets[1]?.released).toEqual([slides[1]!.ref])
+			// The two slides on stage and the incoming one's preparation.
+			expect(budgets[1]?.bytes).toBe(256 * 1024 * 1024 - 2 * 640 * 360 * 4 - held)
+		} finally {
+			start.mockRestore()
+			prepare.mockRestore()
+			draws.mockRestore()
+		}
+	})
+
+	it("prepares each transition of a two-slide loop as the one before it ends, so none waits at its advance", async () => {
+		const particles: Transition = {
+			kind: "particles",
+			namespace: "p14",
+			options: {},
+			durationMs: 500,
+			advance: { onClick: true, afterMs: 2000 }
+		}
+		const spec = { transition: { ...particles, kind: "fade", namespace: "p" } as const, authored: particles }
+		const prepared: { readonly incoming: SlideRef; readonly outgoing: SlideRef | undefined; readonly at: number }[] = []
+		const started: { readonly incoming: SlideRef | undefined; readonly at: number; readonly ready: boolean }[] = []
+		const draws = vi.spyOn(webglTransitions, "draws").mockImplementation(kind => kind === "particles")
+		const prepare = vi.spyOn(webglTransitions, "prepare").mockImplementation(async request => {
+			prepared.push({ incoming: request.incoming, outgoing: request.outgoing, at: performance.now() })
+			await new Promise(resolve => setTimeout(resolve, 300))
+
+			return { outgoing: request.outgoing, bytes: 0, release: () => undefined }
+		})
+		const start = vi.spyOn(webglTransitions, "start").mockImplementation(context => {
+			started.push({ incoming: context.incomingSlide, at: performance.now(), ready: context.prepared !== undefined })
+
+			return { frame: () => true, finish: () => undefined }
+		})
+		const [one, two] = [slides[0]!.ref, slides[1]!.ref]
+
+		try {
+			await mount(
+				new Map([
+					[one, spec],
+					[two, spec]
+				]),
+				{ settings: { ...TIMED, loop: true, range: { kind: "range", start: 1, end: 2 } } }
+			)
+			await settle(14_000)
+
+			expect(started.length).toBeGreaterThanOrEqual(4)
+			expect(started.map(run => run.incoming)).toEqual(started.map((_, k) => (k % 2 === 0 ? two : one)))
+			expect(started.every(run => run.ready)).toBe(true)
+
+			for (const [k, run] of started.entries()) {
+				const last = started[k - 1]
+
+				if (last === undefined) continue
+
+				// The advance counts from the slide's own transition; no preparation is waited for after it.
+				expect(run.at - last.at).toBeLessThan(2000 + 100)
+
+				const asked = prepared.filter(request => request.at >= last.at && request.at < run.at)
+
+				expect(asked).toEqual([
+					{ incoming: run.incoming, outgoing: run.incoming === one ? two : one, at: expect.any(Number) as number }
+				])
+			}
+		} finally {
+			start.mockRestore()
+			prepare.mockRestore()
+			draws.mockRestore()
+		}
+	})
+
+	it.each(["during a transition", "from the black screen"])("advances a timed slide gone to %s", async from => {
+		const cut: Transition = { kind: "cut", namespace: "p", options: {}, durationMs: 0, advance: { onClick: true, afterMs: 9000 } }
+		const fade: Transition = { ...cut, kind: "fade", durationMs: 1000 }
+		const show = await mount(
+			new Map([
+				[slides[0]!.ref, { transition: cut }],
+				[slides[1]!.ref, { transition: fade }],
+				[slides[3]!.ref, { transition: { ...fade, advance: { onClick: true, afterMs: 1000 } } }]
+			]),
+			{ settings: { ...TIMED, loop: true } }
+		)
+
+		if (from === "during a transition") {
+			show.controller.next()
+			await settle(300)
+			expect(host.querySelectorAll(".fo-show-slide-box")).toHaveLength(2)
+		} else show.controller.black()
+
+		show.controller.goto(3)
+		await settle(500)
+		expect(show.onSlide).toHaveBeenLastCalledWith(3)
+		await settle(2000)
+		expect(show.onSlide).toHaveBeenLastCalledWith(0)
+	})
+
+	it("goes to the slide asked for although the timing of the one left runs out while it is drawn", async () => {
+		const timed: Transition = { kind: "fade", namespace: "p", options: {}, durationMs: 1000, advance: { onClick: true, afterMs: 500 } }
+		const show = await mount(new Map([[slides[1]!.ref, { transition: timed }]]), {
+			settings: { ...TIMED, loop: true },
+			drawing: { delayMs: 300 }
+		})
+		const shown = (): readonly number[] => show.onSlide.mock.calls.map(([index]) => index as number)
+
+		await settle(500)
+		show.controller.goto(3)
+		await settle(1000)
+		show.controller.goto(1)
+		await settle(320)
+		expect(shown()).toEqual([0, 3, 1])
+		await settle(850)
+		expect(host.querySelectorAll(".fo-show-slide-box")).toHaveLength(2)
+		// Its transition ends and its timing runs out before the slide asked for is drawn.
+		show.controller.goto(0)
+		await settle(200)
+		expect(host.querySelectorAll(".fo-show-slide-box")).toHaveLength(1)
+		expect(shown()).toEqual([0, 3, 1])
+		await settle(1000)
+		expect(shown()).toEqual([0, 3, 1, 0])
+	})
+
+	it("plays a medium whose slide's render comes after the slide is shown, and asks no frame for another slide's", async () => {
+		const b = new TimingBuilder()
+		const { mount: media, mounted } = recorded()
+		const show = await mount(new Map([[slides[0]!.ref, { timing: startingWithSlide(b, [playing(b, 3, 30_000)]), media: [3] }]]), {
+			media,
+			held: []
+		})
+
+		await settle(2000)
+		expect(mounted[3]).toBeUndefined()
+
+		const frames = vi.spyOn(window, "requestAnimationFrame")
+
+		show.hold([slides[1]!.ref])
+		expect(frames).not.toHaveBeenCalled()
+		show.hold([slides[0]!.ref, slides[1]!.ref])
+		await settle(50)
+		expect(mounted[3]?.log).toEqual(["play"])
+		frames.mockRestore()
+	})
+
+	it.each([
+		["a custom show", { kind: "customShow", id: 7, returnAfter: true }, [0, 3, 1, 0]],
+		["a zoom", { kind: "slide", slide: slideRef(303), zoom: { returnAfter: true } }, [0, 3, 0, 1]]
+	] as const)("plays %s that returns once, however often its link is clicked before it is drawn", async (_name, action, order) => {
+		const show = await mount(new Map([[slides[0]!.ref, { actions: { 2: action } }]]), {
+			policy: { link: { allow: () => true, open: vi.fn() } },
+			customShows: [{ name: "Short", id: 7, slides: [slides[3]!.ref, slides[1]!.ref] }],
+			drawing: { delayMs: 200 }
+		})
+		const link = (): void => host.querySelector<HTMLButtonElement>(`[data-fo-action="${action.kind}"]`)?.click()
+
+		await settle(500)
+		act(link)
+		await settle(120)
+		act(link)
+		await settle(500)
+
+		for (let k = 0; k < 2; k++) {
+			show.controller.next()
+			await settle(500)
+		}
+
+		expect(show.onSlide.mock.calls.map(([index]) => index as number)).toEqual(order)
+	})
+
+	it("leaves nothing of a zoom behind that another move overtook", async () => {
+		const zoom: Action = { kind: "slide", slide: slides[3]!.ref, zoom: { returnAfter: true } }
+		const show = await mount(new Map([[slides[0]!.ref, { actions: { 2: zoom } }]]), {
+			policy: { link: { allow: () => true, open: vi.fn() } },
+			drawing: { delayMs: 200 }
+		})
+
+		await settle(500)
+		act(() => host.querySelector<HTMLButtonElement>('[data-fo-action="slide"]')?.click())
+		await settle(50)
+		show.controller.next()
+		await settle(500)
+		show.controller.next()
+		await settle(500)
+		expect(show.onSlide.mock.calls.map(([index]) => index as number)).toEqual([0, 1, 3])
+	})
+
+	it("starts a custom show at its first slide, on to its second when the show moves on before that is drawn", async () => {
+		const resize = vi.spyOn(ShowPlayer.prototype, "resize")
+
+		await mount(new Map(), {
+			customShows: [{ name: "Short", id: 7, slides: [slides[3]!.ref, slides[1]!.ref] }],
+			drawing: { delayMs: 200 }
+		})
+
+		const player = resize.mock.contexts[0] as ShowPlayer
+
+		resize.mockRestore()
+		void player.start({ customShow: 7 })
+		player.next()
+		await settle(200)
+		await settle(200)
+		expect(player.state()?.index).toBe(1)
+	})
+
 	it("holds at most 256 MiB of layer bitmaps over the slides it keeps", async () => {
 		// Each slide at the worker's 128 MiB cap.
 		const show = await mount(new Map(), { background: [8192, 4096] })
@@ -1240,6 +1703,21 @@ describe("SlideView in the editor", () => {
 
 		expect(bytes).toBeLessThanOrEqual(256 * 1024 * 1024)
 		expect(bytes).toBeGreaterThan(0)
+	})
+
+	it("shows a slide jumped or gone back to although the slide on stage and the next one fill that budget", async () => {
+		const show = await mount(new Map(), { background: [8192, 4096], drawing: { delayMs: 50 } })
+		const heldBytes = (): number => Number(host.querySelector<HTMLElement>(".fo-show-host")?.dataset["foShowBytes"] ?? 0)
+
+		await settle(200)
+
+		for (const target of [3, 0, 1, 0]) {
+			show.controller.goto(target)
+			await settle(200)
+			expect(show.onSlide).toHaveBeenLastCalledWith(target)
+			expect(shown().map(canvas => canvas.width)).toEqual([8192])
+			expect(heldBytes()).toBeLessThanOrEqual(256 * 1024 * 1024)
+		}
 	})
 })
 
@@ -1306,6 +1784,77 @@ describe("stage colour paint", () => {
 		stage.apply([{ layer: 1, ...still }], new Float64Array(8))
 		expect(glyphs?.style.visibility).toBe("")
 		expect(tint?.style.display).toBe("none")
+	})
+
+	it("puts a colour change on a run's glyphs only, not on what the worker drew apart under them", () => {
+		const drawn = (untinted?: true): ShowLayer => ({
+			shape: 3,
+			range: { target: "char", range: [0, 0] },
+			bitmap: new Bitmap(10, 10),
+			x: 5,
+			y: 6,
+			width: 10,
+			height: 10,
+			...(untinted === undefined ? {} : { untinted })
+		})
+		const stage = buildStageSlide(
+			document,
+			{ w: 1280, h: 720 },
+			[drawn(true), drawn()],
+			layerTree(Int32Array.of(0, 0), Int32Array.of(-1)),
+			1
+		)
+		const state = { layer: 0, visible: true, opacity: 1, matrix: [1, 0, 0, 1, 0, 0] }
+
+		stage.apply([{ ...state, dom: { textColor: 0xa0a0a0ff } }], new Float64Array(4))
+		expect(
+			[...stage.element.querySelectorAll("canvas")].map(canvas => [canvas.className, canvas.style.visibility, canvas.style.display])
+		).toEqual([
+			["fo-show-bitmap", "", ""],
+			["fo-show-bitmap", "hidden", ""],
+			["fo-show-tint", "", ""]
+		])
+		stage.release()
+	})
+
+	it("takes its layers drawn at another size into its canvases, tinted copies and all, but not other layers", () => {
+		const bitmaps: Bitmap[] = []
+		const drawn = (size: number, range?: { target: "para" | "char"; range: [number, number] }): ShowLayer => {
+			const bitmap = new Bitmap(size, size)
+
+			bitmaps.push(bitmap)
+
+			return { shape: 3, ...(range === undefined ? {} : { range }), bitmap, x: 5, y: 6, width: 10, height: 10 }
+		}
+		const layers = (size: number): ShowLayer[] => [drawn(size), drawn(size, { target: "char", range: [0, 0] })]
+		const tree = layerTree(Int32Array.of(0, 1), Int32Array.of(-1, 0))
+		const stage = buildStageSlide(document, { w: 1280, h: 720 }, layers(10), tree, 2)
+		const canvases = (): HTMLCanvasElement[] => [...stage.element.querySelectorAll("canvas")]
+
+		stage.apply(
+			[{ layer: 1, visible: true, opacity: 1, matrix: [1, 0, 0, 1, 0, 0], dom: { textColor: 0xa0a0a0ff } }],
+			new Float64Array(8)
+		)
+
+		const before = canvases()
+
+		// A medium that hides while it does not play holds its poster at opacity 0.
+		if (before[0] !== undefined) before[0].style.opacity = "0"
+
+		expect(before.map(canvas => canvas.className)).toEqual(["fo-show-bitmap", "fo-show-bitmap", "fo-show-tint"])
+		expect(stage.redraw(layers(20))).toBe(true)
+		expect(canvases()).toEqual(before)
+		expect(before.map(canvas => canvas.width)).toEqual([20, 20, 20])
+		expect(before.map(canvas => canvas.style.visibility)).toEqual(["", "hidden", ""])
+		expect(before[0]?.style.opacity).toBe("0")
+		expect(stage.bytes).toBe(2 * 20 * 20 * 4)
+		expect(bitmaps.every(bitmap => bitmap.closed)).toBe(true)
+
+		expect(stage.redraw([drawn(40), drawn(40, { target: "para", range: [0, 0] })])).toBe(false)
+		expect(stage.redraw([drawn(40)])).toBe(false)
+		expect(before[0]?.width).toBe(20)
+		stage.release()
+		expect(before.map(canvas => canvas.width)).toEqual([0, 0, 0])
 	})
 
 	it("applies a frame of many tinted by-letter runs in time linear in its layers", () => {
