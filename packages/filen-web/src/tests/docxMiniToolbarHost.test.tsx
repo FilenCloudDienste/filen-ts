@@ -78,6 +78,11 @@ vi.mock("@/features/office/lib/officeSettings", () => ({
 vi.mock("sonner", () => ({
 	toast: { warning: vi.fn(), info: vi.fn(), success: vi.fn(), error: vi.fn(), loading: vi.fn(), dismiss: vi.fn() }
 }))
+// As on a Mac, where Control+click is the secondary click.
+vi.mock("@/lib/keymap/kbd.logic", async importActual => ({
+	...(await importActual<typeof import("@/lib/keymap/kbd.logic")>()),
+	isMacPlatform: () => true
+}))
 vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => true }))
 vi.mock("@/lib/trustedLinks/trustedDomainsQuery", () => ({ useTrustedDomainsQuery: () => ({ data: new Set<string>() }) }))
 vi.mock("@/lib/log", () => ({ log: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
@@ -131,6 +136,40 @@ function selectStart(editor: PagedEditor): void {
 	})
 	act(() => {
 		editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, pos, pos + 3)))
+	})
+}
+
+// Selects the whole document, so that any point of it is in the selection.
+function selectDocument(editor: PagedEditor): void {
+	act(() => {
+		const { doc, tr } = editor.state
+
+		editor.dispatch(tr.setSelection(TextSelection.between(doc.resolve(0), doc.resolve(doc.content.size))))
+	})
+}
+
+// A Control+click's events on the pages, as a browser on a Mac sends them.
+function controlClick(type: "pointerdown" | "contextmenu" | "pointerup"): void {
+	const pages = document.querySelector(".fo-docx-pages-content")
+
+	if (pages === null) {
+		throw new Error("no pages")
+	}
+
+	act(() => {
+		pages.dispatchEvent(
+			new PointerEvent(type, {
+				bubbles: true,
+				cancelable: true,
+				button: 0,
+				ctrlKey: true,
+				isPrimary: true,
+				pointerId: 1,
+				pointerType: "mouse",
+				clientX: 200,
+				clientY: 200
+			})
+		)
 	})
 }
 
@@ -272,5 +311,51 @@ describe("The Word editor's Mini toolbar", () => {
 		await waitFor(() => {
 			expect(miniToolbar()).toBeNull()
 		})
+	})
+
+	it("keeps the selection and the menu's own on a Mac's Control+click", async () => {
+		const editor = await openEditor()
+
+		selectDocument(editor)
+
+		const { from, to } = editor.selection()
+
+		expect(to).toBeGreaterThan(from)
+		controlClick("pointerdown")
+		controlClick("contextmenu")
+		expect((await screen.findByRole("menuitem", { name: /^Copy/ })).getAttribute("aria-disabled")).not.toBe("true")
+		expect(editor.selection()).toMatchObject({ from, to })
+		expect(miniToolbar()?.getAttribute("data-docx-mini-toolbar")).toBe("menu")
+
+		controlClick("pointerup")
+		await nextFrame()
+		expect(miniToolbar()?.getAttribute("data-docx-mini-toolbar")).toBe("menu")
+	})
+
+	it("does not paint with the format painter on a Mac's Control+click", async () => {
+		const editor = await openEditor()
+
+		selectDocument(editor)
+		act(() => {
+			expect(editor.execute({ type: "format.copy" })).toBe(true)
+		})
+
+		const painter = editor.painter
+
+		expect(painter).toBeDefined()
+		controlClick("pointerdown")
+		controlClick("pointerup")
+		expect(editor.painter).toBe(painter)
+
+		// A plain press does, once.
+		const pages = document.querySelector(".fo-docx-pages-content")
+
+		if (pages === null) {
+			throw new Error("no pages")
+		}
+
+		fireEvent.pointerDown(pages, { pointerType: "mouse", button: 0, isPrimary: true })
+		fireEvent.pointerUp(pages, { pointerType: "mouse", button: 0, isPrimary: true })
+		expect(editor.painter).toBeUndefined()
 	})
 })

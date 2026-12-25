@@ -35,6 +35,7 @@ import {
 	docxKeyFor,
 	docxLinkAt,
 	pageSetupSupportOf,
+	paragraphBorderSidesOf,
 	sectionBreaksOf,
 	tableCellEdgeOf,
 	type DocxLinkAt,
@@ -792,6 +793,9 @@ export function DocxEditView({
 	// The story being edited as the mouse's primary button pressed on the pages (null for any other press): its
 	// release may show the Mini toolbar.
 	const mousePressRef = useRef<number | null>(null)
+	// The mouse's last press was Control+click on a Mac, the secondary click: its release neither paints nor shows the
+	// Mini toolbar.
+	const secondaryPressRef = useRef(false)
 	// The context menu closed for a press on the Mini toolbar, which keeps it (and the focus it took).
 	const keepMiniRef = useRef(false)
 	// The assistant's selection transform: ✨ in the Mini toolbar, "Rewrite with assistant ▸" in the context menu, its
@@ -2461,6 +2465,7 @@ export function DocxEditView({
 				onMarkupChange={changeMarkup}
 				review={editor === undefined ? undefined : reviewView(editor)}
 				protection={protectionControls}
+				paragraphBorderSides={editor === undefined ? undefined : paragraphBorderSidesOf(editor)}
 				sectionBreaks={editor === undefined ? undefined : sectionBreaksOf(editor)}
 				commandHeld={editor === undefined ? undefined : command => commandHeldOf(editor, command)}
 				zoom={zoom}
@@ -2590,10 +2595,12 @@ export function DocxEditView({
 							}}
 							onPointerDownCapture={event => {
 								setTouch(event.pointerType === "touch" || event.pointerType === "pen")
+								secondaryPressRef.current = APPLE && event.pointerType === "mouse" && event.ctrlKey
 								// A press in a popup portaled from here (a balloon's menu) is not one on the pages.
 								mousePressRef.current =
 									event.pointerType === "mouse" &&
 									event.button === 0 &&
+									!secondaryPressRef.current &&
 									event.target instanceof Node &&
 									event.currentTarget.contains(event.target) &&
 									!inReview(event.target)
@@ -2626,6 +2633,7 @@ export function DocxEditView({
 									painter !== "off" &&
 									event.isPrimary &&
 									event.button === 0 &&
+									!secondaryPressRef.current &&
 									press === null &&
 									event.target instanceof Node &&
 									wrapper?.contains(event.target) === true

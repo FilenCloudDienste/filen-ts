@@ -11,7 +11,7 @@ export {
 	type DocxThread
 } from "./annotations/index"
 export { DocxPages, type DocxPageFrame, type DocxPagesFind, type DocxPagesHandle, type DocxPagesProps } from "./DocxPages"
-export { findInDocument, findMatchList, lineOf, matchTop, type DocxFindMatch, type DocxFindOptions } from "./find"
+export { findInDocument, findMatchList, lineOf, matchBox, type DocxFindMatch, type DocxFindOptions, type DocxMatchBox } from "./find"
 export { linkActivator, type DocxLinkPolicy } from "./links"
 export { DEFAULT_MEDIA_LIMITS, DocxMediaCache, type MediaCacheLimits, type UrlFactory } from "./media"
 export { DOCX_OBJECT_LABELS, paintObjects, type DocxObjectLabels, type ObjectPaintOptions } from "./paint/objects"

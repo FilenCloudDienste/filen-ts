@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { TextSelection } from "prosemirror-state"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
-import { DocxEditor } from "@filen/office/react/docx/editor"
+import { DocxEditor, type DocxEditorHandle, type DocxEditorProps } from "@filen/office/react/docx/editor"
 import { unitDragSelection } from "../react/docx/edit/unitDrag"
 import { anchoredScrollTop } from "../react/docx/viewport"
 import { buildDocx, p } from "./docxSynthetic"
@@ -11,11 +12,13 @@ import { emptyDocxDocument } from "./docxDocumentStubs.dom"
 import { pagedEditor } from "./pagedDomFixtures"
 import { queueSelectionChange } from "./queuedSelectionChange.dom"
 
-// Double- and triple-click drags by whole words and paragraphs, and zooming keeping the view on its place.
+// Double- and triple-click drags by whole words and paragraphs, Control+click on a Mac, zooming keeping the view on its
+// place, and scrolling to the caret.
 
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true)
 
 const GAP = 16
+const EMU = 9525
 // No pages from the renderer: the editor stacks them at the default Letter size, as the layout has them.
 const DOCUMENT = emptyDocxDocument()
 const LONG = buildDocx({
@@ -33,8 +36,23 @@ function clientPoint(editor: PagedEditor, index: number, x: number, y: number): 
 	return { clientX: GAP + x, clientY: top + y }
 }
 
-function pointer(type: string, point: { clientX: number; clientY: number }): PointerEvent {
-	return new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, pointerType: "mouse", ...point })
+function pointer(type: string, point: { clientX: number; clientY: number }, pointerType = "mouse"): PointerEvent {
+	return new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, pointerType, ...point })
+}
+
+// A rectangle 200 px wide, placed `x` px into the column of the paragraph its anchor is at the start of.
+function floatingShape(x: number): string {
+	return (
+		'<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">' +
+		`<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>${String(x * EMU)}</wp:posOffset></wp:positionH>` +
+		'<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>' +
+		`<wp:extent cx="${String(200 * EMU)}" cy="${String(100 * EMU)}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>` +
+		'<wp:docPr id="1" name="Rectangle"/><wp:cNvGraphicFramePr/>' +
+		'<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr>' +
+		`<a:xfrm><a:off x="0" y="0"/><a:ext cx="${String(200 * EMU)}" cy="${String(100 * EMU)}"/></a:xfrm>` +
+		'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></wps:spPr><wps:bodyPr/></wps:wsp>' +
+		"</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"
+	)
 }
 
 function paragraphStart(editor: PagedEditor, index: number): number {
@@ -108,7 +126,7 @@ describe("DocxEditor pointer and zoom", () => {
 		unqueue()
 	})
 
-	const mount = async (editor: PagedEditor, zoom = 1) => {
+	const mount = async (editor: PagedEditor, zoom = 1, props: Partial<DocxEditorProps> = {}) => {
 		act(() =>
 			root.render(
 				<DocxEditor
@@ -117,6 +135,7 @@ describe("DocxEditor pointer and zoom", () => {
 					zoom={zoom}
 					gap={GAP}
 					label="Document"
+					{...props}
 				/>
 			)
 		)
@@ -235,5 +254,337 @@ describe("DocxEditor pointer and zoom", () => {
 
 		await mount(editor, 0.5)
 		expect(pages.scrollTop).toBeCloseTo(GAP + 2 * (0.5 * (page - GAP) + GAP) + (0.5 * (editor.page(2)?.height ?? 0)) / 4, 3)
+	})
+
+	it("leaves the selection and objects alone on a Mac's Control+click, the context menu's press", async () => {
+		const { editor } = await pagedEditor(LONG)
+		const hitObject = vi.spyOn(editor, "hitObject")
+		const { content } = await mount(editor, 1, { apple: true, interactions: { control: () => true } })
+		const box = editor.geometry.locate(paragraphStart(editor, 1) + 14)
+
+		if (box === undefined) throw new Error("no caret")
+
+		const point = clientPoint(editor, box.page, box.x + 0.5, box.top + box.height / 2)
+		const press = (): void => {
+			content.dispatchEvent(
+				new PointerEvent("pointerdown", {
+					bubbles: true,
+					cancelable: true,
+					button: 0,
+					ctrlKey: true,
+					pointerId: 1,
+					pointerType: "mouse",
+					...point
+				})
+			)
+		}
+
+		act(() => editor.selectWord(paragraphStart(editor, 1) + 14))
+
+		const word = editor.selection()
+
+		expect(word.empty).toBe(false)
+		act(() => {
+			press()
+			content.dispatchEvent(pointer("pointermove", { clientX: point.clientX + 60, clientY: point.clientY }))
+		})
+		expect(editor.selection()).toMatchObject({ from: word.from, to: word.to })
+		expect(hitObject).not.toHaveBeenCalled()
+
+		// Elsewhere it is a press like any other.
+		await mount(editor, 1, { apple: false })
+		act(press)
+		expect(editor.selection().empty).toBe(true)
+		act(() => content.dispatchEvent(pointer("pointerup", point)))
+	})
+
+	// The caret at `pos`, scrolled to by the frame the change requests.
+	const caretTo = async (editor: PagedEditor, pos: number): Promise<number> => {
+		await act(async () => {
+			container.querySelector<HTMLElement>("[role=textbox]")?.focus()
+			editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, pos)))
+			await frame()
+		})
+
+		return editor.caret()?.x ?? 0
+	}
+	// The last position on the line `pos` is on.
+	const lineEnd = (editor: PagedEditor, pos: number): number => {
+		const line = editor.geometry.locate(pos)?.line
+		let end = pos
+
+		while (editor.geometry.locate(end + 1)?.line === line) end++
+
+		return end
+	}
+
+	it("scrolls sideways to a caret out of view, and back to the page's edge", async () => {
+		const { editor } = await pagedEditor(LONG)
+		const { pages } = await mount(editor, 2)
+		const start = paragraphStart(editor, 1)
+		const end = lineEnd(editor, start)
+		const width = vi.spyOn(pages, "clientWidth", "get").mockReturnValue(2000)
+
+		// The page fits.
+		await caretTo(editor, end)
+		expect(pages.scrollLeft).toBe(0)
+
+		await caretTo(editor, start)
+		width.mockReturnValue(700)
+
+		const x = await caretTo(editor, end)
+
+		expect(GAP + x * 2).toBeGreaterThan(700)
+		expect(pages.scrollLeft).toBeCloseTo(GAP + x * 2 - 700 + 40, 3)
+
+		// Still in view.
+		const kept = pages.scrollLeft
+
+		await caretTo(editor, end - 1)
+		expect(pages.scrollLeft).toBe(kept)
+
+		await caretTo(editor, start)
+		expect(pages.scrollLeft).toBe(0)
+	})
+
+	it("leaves the pages under a mouse button held down where they are sideways", async () => {
+		const { editor } = await pagedEditor(LONG)
+		const { pages, content } = await mount(editor, 2)
+		const start = paragraphStart(editor, 1)
+		const box = editor.geometry.locate(start)
+
+		if (box === undefined) throw new Error("no caret")
+
+		const point = { clientX: GAP + box.x * 2, clientY: GAP + (box.top + box.height / 2) * 2 }
+
+		vi.spyOn(pages, "clientWidth", "get").mockReturnValue(700)
+		pages.scrollLeft = 900
+		await act(async () => {
+			content.dispatchEvent(pointer("pointerdown", point))
+			await frame()
+		})
+		expect(editor.selection().head).toBe(start)
+		expect(pages.scrollLeft).toBe(900)
+
+		// Nor by a click shorter than a frame.
+		await act(async () => {
+			content.dispatchEvent(pointer("pointerup", point))
+			content.dispatchEvent(pointer("pointerdown", point))
+			content.dispatchEvent(pointer("pointerup", point))
+			await frame()
+		})
+		expect(pages.scrollLeft).toBe(900)
+
+		await caretTo(editor, start + 1)
+		expect(pages.scrollLeft).toBe(0)
+	})
+
+	it("leaves the pages sideways where the context menu's press on a Mac puts the caret elsewhere", async () => {
+		const { editor } = await pagedEditor(LONG)
+		const { pages, content } = await mount(editor, 2, { apple: true })
+		const start = paragraphStart(editor, 1)
+		const box = editor.geometry.locate(start)
+
+		if (box === undefined) throw new Error("no caret")
+
+		const point = { clientX: 700, clientY: GAP + (box.top + box.height / 2) * 2 }
+		const { page, line } = box
+
+		vi.spyOn(pages, "clientWidth", "get").mockReturnValue(700)
+		await caretTo(editor, start + 1)
+		pages.scrollLeft = 900
+		await act(async () => {
+			content.dispatchEvent(
+				new PointerEvent("pointerdown", {
+					bubbles: true,
+					cancelable: true,
+					button: 0,
+					ctrlKey: true,
+					pointerId: 1,
+					pointerType: "mouse",
+					...point
+				})
+			)
+			// As a host's context menu does for a press outside the selection.
+			editor.select({ pos: start, affinity: 1, page, line, atom: false })
+			await frame()
+		})
+		expect(editor.selection().head).toBe(start)
+		expect(pages.scrollLeft).toBe(900)
+
+		await act(async () => {
+			content.dispatchEvent(pointer("pointerup", point))
+			await frame()
+		})
+		await caretTo(editor, start + 1)
+		expect(pages.scrollLeft).toBe(0)
+	})
+
+	it("scrolls sideways to all of a match a host scrolls to, and to the caret alone as the selection grows", async () => {
+		const { editor } = await pagedEditor(LONG)
+		const handle = { current: null as DocxEditorHandle | null }
+		const { pages } = await mount(editor, 2, {
+			ref: value => {
+				handle.current = value
+			}
+		})
+		const start = paragraphStart(editor, 1)
+		const end = lineEnd(editor, start)
+		// A match past the middle of the line, left of the view with or without its end.
+		const from = end - 60
+		const to = end - 46
+		const left = GAP + (editor.geometry.locate(from)?.x ?? 0) * 2
+		const right = GAP + (editor.geometry.locate(to)?.x ?? 0) * 2
+		const select = (): void => {
+			editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, from, to)))
+		}
+
+		vi.spyOn(pages, "clientWidth", "get").mockReturnValue(700)
+		expect(right).toBeGreaterThan(700)
+
+		for (const scrollLeft of [right - 2, right + 100]) {
+			pages.scrollLeft = scrollLeft
+			act(select)
+			act(() => handle.current?.scrollToCaret())
+			expect(pages.scrollLeft).toBeCloseTo(left - 40, 3)
+		}
+
+		// Shift+arrows: only the end that moves.
+		await caretTo(editor, start)
+		pages.scrollLeft = right - 2
+		await act(async () => {
+			select()
+			await frame()
+		})
+		expect(pages.scrollLeft).toBe(right - 2)
+	})
+
+	it.each(["mouse", "touch"])("leaves the pages sideways at what a %s press on it changes, up to its release", async pointerType => {
+		const { editor } = await pagedEditor(
+			buildDocx({ body: `<w:p>${floatingShape(400)}<w:r><w:t>${"lorem ipsum ".repeat(20)}</w:t></w:r></w:p>` })
+		)
+		let presses = 0
+		// Changes the document away from the caret, as a check box or a dragged table border does.
+		const change = (): void => {
+			editor.dispatch(editor.state.tr.insertText("x", editor.state.doc.content.size - 1))
+		}
+		const { pages, content } = await mount(editor, 2, {
+			interactions: {
+				drawing: () => {
+					presses++
+					change()
+					window.addEventListener("pointerup", change, { once: true })
+
+					return true
+				}
+			}
+		})
+		const page = content.querySelector<HTMLElement>("[data-fo-page]")
+		const point = { clientX: GAP + (96 + 400 + 100) * 2, clientY: GAP + (96 + 50) * 2 }
+
+		vi.spyOn(pages, "clientWidth", "get").mockReturnValue(700)
+		await caretTo(editor, 2)
+		pages.scrollLeft = 900
+		await act(async () => {
+			page?.dispatchEvent(pointer("pointerdown", point, pointerType))
+			await frame()
+		})
+		expect(pages.scrollLeft).toBe(900)
+
+		await act(async () => {
+			page?.dispatchEvent(pointer("pointerup", point, pointerType))
+			await frame()
+		})
+		expect(presses).toBe(1)
+		expect(pages.scrollLeft).toBe(900)
+
+		await caretTo(editor, 3)
+		expect(pages.scrollLeft).toBe(0)
+	})
+
+	it("leaves the pages sideways at a drawing being selected and edited, away from its anchor in the text", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({ body: `<w:p>${floatingShape(400)}<w:r><w:t>${"lorem ipsum ".repeat(20)}</w:t></w:r></w:p>` })
+		)
+		const { pages } = await mount(editor, 2)
+
+		vi.spyOn(pages, "clientWidth", "get").mockReturnValue(700)
+		await caretTo(editor, 5)
+
+		const keeps = async (run: () => unknown): Promise<void> => {
+			pages.scrollLeft = 900
+			await act(async () => {
+				expect(run()).toBe(true)
+				await frame()
+			})
+			expect(editor.selection()).toMatchObject({ from: 1, node: true })
+			expect(pages.scrollLeft).toBe(900)
+		}
+
+		await keeps(() => editor.select({ pos: 1, affinity: 1, page: 0, line: 0, atom: true }))
+		await keeps(() => editor.execute({ type: "drawing.position", x: 410 * EMU, y: 0 }))
+		await keeps(() => editor.execute({ type: "drawing.resize", cx: 220 * EMU, cy: 100 * EMU }))
+
+		// Text again: its caret is brought into view.
+		await caretTo(editor, 5)
+		expect(pages.scrollLeft).toBe(0)
+	})
+
+	it("reveals the caret sideways as the pages are first shown", async () => {
+		const { editor } = await pagedEditor(LONG)
+		const end = lineEnd(editor, paragraphStart(editor, 1))
+
+		editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, end)))
+		vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(700)
+
+		const { pages } = await mount(editor, 2)
+
+		expect(pages.scrollLeft).toBeCloseTo(GAP + (editor.caret()?.x ?? 0) * 2 - 700 + 40, 3)
+	})
+
+	it("stays on the page being read as formatting marks are shown, and scrolls to the caret on typing", async () => {
+		const { editor } = await pagedEditor(LONG)
+		const { pages } = await mount(editor)
+
+		await caretTo(editor, paragraphStart(editor, 1))
+		pages.scrollTop = 2500
+
+		await act(async () => {
+			editor.execute({ type: "view.formattingMarks" })
+			await frame()
+		})
+		expect(editor.formattingMarks).toBe(true)
+		expect(pages.scrollTop).toBe(2500)
+
+		await act(async () => {
+			editor.dispatch(editor.state.tr.insertText("x"))
+			await frame()
+		})
+		expect(pages.scrollTop).toBeLessThan(1000)
+	})
+
+	it("does not ask for the caret, whose page it may lay out again, as pages change once it was revealed", async () => {
+		// More pages than are kept laid out: going through them sends pages again.
+		const { editor } = await pagedEditor(
+			buildDocx({ body: Array.from({ length: 24 }, (_, k) => p(`Page ${String(k)}`, "<w:pageBreakBefore/>")).join("") })
+		)
+
+		await mount(editor)
+
+		const caret = vi.spyOn(editor, "caret")
+		let finals = 0
+		const stop = editor.subscribe(event => {
+			if (event.type === "pages" && event.final) finals++
+		})
+
+		await act(async () => {
+			for (let index = 0; index < editor.pageCount; index++) {
+				editor.setVisible(index, index)
+				await frame()
+			}
+		})
+		stop()
+		expect(finals).toBeGreaterThan(0)
+		expect(caret).not.toHaveBeenCalled()
 	})
 })

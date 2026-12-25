@@ -10,16 +10,20 @@ import {
 	type Ref
 } from "react"
 import { Region } from "../../core/docx/layout/index"
-import type { DocxKeyBindings, HitResult, ObjectHit, ObjectHitKind, PagedEditor } from "../../core/docx/paged/index"
+import { selectedDrawingPositions } from "../../core/docx/objects/group"
+import type { CaretBox, DocxKeyBindings, HitResult, ObjectHit, ObjectHitKind, PagedEditor } from "../../core/docx/paged/index"
 import type { PastedContent } from "./edit/clipboard"
 import { DOCX_READING_LABELS, EditSink, type DocxReadingLabels } from "./edit/sink"
 import { EditSurface, type DocxEditorMark } from "./edit/surface"
 import { DOCX_MARK_LABELS, type DocxMarkLabels } from "./paint/marks"
 import { unitDragSelection } from "./edit/unitDrag"
+import { scrollSideways } from "./scrollSideways"
+import { SidewaysHold } from "./sidewaysHold"
 import { pageColorStyle, type DocxDocument } from "./store"
 import {
 	anchoredScrollTop,
 	pageAt,
+	pageMostInView,
 	pageHeightAt,
 	pageLeft,
 	pageWidthAt,
@@ -264,6 +268,7 @@ export function DocxEditor(props: DocxEditorProps) {
 	})
 	const [surface] = useState(() => new EditSurface(editor))
 	const [layouts] = useState(() => new PageLayouts())
+	const [sideways] = useState(() => new SidewaysHold())
 	const [viewport, setViewport] = useState<PagesViewport>({ top: 0, height: 0, width: 0 })
 	const [count, setCount] = useState(() => Math.max(editor.pageCount, document.pages.length))
 	const [focused, setFocused] = useState(false)
@@ -278,8 +283,8 @@ export function DocxEditor(props: DocxEditorProps) {
 					first: Math.max(0, pageAt(layout, viewport.top) - overscan),
 					last: Math.min(count - 1, pageAt(layout, viewport.top + viewport.height) + overscan)
 				}
-	// The page in view: the one across the middle of the view, as the viewer counts it (DocxPages).
-	const pageInView = count === 0 ? 0 : Math.min(count - 1, pageAt(layout, viewport.top + viewport.height / 2))
+	// The page in view: the one taking most of the view, as the viewer counts it (DocxPages).
+	const pageInView = count === 0 ? 0 : pageMostInView(layout, viewport.top, viewport.height)
 	const leftOf = (index: number): number => pageLeft(layout, index, viewport.width, aside, gap)
 
 	// The painted caret on screen and its column's width, for the input view to put its own caret there.
@@ -301,7 +306,22 @@ export function DocxEditor(props: DocxEditorProps) {
 		}
 	}
 
-	const scrollToCaret = (): void => {
+	// Where the pages are wider than the view: [start, end] on one line into it sideways (a caret of sideways text lies
+	// across the page).
+	const scrollSidewaysTo = (container: HTMLElement, start: CaretBox, end: CaretBox): void => {
+		// A drawing's caret is at its anchor in the text, which may be far from where it is drawn.
+		if (selectedDrawingPositions(editor.state).length > 0) return
+
+		const left = leftOf(start.page)
+		const from = left + start.x * zoom
+		const to = left + (end.x + (end.width ?? 0)) * zoom
+		const next = scrollSideways(container, layout.contentWidth, left - gap, from, to)
+
+		if (next !== container.scrollLeft) container.scrollLeft = next
+	}
+
+	// `asked` by the host (a match found, a link followed): all of a selection on one line, else the caret alone.
+	const scrollToCaret = (asked: boolean): void => {
 		const container = containerRef.current
 		const caret = editor.caret()
 
@@ -314,6 +334,18 @@ export function DocxEditor(props: DocxEditorProps) {
 		if (top < container.scrollTop + margin) container.scrollTop = Math.max(0, top - margin)
 		else if (bottom > container.scrollTop + container.clientHeight - margin)
 			container.scrollTop = bottom - container.clientHeight + margin
+
+		if (!asked) {
+			if (!sideways.held) scrollSidewaysTo(container, caret, caret)
+
+			return
+		}
+
+		const { start, end } = editor.ends()
+
+		if (start !== undefined && end !== undefined && start.page === end.page && start.line === end.line)
+			scrollSidewaysTo(container, start, end)
+		else scrollSidewaysTo(container, caret, caret)
 	}
 
 	// The page nearest to a point on screen (by y: between pages, the closer one) and the point in its
@@ -416,7 +448,7 @@ export function DocxEditor(props: DocxEditorProps) {
 
 			if (options?.keepScroll === true) frameRef.current.scroll = false
 		},
-		scrollToCaret,
+		scrollToCaret: () => scrollToCaret(true),
 		scrollToPage(index, y = 0) {
 			const container = containerRef.current
 
@@ -459,11 +491,14 @@ export function DocxEditor(props: DocxEditorProps) {
 
 				drag = { end, fixed: end === "start" ? selection.to : selection.from }
 				handleDragRef.current = drag
+				sideways.hold(drag)
 			}
 
 			if (hit !== undefined) editor.selectRange(drag.fixed, hit)
 		},
 		endSelectionDrag() {
+			if (handleDragRef.current !== null) sideways.letGo(handleDragRef.current)
+
 			handleDragRef.current = null
 		},
 		hitTest: hitAt,
@@ -648,6 +683,8 @@ export function DocxEditor(props: DocxEditorProps) {
 
 		if (top < container.scrollTop || top + caret.height * zoom > container.scrollTop + container.clientHeight)
 			container.scrollTop = Math.max(0, top - container.clientHeight / 3)
+
+		scrollSidewaysTo(container, caret, caret)
 	}
 	const revealCaretRef = useRef(revealCaret)
 
@@ -671,7 +708,7 @@ export function DocxEditor(props: DocxEditorProps) {
 
 			if (current.reveal) revealCaretRef.current()
 			if (current.draw) surface.draw()
-			if (current.scroll && sinkRef.current?.focused === true) scrollToCaretRef.current()
+			if (current.scroll && sinkRef.current?.focused === true) scrollToCaretRef.current(false)
 			if (current.align || current.draw) sinkRef.current?.align()
 
 			current.draw = false
@@ -697,15 +734,19 @@ export function DocxEditor(props: DocxEditorProps) {
 				if (event.type === "pages") {
 					setCount(previous => (previous === event.count ? previous : event.count))
 
+					if (!revealRef.current) return
+
+					requestFrameRef.current({ reveal: true })
+
 					// Laid out to the end without placing the caret: nothing left to wait for.
-					if (revealRef.current) requestFrameRef.current({ reveal: true })
 					if (event.final && editor.caret() === undefined) revealRef.current = false
 				} else {
 					if (event.type === "story") setRegion(editor.activeRegion)
 					// Formatting marks shown or hidden (Show/Hide ¶).
 					if (event.type === "document") surface.setFormattingMarks(editor.formattingMarks ? markLabelsRef.current : undefined)
 
-					requestFrameRef.current({ draw: true, scroll: true })
+					// What the view shows changed, not the caret (an edit reports a selection too): the pages stay where they are.
+					requestFrameRef.current({ draw: true, scroll: event.type !== "document" })
 				}
 			}),
 		[editor]
@@ -862,6 +903,11 @@ export function DocxEditor(props: DocxEditorProps) {
 		revealRef.current = false
 
 		if (!onContent(event)) return
+
+		sideways.press(event.pointerId)
+
+		// Control+click on a Mac is the secondary click: the context menu's, which keeps the selection it is in.
+		if (props.apple === true && event.pointerType === "mouse" && event.ctrlKey) return
 
 		if (event.pointerType === "touch") {
 			// Touch scrolls; a tap places the caret, a long press selects the word.
