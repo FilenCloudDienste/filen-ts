@@ -363,10 +363,11 @@ function noteAsItWas(deck: Deck, held: string): void {
 }
 
 // The relationship (of a slide) a package data part's dsp:dataModelExt names its drawing by, as a save wrote it: a slide
-// that comes to name that data again (a redo after an undo-all) relates the drawing under that id.
-const packageDrawingRels = new WeakMap<Deck, Map<string, string>>()
+// that comes to name that data again (a redo after an undo-all) relates the drawing under that id. `drawing`: the part it
+// named in the file a save made.
+const packageDrawingRels = new WeakMap<Deck, Map<string, { readonly relId: string; readonly drawing?: string }>>()
 
-export function notePackageDrawingRel(deck: Deck, data: string, relId: string): void {
+export function notePackageDrawingRel(deck: Deck, data: string, relId: string, drawing?: string): void {
 	let map = packageDrawingRels.get(deck)
 
 	if (map === undefined) {
@@ -374,11 +375,18 @@ export function notePackageDrawingRel(deck: Deck, data: string, relId: string): 
 		packageDrawingRels.set(deck, map)
 	}
 
-	map.set(data.toLowerCase(), relId)
+	const known = map.get(data.toLowerCase())
+	const part = drawing ?? (known?.relId === relId ? known.drawing : undefined)
+
+	map.set(data.toLowerCase(), { relId, ...(part === undefined ? {} : { drawing: part }) })
 }
 
 export function packageDrawingRel(deck: Deck, data: string): string | undefined {
-	return packageDrawingRels.get(deck)?.get(data.toLowerCase())
+	return packageDrawingRels.get(deck)?.get(data.toLowerCase())?.relId
+}
+
+export function packageDrawingPart(deck: Deck, data: string): string | undefined {
+	return packageDrawingRels.get(deck)?.get(data.toLowerCase())?.drawing
 }
 
 // The frames (by object: an edit makes a new one; a copied slide's writer may emit a copy of the shape) a save's
@@ -604,6 +612,10 @@ function editing(deck: Deck, target: ShapeRef, context: ApplyContext): Editing |
 	return { reading, ...found, data, back, owner }
 }
 
+// The names the parts an edit made were held under, by the op as applied: a redo of it holds them under the same ones, which
+// a paste redone after it names too.
+const heldBy = new WeakMap<object, readonly string[]>()
+
 // An edit of the data part: the frame names the new data with no drawing.
 function editData(
 	deck: Deck,
@@ -620,7 +632,7 @@ function editData(
 	if (isRefused(result)) return result
 	if (result.kind === "unchanged") return { kind: "applied", inverse: NO_INVERSE, op }
 
-	const name = hold(at.reading, result.bytes)
+	const name = hold(at.reading, result.bytes, heldBy.get(op)?.[0])
 
 	if (isRefused(name)) return name
 
@@ -632,6 +644,8 @@ function editData(
 	setFrame(deck, at.reading, at.node, at.shape, { ...rest, data: name })
 
 	const applied = op.kind === "addNode" && result.id !== undefined && op.id !== result.id ? { ...op, id: result.id } : op
+
+	heldBy.set(applied, [name])
 
 	return { kind: "applied", inverse: inverseOf(op.target, at.back), op: applied }
 }
@@ -663,7 +677,8 @@ function setDefinition(
 	if (isRefused(result)) return result
 	if (result.kind === "unchanged") return { kind: "applied", inverse: NO_INVERSE, op }
 
-	const dataName = hold(at.reading, result.bytes)
+	const [heldData, heldDefinition] = heldBy.get(op) ?? []
+	const dataName = hold(at.reading, result.bytes, heldData)
 
 	if (isRefused(dataName)) return dataName
 
@@ -672,7 +687,10 @@ function setDefinition(
 
 	const { drawing: _drawing, ...rest } = at.frame
 	// A definition of the deck's own is named where it is; one of the gallery is held.
-	setFrame(deck, at.reading, at.node, at.shape, { ...rest, data: dataName, [kind]: found.part ?? at.reading.holdDiagram(found.document) })
+	const definitionName = found.part ?? at.reading.holdDiagram(found.document, heldDefinition)
+
+	setFrame(deck, at.reading, at.node, at.shape, { ...rest, data: dataName, [kind]: definitionName })
+	heldBy.set(op, isRawPart(definitionName) ? [dataName, definitionName] : [dataName])
 
 	return { kind: "applied", inverse: inverseOf(op.target, at.back), op }
 }
@@ -761,7 +779,7 @@ function setPicture(deck: Deck, op: SmartArtSetPicture, context: ApplyContext): 
 	if (isRefused(result)) return result
 	if (result.kind === "unchanged") return { kind: "applied", inverse: NO_INVERSE, op }
 
-	const name = hold(reading, result.bytes)
+	const name = hold(reading, result.bytes, heldBy.get(op)?.[0])
 
 	if (isRefused(name)) return name
 
@@ -769,7 +787,11 @@ function setPicture(deck: Deck, op: SmartArtSetPicture, context: ApplyContext): 
 
 	setFrame(deck, reading, found.node, found.shape, { ...rest, data: name })
 
-	return { kind: "applied", inverse: inverseOf(op.target, back), op: { ...op, inserted } }
+	const applied = { ...op, inserted }
+
+	heldBy.set(applied, [name])
+
+	return { kind: "applied", inverse: inverseOf(op.target, back), op: applied }
 }
 
 // A package data part's bytes as they were before a save rewrote it, held. With its drawing back too, the data keeps its

@@ -19,6 +19,7 @@ import {
 } from "../../opc/index"
 import { PresentationError, refused, type Refused } from "../../presentation/model"
 import { decodeUtf8 } from "../../xml/index"
+import { droppedRelationshipIds, heldRelationshipIds } from "./parts"
 import { spliceSnapshot, type SpliceSnapshot } from "./splice"
 import type { PptxSaveInput, PptxSaveOptions, PptxSaveOutcome, PptxSnapshot, SavePptx, SpliceWriter } from "./types"
 import { FinalPackage, verifyFinal } from "./verify"
@@ -291,8 +292,20 @@ export async function writeSnapshot(snapshot: PptxSnapshot, sink: ByteSink, opti
 	}
 }
 
+// The snapshot, its gate told the relationship ids the deck's saves let go of or hold.
+async function snapshotOf(input: PptxSaveInput): Promise<SpliceSnapshot | Refused> {
+	const snapshot = await spliceSnapshot(input)
+
+	if (isRefused(snapshot)) return snapshot
+
+	const known = (part: string): ReadonlySet<string> =>
+		new Set([...droppedRelationshipIds(input.deck, part), ...heldRelationshipIds(input.deck, part)])
+
+	return { ...snapshot, expectation: { ...snapshot.expectation, known } }
+}
+
 export const pptxSpliceWriter: SpliceWriter = {
-	snapshot: input => spliceSnapshot(input),
+	snapshot: input => snapshotOf(input),
 	write: (snapshot, sink, options) => writeSnapshot(snapshot, sink, options)
 }
 
@@ -300,7 +313,7 @@ export const pptxSpliceWriter: SpliceWriter = {
 export const savePptx: SavePptx = async (input: PptxSaveInput, sink: ByteSink, options: PptxSaveOptions) => {
 	if (input.changes.empty) return { kind: "unchanged" }
 
-	const snapshot = await spliceSnapshot(input)
+	const snapshot = await snapshotOf(input)
 
 	if (isRefused(snapshot)) return snapshot
 

@@ -83,7 +83,15 @@ const SCHEME_SLOTS: ReadonlySet<string> = new Set([
 	"folHlink"
 ])
 
-const DECORATIVE_EXT = "{C183D7F6-B498-43B3-948B-1728B52AA6E4}"
+export const DECORATIVE_EXT = "{C183D7F6-B498-43B3-948B-1728B52AA6E4}"
+
+// Whether a p:cNvPr marks its shape as decorative (adec:decorative, in its extension list).
+export function readDecorative(r: PartReader, cNvPr: number): boolean {
+	for (const ext of r.children(r.child(cNvPr, G.A, "extLst"), G.A, "ext"))
+		if (r.attr(ext, "uri") === DECORATIVE_EXT) return r.bool(r.child(ext, G.Adec, "decorative"), "val") ?? false
+
+	return false
+}
 
 const GRAPHIC_TABLE = "http://schemas.openxmlformats.org/drawingml/2006/table"
 const GRAPHIC_TABLE_STRICT = "http://purl.oclc.org/ooxml/drawingml/table"
@@ -465,7 +473,7 @@ class ShapeReader {
 		const nvPr = r.child(nv, nvGroup, "nvPr")
 		const descr = r.attr(cNvPr, "descr")
 		const title = r.attr(cNvPr, "title")
-		const decorative = this.decorative(cNvPr)
+		const decorative = readDecorative(r, cNvPr)
 		const ph = placeholderOf(r, nvPr)
 		const xfrm = readXfrm(r, xfrmNode)
 		const click = r.child(cNvPr, G.A, "hlinkClick")
@@ -525,16 +533,6 @@ class ShapeReader {
 		}
 
 		return shape
-	}
-
-	private decorative(cNvPr: number): boolean {
-		const r = this.context.reader
-
-		for (const ext of r.children(r.child(cNvPr, G.A, "extLst"), G.A, "ext")) {
-			if (r.attr(ext, "uri") === DECORATIVE_EXT) return r.bool(r.child(ext, G.Adec, "decorative"), "val") ?? false
-		}
-
-		return false
 	}
 
 	private frame(node: number): FrameRef {

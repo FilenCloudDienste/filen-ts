@@ -1,6 +1,6 @@
 import { OpcPackage, partKey, PRESENTATION_ZIP_LIMITS, type ByteSource, type Slicing } from "../../../core/opc/index"
 import { PresentationError, type Deck, type ShapeNode, type SlideRef } from "../../../core/presentation/model"
-import { isRawPart, RAW_PART_PREFIX, restoredParts, type DeckOp } from "../../../core/presentation/edit/ops"
+import { heldNamesIn, isRawPart, RAW_PART_PREFIX, restoredParts, type DeckOp } from "../../../core/presentation/edit/ops"
 import { isHeldChart } from "../../../core/presentation/edit/apply/chart"
 import { sameBytes } from "../../../core/docx/write/bytes"
 import { rebaseOdpDeck } from "../../../core/odp/write/rebase"
@@ -19,6 +19,7 @@ import {
 import { heldOdpMedia, heldOdpObject, odpSpliceWriter } from "../../../core/odp/write/save"
 import type { OdpSaveSource } from "../../../core/odp/write/splice"
 import { checkDiagramDrawings, gateSnapshot, pptxSpliceWriter, sourceDiagramDamage } from "../../../core/pptx/write/save"
+import { releasedMediaBytes } from "../../../core/pptx/write/parts"
 import type { PptxSpliceSource } from "../../../core/pptx/write/splice"
 import { DIAGRAM_CONTENT_TYPES } from "../../../core/smartart/edit"
 import { decodeUtf8, parseXml, type XmlDocument } from "../../../core/xml/index"
@@ -148,7 +149,7 @@ export async function rebasePptx(
 
 	const shapes = diagramShapes(session)
 	const onAdded = addedDiagrams(
-		session.deck,
+		session,
 		plan.added.map(({ ref }) => ref)
 	)
 
@@ -312,6 +313,8 @@ async function insertedDiagrams(
 		const written = rewritten.get(partKey(node.part))
 		const slideWritten = writtenParts.has(partKey(node.part))
 		const inserted: { readonly shape: ShapeNode; readonly before: ShapeNode["frame"] }[] = []
+		// Diagrams edited since the save that wrote them began: the drawing their data named goes with it for the undo.
+		const edited: ShapeNode[] = []
 		const visit = (shapes: readonly ShapeNode[], depth: number): void => {
 			for (const shape of shapes) {
 				// An inserted diagram, or one whose held parts this save wrote (the frame as the writer saw it: an edit
@@ -328,13 +331,14 @@ async function insertedDiagrams(
 							(shape.src === undefined || slideWritten))
 				)
 					inserted.push({ shape, before: frame })
+				else if (frame?.kind === "smartart" && slideWritten && !inSnapshot(seen, frame)) edited.push(shape)
 				if (shape.children !== undefined && depth < 64) visit(shape.children, depth + 1)
 			}
 		}
 
 		visit(node.shapes, 0)
 
-		if (inserted.length === 0) continue
+		if (inserted.length === 0 && edited.length === 0) continue
 
 		// A slide the save did not rewrite (its diagram's parts written in place) as the package has it.
 		const slideName = node.part.replace(/^\/+/u, "")
@@ -346,14 +350,25 @@ async function insertedDiagrams(
 		const relationships = await opc.relationships(node.part.replace(/^\/+/u, ""))
 		const frames = graphicFramesById(document)
 
+		const target = (id: string | undefined): string | undefined => {
+			const name = id === undefined ? undefined : relationships.byId(id)?.partName
+
+			return name === undefined ? undefined : `/${name.replace(/^\/+/u, "")}`
+		}
+
+		for (const shape of edited) {
+			const element = frames.get(String(shape.id))
+			const data = element === undefined ? undefined : target(diagramRelIds(document, element)?.dm)
+			const relId = data === undefined || !opc.has(data.slice(1)) ? undefined : diagramDrawingRelId(await opc.xml(data.slice(1)))
+			const drawing = target(relId)
+
+			if (data !== undefined && relId !== undefined && drawing !== undefined && opc.has(drawing.slice(1)))
+				binds.push(() => notePackageDrawingRel(deck, data, relId, drawing))
+		}
+
 		for (const { shape, before } of inserted) {
 			const element = frames.get(String(shape.id))
 			const ids = element === undefined ? undefined : diagramRelIds(document, element)
-			const target = (id: string | undefined): string | undefined => {
-				const name = id === undefined ? undefined : relationships.byId(id)?.partName
-
-				return name === undefined ? undefined : `/${name.replace(/^\/+/u, "")}`
-			}
 			const data = target(ids?.dm)
 
 			if (element === undefined || ids === undefined || data === undefined) continue
@@ -382,7 +397,7 @@ async function insertedDiagrams(
 
 				shape.frame = frame
 
-				if (relId !== undefined && frame.drawing !== undefined) notePackageDrawingRel(deck, data, relId)
+				if (relId !== undefined && frame.drawing !== undefined) notePackageDrawingRel(deck, data, relId, frame.drawing)
 
 				if (before?.kind === "smartart") {
 					held.push(...heldNames(before))
@@ -492,14 +507,22 @@ function diagramShapes(session: EngineSession): Map<ShapeNode, HeldDiagramPart |
 	return out
 }
 
-// The diagrams on the slides a save added that read from the file from its landing on: one written with an edit undone
-// since (its data in a part of another name) names a part no save wrote and nothing else holds.
-function addedDiagrams(deck: Deck, added: readonly SlideRef[]): Set<ShapeNode> {
+// The diagrams on the slides a save added that read from the file from its landing on, and those deleted from them that an
+// undo puts back and no save let go of: one written with an edit undone since, or deleted since (its data in a part of
+// another name), names a part no save wrote and nothing else holds.
+function addedDiagrams({ deck }: EngineSession, added: readonly SlideRef[]): Set<ShapeNode> {
 	const out = new Set<ShapeNode>()
-	const visit = (shapes: readonly ShapeNode[], from: string, depth: number): void => {
+	const visit = (shapes: readonly ShapeNode[], from: string, depth: number, deleted = false): void => {
 		for (const shape of shapes) {
-			if (shape.frame?.kind === "smartart" && shape.src?.part === from) out.add(shape)
-			if (shape.children !== undefined && depth < 256) visit(shape.children, from, depth + 1)
+			const { frame } = shape
+
+			if (
+				frame?.kind === "smartart" &&
+				shape.src?.part === from &&
+				(!deleted || (!isRawPart(frame.data) && releasedMediaBytes(deck, frame.data) === undefined))
+			)
+				out.add(shape)
+			if (shape.children !== undefined && depth < 256) visit(shape.children, from, depth + 1, deleted)
 		}
 	}
 
@@ -509,29 +532,16 @@ function addedDiagrams(deck: Deck, added: readonly SlideRef[]): Set<ShapeNode> {
 		if (node?.src !== undefined) visit(node.shapes, node.src.part, 0)
 	}
 
-	return out
-}
+	const restored = (op: DeckOp): void => {
+		if (op.family === "batch") op.ops.forEach(restored)
+		else if (op.family === "shape" && op.kind === "insert" && added.includes(op.slide)) {
+			const from = deck.nodes.get(op.slide)?.src?.part
 
-// The "raw:" names anywhere in `values` (the history's ops and inverses: frames and sources they hold).
-function heldNamesIn(values: readonly unknown[]): Set<string> {
-	const out = new Set<string>()
-	const seen = new WeakSet<object>()
-	const visit = (value: unknown, depth: number): void => {
-		if (typeof value === "string") {
-			if (isRawPart(value)) out.add(value)
-
-			return
+			if (from !== undefined) visit([op.shape], from, 0, true)
 		}
-
-		if (typeof value !== "object" || value === null || depth > 256 || ArrayBuffer.isView(value) || seen.has(value)) return
-
-		seen.add(value)
-
-		for (const item of Array.isArray(value) ? value : value instanceof Map ? [...value.values()] : Object.values(value))
-			visit(item, depth + 1)
 	}
 
-	for (const value of values) visit(value, 0)
+	if (added.length > 0) for (const step of saveHistoryOf(deck)?.steps?.steps() ?? []) step.inverse.ops.forEach(restored)
 
 	return out
 }

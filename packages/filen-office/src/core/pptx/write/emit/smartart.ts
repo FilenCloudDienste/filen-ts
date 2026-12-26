@@ -11,6 +11,7 @@ import {
 	diagramDataAsItWas,
 	diagramOwnerTargets,
 	diagramPicture,
+	packageDrawingPart,
 	packageDrawingRel
 } from "../../../presentation/edit/apply/smartart"
 import {
@@ -356,6 +357,22 @@ function addDrawing(
 	return pictures === undefined ? undefined : addHeld(context, "drawing", document.bytes, pictures, relId)
 }
 
+// A drawing part the package lacks (a save left its slide out, which an undo put back) written again under relationship
+// `relId` from the bytes held for it: false when it cannot be, true for one the package has.
+function writtenAgain(context: EmitContext, drawing: string, relId: string): boolean {
+	if (context.parts.has?.(drawing) !== false) return true
+
+	const held = heldPartBytes(context.deck, drawing)
+
+	if (held === undefined) return false
+
+	try {
+		return addDrawing(context, drawing, parseXml(held.bytes), relId)?.rId === relId
+	} catch {
+		return false
+	}
+}
+
 // Held data as it was (apply/smartart.ts diagramDataAsItWas: an undo's after a save rewrote the parts, a duplicated
 // slide's copy) goes into the slide's own data part as it is, and the drawing it names into the part its relationship
 // names (or under that id, where the slide has none now). Data with pictures goes only into a part whose relationships
@@ -411,7 +428,9 @@ function writeAsItWas(
 			if (sharedElsewhere(context, shape, target) || !replaceOwn(context, target, held.bytes)) return undefined
 		} else if (addDrawing(context, drawing, held, relId)?.rId !== relId) return undefined
 	} else if (target === undefined) {
-		if (parts.relateWithId?.(drawing, RELATIONSHIP_TYPES.diagramDrawing, relId) !== true) return undefined
+		if (!writtenAgain(context, drawing, relId)) return undefined
+		if (drawingTarget(context, relId) === undefined && parts.relateWithId?.(drawing, RELATIONSHIP_TYPES.diagramDrawing, relId) !== true)
+			return undefined
 	} else if (!isNamed(context, target, drawing)) return undefined
 
 	return replaceOwn(context, own.part, document.bytes) ? { data: own.rId, drawing: relId } : undefined
@@ -505,6 +524,29 @@ function writeParts(context: EmitContext, shape: ShapeNode, frame: DiagramFrame,
 
 				if (!related) {
 					const copied = writeDataCopy(context, shape, frame, part, target)
+
+					if (isRefused(copied)) return copied
+
+					relating.letGo?.(part)
+					ids.data = copied.data
+					drawing = copied.drawing
+
+					continue
+				}
+			}
+
+			// The frame was edited before the save that first related its drawing landed: that drawing again, or the data
+			// without one where it left the package.
+			if (role === "data" && frame.drawing === undefined && drawing !== undefined && drawingTarget(context, drawing) === undefined) {
+				const target = packageDrawingPart(context.deck, part)
+				const relating = context.parts as PartsApi & Partial<RelatingWithId>
+
+				if (
+					target !== undefined &&
+					(relating.has?.(target) !== true ||
+						relating.relateWithId?.(target, RELATIONSHIP_TYPES.diagramDrawing, drawing) !== true)
+				) {
+					const copied = writeDataCopy(context, shape, frame, part, undefined)
 
 					if (isRefused(copied)) return copied
 
@@ -787,8 +829,14 @@ function emitDiagram(context: EmitContext, shape: ShapeNode): EmitResult {
 }
 
 // A copy of package data part `part` for a slide that holds the id its drawing relationship has for another part: the
-// copy names `drawing` by a relationship of its own; data with pictures of its own relates them itself.
-function writeDataCopy(context: EmitContext, shape: ShapeNode, frame: DiagramFrame, part: string, drawing: string): DataWritten | Refused {
+// copy names `drawing` (none: no drawing) by a relationship of its own; data with pictures of its own relates them itself.
+function writeDataCopy(
+	context: EmitContext,
+	shape: ShapeNode,
+	frame: DiagramFrame,
+	part: string,
+	drawing: string | undefined
+): DataWritten | Refused {
 	const data = packageDiagramData(context.deck, part)
 
 	if (data === undefined) return refused("failed", `the diagram data ${part} names a relationship this slide holds for another part`)
@@ -809,7 +857,7 @@ function writeDataCopy(context: EmitContext, shape: ShapeNode, frame: DiagramFra
 		return writePictureData(context, shape, frame, own)
 	}
 
-	const drawingId = context.parts.relate(drawing, RELATIONSHIP_TYPES.diagramDrawing)
+	const drawingId = drawing === undefined ? undefined : context.parts.relate(drawing, RELATIONSHIP_TYPES.diagramDrawing)
 
 	return {
 		data: context.parts.addPart(KINDS.data, withDrawingReference(data.document, drawingId), DIAGRAM_CONTENT_TYPES.data).rId,

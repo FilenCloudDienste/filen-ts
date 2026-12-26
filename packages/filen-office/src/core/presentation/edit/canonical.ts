@@ -58,7 +58,10 @@ function prefixList(ns: Namespaces, node: number, value: string): string {
 		.join(" ")
 }
 
-function attributesOf(document: XmlDocument, ns: Namespaces, node: number): string {
+// What an attribute's value compares as (`name`: "{namespace}local"), where a caller reads it another way.
+export type AttributeReading = (node: number, name: string, value: string) => string
+
+function attributesOf(document: XmlDocument, ns: Namespaces, node: number, reading?: AttributeReading): string {
 	const out: string[] = []
 
 	for (const attribute of document.attributes(node)) {
@@ -70,18 +73,18 @@ function attributesOf(document: XmlDocument, ns: Namespaces, node: number): stri
 		const local = name.slice(name.indexOf(":") + 1)
 		const value = key.startsWith(`{${MC}}`) && MC_PREFIX_LISTS.has(local) ? prefixList(ns, node, attribute.value) : attribute.value
 
-		out.push(`${key}=${JSON.stringify(value)}`)
+		out.push(`${key}=${JSON.stringify(reading === undefined ? value : reading(node, key, value))}`)
 	}
 
 	return out.sort().join(" ")
 }
 
-function write(document: XmlDocument, ns: Namespaces, node: number, out: string[]): void {
+function write(document: XmlDocument, ns: Namespaces, node: number, out: string[], reading?: AttributeReading): void {
 	const elementUri = ns.elementUri(node) ?? ""
 
 	out.push(`<{${elementUri}}${document.localName(node)}`)
 
-	const attributes = attributesOf(document, ns, node)
+	const attributes = attributesOf(document, ns, node, reading)
 
 	if (attributes !== "") out.push(" ", attributes)
 
@@ -98,7 +101,7 @@ function write(document: XmlDocument, ns: Namespaces, node: number, out: string[
 					text = ""
 				}
 
-				write(document, ns, child, out)
+				write(document, ns, child, out, reading)
 				break
 			case NodeKind.Text:
 			case NodeKind.CData:
@@ -115,10 +118,10 @@ function write(document: XmlDocument, ns: Namespaces, node: number, out: string[
 }
 
 // The canonical form of an element and its subtree.
-export function canonicalXml(document: XmlDocument, node: number): string {
+export function canonicalXml(document: XmlDocument, node: number, reading?: AttributeReading): string {
 	const out: string[] = []
 
-	write(document, namespacesOf(document), node, out)
+	write(document, namespacesOf(document), node, out, reading)
 
 	return out.join("")
 }

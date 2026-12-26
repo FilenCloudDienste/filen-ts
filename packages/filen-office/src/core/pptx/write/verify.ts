@@ -374,6 +374,10 @@ export class FinalPackage {
 		return this.base.has(name)
 	}
 
+	readBase(name: string): Promise<Uint8Array> {
+		return this.base.read(name)
+	}
+
 	baseRelationships(source: string): Promise<Relationships> {
 		return this.isSource(source) ? this.base.relationships(source) : Promise.resolve(new Relationships([]))
 	}
@@ -583,6 +587,9 @@ export interface GateExpectation {
 	// The relationship ids each new part's markup came with (a copy's, a restored part's), by part key: an id its
 	// markup names that the source already lacked is the source's, not this save's.
 	readonly seeded?: ReadonlyMap<string, readonly string[]>
+	// The relationship ids of a part the session's saves let go of or hold for an undo: one its markup names again without
+	// a relationship is this save's, though the package's part lacks it too.
+	readonly known?: (part: string) => ReadonlySet<string>
 }
 
 const RELATIONSHIP_NAMESPACES: ReadonlySet<string> = new Set([
@@ -729,13 +736,17 @@ export async function verifyFinal(final: FinalPackage, expectation: GateExpectat
 
 		if (missing.length === 0) continue
 
-		// Ids the part's source already lacked are its own (a damaged package); a part written whole has no source.
+		// Ids the part's source already lacked are its own (a damaged package), except one a save of this session let go of or
+		// holds there that the source's markup does not name: that one is refused. A part written whole has no source.
 		const sourceIds = final.baseHas(name)
 			? new Set((await final.baseRelationships(name)).all.map(relationship => relationship.id))
 			: expectation.seeded?.has(name) === true
 				? new Set(expectation.seeded.get(name))
 				: undefined
-		const dropped = missing.find(id => sourceIds === undefined || sourceIds.has(id))
+		const known = final.baseHas(name) ? expectation.known?.(name) : undefined
+		const again = missing.filter(id => known?.has(id) === true)
+		const own = again.length === 0 ? undefined : markupIds(parseXml(await final.readBase(name)))
+		const dropped = missing.find(id => sourceIds === undefined || sourceIds.has(id) || (again.includes(id) && own?.has(id) === false))
 
 		if (dropped !== undefined) return refused("proofFailed", `/${name} names the relationship ${dropped}, which it does not have`)
 	}

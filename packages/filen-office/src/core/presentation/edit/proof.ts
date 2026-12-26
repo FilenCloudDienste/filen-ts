@@ -3,8 +3,9 @@ import { emitFamilyOf, emitPptx } from "../../pptx/write/emit"
 import type { EmitRequest, EmitResult, PartsApi, PptxEmitContext } from "../../pptx/write/types"
 import { encodeUtf8, NodeKind, XmlError, type XmlDocument } from "../../xml/index"
 import { PresentationError, type Deck, type LockReason, type ShapeNode, type SlideNode, type SlideRef } from "../model"
+import { isHeldChart } from "./apply/chart"
 import { isRawPart, type DeckOpFamily } from "./ops"
-import { canonicalXml, inheritedDeclarations, parseInScope } from "./canonical"
+import { canonicalXml, inheritedDeclarations, parseInScope, type AttributeReading } from "./canonical"
 
 // Proof gate 1: before the first edit on a slide, every source shape of it is written by the emitters as if it
 // were dirty and the markup compared with its source at XML-meaning level (canonical.ts). A shape that does not
@@ -175,6 +176,25 @@ export function xfrmProves(document: XmlDocument, element: number): boolean {
 	return childElements(document, xfrm).every(child => XFRM_CHILDREN.has(document.localName(child)))
 }
 
+const LINKS: ReadonlySet<string> = new Set(["hlinkClick", "hlinkHover", "hlinkMouseOver"])
+const RELATIONSHIP_ID =
+	/^\{http:\/\/(?:schemas\.openxmlformats\.org\/officeDocument\/2006|purl\.oclc\.org\/ooxml\/officeDocument)\/relationships\}id$/u
+// An empty relationship id in canonical markup: without one, reading the source's untargeted links as empty matches nothing.
+const EMPTY_ID = '}id=""'
+const UNTARGETED = /^\s*ppaction:\/\/(?:hlinkshowjump|customshow|media)(?:\?|\s*$)/iu
+
+// A link whose action needs no target (a jump within the show, a custom show, the shape's media) naming a relationship the
+// part does not have reads as one naming none, as the emitters write it.
+function untargeted(document: XmlDocument, relationships: Relationships): AttributeReading {
+	return (node, name, value) =>
+		RELATIONSHIP_ID.test(name) &&
+		LINKS.has(document.localName(node)) &&
+		relationships.byId(value) === undefined &&
+		UNTARGETED.test(document.attribute(node, "action") ?? "")
+			? ""
+			: value
+}
+
 // The emitters' proof: an unedited shape written whole compares equal to its source by meaning.
 export const emitterProof: ShapeProof = {
 	check(input, shape) {
@@ -223,7 +243,16 @@ export const emitterProof: ShapeProof = {
 		try {
 			const parsed = parseInScope(markupBytes(result, input.document), inheritedDeclarations(input.document, src.node))
 
-			if (parsed.node >= 0 && canonicalXml(parsed.document, parsed.node) === canonicalXml(input.document, src.node)) return undefined
+			if (parsed.node >= 0) {
+				const written = canonicalXml(parsed.document, parsed.node)
+
+				if (
+					written === canonicalXml(input.document, src.node) ||
+					(written.includes(EMPTY_ID) &&
+						written === canonicalXml(input.document, src.node, untargeted(input.document, input.relationships)))
+				)
+					return undefined
+			}
 
 			failure(`differs ${input.document.localName(src.node)}`)
 		} catch (error) {
@@ -249,9 +278,21 @@ function walk(shapes: readonly ShapeNode[], visit: (shape: ShapeNode) => void): 
 	}
 }
 
-// Whether a member of a group, at any depth, reads from markup an undo held: the group's source is not what it holds.
+// Whether a member of a group, at any depth, reads from markup an undo held, or shows parts the session holds: the
+// group's source is not what it holds.
 function holdsHeldMember(shape: ShapeNode): boolean {
-	return (shape.children ?? []).some(child => (child.src !== undefined && isRawPart(child.src.part)) || holdsHeldMember(child))
+	return (shape.children ?? []).some(
+		child => (child.src !== undefined && isRawPart(child.src.part)) || showsHeldParts(child) || holdsHeldMember(child)
+	)
+}
+
+// Whether a frame shows a chart or a diagram the session holds (an edit's, or one an undo put back while the save that
+// first writes it was on its way): not its source's, the next save writes it.
+function showsHeldParts({ frame }: ShapeNode): boolean {
+	return (
+		(frame?.kind === "chart" && isHeldChart(frame.part)) ||
+		(frame?.kind === "smartart" && [frame.data, frame.layout, frame.style, frame.colors].some(isRawPart))
+	)
 }
 
 // Proves every shape of a slide once, locking the ones that fail. Shapes the reader locked already
@@ -281,7 +322,10 @@ export function proveSlide(input: ProofInput, proof: ShapeProof = emitterProof):
 				// A group is proved with its members: one with an edited member, or one that reads from held markup, is not, its others
 				// each on their own.
 				const mixed = !insideProved && (holdsEdited(shape) || holdsHeldMember(shape))
-				const reason = insideProved || mixed || input.edited?.has(shape.id) === true ? undefined : proof.check(input, shape)
+				const reason =
+					insideProved || mixed || input.edited?.has(shape.id) === true || showsHeldParts(shape)
+						? undefined
+						: proof.check(input, shape)
 
 				if (reason !== undefined) {
 					shape.lock = reason

@@ -105,6 +105,8 @@ export function resolvePath(document: XmlDocument, path: readonly PathStep[] | u
 		const { id, name, shape } = path[k] as PathStep
 		const twin = shape === undefined ? undefined : counterparts(shape.document, document, `${name} ${String(id)}`)?.get(shape.node)
 
+		// What it held may be there without it (a group ungrouped).
+		if (twin === NO_TWIN) return movedShape(document, path, k + 1)
 		if (twin !== undefined) return below(document, twin, path.slice(k + 1)) ?? movedShape(document, path, k + 1)
 	}
 
@@ -174,8 +176,10 @@ function movedShape(document: XmlDocument, path: readonly PathStep[], first = 0)
 
 // The shapes `key` names in one document and in one written from it, by their elements, where either has several (a source
 // may repeat an id): those that hold the most of the same markup go together, of equal ones those next in order. One left
-// over has none. A shape in an mc:AlternateContent goes with its wrapper.
+// over has none (NO_TWIN). A shape in an mc:AlternateContent goes with its wrapper.
 const twins = new WeakMap<XmlDocument, WeakMap<XmlDocument, Map<string, ReadonlyMap<number, number>>>>()
+
+const NO_TWIN = -1
 
 // More of them to compare than this are taken in their order.
 const MAX_COMPARED = 200
@@ -266,6 +270,8 @@ function paired(from: XmlDocument, own: readonly number[], to: XmlDocument, writ
 		pairs.set(node, other)
 		taken.add(other)
 	}
+
+	for (const node of own) if (!pairs.has(node)) pairs.set(node, NO_TWIN)
 
 	return pairs
 }

@@ -1,17 +1,17 @@
 import { describe, expect, it } from "vitest"
-import { importSlidesOp } from "../core/presentation/edit/clip"
+import { importSlidesOp, pasteSlidesOps } from "../core/presentation/edit/clip"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import type { ShapeNode, SlideNode, SlideRef, Xfrm } from "../core/presentation/model"
-import { clipSlides } from "../dom/presentation/engine/clip"
+import { clip, clipSlides } from "../dom/presentation/engine/clip"
 import { review } from "../dom/presentation/engine/review"
 import { smartartCapability } from "../dom/presentation/engine/smartart"
 import { viewCapability } from "../dom/presentation/engine/view"
 import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
-import { png } from "./presentationObjectsFixtures"
+import { image, png } from "./presentationObjectsFixtures"
 import { diagramData, diagramFrame, DML, DRAWING, MS_2007, OFFICE, RELS } from "./presentationPartFixtures"
 import { partsOf, text as decoded } from "./pptxWriteFixtures"
-import { frameIn, written } from "./smartartDriveFixtures"
+import { diagramRenderer, frameIn, written } from "./smartartDriveFixtures"
 
 // A diagram a redo or an undo puts back once a save has let its parts go: it has the text it had at that step, in the
 // text pane, on the slide and in the next file.
@@ -27,6 +27,32 @@ const DECK = buildPptx({
 
 const definition = (root: string): string => `<dgm:${root} xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"/>`
 
+// Its one node holds a picture: without it, a save writes the data to a part of another name.
+const PICTURED_DECK = buildPptx({
+	slides: [
+		{
+			shapes: sp(2, "Title 1", 'type="title"', "", body(para("Title"))) + diagramFrame(5, 20),
+			rels: [
+				["rId20", "diagramData", "../diagrams/data1.xml"],
+				["rId21", "diagramLayout", "../diagrams/layout1.xml"],
+				["rId22", "diagramQuickStyle", "../diagrams/quickStyle1.xml"],
+				["rId23", "diagramColors", "../diagrams/colors1.xml"],
+				["rId24", `${MS_2007}/diagramDrawing`, "../diagrams/drawing1.xml"]
+			]
+		}
+	],
+	defaults: '<Default Extension="png" ContentType="image/png"/>',
+	parts: {
+		"ppt/diagrams/data1.xml": { data: diagramData("Pictured", "rId24"), type: `${DML}.diagramData+xml` },
+		"ppt/diagrams/_rels/data1.xml.rels": RELS(["rId1", `${OFFICE}/image`, "../media/image5.png"]),
+		"ppt/diagrams/layout1.xml": { data: definition("layoutDef"), type: `${DML}.diagramLayout+xml` },
+		"ppt/diagrams/quickStyle1.xml": { data: definition("styleDef"), type: `${DML}.diagramStyle+xml` },
+		"ppt/diagrams/colors1.xml": { data: definition("colorsDef"), type: `${DML}.diagramColors+xml` },
+		"ppt/diagrams/drawing1.xml": { data: DRAWING, type: "application/vnd.ms-office.drawingml.diagramDrawing+xml" },
+		"ppt/media/image5.png": { data: png(3, 2) }
+	}
+})
+
 async function opened(bytes: Uint8Array): Promise<{ readonly d: Drive; readonly slide: SlideRef }> {
 	const d = await driveSession(bytes, "pptx")
 
@@ -39,13 +65,13 @@ async function run(d: Drive, op: DeckOp): Promise<void> {
 	expect(await d.command(op)).toMatchObject({ ok: true })
 }
 
-const insert = (d: Drive, slide: SlideRef): Promise<void> =>
+const insert = (d: Drive, slide: SlideRef, layout = "process-basic"): Promise<void> =>
 	run(d, {
 		family: "smartart",
 		kind: "insert",
 		slide,
 		shape: { id: 0, name: "Diagram", hidden: false, kind: "frame", xfrm: BOX } as ShapeNode,
-		layout: { uniqueId: "urn:filen:smartart:layout:process-basic", source: "gallery" },
+		layout: { uniqueId: `urn:filen:smartart:layout:${layout}`, source: "gallery" },
 		texts: ["Alpha", "Beta"]
 	})
 
@@ -176,32 +202,6 @@ describe("a diagram whose slide's delete is undone while the save of that delete
 })
 
 describe("a diagram on a slide of another deck, edited before its first save", () => {
-	// Its one node holds a picture: without it, a save writes the data to a part of another name.
-	const PICTURED = buildPptx({
-		slides: [
-			{
-				shapes: sp(2, "Title 1", 'type="title"', "", body(para("Title"))) + diagramFrame(5, 20),
-				rels: [
-					["rId20", "diagramData", "../diagrams/data1.xml"],
-					["rId21", "diagramLayout", "../diagrams/layout1.xml"],
-					["rId22", "diagramQuickStyle", "../diagrams/quickStyle1.xml"],
-					["rId23", "diagramColors", "../diagrams/colors1.xml"],
-					["rId24", `${MS_2007}/diagramDrawing`, "../diagrams/drawing1.xml"]
-				]
-			}
-		],
-		defaults: '<Default Extension="png" ContentType="image/png"/>',
-		parts: {
-			"ppt/diagrams/data1.xml": { data: diagramData("Pictured", "rId24"), type: `${DML}.diagramData+xml` },
-			"ppt/diagrams/_rels/data1.xml.rels": RELS(["rId1", `${OFFICE}/image`, "../media/image5.png"]),
-			"ppt/diagrams/layout1.xml": { data: definition("layoutDef"), type: `${DML}.diagramLayout+xml` },
-			"ppt/diagrams/quickStyle1.xml": { data: definition("styleDef"), type: `${DML}.diagramStyle+xml` },
-			"ppt/diagrams/colors1.xml": { data: definition("colorsDef"), type: `${DML}.diagramColors+xml` },
-			"ppt/diagrams/drawing1.xml": { data: DRAWING, type: "application/vnd.ms-office.drawingml.diagramDrawing+xml" },
-			"ppt/media/image5.png": { data: png(3, 2) }
-		}
-	})
-
 	const UNDONE: readonly (readonly [when: string, saveAndUndo: (d: Drive) => Promise<void>])[] = [
 		["while that save uploads", d => during(d, () => step(d, "undo"))],
 		[
@@ -214,7 +214,7 @@ describe("a diagram on a slide of another deck, edited before its first save", (
 	]
 
 	it.each(UNDONE)("saves on, with its picture, when the edit is undone %s", async (_, saveAndUndo) => {
-		const other = await opened(PICTURED)
+		const other = await opened(PICTURED_DECK)
 		const { d } = await opened(DECK)
 		const clipped = await clipSlides(other.d.context, [other.slide], true)
 
@@ -248,5 +248,239 @@ describe("a diagram on a slide of another deck, edited before its first save", (
 		expect(await wordsOf(d, slide)).toEqual([])
 		// (The data the undo needs may stay in the file.)
 		expect(await wordsIn(await written(d))).toContainEqual([])
+	})
+
+	it("saves on, with its drawing and picture, when an edit made while its first save uploads is undone after the next", async () => {
+		const other = await opened(PICTURED_DECK)
+
+		for (const between of [0, 1]) {
+			const { d } = await opened(DECK)
+			const clipped = await clipSlides(other.d.context, [other.slide], true)
+
+			if (!clipped.ok) throw new Error("not clipped")
+
+			const op = importSlidesOp(clipped.slides, d.session.deck.slides, 0, clipped.designs)
+
+			if (typeof op === "string") throw new Error(op)
+
+			await run(d, op)
+
+			const slide = d.session.deck.slides.find(ref => diagramOn(d, ref) !== undefined) as SlideRef
+
+			await during(d, async () => {
+				await run(d, {
+					family: "smartart",
+					kind: "removeNode",
+					target: { slide, id: diagramOn(d, slide)?.id ?? 0 },
+					node: (await nodesOf(d, slide))[0]?.id ?? ""
+				})
+			})
+			await written(d)
+
+			for (let at = 0; at < between; at++) {
+				await run(d, { family: "slide", kind: "hide", slides: [slide], hidden: true })
+				await written(d)
+			}
+
+			await step(d, "undo", 1 + between)
+			expect(await wordsOf(d, slide)).toEqual(["Pictured"])
+
+			const parts = await partsOf(await written(d))
+			const name = (d.session.deck.nodes.get(slide) as SlideNode).part.slice(1)
+			const rels = decoded(parts.get(name.replace("slides/", "slides/_rels/") + ".rels"))
+			const target = (id: string | undefined): string =>
+				new RegExp(`Id="${String(id)}"[^>]*Target="\\.\\./([^"]+)"`, "u").exec(rels)?.[1] ?? "none"
+			const data = target(/r:dm="([^"]+)"/u.exec(decoded(parts.get(name)))?.[1])
+
+			expect(target(/ relId="([^"]+)"/u.exec(decoded(parts.get(`ppt/${data}`)))?.[1])).toMatch(/^diagrams\/drawing\d+\.xml$/u)
+			expect(decoded(parts.get(`ppt/${data.replace("diagrams/", "diagrams/_rels/")}.rels`))).toMatch(/media\/image\d+\.png/u)
+			await step(d, "redo")
+			expect(await wordsOf(d, slide)).toEqual([])
+			await written(d)
+		}
+	})
+})
+
+describe("a diagram edited while the save that first writes it uploads", () => {
+	const EDITS: readonly (readonly [string, (d: Drive, slide: SlideRef) => Promise<void>, string])[] = [
+		["its text", (d, slide) => retext(d, slide, 1, "Edited"), "Edited"],
+		[
+			"its layout",
+			(d, slide) =>
+				run(d, {
+					family: "smartart",
+					kind: "setLayout",
+					target: { slide, id: diagramOn(d, slide)?.id ?? 0 },
+					def: { uniqueId: "urn:filen:smartart:layout:list-stacked", source: "gallery" }
+				}),
+			"Beta"
+		]
+	]
+
+	it.each(EDITS)("keeps %s, writes it in the next save and undoes it", async (what, edit, second) => {
+		const { d, slide } = await opened(DECK)
+		const layouts = (parts: ReadonlyMap<string, Uint8Array>): string[] =>
+			[...parts].flatMap(([name, data]) =>
+				/^ppt\/diagrams\/layout\d*\.xml$/u.test(name) ? [/uniqueId="([^"]+)"/u.exec(decoded(data))?.[1] ?? ""] : []
+			)
+
+		await insert(d, slide)
+		await during(d, () => edit(d, slide))
+		expect(await wordsOf(d, slide)).toEqual(["Alpha", second])
+
+		const saved = await written(d)
+		const parts = await partsOf(saved)
+
+		expect(await wordsIn(saved)).toEqual([["Alpha", second]])
+		expect(layouts(parts)).toEqual([`urn:filen:smartart:layout:${what === "its layout" ? "list-stacked" : "process-basic"}`])
+
+		// No drawing of the first save left with nothing naming it.
+		const drawings = [...parts.keys()].filter(name => /^ppt\/diagrams\/drawing\d*\.xml$/u.test(name))
+		const related = [...parts].filter(([name]) => name.endsWith(".rels")).map(([, rels]) => decoded(rels))
+
+		for (const name of drawings) expect(related.some(rels => rels.includes(name.slice("ppt/".length)))).toBe(true)
+
+		await step(d, "undo")
+		expect(await wordsOf(d, slide)).toEqual(["Alpha", "Beta"])
+
+		const back = await written(d)
+
+		expect(await wordsIn(back)).toEqual([["Alpha", "Beta"]])
+		expect(layouts(await partsOf(back))).toEqual(["urn:filen:smartart:layout:process-basic"])
+	})
+})
+
+describe("a slide cut and pasted after an edit of its diagram", () => {
+	const edited = async (between: (d: Drive) => Promise<unknown>) => {
+		const { d, slide } = await opened(PICTURED_DECK)
+
+		await run(d, { family: "slide", kind: "add", at: 1, layout: d.session.deck.layouts[0] as SlideRef })
+		await retext(d, slide, 0, "Edited")
+		await moved(d, slide, between)
+
+		return d
+	}
+	const moved = async (d: Drive, slide: SlideRef, between: (d: Drive) => Promise<unknown>) => {
+		const cut = await clip(d.context, { kind: "slides", slides: [slide], cut: true })
+
+		if (!cut.ok || cut.clip.kind !== "slides") throw new Error("not cut")
+
+		await run(d, { family: "slide", kind: "delete", slides: cut.clip.slides })
+		await between(d)
+
+		const ops = pasteSlidesOps(structuredClone(cut.clip), d.session.deck.slides, -1, true)
+
+		if (typeof ops === "string") throw new Error(ops)
+
+		await run(d, ops.length === 1 ? (ops[0] as DeckOp) : { family: "batch", kind: "batch", ops })
+	}
+	const words = (d: Drive): Promise<string[]> => wordsOf(d, d.session.deck.slides[0] as SlideRef)
+
+	it("has its first text and its drawing back when all is undone after saves", async () => {
+		const d = await edited(written)
+
+		await written(d)
+		await step(d, "undo", 3)
+		expect(await words(d)).toEqual(["Pictured"])
+
+		const parts = await partsOf(await written(d))
+		const name = (d.session.deck.nodes.get(d.session.deck.slides[0] as SlideRef) as SlideNode).part.slice(1)
+		const drawing = /Id="rId24"[^>]*Target="\.\.\/([^"]+)"/u.exec(
+			decoded(parts.get(name.replace("slides/", "slides/_rels/") + ".rels"))
+		)?.[1]
+
+		expect(await wordsIn(d.drive.files.get(d.drive.current) as Uint8Array)).toEqual([["Pictured"]])
+		expect(parts.get(`ppt/${String(drawing)}`)).toEqual((await partsOf(PICTURED_DECK)).get("ppt/diagrams/drawing1.xml"))
+	})
+
+	it("has its edited text when all is undone and redone", async () => {
+		const d = await edited(() => Promise.resolve())
+
+		await step(d, "undo", 3)
+		expect(await words(d)).toEqual(["Pictured"])
+		await step(d, "redo", 3)
+		expect(await words(d)).toEqual(["Edited"])
+		expect(await wordsIn(await written(d))).toEqual([["Edited"]])
+	})
+
+	it.each([false, true])("has the picture put into it when all is undone and redone (saves in between: %s)", async saving => {
+		const { d, slide } = await opened(DECK)
+		const save = async (): Promise<unknown> => (saving ? written(d) : undefined)
+		const filled = async (): Promise<number | undefined> => {
+			const on = d.session.deck.slides[0] as SlideRef
+
+			return (await smartartCapability.info(d.session, { slide: on, id: diagramOn(d, on)?.id ?? 0 })).pictures?.filter(
+				picture => picture.filled
+			).length
+		}
+
+		diagramRenderer(d.session)
+		await insert(d, slide, "picture-caption-list")
+		await save()
+
+		const target = { slide, id: diagramOn(d, slide)?.id ?? 0 }
+		const { node, placeholder } = (await smartartCapability.info(d.session, target)).pictures?.[0] ?? { node: "", placeholder: "" }
+
+		await run(d, { family: "smartart", kind: "setPicture", target, node, placeholder, image: image(12, 16) })
+		await save()
+		await moved(d, slide, save)
+		await save()
+		expect(await filled()).toBe(1)
+		await step(d, "undo", 3)
+		expect(await filled()).toBe(0)
+		await save()
+		await step(d, "redo", 3)
+		expect(await filled()).toBe(1)
+
+		const parts = [...(await partsOf(await written(d)))]
+		const pictures = parts.filter(([name]) => /^ppt\/diagrams\/_rels\/data\d*\.xml\.rels$/u.test(name))
+
+		expect(pictures.map(([, rels]) => decoded(rels).split('/image"').length - 1)).toEqual([1])
+	})
+})
+
+describe("a diagram deleted beside a copy of it whose edit was undone", () => {
+	it("is back with its drawing, the copy kept, when its delete is undone after a save", async () => {
+		const made = await opened(DECK)
+
+		await insert(made.d, made.slide)
+
+		const { d, slide } = await opened(await written(made.d))
+		const id = diagramOn(d, slide)?.id ?? 0
+		const change = async (shape: number, text: string): Promise<void> => {
+			const target = { slide, id: shape }
+
+			await run(d, {
+				family: "smartart",
+				kind: "setNodeText",
+				target,
+				node: (await smartartCapability.info(d.session, target)).nodes[0]?.id ?? "",
+				text
+			})
+		}
+
+		diagramRenderer(d.session)
+		await run(d, { family: "shape", kind: "duplicate", slide, shapes: [id], dx: 100_000, dy: 100_000 })
+		await written(d)
+
+		const copy = (d.session.deck.nodes.get(slide) as SlideNode).shapes.findLast(({ frame }) => frame?.kind === "smartart")?.id ?? 0
+
+		expect(copy).not.toBe(id)
+		await change(id, "Original")
+		await change(copy, "Copy")
+		await written(d)
+		await step(d, "undo")
+		await run(d, { family: "shape", kind: "delete", slide, shapes: [id] })
+		expect(await wordsIn(await written(d))).toEqual([["Alpha", "Beta"]])
+		await step(d, "undo")
+		expect((await wordsIn(await written(d))).toSorted()).toEqual([
+			["Alpha", "Beta"],
+			["Original", "Beta"]
+		])
+		await change(copy, "Again")
+		expect((await wordsIn(await written(d))).toSorted()).toEqual([
+			["Again", "Beta"],
+			["Original", "Beta"]
+		])
 	})
 })

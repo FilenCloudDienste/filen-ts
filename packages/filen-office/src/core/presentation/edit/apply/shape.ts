@@ -1097,6 +1097,9 @@ function setProps(
 	// A graphic frame (a chart, table, diagram or object) has no shape properties to hold them (p:graphicFrame,
 	// §19.3.1.21; draw:frame of an object).
 	if (at.shape.kind === "frame" && groups.length > 0) return refused("unsupported", `a graphic frame cannot hold ${groups.join(", ")}`)
+	// Nor has a pptx slide's ink (p:contentPart names its InkML part and its box alone).
+	if (at.shape.kind === "ink" && format !== "odp" && groups.length > 0)
+		return refused("unsupported", `ink cannot hold ${groups.join(", ")}`)
 	// A group's properties have no a:sp3d (CT_GroupShapeProperties, §20.1.2.2.22).
 	if (at.shape.kind === "grpSp" && op.props.bevel !== undefined) return refused("unsupported", "a group cannot hold a bevel")
 	// An ODP page thumbnail (draw:page-thumbnail, §10.3.6) shows its page; its own graphic style is never read.

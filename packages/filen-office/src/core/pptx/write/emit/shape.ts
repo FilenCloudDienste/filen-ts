@@ -28,7 +28,7 @@ import { partKey, type Relationships } from "../../../opc/index"
 import { A14_NAMESPACE } from "../../../presentation/math"
 import { MC_NAMESPACE, NodeKind, encodeUtf8, escapeAttribute, type XmlDocument } from "../../../xml/index"
 import { readXfrm } from "../../read/drawing"
-import { connectionOf, styleOf } from "../../read/slide"
+import { connectionOf, DECORATIVE_EXT, readDecorative, styleOf } from "../../read/slide"
 import { G, partReader, type PartReader } from "../../read/xml"
 import type { EmitPiece, EmitRequest, EmitResult, PptxEmitContext, PptxEmitFamily } from "../types"
 
@@ -577,8 +577,6 @@ function placeholderXml(ph: Placeholder): string {
 	)
 }
 
-const DECORATIVE_EXT = "{C183D7F6-B498-43B3-948B-1728B52AA6E4}"
-
 function nvSame(shape: ShapeNode, pristine: ShapeNode): boolean {
 	return (
 		(shape.sourceId ?? shape.id) === (pristine.sourceId ?? pristine.id) &&
@@ -633,7 +631,7 @@ function cNvPrXml(
 
 	const extLst = sourceChild("extLst")
 	const decorative = shape.alt?.decorative === true
-	const decorativeBefore = pristine === undefined ? decorative : pristine.alt?.decorative === true
+	const decorativeBefore = pristine !== undefined ? pristine.alt?.decorative === true : r !== undefined && readDecorative(r, source)
 
 	if (decorative === decorativeBefore) {
 		if (extLst >= 0) children.hole(extLst)
