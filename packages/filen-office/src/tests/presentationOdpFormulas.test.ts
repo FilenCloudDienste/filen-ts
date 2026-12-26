@@ -663,6 +663,44 @@ describe("odp formula objects", () => {
 		}
 	})
 
+	it("puts a formula typed over back as its object once that was saved", async () => {
+		const bytes = deckBytes()
+		const d = await driveSession(bytes, "odp")
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		await review(d.context, slide)
+
+		const shape = formulaShape(d.session.deck.nodes.get(slide)?.shapes ?? [])
+		const typed: DeckOp = {
+			family: "text",
+			kind: "setText",
+			target: { slide, id: shape.id },
+			body: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "Typed", rPr: {} }] }] }
+		}
+		const save = async (): Promise<Uint8Array | undefined> => {
+			const { result, bytes: saved } = await d.save()
+
+			expect(result).toMatchObject({ kind: "written" })
+
+			return saved
+		}
+		const before = await savedContent(bytes)
+
+		expect(await d.command(typed)).toMatchObject({ ok: true })
+		expect((await savedContent(await save())).content).toContain("Typed")
+
+		for (const step of ["undo", "redo", "undo"] as const) {
+			expect(await d[step]()).toMatchObject({ ok: true })
+
+			const { content, parts } = await savedContent(await save())
+
+			if (step === "redo") continue
+
+			expect(content).toBe(before.content)
+			expect(parts.get("Object 1/content.xml")).toEqual(before.parts.get("Object 1/content.xml"))
+		}
+	})
+
 	it("saves an equation flipped, alone or with its group, as a formula that holds the turn", async () => {
 		for (const grouped of [false, true])
 			for (const flip of ["flipH", "flipV"] as const) {

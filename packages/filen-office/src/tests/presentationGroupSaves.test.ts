@@ -477,6 +477,39 @@ describe("a PowerPoint group of a session inside another", () => {
 		await save()
 		expect(outline(d.session.deck.nodes.get(slide)?.shapes ?? [])).toBe("-{{A,B},C},G{D,E}")
 	})
+
+	it("is duplicated with members of its own, not painted with the ones copied", async () => {
+		const d = await driveSession(buildPptx({ slides: [{ shapes: rect(2, "A", 0) + rect(3, "B", 2000000) }] }), "pptx")
+		const slide = d.session.deck.slides[0] as SlideRef
+		const run = async (op: DeckOp): Promise<void> => expect(await d.command(op)).toMatchObject({ ok: true })
+		const save = async (): Promise<Uint8Array> => {
+			const { result, bytes } = await d.save()
+
+			expect(result).toMatchObject({ kind: "written" })
+
+			return bytes as Uint8Array
+		}
+
+		await run({ family: "shape", kind: "group", slide, shapes: [2, 3], id: 50, name: "Group" })
+		await run({ family: "shape", kind: "duplicate", slide, shapes: [50], dx: 0, dy: 2000000 })
+		await save()
+		await run({
+			family: "shape",
+			kind: "setProps",
+			target: { slide, id: 2 },
+			props: { fill: { kind: "solid", color: { kind: "srgb", rgb: "00FF00" } } }
+		})
+		await save()
+
+		const copy = d.session.deck.nodes.get(slide)?.shapes[1]
+
+		await run({ family: "shape", kind: "setHidden", slide, shapes: [copy?.children?.[0]?.id ?? 0], hidden: true })
+
+		const xml = new TextDecoder().decode((await partsOf(await save())).get("ppt/slides/slide1.xml"))
+
+		expect(xml.match(/name="A"/gu)).toHaveLength(2)
+		expect(xml.match(/00FF00/gu)).toHaveLength(1)
+	})
 })
 
 describe("a PowerPoint group holding shapes an undo puts back", () => {

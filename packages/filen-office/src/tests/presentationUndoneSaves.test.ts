@@ -1490,7 +1490,8 @@ describe("an ODP connector put back from its markup", () => {
 			await s.remove("B")
 			if (!first) await s.double("L")
 			await s.save()
-			expect(matches(s.part("content.xml"), /draw:(?:start|end)-shape="([^"]*)"/gu)).toEqual(["iA", "iA"])
+			// (A connector copied without its shapes is glued to none.)
+			expect(matches(s.part("content.xml"), /draw:(?:start|end)-shape="([^"]*)"/gu)).toEqual(["iA"])
 		}
 	})
 
@@ -1775,6 +1776,24 @@ describe("a PowerPoint picture pasted on a slide copied since the last save", ()
 			expectMarks(s)
 			expectRelated(s)
 		}
+	})
+
+	// One read from held markup (put back after a save), the other from the slide's part.
+	it("keeps what only the markup of a group's members holds, one put back since", async () => {
+		const s = await start(PPTX, "pptx")
+
+		await s.remove("A")
+		await s.save()
+		await s.undo()
+		await s.group("A", "B")
+
+		const held = await s.take("new")
+
+		s.use(1)
+		await s.put(held)
+		await s.save()
+		expectMarks(s)
+		expectRelated(s)
 	})
 })
 

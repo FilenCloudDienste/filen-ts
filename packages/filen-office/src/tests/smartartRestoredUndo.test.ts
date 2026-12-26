@@ -2,8 +2,10 @@ import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import type { SlideNode, SlideRef } from "../core/presentation/model"
+import { clip } from "../dom/presentation/engine/clip"
 import { CORPUS_DIR } from "./corpusDir"
-import { partsOf } from "./pptxWriteFixtures"
+import { diagramData, DML, DRAWING, objects, PLAIN_CHART, RELS } from "./presentationPartFixtures"
+import { opcOf, partsOf, text } from "./pptxWriteFixtures"
 import { openedDiagram, written } from "./smartartDriveFixtures"
 
 // A diagram edit undone on a slide that an undo restored from the parts its delete held, with no save in between:
@@ -104,4 +106,55 @@ describe.skipIf(!existsSync(PIE))("a diagram edit undone on a slide restored fro
 				}
 			)
 	}
+})
+
+describe("the diagram of a copied slide, deleted before a save wrote the copy", () => {
+	for (const pictures of [false, true])
+		for (const cut of [false, true])
+			it(`${pictures ? "with pictures" : "without pictures"}, ${cut ? "cut" : "deleted"}: comes back with its drawing`, async () => {
+				const data = diagramData("Point", "rId24")
+				const own = pictures ? data : data.replace(/<a:blipFill>.*<\/a:blipFill>/u, "")
+				const { d, slide, frame } = await openedDiagram(
+					objects({
+						parts: {
+							...PLAIN_CHART,
+							"ppt/diagrams/data1.xml": { data: own, type: `${DML}.diagramData+xml` },
+							...(pictures ? {} : { "ppt/diagrams/_rels/data1.xml.rels": RELS() })
+						}
+					})
+				)
+
+				expect((await d.command({ family: "slide", kind: "duplicate", slide })).ok).toBe(true)
+
+				const copy = d.session.deck.slides[1] as SlideRef
+
+				if (cut) expect(await clip(d.context, { kind: "shapes", slide: copy, shapes: [frame.id] })).toMatchObject({ ok: true })
+
+				expect((await d.command({ family: "shape", kind: "delete", slide: copy, shapes: [frame.id] })).ok).toBe(true)
+				await written(d)
+
+				for (let round = 0; round < 2; round++) {
+					expect((await d.undo()).ok).toBe(true)
+
+					const opc = await opcOf(await written(d))
+					const relationships = await opc.relationships((d.session.deck.nodes.get(copy) as SlideNode).part.slice(1))
+					const partOf = async (kind: string): Promise<string> => {
+						const found = relationships.all.filter(each => each.type.endsWith(`/${kind}`))
+
+						expect(found, kind).toHaveLength(1)
+
+						return text(await opc.read(found[0]?.partName ?? ""))
+					}
+
+					expect(await partOf("diagramDrawing")).toBe(DRAWING)
+					expect(await partOf("diagramData")).toBe(
+						own.replace(
+							'relId="rId24"',
+							`relId="${relationships.all.find(each => each.type.endsWith("/diagramDrawing"))?.id ?? ""}"`
+						)
+					)
+					expect((await d.redo()).ok).toBe(true)
+					await written(d)
+				}
+			})
 })

@@ -459,12 +459,17 @@ describe("presentation table cell ranges", () => {
 			await Promise.resolve()
 		})
 
-		const insert = { family: "table", kind: "insertColumns", target: { slide: ref, id: 4 }, count: 1 }
+		// The column before the selected one is formatted like it too.
+		const insert = (at: number): unknown => ({
+			family: "table",
+			kind: "insertColumns",
+			target: { slide: ref, id: 4 },
+			at,
+			count: 1,
+			...(at === 1 ? { like: 1 } : {})
+		})
 
-		expect(ops).toEqual([
-			{ ...insert, at: left },
-			{ ...insert, at: right }
-		])
+		expect(ops).toEqual([insert(left), insert(right)])
 	})
 
 	it("splits a merged cell spanning the whole table", async () => {

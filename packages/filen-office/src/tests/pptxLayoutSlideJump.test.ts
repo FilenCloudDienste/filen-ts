@@ -213,6 +213,52 @@ describe("a slide a layout jumps to, deleted", () => {
 	})
 })
 
+// `inner` in a group of the layout that itself jumps to the second slide.
+function jumpingGroup(id: number, inner: string): string {
+	return (
+		`<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${String(id)}" name="Group ${String(id)}">${JUMP}</p:cNvPr><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>` +
+		'<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="4000000" cy="4000000"/><a:chOff x="0" y="0"/><a:chExt cx="4000000" cy="4000000"/></a:xfrm></p:grpSpPr>' +
+		`${inner}</p:grpSp>`
+	)
+}
+
+describe("a slide a group of a layout and its member both jump to, deleted", () => {
+	const box = xfrm(100_000, 100_000, 3_000_000, 500_000) + RECT
+	const button = sp(4, "Button", undefined, box, body(para("Go"))).replace('name="Button"/>', `name="Button">${JUMP}</p:cNvPr>`)
+	const linked = sp(4, "Text", undefined, box, body(`<a:p><a:r><a:rPr>${JUMP}</a:rPr><a:t>Linked</a:t></a:r></a:p>`))
+
+	it.each([
+		["a button", jumpingGroup(2, button), 2],
+		["linked text", jumpingGroup(2, linked), 2],
+		["a button in a group of its own", jumpingGroup(2, jumpingGroup(3, button)), 3]
+	])("%s: every jump is saved as the next slide, and as its slide again once undone", async (_name, shapes, jumps) => {
+		const d = await driveSession(
+			buildPptx({
+				layouts: [{ name: "Layout", shapes }],
+				parts: { "ppt/slideLayouts/_rels/slideLayout1.xml.rels": { data: LAYOUT_RELS } },
+				slides: [{ shapes: "" }, { shapes: "" }, { shapes: "" }]
+			}),
+			"pptx"
+		)
+		const saved = async (): Promise<string> => {
+			const { result, bytes } = await d.save()
+
+			expect(result.kind).toBe("written")
+
+			return text((await entriesOf(bytes as Uint8Array)).get("ppt/slideLayouts/slideLayout1.xml"))
+		}
+
+		await deleteSecond(d)
+		expect((await saved()).match(/jump=nextslide/gu)).toHaveLength(jumps)
+		expect((await d.undo()).ok).toBe(true)
+
+		const back = await saved()
+
+		expect(back).not.toContain("jump=nextslide")
+		expect(back.match(/hlinksldjump/gu)).toHaveLength(jumps)
+	})
+})
+
 describe("a slide an ODP master jumps to, deleted", () => {
 	const LISTENER =
 		'<office:event-listeners><presentation:event-listener script:event-name="dom:click" presentation:action="show" xlink:href="#Two" xlink:type="simple"/></office:event-listeners>'

@@ -210,7 +210,9 @@ export const emitOdpInk: OdpEmitFamily = {
 			const m = mappingOf(request.slide.shapes, shape)
 			const { ink: _ink, ...plain } = shape
 
-			return isRefused(m) ? m : emitOdpShape.emit({ ...request, shape: { ...plain, xfrm: placed(shape.xfrm, m) } }, context)
+			return isRefused(m)
+				? m
+				: emitOdpShape.emit({ ...request, shape: { ...plain, xfrm: placed(shape.xfrm, m) } }, { ...context, mapping: IDENTITY })
 		}
 
 		return pathElement(shape, request.slide.shapes, context, odpTargetIds(request.slide.timing))

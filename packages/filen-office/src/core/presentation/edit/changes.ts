@@ -194,6 +194,19 @@ export function sameDigest(a: unknown, b: unknown): boolean {
 	return count === definedKeys(right)
 }
 
+// A body with its fields' ids left out (each reading of ODP markup numbers them anew).
+export function fieldless(body: ShapeNode["text"]): unknown {
+	if (body === undefined) return undefined
+
+	return {
+		...body,
+		paragraphs: body.paragraphs.map(paragraph => ({
+			...paragraph,
+			runs: paragraph.runs.map(run => (run.kind === "fld" ? { ...run, id: "" } : run))
+		}))
+	}
+}
+
 export interface ShapeAt {
 	readonly shape: ShapeNode
 	// The group's id, or 0 at the top of the tree; the index among its siblings.

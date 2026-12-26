@@ -4,7 +4,7 @@ import { convertChart } from "../core/drawingml/chart/index"
 import { drawingTheme } from "../core/drawingml/color"
 import { DrawingList, ItemFloat, ItemInt, ItemKind, type DrawingText, type TextParagraph } from "../core/drawingml/displayList"
 import type { PaintContext } from "../core/drawingml/fill"
-import { refreshChartCaches, type ChartCell, type ChartCells } from "../core/xlsx/charts/cache"
+import { lastCachedValue, refreshChartCaches, type ChartCell, type ChartCells } from "../core/xlsx/charts/cache"
 import { decodeUtf8, encodeUtf8, parseXml } from "../core/xml/index"
 import { CHART_PART, chartFixture, openCharts, partText } from "./sheetChartFixtures"
 import { changeOf } from "./sheetNotesFixtures"
@@ -332,6 +332,21 @@ describe("the cells data labels show", () => {
 
 		expect(refreshChartCaches(part, grid(ROWS, [], "Peak")).changed).toBe(false)
 		expect(decodeUtf8(refreshChartCaches(stale, grid(ROWS, [], "Peak")).bytes)).toBe(decodeUtf8(part))
+	})
+
+	it("fills only the label cells without a cache where the cached ones are to stay", () => {
+		const part = (labels: readonly string[], peak: string | undefined): Uint8Array =>
+			chartPart(chart(RANGE_POINTS + dLbl(9, "", table(GUID, peak)), labels))
+		const filled = refreshChartCaches(part(["Old", "Older"], undefined), grid(ROWS, [], "Peak"), { missing: true })
+
+		expect(decodeUtf8(filled.bytes)).toBe(decodeUtf8(part(["Old", "Older"], "Peak")))
+	})
+
+	it("reads the last cached value of a reference that a label names too", () => {
+		const part = chart(dLbl(0, "", table(GUID, "Label").replace("Data!$C$1", "Data!$B$2:$B$4")), undefined)
+
+		expect(decodeUtf8(chartPart(part)).match(/<c15:f>Data!\$B\$2:\$B\$4/gu)).toHaveLength(1)
+		expect(lastCachedValue(parseXml(chartPart(part)), "Data!$B$2:$B$4")).toBe("10")
 	})
 
 	it("shows the cell of a field from the label's field table", () => {

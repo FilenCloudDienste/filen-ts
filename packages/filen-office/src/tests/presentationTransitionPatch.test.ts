@@ -5,6 +5,7 @@ import { applyOp, opTouches } from "../core/presentation/edit/apply"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import type { SlideRef } from "../core/presentation/model"
 import { emitPptx } from "../core/pptx/write/emit"
+import { driveSession } from "./odpWriteDrive"
 import { odpApplier, odpDeck, openOdpDeck, saveDeck, slideAt } from "./odpWriteFixtures"
 import { body, buildPptx, para, sp } from "./pptxFixtures"
 import { openDeck, partsOf, rebaseSession, saveEdits, slideNode, text } from "./pptxWriteFixtures"
@@ -170,6 +171,29 @@ describe("a transition patch on several slides", () => {
 
 		expect(one).toContain(PUSH)
 		h.close()
+	})
+
+	it("undoes a change on a copy of a slide back to what the copied slide had", async () => {
+		const d = await driveSession(deck(), "pptx")
+		const run = async (op: DeckOp): Promise<void> => expect(await d.command(op)).toMatchObject({ ok: true })
+		const source = d.session.deck.slides[0] as SlideRef
+
+		await run({ family: "transition", kind: "setAdvance", timings: [{ slide: source, afterMs: 1000 }] })
+		await run({ family: "slide", kind: "duplicate", slide: source })
+
+		const copy = d.session.deck.slides[1] as SlideRef
+
+		await run(patched([copy], { durationMs: 2000 }))
+		expect(await d.undo()).toMatchObject({ ok: true })
+
+		const { result, bytes } = await d.save()
+
+		expect(result).toMatchObject({ kind: "written" })
+
+		const read = await openDeck(bytes as Uint8Array)
+
+		for (const index of [0, 1])
+			expect(slideNode(read, index).transition).toMatchObject({ kind: "push", advance: { onClick: true, afterMs: 1000 } })
 	})
 
 	it("undoes a change after another on a slide with an advance time past what an edit may set", async () => {
