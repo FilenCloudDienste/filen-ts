@@ -37,6 +37,8 @@ export interface DocxRtfEdits {
 	// Parts the docx writer wrote (replaced and added), by name.
 	readonly parts: readonly (readonly [string, Uint8Array])[]
 	readonly removed: readonly string[]
+	// The headers and footers added that began as a copy of one of the document's, by its part (DocxPreparedSave.copies).
+	readonly copies?: ReadonlyMap<string, string>
 }
 
 export interface DocxRtfDocument {

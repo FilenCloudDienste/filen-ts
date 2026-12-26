@@ -164,7 +164,7 @@ async function openOdt(bytes: Uint8Array, turns: RtfTurns, password: string | un
 				}),
 		prove: async proofTurns => (await proveOdt(source, proofTurns)).locked,
 		write: async (edits, writeTurns) => {
-			const written = await writeOdt(source, { parts: new Map(edits.parts), removed: edits.removed }, { turns: writeTurns })
+			const written = await writeOdt(source, { ...edits, parts: new Map(edits.parts) }, { turns: writeTurns })
 			const sealed =
 				written.bytes === source.bytes
 					? bytes

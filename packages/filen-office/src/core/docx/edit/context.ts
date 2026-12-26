@@ -236,6 +236,8 @@ export interface NewStory {
 	readonly kind: NewStoryKind
 	readonly id: string | undefined
 	readonly target: string
+	// The document's part a header or footer began as a copy of (stories/headers.ts); undefined for one that began empty.
+	readonly copied?: string | undefined
 }
 
 function isDocumentError(error: unknown): boolean {

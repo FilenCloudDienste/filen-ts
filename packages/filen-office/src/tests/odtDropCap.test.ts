@@ -537,6 +537,21 @@ describe("ODT drop caps", () => {
 			)
 		)
 	})
+
+	it("locks the letters with the paragraph they are of", async () => {
+		const editing = await editOdt(
+			odtBytes({
+				automatic: `${STYLE('style:lines="3" style:length="1"')}<style:style style:name="Columns" style:family="section"><style:section-properties><style:columns fo:column-count="2" fo:column-gap="1cm"/></style:section-properties></style:style>`,
+				body: '<text:p>Before</text:p><text:section text:style-name="Columns" text:name="S"><text:p text:style-name="P1">Once upon a time</text:p><table:table table:name="T"><table:table-column/><table:table-row><table:table-cell><text:p>cell</text:p></table:table-cell></table:table-row></table:table></text:section>'
+			})
+		)
+		const open: string[] = []
+
+		editing.session.state.doc.forEach(node => {
+			if (node.type.name === "paragraph") open.push(node.textContent)
+		})
+		expect(open).not.toContain("O")
+	})
 })
 
 function paragraphText(editing: Awaited<ReturnType<typeof editOdt>>, index: number): string {

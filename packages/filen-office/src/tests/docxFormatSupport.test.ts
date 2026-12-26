@@ -1939,25 +1939,41 @@ describe("commands in a document saved in another format", () => {
 })
 
 describe("headers and footers of a document its writer adds none to", () => {
-	for (const format of ["odt", "rtf"] as const) {
-		it(`opens only the ones the page shows (${format})`, async () => {
-			const plain = await open(format, FORMATS[format].plain)
+	it("opens only the ones the page shows", async () => {
+		const plain = await open("rtf", FORMATS.rtf.plain)
 
-			caret(plain, 3)
-			expect(plain.editor.snapshot().enabled["header.edit"]).toBe(false)
-			expect(plain.editor.snapshot().enabled["footer.edit"]).toBe(false)
-			expect(await execute(plain, { type: "header.edit" })).toBe(false)
-			expect(kindOf(plain)).toBe("body")
+		caret(plain, 3)
+		expect(plain.editor.snapshot().enabled["header.edit"]).toBe(false)
+		expect(plain.editor.snapshot().enabled["footer.edit"]).toBe(false)
+		expect(await execute(plain, { type: "header.edit" })).toBe(false)
+		expect(kindOf(plain)).toBe("body")
 
-			// A header, and no footer.
-			const sections = await open(format, FORMATS[format].sections)
+		// A header, and no footer.
+		const sections = await open("rtf", FORMATS.rtf.sections)
 
-			caret(sections, 3)
-			expect(sections.editor.snapshot().enabled["header.edit"]).toBe(true)
-			expect(sections.editor.snapshot().enabled["footer.edit"]).toBe(false)
-		})
-	}
+		caret(sections, 3)
+		expect(sections.editor.snapshot().enabled["header.edit"]).toBe(true)
+		expect(sections.editor.snapshot().enabled["footer.edit"]).toBe(false)
+	})
 
+	it("goes back to the body when a different first page leaves none to edit", async () => {
+		const editing = await editRtf(FORMATS.rtf.headed)
+
+		caret(editing, 3)
+		expect(await execute(editing, { type: "header.edit" })).toBe(true)
+		expect(kindOf(editing)).toBe("header")
+		expect(await execute(editing, { type: "header.differentFirst" })).toBe(true)
+		expect(kindOf(editing)).toBe("body")
+		expect(editing.editor.snapshot().enabled["header.edit"]).toBe(false)
+		await expect(saveRtf(editing)).resolves.toBeDefined()
+
+		// Taken back, the header is there again.
+		expect(await execute(editing, { type: "history.undo" })).toBe(true)
+		expect(editing.editor.snapshot().enabled["header.edit"]).toBe(true)
+	})
+})
+
+describe("headers and footers of an OpenDocument text", () => {
 	// A page style after one with a header or footer, where it has none of its own; and a first page without what the
 	// pages after it have.
 	it.each([
@@ -1972,7 +1988,7 @@ describe("headers and footers of a document its writer adds none to", () => {
 			"",
 			{ header: false, footer: false }
 		]
-	] as const)("offers and enters none a page style of an ODT does not have: %s", async (name, standard, second, shown) => {
+	] as const)("are made where a page style does not have them: %s", async (name, standard, second, shown) => {
 		const first = name === "a first page without them"
 		const bytes = odtBytes({
 			body: first
@@ -1991,35 +2007,24 @@ describe("headers and footers of a document its writer adds none to", () => {
 			const { editor } = editing
 
 			caret(editing, find(editing, node => node.text?.includes("Second section") === true) + 2)
-			expect([kind, editor.snapshot().enabled[type]]).toEqual([kind, shown[kind]])
-			expect([kind, await execute(editing, { type })]).toEqual([kind, shown[kind]])
-			expect(kindOf(editing)).toBe(shown[kind] ? kind : "body")
 
-			// Nor by a click at the page's edge.
+			// One the page does not show is not entered by a click at the page's edge, nor removed.
 			const page = first ? 0 : editor.pageCount - 1
 			const story = editor.storyAt(page, 200, kind === "header" ? 5 : 1115)
 
 			expect([kind, editor.edits.model.stories[story]?.kind]).toEqual([kind, shown[kind] ? kind : undefined])
+			expect([kind, editor.snapshot().enabled[`${kind}.remove`]]).toEqual([kind, shown[kind]])
+
+			expect([kind, editor.snapshot().enabled[type]]).toEqual([kind, true])
+			expect([kind, await execute(editing, { type })]).toEqual([kind, true])
+			expect(kindOf(editing)).toBe(kind)
+			expect(editor.state.doc.textContent === "").toBe(!shown[kind])
 
 			editor.dispatch(editor.state.tr.insertText("New ", editor.state.selection.from))
-			await expect(saveOdt(editing)).resolves.toBeDefined()
+			expect(await zipPartText((await saveOdt(editing)).bytes, "styles.xml")).toMatch(
+				new RegExp(`<style:${kind}[^>]*><text:p[^>]*>New`, "u")
+			)
 		}
-	})
-
-	it("goes back to the body when a different first page leaves none to edit", async () => {
-		const editing = await editRtf(FORMATS.rtf.headed)
-
-		caret(editing, 3)
-		expect(await execute(editing, { type: "header.edit" })).toBe(true)
-		expect(kindOf(editing)).toBe("header")
-		expect(await execute(editing, { type: "header.differentFirst" })).toBe(true)
-		expect(kindOf(editing)).toBe("body")
-		expect(editing.editor.snapshot().enabled["header.edit"]).toBe(false)
-		await expect(saveRtf(editing)).resolves.toBeDefined()
-
-		// Taken back, the header is there again.
-		expect(await execute(editing, { type: "history.undo" })).toBe(true)
-		expect(editing.editor.snapshot().enabled["header.edit"]).toBe(true)
 	})
 })
 

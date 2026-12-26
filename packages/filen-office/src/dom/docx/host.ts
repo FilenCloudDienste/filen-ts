@@ -1412,7 +1412,7 @@ function openRtf(
 						async write(edits) {
 							const parts = edits.parts.map(([name, part]) => [name, part.slice()] as const)
 							const reply = await call(
-								callId => ({ t: "rtfWrite", s: id, id: callId, edits: { parts, removed: edits.removed } }),
+								callId => ({ t: "rtfWrite", s: id, id: callId, edits: { ...edits, parts } }),
 								parts.map(([, part]) => part.buffer as ArrayBuffer)
 							)
 
@@ -1448,7 +1448,7 @@ function openRtf(
 										next => {
 											callId = next
 
-											return { t: "rtfConvert", s: id, id: next, edits: { parts, removed: edits.removed } }
+											return { t: "rtfConvert", s: id, id: next, edits: { ...edits, parts } }
 										},
 										parts.map(([, part]) => part.buffer as ArrayBuffer)
 									),

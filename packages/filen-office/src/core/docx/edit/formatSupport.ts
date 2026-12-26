@@ -27,11 +27,7 @@ const REFUSED: Readonly<Record<NonNullable<DocxEditContext["format"]>, ReadonlyS
 		"chart.insert",
 		"smartArt.insert",
 		"equation.insert",
-		"equation.edit",
-		"header.remove",
-		"footer.remove",
-		"header.differentFirst",
-		"header.linkToPrevious"
+		"equation.edit"
 	]),
 	rtf: new Set<DocxEditorCommandType>([
 		"toc.insert",
@@ -134,13 +130,13 @@ export function formatHoldsCommand({ format }: DocxEditContext, command: DocxEdi
 
 // Whether a save adds header and footer parts: elsewhere only those the file has are edited (stories/headers.ts).
 export function addsHeaderParts(context: DocxEditContext): boolean {
-	return context.format === undefined
+	return context.format !== "rtf"
 }
 
-// Whether a save keeps what is typed in the header or footer `part` holds: where none is added, not in the empty one
-// that stands for one a page style does not have.
+// Whether the header or footer `part` holds is one to edit: not the empty one standing for one an ODF page style does
+// not have (a new one takes its place: stories/headers.ts).
 export function headerPartHeld(context: DocxEditContext, part: StoryPart | undefined): boolean {
-	return addsHeaderParts(context) || (part !== undefined && !isEmptyRegion(part.document))
+	return context.format === undefined || (part !== undefined && !isEmptyRegion(part.document))
 }
 
 // Whether the page design commands (page colour, page borders, watermark) are kept by the document's format.

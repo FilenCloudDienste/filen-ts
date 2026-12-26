@@ -2,7 +2,7 @@ import { NodeKind, type XmlDocument } from "../../xml/index"
 import { levelNumberFormat } from "../../docx/numbering/numbering"
 import { capBefore, isAttachedCap, isLoneCap } from "../dropCap"
 import { shownLabel } from "../lists"
-import { NO_REGION } from "../emptyRegion"
+import { NO_REGION, spacerGap } from "../emptyRegion"
 import { OTHER_PAGE_SWITCH } from "../numberFormats"
 import { effectiveTable, looksAs, tableProperties, type EffectiveCell } from "./tables"
 import { blipEffects, drawingLook, pictureOutline } from "./drawings"
@@ -700,8 +700,8 @@ export interface MeaningParts {
 	readonly evenAndOdd?: boolean
 	// How the document's settings number notes (DocumentSettings.notes); undefined: the defaults.
 	readonly notes?: NotesNumbering
-	// Whether a header or footer part's relationship id shows nothing (blankStory): an even pages' one reads as
-	// BLANK_STORY then, the same as none named under w:evenAndOddHeaders.
+	// Whether a header or footer part's relationship id shows nothing (blankStory): an even or a first page's one reads as
+	// BLANK_STORY then, the same as none named under w:evenAndOddHeaders or w:titlePg.
 	readonly blank?: (id: string) => boolean
 	// What each block's meaning is kept as (a digest of it: a long document's meanings are compared, not read).
 	readonly compact?: (text: string) => string
@@ -716,15 +716,23 @@ export type TableMeanings = Map<number, { readonly frame: string; readonly parag
 // What an even pages' header or footer showing nothing means (see blankStory): none named, or a blank one.
 export const BLANK_STORY = "blank"
 
-// Paragraph properties that show on an empty paragraph.
-const VISIBLE_PARAGRAPH = new Set(["pBdr", "shd"])
+// Paragraph properties that show on an empty paragraph, or set how much room it takes.
+const VISIBLE_PARAGRAPH = new Set(["pBdr", "shd", "numPr", "spacing"])
 // What an empty story may hold besides paragraph and run properties.
-const BLANK_PARTS = new Set(["hdr", "ftr", "p", "r", "bookmarkStart", "bookmarkEnd", "proofErr", "lastRenderedPageBreak"])
+const BLANK_PARTS = new Set(["p", "r", "bookmarkStart", "bookmarkEnd", "proofErr", "lastRenderedPageBreak"])
 
-// Whether a header or footer part shows nothing: empty paragraphs only, whatever their spacing. Read so for even
-// pages' only (MeaningParts.blank), where Word shows none in its place: an odd page's keeps its spacing's meaning.
+// Whether a header or footer part shows nothing: an empty paragraph of no spacing or size of its own at most, but for the
+// space beside it. Read so for even and first pages' (MeaningParts.blank), where Word shows none in its place, and for
+// another beside an even page's that shows something (ODF has that beside a regular one alone): else an odd page's keeps
+// its meaning.
 export function blankStory(document: XmlDocument): boolean {
-	const stack = [document.documentElement()]
+	const stack: number[] = []
+	const root = document.documentElement()
+
+	for (let block = document.firstChildElement(root); block >= 0; block = document.nextSiblingElement(block))
+		if (spacerGap(document, block) === 0) stack.push(block)
+
+	if (stack.length > 1) return false
 
 	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
 		const local = document.localName(node)
@@ -732,6 +740,10 @@ export function blankStory(document: XmlDocument): boolean {
 		if (local === "pPr") {
 			for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 				if (VISIBLE_PARAGRAPH.has(document.localName(child))) return false
+				if (document.localName(child) !== "rPr") continue
+
+				for (let run = document.firstChildElement(child); run >= 0; run = document.nextSiblingElement(run))
+					if (document.localName(run) === "sz") return false
 			}
 
 			continue
@@ -814,6 +826,15 @@ export function notesKey(notes: NotesNumbering): string {
 	return `footnotes:${key(notes.footnote)} endnotes:${key(notes.endnote)}`
 }
 
+// A canonical w:pgMar with its `edge` no nearer the page's than its `region` is (a negative one is exact).
+function pastRegion(margins: string, region: "header" | "footer", edge: "top" | "bottom"): string {
+	const start = Number(new RegExp(` ${region}="([^"]*)"`, "u").exec(margins)?.[1] ?? "0")
+
+	return margins.replace(new RegExp(` ${edge}="(\\d+)"`, "u"), (found, value: string) =>
+		Number(value) < start ? ` ${edge}="${start}"` : found
+	)
+}
+
 const PAGE_PROPERTIES = new Set(["headerReference", "footerReference", "pgSz", "pgMar", "pgBorders", "pgNumType", "titlePg", "vAlign"])
 
 // A section's properties as what they mean: header and footer references by their content.
@@ -821,6 +842,7 @@ function sectionText(
 	document: XmlDocument,
 	node: number,
 	parts: MeaningParts,
+	// The relationship ids of the headers and footers the sections up to it named last.
 	inherited: Map<string, string>,
 	// Whether its first block breaks the page: a continuous one then starts on the next page all the same (MeaningParts.loose).
 	broken: boolean
@@ -844,35 +866,74 @@ function sectionText(
 	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
 
-		if (!continuous && (local === "headerReference" || local === "footerReference")) {
-			const id = document.attribute(child, "r:id") ?? ""
-			const type = document.attribute(child, "w:type") ?? "default"
+		if (!continuous && (local === "headerReference" || local === "footerReference"))
+			inherited.set(`${local}:${document.attribute(child, "w:type") ?? "default"}`, document.attribute(child, "r:id") ?? "")
+	}
 
-			const story = type === "even" && parts.blank?.(id) === true ? BLANK_STORY : (parts.story?.(id) ?? id)
+	const stories = new Map<string, string>()
+
+	// In one order, and none that no page shows: reading one numbers its lists.
+	for (const type of ["default", "even", "first"]) {
+		if ((type === "even" && parts.evenAndOdd === false) || (type === "first" && !titled)) continue
+
+		for (const kind of ["headerReference", "footerReference"]) {
+			const key = `${kind}:${type}`
+			const id = inherited.get(key)
+
+			if (id === undefined) continue
+
+			const blank = parts.blank?.(id) === true
+
+			if (blank && type !== "default") {
+				// A blank one of even pages beside none of the others' is as none.
+				if (type === "even" && stories.has(`${kind}:default`)) stories.set(key, BLANK_STORY)
+
+				continue
+			}
+
+			const story = parts.story?.(id) ?? id
 
 			// An empty one is as none: it stands where the section before has one.
-			if (story === NO_REGION) inherited.delete(`${local}:${type}`)
-			else inherited.set(`${local}:${type}`, story)
+			if (story !== NO_REGION) stories.set(key, blank ? `${story} ${BLANK_STORY}` : story)
 		}
 	}
 
-	// A blank one of even pages beside no other is as none.
-	for (const kind of ["headerReference", "footerReference"]) {
-		if (inherited.get(`${kind}:even`) === BLANK_STORY && !inherited.has(`${kind}:default`) && !inherited.has(`${kind}:first`))
-			inherited.delete(`${kind}:even`)
+	// A first page that shows what the others do is one of them: a page style for one side of the paper, which says where the
+	// section starts, is another than its pages' (style:next-style-name) whatever it shows. (Regions it has for even pages,
+	// which it may be, are not read.)
+	if (titled) {
+		const shown = (key: string): string => {
+			const story = stories.get(key) ?? BLANK_STORY
+
+			return story.endsWith(` ${BLANK_STORY}`) ? BLANK_STORY : story
+		}
+
+		titled = ["headerReference", "footerReference"].some(kind => shown(`${kind}:first`) !== shown(`${kind}:default`))
 	}
 
 	// A first page's headers and footers show only under w:titlePg (§17.10.6), even pages' only under
 	// w:evenAndOddHeaders (in settings).
-	const shows = (key: string): boolean => (key.endsWith(":first") ? titled : !key.endsWith(":even") || parts.evenAndOdd !== false)
-	const headed = [...inherited.keys()].some(key => key.startsWith("headerReference") && shows(key))
-	const footed = [...inherited.keys()].some(key => key.startsWith("footerReference") && shows(key))
+	const shows = (key: string): boolean => {
+		if (key.endsWith(":first")) return titled
+		if (key.endsWith(":even")) return parts.evenAndOdd !== false
+
+		const even = stories.get(key.replace(/default$/u, "even"))
+
+		return (
+			parts.evenAndOdd === false ||
+			even === undefined ||
+			even === BLANK_STORY ||
+			stories.get(key)?.endsWith(` ${BLANK_STORY}`) !== true
+		)
+	}
+	const headed = [...stories.keys()].some(key => key.startsWith("headerReference") && shows(key))
+	const footed = [...stories.keys()].some(key => key.startsWith("footerReference") && shows(key))
 
 	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
 
 		// A section on the page before it (an ODF text:section) shows that page: its page properties are the page's.
-		if (continuous && PAGE_PROPERTIES.has(local)) continue
+		if ((continuous && PAGE_PROPERTIES.has(local)) || (local === "titlePg" && !titled)) continue
 
 		if (local === "headerReference" || local === "footerReference" || NOTE_PROPERTIES.has(local)) continue
 		else if (local !== "sectPrChange") {
@@ -899,6 +960,10 @@ function sectionText(
 				if (!headed) margins = margins.replace(/ header="[^"]*"/u, "")
 				if (!footed) margins = margins.replace(/ footer="[^"]*"/u, "")
 
+				// Text that starts before the header (after the footer) does goes on past it all the same.
+				if (headed) margins = pastRegion(margins, "header", "top")
+				if (footed) margins = pastRegion(margins, "footer", "bottom")
+
 				out.push(margins)
 			} else out.push(form)
 		}
@@ -908,12 +973,12 @@ function sectionText(
 	out.push(notesKey(sectionNotes(document, node, parts.notes ?? DEFAULT_NOTES, text => out.push(text))))
 
 	if (!continuous) {
-		for (const [key, story] of inherited) if (shows(key)) out.push(`${key}:${story}`)
+		for (const [key, story] of stories) if (shows(key)) out.push(`${key}:${story}`)
 
 		// Under it, even pages a section names no header or footer for show an empty one.
 		if (parts.evenAndOdd === true) {
-			if (headed && !inherited.has("headerReference:even")) out.push(`headerReference:even:${BLANK_STORY}`)
-			if (footed && !inherited.has("footerReference:even")) out.push(`footerReference:even:${BLANK_STORY}`)
+			for (const kind of ["headerReference", "footerReference"])
+				if (stories.has(`${kind}:default`) && !stories.has(`${kind}:even`)) out.push(`${kind}:even:${BLANK_STORY}`)
 		}
 	}
 
@@ -1401,8 +1466,10 @@ export class Meaning {
 		return this.fields.some(field => field.code)
 	}
 
-	private content(document: XmlDocument, node: number, wrapper: string, base: Props, out: string[]): void {
-		let last = ""
+	// `before`: the key the text before has, which text of the same key goes on from (one change's text may be parted by
+	// what a run is broken at, a tab, into wrappers side by side). What its last text has.
+	private content(document: XmlDocument, node: number, wrapper: string, base: Props, out: string[], before = ""): string {
+		let last = before
 
 		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 			const local = document.localName(child)
@@ -1414,6 +1481,8 @@ export class Meaning {
 
 				continue
 			}
+
+			const previous = last
 
 			last = ""
 
@@ -1446,7 +1515,14 @@ export class Meaning {
 				local === "dir" ||
 				local === "bdo"
 			) {
-				this.content(document, child, `${wrapper}/${local}(${document.attribute(child, "w:author") ?? ""})`, base, out)
+				last = this.content(
+					document,
+					child,
+					`${wrapper}/${local}(${document.attribute(child, "w:author") ?? ""})`,
+					base,
+					out,
+					previous
+				)
 			} else if (local === "bookmarkStart") {
 				const name = document.attribute(child, "w:name") ?? ""
 
@@ -1460,6 +1536,8 @@ export class Meaning {
 				out.push(`${path}@${canonicalElement(document, child)}`)
 			}
 		}
+
+		return last
 	}
 
 	private run(document: XmlDocument, run: number, wrapper: string, base: Props, out: string[], last: string): string {

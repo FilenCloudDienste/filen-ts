@@ -337,6 +337,9 @@ export interface WriteMode {
 	// The page style every section starts at named anew, whatever break of the source each of its own was: for a save
 	// that did not go through pairing them.
 	readonly eachSection: boolean
+	// Each section's page style besides written with the headers and footers it shows, whichever those are: for an edit that
+	// made, took out or linked some.
+	readonly regional?: boolean
 	// Headers and footers the edit left are written anew too, where they can be: for a save whose sections read back
 	// otherwise, the styles of their paragraphs having changed.
 	readonly stories?: boolean
@@ -526,13 +529,10 @@ export class EditedDocument {
 	private checkParts(): void {
 		const plan = this.plan
 
-		// A header's or footer's part goes with the last section showing it, where a section was joined to another (one may
-		// have been added since): the proof tells what each still shows.
-		const broken = this.tBlocks.some(block => endsSection(this.tBody, block))
-
 		// A picture's part goes with its last drawing: the package's entry likewise (releasedPictures).
 		for (const name of plan.edits.removed ?? []) {
-			if (broken && STORY_PART.test(name)) continue
+			// A header's or footer's part goes with the last section naming it: the proof tells what each still shows.
+			if (STORY_PART.test(name) && plan.translation.parts.has(name) && !this.names(name)) continue
 			if (!NOTE_PARTS.has(name) && !NOTE_RELS.has(name) && !COMMENT_PARTS.has(name) && !name.startsWith(MEDIA_FOLDER))
 				throw new OdtWriteRefusal("part", `the edit removed ${name}`)
 		}
@@ -553,6 +553,14 @@ export class EditedDocument {
 			else if (COMMENT_PARTS.has(name)) continue
 			else throw new OdtWriteRefusal("part", `the edit changed ${name}`)
 		}
+	}
+
+	// Whether the edited body names part `name`.
+	private names(name: string): boolean {
+		return [...this.eRels].some(
+			([id, { target }]) =>
+				(target === `/${name}` || `word/${target}` === name) && indexOf(this.eBody.bytes, encodeUtf8(`"${id}"`), 0) >= 0
+		)
 	}
 
 	// Styles: new ones are written to styles.xml; a changed paragraph or character style is written in place, any
@@ -748,7 +756,8 @@ export class EditedDocument {
 		})
 	}
 
-	private touchesDirty(document: XmlDocument, block: number): boolean {
+	// Whether a block holds a note or comment whose text the edit changed.
+	touchesDirty(document: XmlDocument, block: number): boolean {
 		if (this.dirtyNotes.size === 0 && this.dirtyComments.size === 0) return false
 
 		const stack = [block]

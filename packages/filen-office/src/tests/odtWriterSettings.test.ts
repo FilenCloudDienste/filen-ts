@@ -85,7 +85,8 @@ describe("ODT writer settings", () => {
 		const written = (await saveOdt(editing)).bytes
 
 		expect(await zipPartText(written, "styles.xml")).toContain(
-			"<style:header><text:p>Head</text:p></style:header><style:header-left/><style:footer><text:p>Foot</text:p></style:footer><style:footer-left/>"
+			// With a paragraph: LibreOffice shows the odd pages' for one without.
+			"<style:header><text:p>Head</text:p></style:header><style:header-left><text:p/></style:header-left><style:footer><text:p>Foot</text:p></style:footer><style:footer-left><text:p/></style:footer-left>"
 		)
 		expect(await settingsOf(written)).toContain("<w:evenAndOddHeaders/>")
 	})
@@ -106,9 +107,8 @@ describe("ODT writer settings", () => {
 
 		const written = (await saveOdt(editing)).bytes
 
-		expect(await zipPartText(written, "styles.xml")).toContain(
-			'<style:header-left style:display="false"><text:p>Even</text:p></style:header-left>'
-		)
+		// Taken out: LibreOffice shows one with style:display="false" all the same.
+		expect(await zipPartText(written, "styles.xml")).toContain("<style:header><text:p>Odd</text:p></style:header></style:master-page>")
 		expect(await settingsOf(written)).not.toContain("<w:evenAndOddHeaders/>")
 	})
 

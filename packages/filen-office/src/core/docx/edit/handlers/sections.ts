@@ -2,6 +2,7 @@ import {
 	bindEditor,
 	canEditHeader,
 	canLink,
+	canToggleTitlePage,
 	canRemove,
 	editHeader,
 	removeHeader,
@@ -72,7 +73,7 @@ const document: DocumentHandlers = {
 		run: context => editHeader(bound(context).editor, "footer")
 	},
 	"header.differentFirst": {
-		enabled: headerWritable,
+		enabled: context => canToggleTitlePage(bound(context).editor),
 		run: context => toggleTitlePage(bound(context).editor)
 	},
 	"header.differentOddEven": {

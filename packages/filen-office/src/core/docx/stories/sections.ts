@@ -1189,7 +1189,7 @@ function splitsPage(editor: PagedEditor): boolean {
 }
 
 // Whether a section starts on the page of the one before it.
-function continues(context: DocxEditContext, part: StoryPart, state: SectionState | undefined): boolean {
+export function continues(context: DocxEditContext, part: StoryPart, state: SectionState | undefined): boolean {
 	return state !== undefined && state.index > 0 && resolveSection(sectionProps(context, part, state)).type === "continuous"
 }
 
@@ -1899,8 +1899,11 @@ export function noteOptions(editor: PagedEditor, options: DocxNoteOptions): bool
 	)
 }
 
-export function setTitlePage(editor: PagedEditor, on: boolean): boolean {
-	return editSections(editor, [caretSection(editor)], (_state, edit) => ({ ...edit, titlePage: on }), true)
+// `sections`: those whose pages are set, the caret's unless given. An OpenDocument text records no change of a section.
+export function setTitlePage(editor: PagedEditor, on: boolean, sections: readonly number[] = [caretSection(editor)]): boolean {
+	const tracked = editor.body.session.context.format !== "odt"
+
+	return editSections(editor, sections, (_state, edit) => ({ ...edit, titlePage: on }), tracked)
 }
 
 // The document-wide switch for different even and odd headers (w:evenAndOddHeaders in settings).

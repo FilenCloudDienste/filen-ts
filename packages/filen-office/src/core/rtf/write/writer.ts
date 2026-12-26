@@ -6,6 +6,7 @@ import { readRtf, readSpan, type RtfPreserved, type RtfReadResult } from "../rea
 import type { Block, SourceBlock, SourceParagraph, SourceRow, SourceTable } from "../story"
 import { RtfTokenizer, Token } from "../tokenizer"
 import { RtfAborted, jobOf, turn, type RtfJob as Job, type RtfTurns } from "../turns"
+import { heldParts } from "../../docx/review/heldChanges"
 import { fnv } from "../../odt/write/edited"
 import { matchBlocks } from "../../odt/write/match"
 import {
@@ -3382,17 +3383,23 @@ async function trackingChange(source: RtfSource, edited: XmlDocument): Promise<b
 	return before.tracking === after.tracking ? undefined : after.tracking
 }
 
+// The edit with its tracked changes as RTF holds them.
+function heldEdits(edits: RtfEdits): RtfEdits {
+	return { ...edits, parts: heldParts(edits.parts, () => undefined, "rtf") }
+}
+
 // Writes the edited document as RTF; refuses (RtfWriteRefusal) what it cannot write as edited. `span: false` writes
 // and proves the whole document even where the edit changed only a span of the body. `turns`: written in slices.
 // `onFallback`: an error the span's writing threw (neither a refusal nor the end of the job), the whole document
 // written in its place.
 export async function writeRtf(
 	source: RtfSource,
-	edits: RtfEdits,
+	made: RtfEdits,
 	options: { readonly span?: boolean; readonly turns?: RtfTurns; readonly onFallback?: (error: unknown) => void } = {}
 ): Promise<RtfWritten> {
-	if (edits.parts.size === 0 && (edits.removed?.length ?? 0) === 0) return { bytes: source.bytes, written: 0, rounds: 0, path: "whole" }
+	if (made.parts.size === 0 && (made.removed?.length ?? 0) === 0) return { bytes: source.bytes, written: 0, rounds: 0, path: "whole" }
 
+	const edits = heldEdits(made)
 	const job = jobOf(options.turns)
 
 	if (options.span !== false) {
@@ -3470,9 +3477,10 @@ function storyPartsOf(parts: ReadonlyMap<string, XmlDocument>): Map<string, XmlD
 // whether the span's proves it, and the whole file's verdict ("done", "again", or the refusal's message).
 export async function proveWritten(
 	source: RtfSource,
-	edits: RtfEdits,
+	made: RtfEdits,
 	written: Uint8Array
 ): Promise<{ readonly span: boolean; readonly whole: string }> {
+	const edits = heldEdits(made)
 	let span = false
 
 	try {

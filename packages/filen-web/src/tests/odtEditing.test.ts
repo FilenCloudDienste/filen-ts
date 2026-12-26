@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest"
 import { ZipArchive, bytesSource, memorySink, writeZip } from "@filen/office/core/opc"
-import { buildDocxModel, openDocxPackage } from "@filen/office/core/docx"
+import { buildDocxModel, openDocxPackage, type DocxPackage } from "@filen/office/core/docx"
 import { DocxEditorSession, openDocxEditContext } from "@filen/office/core/docx/edit"
-import { DocxSaveError } from "@filen/office/core/docx/write"
+import { DocxSaveError, type DocxPreparedSave } from "@filen/office/core/docx/write"
+import type { DocxRtfDocument, DocxRtfEdits } from "@filen/office/dom/docx/rtf"
 import { inThreadDocxRtf } from "@filen/office/dom/docx/rtfWorker"
 import { rtfEditingBackend } from "@/features/preview/lib/rtfEditing"
 
@@ -71,6 +72,14 @@ async function unzip(bytes: Uint8Array): Promise<{ names: string[]; text: (name:
 
 const ODT = await odt("application/vnd.oasis.opendocument.text")
 
+async function openedPackage(document: DocxRtfDocument): Promise<DocxPackage> {
+	const opened = await openDocxPackage(bytesSource(await document.take()))
+
+	if (!opened.ok) throw new Error(opened.reason)
+
+	return opened.package
+}
+
 async function editing(bytes: Uint8Array) {
 	// Engine sessions are not opened here: no services.
 	const opened = await inThreadDocxRtf(() => {
@@ -81,16 +90,13 @@ async function editing(bytes: Uint8Array) {
 
 	const document = opened.document
 	const backend = rtfEditingBackend(document, document.prove(), "ODT")
-	const pkg = await openDocxPackage(bytesSource(await document.take()))
-
-	if (!pkg.ok) throw new Error(pkg.reason)
-
-	const context = await openDocxEditContext(pkg.package, await buildDocxModel(pkg.package))
+	const pkg = await openedPackage(document)
+	const context = await openDocxEditContext(pkg, await buildDocxModel(pkg))
 	const made = backend.proof(context)
 	const session = new DocxEditorSession(context, { proof: "later" in made ? (await made.later).full : made })
 	const save = async (): Promise<Uint8Array> => {
-		const prepared = await backend.writer.prepare({ pkg: pkg.package, context, sessions: [session] }, {})
-		const zipper = backend.writer.zipper?.(pkg.package.opc)
+		const prepared = await backend.writer.prepare({ pkg, context, sessions: [session] }, {})
+		const zipper = backend.writer.zipper?.(pkg.opc)
 
 		if (zipper === undefined) throw new Error("no zipper")
 
@@ -134,6 +140,29 @@ describe("ODT editing backend", () => {
 		expect(await entries.text("mimetype")).toBe("application/vnd.oasis.opendocument.text")
 		expect(content).toContain("<text:p>Edited First paragraph</text:p>")
 		expect(content).toContain(SECOND)
+	})
+
+	it("tells the writer which header began as a copy of which", async () => {
+		const { document } = await editing(ODT)
+		const given: DocxRtfEdits[] = []
+		const write = (edits: DocxRtfEdits): ReturnType<typeof document.write> => {
+			given.push(edits)
+
+			return document.write({ parts: [], removed: [] })
+		}
+		const copies = new Map([["word/header2.xml", "word/header1.xml"]])
+		const prepared: DocxPreparedSave = { replace: [], add: [], changedParts: [], serializeMs: 0, verifyPartsMs: 0 }
+		const copied: DocxPreparedSave = { ...prepared, copies }
+		const zipper = rtfEditingBackend({ ...document, write }, Promise.resolve([]), "ODT").writer.zipper?.(
+			(await openedPackage(document)).opc
+		)
+
+		await zipper?.zip(copied)
+		await zipper?.zip(prepared)
+		expect(given).toEqual([
+			{ parts: [], removed: [], copies },
+			{ parts: [], removed: [] }
+		])
 	})
 
 	it("keeps a template a template", async () => {

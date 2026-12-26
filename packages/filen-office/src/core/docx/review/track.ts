@@ -297,6 +297,8 @@ interface Pending {
 
 const pending = new WeakMap<DocxEditorSession, Pending>()
 const following = new WeakSet<DocxEditorSession>()
+// Tracked transactions that mark what was waiting: it waits no more once one applied (one may only be tried).
+const marksWaiting = new WeakSet<Transaction>()
 
 // Brings `entry`'s ranges through the transactions that follow its document.
 function mapPending(entry: Pending, transactions: readonly Transaction[]): void {
@@ -324,7 +326,8 @@ function follow(session: DocxEditorSession): void {
 	session.onApplied(transactions => {
 		const entry = pending.get(session)
 
-		if (entry !== undefined) mapPending(entry, transactions)
+		if (transactions.some(tr => marksWaiting.has(tr))) pending.delete(session)
+		else if (entry !== undefined) mapPending(entry, transactions)
 	})
 }
 
@@ -1340,7 +1343,7 @@ export function trackTransaction(tr: Transaction, session: DocxEditorSession): T
 	}
 
 	// What the composition typed and this edit deleted went for real (the author's own, not marked yet).
-	if (typed !== undefined) pending.delete(session)
+	if (typed !== undefined) marksWaiting.add(out)
 
 	copyMeta(tr, out)
 	out.setTime(tr.time)

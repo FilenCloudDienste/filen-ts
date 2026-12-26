@@ -242,7 +242,7 @@ describe("a page style without a header after one with it", () => {
 		expect(styles).toContain('<style:master-page style:name="Plain" style:page-layout-name="pm1"/>')
 	})
 
-	it("refuses text typed in the empty one, and never drops it", async () => {
+	it("gets text typed in the empty one as its own", async () => {
 		const e = await editOdt(document({}, PLAIN))
 		const { editor } = e
 		const blank = editor.edits.model.stories.findIndex(
@@ -251,7 +251,11 @@ describe("a page style without a header after one with it", () => {
 
 		expect(blank).toBeGreaterThanOrEqual(0)
 		editor.dispatch(editor.state.tr.insertText("Typed", 1))
-		await expect(written(e)).rejects.toThrow("the sections read differently")
+
+		const { styles } = await written(e)
+
+		expect(styles).toMatch(/style:name="Plain"[^>]*><style:header><text:p[^>]*>(?:<text:span[^>]*>)?Typed/u)
+		expect(styles).toContain("<style:header><text:p>Head of some words</text:p></style:header>")
 	})
 
 	// The body's paragraph at `index` with the caret in it.

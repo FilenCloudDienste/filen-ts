@@ -2761,8 +2761,9 @@ export class OdfEmitter {
 		for (let at = first; at >= 0 && at !== stop; at = document.nextSiblingElement(at)) {
 			const local = document.localName(at)
 
-			// A tracked formatting change goes on over runs only.
-			if (local !== "r" && local !== "pPr" && local !== "proofErr" && local !== "lastRenderedPageBreak") this.closeFormat(state)
+			// A tracked formatting change goes on over runs and simple fields only.
+			if (local !== "r" && local !== "fldSimple" && local !== "pPr" && local !== "proofErr" && local !== "lastRenderedPageBreak")
+				this.closeFormat(state)
 
 			switch (local) {
 				case "pPr":
@@ -2810,6 +2811,8 @@ export class OdfEmitter {
 					break
 				}
 				case "fldSimple": {
+					this.formatChange(document, child(document, at, "r"), state)
+
 					const instruction = (document.attribute(at, "w:instr") ?? "").trim().split(/\s+/u)[0]?.toUpperCase()
 					const tag = instruction === "PAGE" ? "text:page-number" : instruction === "NUMPAGES" ? "text:page-count" : undefined
 
@@ -3033,7 +3036,7 @@ export class OdfEmitter {
 	// §5.5.6): change marks around the runs it covers, its record an author and a date. ODF records no formatting the
 	// change replaced, as LibreOffice keeps none.
 	private formatChange(document: XmlDocument, run: number, state: InlineState): void {
-		const rPr = child(document, run, "rPr")
+		const rPr = run < 0 ? -1 : child(document, run, "rPr")
 		const change = rPr < 0 ? -1 : child(document, rPr, "rPrChange")
 
 		if (change < 0) {

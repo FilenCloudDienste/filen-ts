@@ -5,20 +5,26 @@ import { OdfStyleSheet } from "../../odf/styles"
 import { sliceClock } from "../../slicing"
 import { turn, type RtfJob } from "../../rtf/turns"
 import { Namespaces, NodeKind, decodeUtf8, encodeUtf8, parseXml, parseXmlSliced, utf8Part, type XmlDocument } from "../../xml/index"
+import { heldParts } from "../../docx/review/heldChanges"
 import { deletedParagraphs } from "../changes"
+import { spacerGap } from "../emptyRegion"
 import { StyleMapper } from "../styles"
 import type { PictureSize } from "../frames"
 import { configBoolean } from "../translate"
 import type { OdtOrigin, OdtTranslation } from "../types"
 import { OdtWriteRefusal } from "./emit"
+import { apartMarks } from "./heldMarks"
 import { KEPT_FIELDS } from "./sourceText"
 import type { OdtSource } from "./source"
+import type { SourceElement } from "./sourceFrame"
 
 // The plan of a save: the source's units (top-level blocks, table rows and cells) and which of them the edit may rewrite.
 
 export interface OdtEdits {
 	readonly parts: ReadonlyMap<string, Uint8Array>
 	readonly removed?: readonly string[]
+	// The headers and footers added that began as a copy of one of the source's, by its part.
+	readonly copies?: ReadonlyMap<string, string>
 }
 
 export const BODY_PART = "word/document.xml"
@@ -137,6 +143,14 @@ export interface UnitTree {
 	// A section, an index or a page-anchored frame: the element must stay, only its paragraphs may change.
 	readonly structural: boolean
 }
+
+// What a deleted paragraph without text may show all the same: white space, a line break, a picture, text box or shape
+// (not a control, a scene, or a group or link holding none of them: Frames.translate).
+const SHOWN = /:(?:s|tab|line-break|frame|custom-shape|rect|ellipse|circle|line|polyline|polygon|path|connector|caption|measure)[\s/>]/u
+
+// An element of a deletion's record that is not its frame, its text or the formatting of that.
+const BESIDE_TEXT =
+	/<(?!dc:)[\w.-]+:(?!(?:changed-region|deletion|insertion|change-info|p|h|list|list-item|span|a|s|tab|line-break|soft-page-break)[\s/>])/u
 
 // A tracked change's record in the source (OdtPlan.changeRecords).
 export interface ChangeRecord {
@@ -309,7 +323,6 @@ export class OdtPlan {
 	) {
 		this.source = source
 		this.translation = source.translation
-		this.edits = edits
 		this.contentBytes = content
 		this.stylesBytes = styles
 		this.tabsRelativeToIndent = configBoolean(settings, "TabsRelativeToIndent") ?? true
@@ -325,6 +338,26 @@ export class OdtPlan {
 			.filter(origin => origin.part === BODY_PART && origin.stream === "content.xml")
 			.sort((a, b) => a.start - b.start)
 			.map((origin, index) => ({ origin, index }))
+		this.edits = { ...edits, parts: this.held(edits.parts) }
+	}
+
+	// The edit's parts with their tracked changes as the format holds them.
+	private held(parts: OdtEdits["parts"]): OdtEdits["parts"] {
+		const translated = (name: string): Uint8Array | undefined => {
+			const part = this.translation.parts.get(name)
+
+			return part instanceof Uint8Array ? part : undefined
+		}
+		const apart = (name: string, edited: XmlDocument): ((paragraph: number) => boolean) | undefined => {
+			// The paragraph that stands for the space below a header is none of the source's.
+			if (name.startsWith("word/header")) return paragraph => spacerGap(edited, edited.nextSiblingElement(paragraph)) > 0
+
+			const source = name === BODY_PART ? this.translatedXml(name) : undefined
+
+			return source === undefined ? undefined : apartMarks(this, edited, source)
+		}
+
+		return heldParts(parts, translated, "odt", apart)
 	}
 
 	// styles.xml and content.xml's prologue parsed, and their style sheet (in slices on a job).
@@ -396,7 +429,9 @@ export class OdtPlan {
 
 		await turn(job)
 
-		const styles = (await read("styles.xml")) ?? encodeUtf8(`<office:document-styles xmlns:office="${OdfNs.office}"/>`)
+		const styles =
+			(await read("styles.xml")) ??
+			encodeUtf8(`<office:document-styles xmlns:office="${OdfNs.office}" office:version="1.3"></office:document-styles>`)
 		let settings: XmlDocument | undefined
 
 		try {
@@ -828,7 +863,7 @@ export class OdtPlan {
 			let info = 0
 			const deletion = changes.find(child => named(child) === "text:deletion")
 			const held = deletion === undefined ? undefined : deletedParagraphs(document, named, deletion)
-			// Text to record in a lone paragraph: a deletion of nothing the translation reads would be left out unseen.
+			// Content to record in a lone paragraph: a deletion of nothing the translation shows would be left out unseen.
 			let shown = false
 
 			for (let child = change < 0 ? -1 : document.firstChildElement(change); child >= 0; child = document.nextSiblingElement(child)) {
@@ -851,7 +886,7 @@ export class OdtPlan {
 					const raw = decodeUtf8(document.raw(child))
 
 					if (/change-id\s*=/u.test(raw)) simple = false
-					else if (document.textContent(child).trim() !== "" || /:(?:s|tab|line-break)[\s/>]/u.test(raw)) shown = true
+					else if (document.textContent(child).trim() !== "" || SHOWN.test(raw)) shown = true
 				} else simple = false
 			}
 
@@ -867,6 +902,27 @@ export class OdtPlan {
 		}
 
 		return records
+	}
+
+	// The paragraphs a tracked deletion of the text holds, parsed alone; none where they hold text and its spans only.
+	deletedText(id: string): readonly SourceElement[] {
+		const record = this.changeRecords().get(id)
+
+		if (record === undefined || record.paragraphs === 0) return []
+
+		const raw = decodeUtf8(this.contentBytes.subarray(record.start, record.end))
+
+		if (!BESIDE_TEXT.test(raw)) return []
+
+		const document = parseXml(encodeUtf8(`${this.rootOpen}${raw}${this.rootClose}`))
+		const namespaces = new Namespaces(document)
+		const named = (node: number): string => elementName(document, namespaces, node)
+		const region = document.firstChildElement(document.documentElement())
+		let deletion = document.firstChildElement(region)
+
+		while (deletion >= 0 && named(deletion) !== "text:deletion") deletion = document.nextSiblingElement(deletion)
+
+		return deletion < 0 ? [] : deletedParagraphs(document, named, deletion).paragraphs.map(node => ({ document, namespaces, node }))
 	}
 
 	// The start of a unit's markup (enough for its element's name).

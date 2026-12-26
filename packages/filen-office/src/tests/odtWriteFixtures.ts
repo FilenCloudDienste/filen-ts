@@ -65,6 +65,8 @@ export async function editOdt(
 	const layout = layoutDocument(edits.model, loaded.resolver, loaded.fonts, new HmtxMeasurer(), {
 		store: loaded.store,
 		sliceMs: Infinity,
+		// Every edit is laid out whole, however slow the machine is: a header command goes by the caret's page.
+		now: () => 0,
 		recordMaps: true,
 		edits
 	})
@@ -79,6 +81,7 @@ export async function editOdt(
 		edits,
 		layout,
 		tester: new HitTester(layout.styles),
+		options: { now: () => 0 },
 		sessionOptions: { proof: gate }
 	})
 
@@ -94,7 +97,11 @@ export async function odtEditsOf(editing: OdtEditing): Promise<OdtEdits> {
 
 	for (const change of [...prepared.replace, ...prepared.add]) parts.set(change.name, await joinBytes(change.bytes))
 
-	return { parts, ...(prepared.remove === undefined ? {} : { removed: prepared.remove }) }
+	return {
+		parts,
+		...(prepared.remove === undefined ? {} : { removed: prepared.remove }),
+		...(prepared.copies === undefined ? {} : { copies: prepared.copies })
+	}
 }
 
 export async function saveOdt(editing: OdtEditing): Promise<OdtWritten> {

@@ -47,6 +47,8 @@ export class Stream {
 	private readonly automatic: { at: number; end: number; open: string; close: string }
 	readonly fontFaces: { at: number; end: number; open: string; close: string }
 	readonly newFaces: string[] = []
+	private readonly common: { at: number; end: number; open: string; close: string }
+	readonly newCommon: string[] = []
 	readonly faceNames = new Map<string, string>()
 	declaredFaces: Map<string, string> | undefined
 	private readonly unbound: string[] = []
@@ -84,30 +86,28 @@ export class Stream {
 		const declared = officePrefix === undefined ? ` xmlns:office="${OdfNs.office}"` : ""
 		let automatic: { at: number; end: number; open: string; close: string } | undefined
 		let fontFaces: { at: number; end: number; open: string; close: string } | undefined
+		let common: { at: number; end: number; open: string; close: string } | undefined
 		let before = -1
 		let faceBefore = -1
+		const placeIn = (node: number): { at: number; end: number; open: string; close: string } =>
+			document.isSelfClosing(node)
+				? {
+						at: document.start(node),
+						end: document.end(node),
+						open: decodeUtf8(document.raw(node)).replace(/\s*\/>$/u, ">"),
+						close: `</${document.name(node)}>`
+					}
+				: { at: document.contentEnd(node), end: document.contentEnd(node), open: "", close: "" }
 
 		for (let node = document.firstChildElement(root); node >= 0; node = document.nextSiblingElement(node)) {
 			const canonical = elementName(document, namespaces, node)
 
 			if (canonical === "office:automatic-styles") {
-				automatic = document.isSelfClosing(node)
-					? {
-							at: document.start(node),
-							end: document.end(node),
-							open: `<${document.name(node)}>`,
-							close: `</${document.name(node)}>`
-						}
-					: { at: document.contentEnd(node), end: document.contentEnd(node), open: "", close: "" }
+				automatic = placeIn(node)
 			} else if (canonical === "office:font-face-decls") {
-				fontFaces = document.isSelfClosing(node)
-					? {
-							at: document.start(node),
-							end: document.end(node),
-							open: `<${document.name(node)}>`,
-							close: `</${document.name(node)}>`
-						}
-					: { at: document.contentEnd(node), end: document.contentEnd(node), open: "", close: "" }
+				fontFaces = placeIn(node)
+			} else if (canonical === "office:styles") {
+				common = placeIn(node)
 			} else if (before < 0 && (canonical === "office:body" || canonical === "office:master-styles")) {
 				before = document.start(node)
 			}
@@ -140,11 +140,30 @@ export class Stream {
 			open: `<${office}font-face-decls${declared}>`,
 			close: `</${office}font-face-decls>`
 		}
+
+		// Before the automatic styles, after the faces (Part 3 §3.1.3.3).
+		this.common = common ?? {
+			at: faceAt,
+			end: faceAt,
+			open: `<${office}styles${declared}>`,
+			close: `</${office}styles>`
+		}
 	}
 
-	// Every replacement, the new automatic styles and font faces included.
+	// Every replacement, the new styles and font faces included.
 	all(): Replacement[] {
-		const all = this.replacements.map(replacement => {
+		const common: Replacement[] =
+			this.newCommon.length === 0
+				? []
+				: [
+						{
+							start: this.common.at,
+							end: this.common.end,
+							text: `${this.common.open}${this.newCommon.join("")}${this.common.close}`,
+							segment: -1
+						}
+					]
+		const all = [...this.replacements, ...common].map(replacement => {
 			const text = this.lists.resolve(replacement.text)
 
 			return text === replacement.text ? replacement : { ...replacement, text }
@@ -153,7 +172,7 @@ export class Stream {
 
 		// Before the styles: in a stream with neither, both go in at one place, the faces first (Part 3 §3.1.3.2).
 		if (this.newFaces.length > 0) {
-			all.push({
+			all.unshift({
 				start: this.fontFaces.at,
 				end: this.fontFaces.end,
 				text: `${this.fontFaces.open}${this.newFaces.join("")}${this.fontFaces.close}`,

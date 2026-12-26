@@ -914,7 +914,21 @@ export class Frames {
 					(parseLength(properties.get("fo:padding-right")) ?? 0)
 			)
 			// Drawings in a group member's text are that text's, not the group's.
+			// Its text is no changed text where a change holds it: the drawing is what was deleted, inserted or formatted.
+			// A deletion's content is charged, though: it is written again wherever another names it (Translator.spendDeletion).
+			const { deleting, insertion, formatChange } = translator
+
+			translator.deleting = false
+			translator.insertion = undefined
+			translator.formatChange = undefined
+
 			const markup = this.apart(() => translator.story(textNode, inner, properties.get("style:writing-mode")))
+
+			translator.deleting = deleting
+			translator.insertion = insertion
+			translator.formatChange = formatChange
+
+			if (deleting) translator.spendCharacters(markup.length)
 
 			text = `<wps:txbx><w:txbxContent>${markup}</w:txbxContent></wps:txbx>`
 		}

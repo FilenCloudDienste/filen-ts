@@ -105,13 +105,16 @@ export async function writePackage(
 	const released = await releasedPictures(source.archive, content, styles, job)
 	let written: Uint8Array | undefined
 
-	if (styles !== undefined) replace.push({ name: "styles.xml", bytes: styles })
+	// A package without one gains it, listed in the manifest.
+	const newStyles = styles !== undefined && source.archive.get("styles.xml") === undefined
+
+	if (styles !== undefined) (newStyles ? add : replace).push({ name: "styles.xml", bytes: styles })
 	if (meta !== undefined) replace.push({ name: META, bytes: meta })
 	if (thumbnail) remove.push(THUMBNAIL)
 
 	remove.push(...released)
 
-	if (pictures.size > 0 || remove.length > 0) {
+	if (pictures.size > 0 || remove.length > 0 || newStyles) {
 		// New pictures as entries of their own (stored: they are compressed already), listed in the manifest (Part 2 §4).
 		const entry = source.archive.get("META-INF/manifest.xml")
 
@@ -132,6 +135,9 @@ export async function writePackage(
 			add.push({ name, bytes, compress: false })
 		}
 
+		// (One whose manifest lists it all the same is listed once.)
+		if (newStyles && !new RegExp(`<${prefix}file-entry\\s[^>]*full-path=["']styles\\.xml["']`, "u").test(manifest))
+			entries += `<${prefix}file-entry ${prefix}full-path="styles.xml" ${prefix}media-type="text/xml"/>`
 		if (close < 0) throw new OdtWriteRefusal("package", "the manifest has no end")
 
 		written = encodeUtf8(`${manifest.slice(0, close)}${entries}${manifest.slice(close)}`)

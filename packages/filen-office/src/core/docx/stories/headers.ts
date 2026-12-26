@@ -1,5 +1,5 @@
 import { Fragment } from "prosemirror-model"
-import { TextSelection } from "prosemirror-state"
+import { Selection, TextSelection } from "prosemirror-state"
 import type { DocxEditContext } from "../edit/context"
 import { addsHeaderParts, headerPartHeld } from "../edit/formatSupport"
 import { builtInStyleId } from "../edit/formats"
@@ -12,10 +12,15 @@ import { wantReviewIndex } from "../review/index"
 import { cloneStory, copySessions, edited, type StoryTemplate } from "./clone"
 import { keptNew, placedAtoms, renewedKeeping } from "./storyCopy"
 import { hasStyleDefinition } from "../write/styles"
+import { spacerGap } from "../../odt/emptyRegion"
+import { inheritHeaders, NO_HEADERS } from "../model/document"
 import { resolveSection } from "../styles/index"
 import {
 	bodySectionsOf,
+	caretSection,
+	continues,
 	docSectionChanges,
+	editableSection,
 	editSections,
 	evenAndOddHeaders,
 	pageOfCaret,
@@ -26,6 +31,7 @@ import {
 	setTitlePage,
 	type DocxHeaderKind,
 	type DocxHeaderType,
+	type BodySections,
 	type HeaderReferenceEdits,
 	type SectionState
 } from "./sections"
@@ -79,6 +85,90 @@ function setOf(section: Section | SectionState, kind: DocxHeaderKind, effective:
 	return effective ? section.effectiveFooters : section.footers
 }
 
+const LINKED_STATES = new WeakMap<readonly SectionState[], readonly SectionState[]>()
+
+// The body's sections with the header and footer references they have of their own. An OpenDocument text states each
+// section's whole: one showing the header the section before shows is linked to it all the same, and a section on the page
+// before it (an ODF text:section, the text after one) has that page's.
+function sectionsOf(editor: PagedEditor): BodySections {
+	const sections = bodySectionsOf(editor)
+	const { session, part, states } = sections
+
+	if (session.context.format !== "odt") return sections
+
+	let linked = LINKED_STATES.get(states)
+
+	if (linked === undefined) {
+		let headers = NO_HEADERS
+		let footers = NO_HEADERS
+
+		linked = states.map(state => {
+			const shared = continues(session.context, part, state)
+			const own = (set: HeaderFooterSet, before: HeaderFooterSet): HeaderFooterSet => {
+				const at = (type: DocxHeaderType): number => (shared || set[type] === before[type] ? -1 : set[type])
+
+				return { default: at("default"), first: at("first"), even: at("even") }
+			}
+			const ownHeaders = own(state.headers, headers)
+			const ownFooters = own(state.footers, footers)
+
+			headers = inheritHeaders(ownHeaders, headers)
+			footers = inheritHeaders(ownFooters, footers)
+
+			return { ...state, headers: ownHeaders, footers: ownFooters, effectiveHeaders: headers, effectiveFooters: footers }
+		})
+		LINKED_STATES.set(states, linked)
+	}
+
+	return { ...sections, states: linked }
+}
+
+// The section whose page section `index` is on: itself, but for an OpenDocument text's on the page of the one before it.
+function pageSection({ session, part, states }: BodySections, index: number): number {
+	let page = index
+
+	if (session.context.format === "odt") while (continues(session.context, part, states[page])) page--
+
+	return page
+}
+
+// Section `index` and those on its page.
+function samePage(sections: BodySections, index: number): number[] {
+	const page = pageSection(sections, index)
+
+	return sections.states.map(state => state.index).filter(k => pageSection(sections, k) === page)
+}
+
+// Gives sections `own` their reference of `type` (`story` of a section's: null for none of its own). In an OpenDocument
+// text the sections after each that are linked to it go on showing what it shows.
+function setReferences(
+	editor: PagedEditor,
+	kind: DocxHeaderKind,
+	type: DocxHeaderType,
+	own: ReadonlySet<number>,
+	story: (section: number) => number | null
+): boolean {
+	const { states } = sectionsOf(editor)
+	const stated = bodySectionsOf(editor).states
+	const changed = new Map<number, number | null>()
+	let following = false
+
+	for (const state of states) {
+		if (own.has(state.index)) {
+			changed.set(state.index, story(state.index))
+			following = true
+		} else if (setOf(state, kind, false)[type] >= 0) following = false
+		else if (following && setOf(stated[state.index] as SectionState, kind, false)[type] >= 0) changed.set(state.index, null)
+	}
+
+	return editSections(
+		editor,
+		[...changed.keys()],
+		(state, edit) => ({ ...edit, ...withReference(edit, kind, type, changed.get(state.index) ?? null) }),
+		false
+	)
+}
+
 // Whether section `section` (as layout lays it out) shows a different first page.
 function titlePageOf(editor: PagedEditor, section: Section): boolean {
 	const body = editor.body.session
@@ -127,6 +217,9 @@ export function headerContext(editor: PagedEditor): DocxHeaderContext | null {
 
 	if (shown === undefined || section === undefined) return null
 
+	const body = sectionsOf(editor)
+	const own = pageSection(body, shown.section)
+
 	return {
 		kind,
 		section: shown.section,
@@ -134,8 +227,8 @@ export function headerContext(editor: PagedEditor): DocxHeaderContext | null {
 		type: shown.type,
 		differentFirst: titlePageOf(editor, section),
 		differentOddEven: evenAndOddHeaders(editor.body.session.context, editor.body.session.state.doc),
-		linkedToPrevious: shown.section > 0 && setOf(section, kind, false)[shown.type] < 0,
-		canLink: shown.section > 0
+		linkedToPrevious: own > 0 && setOf(body.states[own] ?? section, kind, false)[shown.type] < 0,
+		canLink: own > 0
 	}
 }
 
@@ -149,7 +242,38 @@ function writable(editor: PagedEditor): boolean {
 
 // Whether the caret's page has a header (footer) to edit, or one can be made for it.
 export function canEditHeader(editor: PagedEditor, kind: DocxHeaderKind): boolean {
-	return writable(editor) && (addsHeaderParts(editor.body.session.context) || showsStory(editor, kind))
+	return writable(editor) && (showsStory(editor, kind) || (addsHeaderParts(editor.body.session.context) && takesStory(editor, kind)))
+}
+
+// Whether the section a new header (footer) of the caret's page goes to can be given one.
+function takesStory(editor: PagedEditor, kind: DocxHeaderKind): boolean {
+	const shown = shownType(editor, caretPage(editor))
+
+	if (shown === undefined) return false
+
+	const { states } = sectionsOf(editor)
+
+	return holdsReference(states, holderOf(states, kind, shown))
+}
+
+// The first section of the run showing the header or footer of a page together: the one that has it, or would.
+function holderOf(
+	states: readonly SectionState[],
+	kind: DocxHeaderKind,
+	shown: { readonly section: number; readonly type: DocxHeaderType }
+): number {
+	let first = shown.section
+
+	while (first > 0 && setOf(states[first] as SectionState, kind, false)[shown.type] < 0) first--
+
+	return first
+}
+
+// Whether section `index` can be given another header or footer (its break is not in a locked block).
+function holdsReference(states: readonly SectionState[], index: number): boolean {
+	const state = states[index]
+
+	return state !== undefined && editableSection(state)
 }
 
 // Whether the caret's page shows a header (footer).
@@ -200,6 +324,16 @@ export function newStory(editor: PagedEditor, kind: DocxHeaderKind, section: num
 		// Tracked changes laid over the copy are counted (an internal step passes no transformer).
 		if (copied?.content !== undefined) wantReviewIndex(session)
 	}
+
+	const { stories, parts } = editor.edits.model
+	const original = copy === undefined ? undefined : stories[copy]
+	const made = context.newStories.get(session.story.story)
+
+	if (original !== undefined && made !== undefined)
+		context.newStories.set(session.story.story, {
+			...made,
+			copied: original.item < 0 ? context.newStories.get(original)?.copied : parts[original.part]?.name
+		})
 
 	registerSectionStory(context, session.story.story)
 
@@ -306,34 +440,47 @@ export function editHeader(editor: PagedEditor, kind: DocxHeaderKind, page: numb
 
 	if (shown === undefined) return false
 
-	const { states } = bodySectionsOf(editor)
+	const sections = sectionsOf(editor)
+	const { states } = sections
 	const state = states[shown.section]
 
 	if (state === undefined) return false
 
 	const effective = setOf(state, kind, true)[shown.type]
 
-	if (effective >= 0) return editable(editor, effective) && enter(editor, effective, page)
+	if (editable(editor, effective)) return enter(editor, effective, page)
+	// One of a format that adds none.
+	if (effective >= 0 && !addsHeaderParts(sections.session.context)) return false
 
-	let first = shown.section
+	const first = holderOf(states, kind, shown)
 
-	while (first > 0 && setOf(states[first - 1] as SectionState, kind, false)[shown.type] < 0) first--
+	// (Nothing would refer to it.)
+	if (!holdsReference(states, first)) return false
 
 	const story = newStory(editor, kind, first)
 
 	if (story === undefined) return false
 
-	const set = editSections(editor, [first], (_state, edit) => ({ ...edit, ...withReference(edit, kind, shown.type, story) }), false)
-
-	return set && enter(editor, story, page)
+	return setReferences(editor, kind, shown.type, new Set([first]), () => story) && enter(editor, story, page)
 }
 
 function enter(editor: PagedEditor, story: number, page: number): boolean {
 	if (!editor.enterStory(story, page)) return false
 
 	const session = editor.session
+	const { doc } = session.state
+	const { story: entered, part } = session.story
+	const first = doc.firstChild
+	// An ODF footer's text starts after the paragraph that stands for the space above it.
+	const spaced =
+		session.context.format === "odt" &&
+		entered.kind === "footer" &&
+		doc.childCount > 1 &&
+		first?.content.size === 0 &&
+		spacerGap(part.document, part.document.firstChildElement(part.document.documentElement())) > 0
+	const start = spaced ? Selection.near(doc.resolve(first.nodeSize), 1) : TextSelection.atStart(doc)
 
-	return session.dispatch(session.state.tr.setSelection(TextSelection.atStart(session.state.doc)).scrollIntoView())
+	return session.dispatch(session.state.tr.setSelection(start).scrollIntoView())
 }
 
 // Whether the header or footer being edited can be linked to (or unlinked from) the previous section's.
@@ -343,8 +490,10 @@ export function canLink(editor: PagedEditor): boolean {
 	if ((kind !== "header" && kind !== "footer") || !writable(editor)) return false
 
 	const shown = shownType(editor, caretPage(editor))
+	const sections = sectionsOf(editor)
+	const section = shown === undefined ? 0 : pageSection(sections, shown.section)
 
-	return shown !== undefined && shown.section > 0
+	return section > 0 && holdsReference(sections.states, section)
 }
 
 // Link to previous, toggled for the header or footer being edited: a section with its own loses it and shows
@@ -356,21 +505,17 @@ export function toggleLink(editor: PagedEditor): boolean {
 	const kind = editor.session.story.story.kind as DocxHeaderKind
 	const page = caretPage(editor)
 	const shown = shownType(editor, page)
-	const { states } = bodySectionsOf(editor)
-	const state = shown === undefined ? undefined : states[shown.section]
+	const sections = sectionsOf(editor)
+	const section = shown === undefined ? -1 : pageSection(sections, shown.section)
+	const state = sections.states[section]
 
 	if (shown === undefined || state === undefined) return false
 
 	const own = setOf(state, kind, false)[shown.type]
 
 	if (own >= 0) {
-		const linked = editSections(
-			editor,
-			[shown.section],
-			(_state, edit) => ({ ...edit, ...withReference(edit, kind, shown.type, null) }),
-			false
-		)
-		const now = bodySectionsOf(editor).states[shown.section]
+		const linked = setReferences(editor, kind, shown.type, new Set([section]), () => null)
+		const now = sectionsOf(editor).states[section]
 		const showing = now === undefined ? -1 : setOf(now, kind, true)[shown.type]
 
 		if (!linked) return false
@@ -382,23 +527,34 @@ export function toggleLink(editor: PagedEditor): boolean {
 	}
 
 	const previous = setOf(state, kind, true)[shown.type]
-	const story = newStory(editor, kind, shown.section, previous >= 0 ? previous : undefined)
+	const story = newStory(editor, kind, section, previous >= 0 ? previous : undefined)
 
 	if (story === undefined) return false
 
-	const unlinked = editSections(
-		editor,
-		[shown.section],
-		(_state, edit) => ({ ...edit, ...withReference(edit, kind, shown.type, story) }),
-		false
-	)
-
-	return unlinked && enter(editor, story, page)
+	return setReferences(editor, kind, shown.type, new Set([section]), () => story) && enter(editor, story, page)
 }
 
-// Whether the caret's page shows a header (footer) to remove.
+// Whether the caret's page shows a header (footer) to remove, from one of the sections that have it at least.
 export function canRemove(editor: PagedEditor, kind: DocxHeaderKind): boolean {
-	return writable(editor) && showsStory(editor, kind)
+	if (!writable(editor) || !showsStory(editor, kind)) return false
+
+	const shown = shownType(editor, caretPage(editor))
+	const sections = sectionsOf(editor)
+	const { states } = sections
+	const state = shown === undefined ? undefined : states[shown.section]
+
+	if (shown === undefined || state === undefined) return false
+
+	// An OpenDocument text's section names the one its pages show itself: one that cannot be changed goes on showing it.
+	if (editor.body.session.context.format === "odt") {
+		const page = bodySectionsOf(editor).states[pageSection(sections, shown.section)]
+
+		if (page !== undefined && setOf(page, kind, false)[shown.type] >= 0 && !editableSection(page)) return false
+	}
+
+	const story = setOf(state, kind, true)[shown.type]
+
+	return states.some(candidate => setOf(candidate, kind, false)[shown.type] === story && editableSection(candidate))
 }
 
 // Removes the header (footer) the caret's page shows: every section referring to it loses the reference, so the
@@ -410,7 +566,7 @@ export function removeHeader(editor: PagedEditor, kind: DocxHeaderKind): boolean
 
 	const page = caretPage(editor)
 	const shown = shownType(editor, page)
-	const { states } = bodySectionsOf(editor)
+	const { states } = sectionsOf(editor)
 	const state = shown === undefined ? undefined : states[shown.section]
 
 	if (shown === undefined || state === undefined) return false
@@ -427,7 +583,7 @@ export function removeHeader(editor: PagedEditor, kind: DocxHeaderKind): boolean
 		const own = setOf(candidate, kind, false)[shown.type]
 
 		if (!holders.has(candidate.index)) {
-			if (own >= 0) showing = own
+			if (own >= 0) showing = editable(editor, own) ? own : -1
 		} else if (showing >= 0) {
 			covered.add(candidate.index)
 		}
@@ -439,18 +595,7 @@ export function removeHeader(editor: PagedEditor, kind: DocxHeaderKind): boolean
 
 	const leaving = editor.session.story.story.index === story
 
-	if (
-		!editSections(
-			editor,
-			[...holders],
-			(candidate, edit) => ({
-				...edit,
-				...withReference(edit, kind, shown.type, covered.has(candidate.index) ? (empty ?? null) : null)
-			}),
-			false
-		)
-	)
-		return false
+	if (!setReferences(editor, kind, shown.type, holders, index => (covered.has(index) ? (empty ?? null) : null))) return false
 	if (leaving) editor.exitStory()
 
 	return true
@@ -470,14 +615,24 @@ function editedKind(editor: PagedEditor): DocxHeaderKind | undefined {
 	return kind === "header" || kind === "footer" ? kind : undefined
 }
 
+// Whether the caret's page can be given a different first page: its section's break is not in a locked block.
+export function canToggleTitlePage(editor: PagedEditor): boolean {
+	const sections = sectionsOf(editor)
+
+	return writable(editor) && holdsReference(sections.states, pageSection(sections, caretSection(editor)))
+}
+
 export function toggleTitlePage(editor: PagedEditor): boolean {
+	if (!canToggleTitlePage(editor)) return false
+
 	const page = caretPage(editor)
 	const shown = shownType(editor, page)
-	const { part, states } = bodySectionsOf(editor)
+	const sections = sectionsOf(editor)
+	const { part, states } = sections
 	const state = shown === undefined ? undefined : states[shown.section]
 	const current = state !== undefined && sectionProps(editor.body.session.context, part, state).titlePage === true
 
-	return reenter(editor, editedKind(editor), page, setTitlePage(editor, !current))
+	return reenter(editor, editedKind(editor), page, setTitlePage(editor, !current, samePage(sections, caretSection(editor))))
 }
 
 export function toggleEvenAndOdd(editor: PagedEditor): boolean {

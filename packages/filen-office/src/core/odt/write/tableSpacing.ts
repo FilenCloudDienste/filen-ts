@@ -119,14 +119,8 @@ export class TableSpacing {
 
 		tBlocks.forEach((block, index) => {
 			const edited = eBlocks[match[index] ?? -1]
-			const was = this.tShifts.get(block)
-			const now = edited === undefined ? undefined : this.eShifts.get(edited)
 
-			if (
-				edited !== undefined &&
-				(now?.restyled === true || (was?.before ?? 0) !== (now?.before ?? 0) || (was?.after ?? 0) !== (now?.after ?? 0))
-			)
-				this.respaced.add(edited)
+			if (edited !== undefined && !this.owesAsMuch(block, edited)) this.respaced.add(edited)
 		})
 
 		// One moved beside a table, or away from one, is matched with none and may stand for the source's it was.
@@ -201,6 +195,14 @@ export class TableSpacing {
 		const same = edited.find(k => equalBytes(eBody.raw(eBlocks[k] ?? -1), raw))
 
 		return same ?? (source.length === edited.length ? (edited[source.indexOf(index)] ?? -1) : -1)
+	}
+
+	// Whether edited paragraph `e` owes the tables beside it what the source's it is written from, `t`, did.
+	owesAsMuch(t: number, e: number): boolean {
+		const was = this.tShifts.get(t)
+		const now = this.eShifts.get(e)
+
+		return now?.restyled !== true && (was?.before ?? 0) === (now?.before ?? 0) && (was?.after ?? 0) === (now?.after ?? 0)
 	}
 
 	// What a paragraph of the translation (tBody) or the edit (eBody) owes the tables beside it; undefined: nothing.

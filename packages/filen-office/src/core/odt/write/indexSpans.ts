@@ -13,7 +13,7 @@ interface FieldMarks {
 	ends: boolean
 }
 
-function marksOf(document: XmlDocument, paragraph: number): FieldMarks {
+function marksOf(document: XmlDocument, paragraph: number, deleted: boolean): FieldMarks {
 	const marks: FieldMarks = { begins: false, ends: false }
 	const fields: { code: boolean; instruction: string }[] = []
 	let tocDepth = -1
@@ -41,7 +41,7 @@ function marksOf(document: XmlDocument, paragraph: number): FieldMarks {
 						fields.pop()
 					}
 				}
-			} else if (local === "instrText") {
+			} else if (local === "instrText" || (deleted && local === "delInstrText")) {
 				const field = fields[fields.length - 1]
 
 				if (field?.code === true) field.instruction += document.textContent(at)
@@ -54,7 +54,8 @@ function marksOf(document: XmlDocument, paragraph: number): FieldMarks {
 	return marks
 }
 
-export function tocSpans(document: XmlDocument, blocks: readonly number[]): [number, number][] {
+// `deleted`: those whose field a tracked deletion took too.
+export function tocSpans(document: XmlDocument, blocks: readonly number[], deleted = false): [number, number][] {
 	const spans: [number, number][] = []
 	let open = -1
 
@@ -63,7 +64,7 @@ export function tocSpans(document: XmlDocument, blocks: readonly number[]): [num
 
 		if (document.localName(block) !== "p") continue
 
-		const marks = marksOf(document, block)
+		const marks = marksOf(document, block, deleted)
 
 		if (marks.begins) open = k
 		if (marks.ends && open >= 0) {

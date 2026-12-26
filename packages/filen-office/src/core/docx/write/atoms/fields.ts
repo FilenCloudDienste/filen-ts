@@ -157,17 +157,20 @@ function restyleOf(w: StoryWriting, node: Node): Restyle | undefined {
 		return EMPTY_PROPERTIES.test(markup) ? "" : markup
 	}
 
-	return (run, newRun) => {
+	return (run, isNew, stands = false) => {
+		const newRun = isNew && !stands
 		const base = baseOf(run)
 		const before = ownBefore(run, base)
 		const anchor = rejected ? before.marks : (base?.marks ?? [])
 		const target =
 			plain === undefined
 				? restyled(anchor, anchorRead, node.marks)
-				: plain.addToSet(node.marks.filter(mark => PROPERTY.has(mark.type)))
+				: plain.addToSet(node.marks.filter(mark => PROPERTY.has(mark.type) || (kept && mark === change)))
 		// Kept: the field's change read with it, or the runs' own when the field records none.
 		let runChange: RunChange =
-			!newRun && (kept || (readChange === undefined && fresh === undefined)) ? { kind: "keep" } : { kind: "strip" }
+			!newRun && (kept || (readChange === undefined && fresh === undefined))
+				? { kind: "keep", ...(stands ? { id: w.env.nextRevisionId() } : {}) }
+				: { kind: "strip" }
 
 		const record = (stamp: { readonly author: unknown; readonly date: unknown }, was: readonly Mark[]): RunChange => {
 			const open = names
@@ -432,9 +435,21 @@ function writeSimpleAsComplex(w: StoryWriting, out: Out, node: Node, restyle: Re
 	// Every run carries the properties the field is read with (its first result run's, fields/format.ts): a
 	// complex field's are read from its code, and the result looks as it did.
 	const run = fieldFormatRun(part, field.begin, node.attrs["end"] as number, true)
+	const rPr = run < 0 ? -1 : (part.runs.rPr[part.aux[run] ?? -1] ?? -1)
+	const base = rPr < 0 ? undefined : w.env.context.bases.of(part.document, rPr)
+	// Each stands for that run, its tracked formatting change too.
+	const standing: Restyle = () => {
+		if (restyle !== undefined) return restyle(run < 0 ? NO_SOURCE : run, true, true)
+		if (base === undefined) return ""
+
+		const properties = new Out()
+
+		writeRunProperties(properties, names, base.marks, base, { kind: "keep", id: w.env.nextRevisionId() })
+
+		return decodeUtf8(properties.finish())
+	}
 	const inRun = (inner: string): void => {
-		out.text(`<${names.el("r")}>`)
-		runProperties(w, out, run, restyle)
+		out.text(`<${names.el("r")}>${standing(run, true)}`)
 		out.text(`${inner}</${names.el("r")}>`)
 	}
 
@@ -448,7 +463,7 @@ function writeSimpleAsComplex(w: StoryWriting, out: Out, node: Node, restyle: Re
 	inRun(instructionElement(names, node.attrs["instruction"] as string, deleted(node)))
 	inRun(fieldChar(names, "separate"))
 	keepMarkers(w, out, field.begin + 1, part.end(field.begin))
-	resultRuns(w, out, run, node, restyle)
+	resultRuns(w, out, run, node, standing)
 	inRun(fieldChar(names, "end"))
 }
 

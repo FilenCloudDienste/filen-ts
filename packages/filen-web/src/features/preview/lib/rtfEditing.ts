@@ -1,7 +1,14 @@
 import { DocxSaveError, prepareDocxSave, writerProof, type DocxPreparedSave } from "@filen/office/core/docx/write"
 import { joinBytes } from "@filen/office/core/opc"
 import type { DocxLaterProof } from "@filen/office/dom/docx/editing"
-import { DocxRtfRefusal, rtfBlockProof, type DocxRtfDocument, type DocxRtfSaved, type RtfLockedBlock } from "@filen/office/dom/docx/rtf"
+import {
+	DocxRtfRefusal,
+	rtfBlockProof,
+	type DocxRtfDocument,
+	type DocxRtfEdits,
+	type DocxRtfSaved,
+	type RtfLockedBlock
+} from "@filen/office/dom/docx/rtf"
 import type { DocxZipper } from "@filen/office/dom/docx/save"
 import type { DocxEditingBackend } from "@/features/preview/lib/docxEditing"
 import type { PreviewKey } from "@/lib/i18n"
@@ -25,14 +32,14 @@ export class FormatSaveError extends DocxSaveError {
 // refuses an edit it cannot write).
 
 // The parts a save writes, as the RTF writer takes them (pieces joined: copies, handed to the worker).
-async function rtfEdits(prepared: DocxPreparedSave): Promise<{ parts: [string, Uint8Array][]; removed: string[] }> {
+async function rtfEdits(prepared: DocxPreparedSave): Promise<DocxRtfEdits> {
 	const parts: [string, Uint8Array][] = []
 
 	for (const change of [...prepared.replace, ...prepared.add]) {
 		parts.push([change.name, await joinBytes(change.bytes)])
 	}
 
-	return { parts, removed: [...(prepared.remove ?? [])] }
+	return { parts, removed: [...(prepared.remove ?? [])], ...(prepared.copies === undefined ? {} : { copies: prepared.copies }) }
 }
 
 // What makes the editor write RTF (or ODT): Gate 1 is the docx writer's proof, checked while the RTF writer's (`locked`) is

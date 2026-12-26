@@ -9,8 +9,9 @@ import type { StoryWriting } from "./story"
 const DELETED_KINDS: ReadonlySet<number> = new Set([Item.DeletedText, Item.DeletedInstrText])
 
 // The w:rPr markup of a run of a field written with its formatting: source run `run` (NO_SOURCE for a new one),
-// `fresh` when a new run takes its properties (its own tracked change is not the new run's).
-export type Restyle = (run: number, fresh: boolean) => string
+// `fresh` when a new run takes its properties (its own tracked change is not the new run's, unless the run `stands` for it:
+// that change then under an id of its own).
+export type Restyle = (run: number, fresh: boolean, stands?: boolean) => string
 
 export function instructionElement(names: Names, instruction: string, removed: boolean): string {
 	const local = names.el(removed ? "delInstrText" : "instrText")

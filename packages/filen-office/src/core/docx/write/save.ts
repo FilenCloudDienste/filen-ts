@@ -1384,6 +1384,8 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 // and the turns between them included).
 export interface DocxPreparedSave extends DocxPartChanges {
 	readonly changedParts: readonly string[]
+	// The headers and footers among the parts added that began as a copy of one of the document's, by its part.
+	readonly copies?: ReadonlyMap<string, string>
 	readonly serializeMs: number
 	readonly verifyPartsMs: number
 }
@@ -1430,9 +1432,15 @@ export async function prepareDocxSave(input: DocxSaveInput, options: DocxPrepare
 	for (const change of changes.replace) replace.push(await withCrc(change))
 	for (const change of changes.add) add.push(await withCrc(change))
 
+	const copies = new Map<string, string>()
+
+	for (const { target, copied } of context.newStories.values())
+		if (copied !== undefined && add.some(change => change.name === target)) copies.set(target, copied)
+
 	return {
 		replace,
 		add,
+		...(copies.size === 0 ? {} : { copies }),
 		...(changes.remove === undefined || changes.remove.length === 0 ? {} : { remove: changes.remove }),
 		changedParts: [...changes.replace, ...changes.add].map(change => change.name),
 		serializeMs,

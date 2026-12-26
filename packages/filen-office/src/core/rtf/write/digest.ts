@@ -324,13 +324,14 @@ class ParagraphDigest {
 				continue
 			}
 
+			// Inside a tracked change or beside it, a bookmark's or a comment range's end marks the same place.
 			if (local === "bookmarkStart") {
 				const name = document.attribute(child, "w:name") ?? ""
 				const id = document.attribute(child, "w:id")
 
 				if (id !== undefined) this.bookmarks.set(id, name)
 
-				this.push(wrapper, `bookmarkStart:${name}`, false)
+				this.push("", `bookmarkStart:${name}`, false)
 
 				continue
 			}
@@ -338,13 +339,13 @@ class ParagraphDigest {
 			if (local === "bookmarkEnd") {
 				const id = document.attribute(child, "w:id") ?? ""
 
-				this.push(wrapper, `bookmarkEnd:${this.bookmarks.get(id) ?? "?"}`, false)
+				this.push("", `bookmarkEnd:${this.bookmarks.get(id) ?? "?"}`, false)
 
 				continue
 			}
 
 			if (local === "commentRangeStart" || local === "commentRangeEnd") {
-				this.push(wrapper, local, false)
+				this.push("", local, false)
 
 				continue
 			}
@@ -558,16 +559,82 @@ function bookmarkNames(document: XmlDocument, block: number, bookmarks: Map<stri
 
 function tableDigest(document: XmlDocument, table: number, context: DigestContext, bookmarks: Map<string, string>): string {
 	let out = "T"
+	const columns = usedColumns(document, table)
 
 	for (let child = document.firstChildElement(table); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
 
-		if (local === "tr") out += `|${rowDigest(document, child, context, bookmarks)}`
+		if (local === "tr") out += `|${rowDigest(document, child, columns, context, bookmarks)}`
 		else if (local === "tblPr") out += tableProperties(document, child)
+		else if (local === "tblGrid") out += gridDigest(document, child, columns)
 		else out += canonical(document, child)
 	}
 
 	return out
+}
+
+// The grid columns of a table by the edges its cells have: an RTF row defines those of its own cells, so the grid read
+// back has a column only where some cell starts or ends. A grid column's place among them, by its place in the grid.
+function usedColumns(document: XmlDocument, table: number): ReadonlyMap<number, number> {
+	const edges = new Set([0])
+
+	for (let row = document.firstChildElement(table); row >= 0; row = document.nextSiblingElement(row)) {
+		if (document.localName(row) !== "tr") continue
+
+		let at = 0
+
+		for (let child = document.firstChildElement(row); child >= 0; child = document.nextSiblingElement(child)) {
+			const local = document.localName(child)
+
+			if (local === "trPr") at += numberIn(document, child, "gridBefore", 0)
+			else if (local === "tc") {
+				edges.add(at)
+				at += cellSpan(document, child)
+				edges.add(at)
+			}
+		}
+	}
+
+	return new Map([...edges].sort((x, y) => x - y).map((edge, index) => [edge, index]))
+}
+
+// A table's grid as the columns its cells use, their widths together where no cell parts them.
+function gridDigest(document: XmlDocument, tblGrid: number, used: ReadonlyMap<number, number>): string {
+	const others: string[] = []
+	const widths = new Map<number, number>()
+	let column = 0
+	let place = -1
+
+	for (let child = document.firstChildElement(tblGrid); child >= 0; child = document.nextSiblingElement(child)) {
+		if (document.localName(child) !== "gridCol") {
+			others.push(canonical(document, child))
+
+			continue
+		}
+
+		place = used.get(column++) ?? place
+		widths.set(place, (widths.get(place) ?? 0) + (Number(document.attribute(child, "w:w") ?? 0) || 0))
+	}
+
+	// (Those after the last edge no cell is in.)
+	const kept = [...widths].filter(([at]) => at < used.size - 1).map(([, width]) => (width > 1 ? width : 0))
+
+	return `<tblGrid ${kept.sort((x, y) => x - y).join()}>${others.sort().join("")}`
+}
+
+// The number a w:trPr's or w:tcPr's child `local` gives, or `otherwise`.
+function numberIn(document: XmlDocument, properties: number, local: string, otherwise: number): number {
+	for (let child = properties < 0 ? -1 : document.firstChildElement(properties); child >= 0; child = document.nextSiblingElement(child))
+		if (document.localName(child) === local) return Number(document.attribute(child, "w:val") ?? otherwise) || otherwise
+
+	return otherwise
+}
+
+// The grid columns a cell spans.
+function cellSpan(document: XmlDocument, cell: number): number {
+	const first = document.firstChildElement(cell)
+
+	return numberIn(document, first >= 0 && document.localName(first) === "tcPr" ? first : -1, "gridSpan", 1)
 }
 
 // A table's properties with what a table without a style takes when they are absent written out (ISO/IEC 29500-1
@@ -615,25 +682,46 @@ function tableProperties(document: XmlDocument, tblPr: number): string {
 	return change < 0 ? form : form + oldProperties(document, change, form)
 }
 
-function rowDigest(document: XmlDocument, row: number, context: DigestContext, bookmarks = new Map<string, string>()): string {
+// A row's digest, `columns` its table's grid columns (usedColumns).
+function rowDigest(
+	document: XmlDocument,
+	row: number,
+	columns: ReadonlyMap<number, number>,
+	context: DigestContext,
+	bookmarks: Map<string, string>
+): string {
 	let out = "R"
+	let at = 0
 
 	for (let child = document.firstChildElement(row); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
 
 		if (local === "tc") {
+			const span = cellSpan(document, child)
+			const spans = (columns.get(at + span) ?? 0) - (columns.get(at) ?? 0)
+
+			at += span
 			out += "C"
 
 			for (let inner = document.firstChildElement(child); inner >= 0; inner = document.nextSiblingElement(inner)) {
 				const name = document.localName(inner)
 
-				if (name === "tcPr") out += canonical(document, inner)
+				if (name === "tcPr") out += spanning(canonical(document, inner), span, spans)
 				else if (name === "p") out += `{${new ParagraphDigest(document, context, bookmarks).digest(inner)}}`
 				else if (name === "tbl") out += `{${tableDigest(document, inner, context, bookmarks)}}`
 				else out += canonical(document, inner)
 			}
 		} else {
-			const form = canonical(document, child)
+			// The columns left after a row's cells are those its table has past them, stated or not.
+			let form = canonical(document, child).replace(/<gridAfter w:val="\d+">/gu, "")
+
+			if (local === "trPr") {
+				at = numberIn(document, child, "gridBefore", 0)
+
+				const before = columns.get(at) ?? at
+
+				if (before !== at) form = form.replace(`<gridBefore w:val="${at}">`, `<gridBefore w:val="${before}">`)
+			}
 
 			// Without properties a w:trPr says nothing.
 			if (form !== "<trPr>") out += form
@@ -641,4 +729,9 @@ function rowDigest(document: XmlDocument, row: number, context: DigestContext, b
 	}
 
 	return out
+}
+
+// A cell's properties (their canonical form) with its span counted in the columns its table uses.
+function spanning(tcPr: string, span: number, spans: number): string {
+	return span === spans ? tcPr : tcPr.replace(`<gridSpan w:val="${span}">`, spans > 1 ? `<gridSpan w:val="${spans}">` : "")
 }
