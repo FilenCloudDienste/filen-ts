@@ -1,5 +1,5 @@
 import { DEFAULT_PRESENTATION_BUDGETS } from "./budget"
-import type { ShapeNode } from "./model"
+import type { ShapeNode, TableCell } from "./model"
 
 // Walks of a slide's shape tree, to the depth the readers admit: group levels below the top one up to the group-depth
 // budget (a deeper tree never reaches the model).
@@ -29,4 +29,9 @@ export function forEachShape(shapes: readonly ShapeNode[], visit: (shape: ShapeN
 
 		if (shape.children !== undefined) forEachShape(shape.children, visit, depth + 1)
 	}
+}
+
+// A shape's table cells, row by row (none for any other shape).
+export function cellsOf(shape: Pick<ShapeNode, "frame">): readonly TableCell[] {
+	return shape.frame?.kind === "table" ? shape.frame.table.rows.flatMap(row => row.cells) : []
 }

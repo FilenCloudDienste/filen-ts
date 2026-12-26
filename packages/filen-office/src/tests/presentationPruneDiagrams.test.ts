@@ -654,3 +654,136 @@ describe("diagrams across duplicates, deletes and the history", () => {
 		}
 	)
 })
+
+describe("the parts a save wrote for a diagram leave the file with it, and come back with an undo or a redo", () => {
+	const inserted = (d: Drive): ShapeNode => frameIn(nodeOf(d, d.session.deck.slides[0] as SlideRef).shapes) as ShapeNode
+	const nodeOf = (d: Drive, slide: SlideRef): SlideNode => d.session.deck.nodes.get(slide) as SlideNode
+	const remove = (d: Drive): Promise<void> =>
+		command(d, { family: "shape", kind: "delete", slide: d.session.deck.slides[0] as SlideRef, shapes: [inserted(d).id] })
+	const retype = (d: Drive): Promise<void> =>
+		command(d, {
+			family: "smartart",
+			kind: "replace",
+			target: { slide: d.session.deck.slides[0] as SlideRef, id: inserted(d).id },
+			query: "Alpha",
+			replacement: "Edited"
+		})
+	const textsOf = async (bytes: Uint8Array, slide: string): Promise<string[]> =>
+		(await diagramOf(bytes, slide))
+			.filter(part => part.startsWith("diagramData "))
+			.map(part => [...part.matchAll(/<a:t>([^<]+)<\/a:t>/gu)].map(match => match[1]).join("/"))
+	// The texts of the first slide's diagrams in `bytes`, which hold no part the session wrote that nothing relates.
+	const texts = async (bytes: Uint8Array): Promise<string[]> => {
+		expect(await unrelated(bytes)).toEqual([])
+
+		return textsOf(bytes, "ppt/slides/slide1.xml")
+	}
+	const step = async (d: Drive, direction: "undo" | "redo"): Promise<void> => {
+		expect((await d[direction]()).ok).toBe(true)
+	}
+
+	async function withDiagram(): Promise<Drive> {
+		const d = await session(synthetic())
+
+		await command(d, diagram(d.session.deck.slides[0] as SlideRef, "process-basic"))
+		expect(await texts(await written(d))).toEqual(["Alpha/Beta/Gamma"])
+
+		return d
+	}
+
+	it("inserted, saved and deleted", async () => {
+		const d = await withDiagram()
+
+		await remove(d)
+		expect(await texts(await written(d))).toEqual([])
+		await step(d, "undo")
+		expect(await texts(await written(d))).toEqual(["Alpha/Beta/Gamma"])
+		await step(d, "redo")
+		expect(await texts(await written(d))).toEqual([])
+		await step(d, "undo")
+		await retype(d)
+		expect(await texts(await written(d))).toEqual(["Edited/Beta/Gamma"])
+	})
+
+	it("inserted, saved and the insert undone", async () => {
+		const d = await withDiagram()
+
+		for (let round = 0; round < 2; round++) {
+			await step(d, "undo")
+			expect(await texts(await written(d))).toEqual([])
+			await step(d, "redo")
+			expect(await texts(await written(d))).toEqual(["Alpha/Beta/Gamma"])
+		}
+	})
+
+	it("retyped after a save and deleted after another, undone to the start and made again, each step saved", async () => {
+		const d = await withDiagram()
+
+		await retype(d)
+		expect(await texts(await written(d))).toEqual(["Edited/Beta/Gamma"])
+		await remove(d)
+		expect(await texts(await written(d))).toEqual([])
+
+		for (const [direction, expected] of [
+			["undo", ["Edited/Beta/Gamma"]],
+			["undo", ["Alpha/Beta/Gamma"]],
+			["undo", []],
+			["redo", ["Alpha/Beta/Gamma"]],
+			["redo", ["Edited/Beta/Gamma"]],
+			["redo", []]
+		] as const) {
+			await step(d, direction)
+			expect(await texts(await written(d)), direction).toEqual(expected)
+		}
+	})
+
+	for (const saved of [false, true])
+		it(`the insert undone${saved ? " and saved" : ""}, made again and edited`, async () => {
+			const d = await withDiagram()
+
+			await step(d, "undo")
+			if (saved) expect(await texts(await written(d))).toEqual([])
+			await step(d, "redo")
+			await retype(d)
+			expect(await texts(await written(d))).toEqual(["Edited/Beta/Gamma"])
+			await step(d, "undo")
+			expect(await textsOf(await written(d), "ppt/slides/slide1.xml")).toEqual(["Alpha/Beta/Gamma"])
+			await step(d, "redo")
+			expect(await textsOf(await written(d), "ppt/slides/slide1.xml")).toEqual(["Edited/Beta/Gamma"])
+		})
+
+	it("made again by a redo whose step the history let go of since", async () => {
+		const d = await withDiagram()
+
+		await step(d, "undo")
+		expect(await texts(await written(d))).toEqual([])
+		await step(d, "redo")
+
+		const first = d.session.deck.slides[0] as SlideRef
+
+		for (let at = 0; at <= STEP_LIMIT; at++) await command(d, { family: "slide", kind: "hide", slides: [first], hidden: at % 2 === 0 })
+
+		expect(await texts(await written(d))).toEqual(["Alpha/Beta/Gamma"])
+	})
+
+	it("inserted and saved, then its slide deleted", async () => {
+		const d = await withDiagram()
+
+		await command(d, { family: "slide", kind: "delete", slides: [d.session.deck.slides[0] as SlideRef] })
+
+		const gone = await written(d)
+
+		expect(await unrelated(gone)).toEqual([])
+		expect((await ZipArchive.open(bytesSource(gone))).entries.filter(entry => entry.name.startsWith("ppt/diagrams/"))).toEqual([])
+		await step(d, "undo")
+		await written(d)
+		await step(d, "undo")
+		expect(await unrelated(await written(d))).toEqual([])
+		await step(d, "redo")
+
+		const back = await written(d)
+
+		expect(await unrelated(back)).toEqual([])
+		expect(await textsOf(back, nodeOf(d, d.session.deck.slides[0] as SlideRef).part.slice(1))).toEqual(["Alpha/Beta/Gamma"])
+	})
+})

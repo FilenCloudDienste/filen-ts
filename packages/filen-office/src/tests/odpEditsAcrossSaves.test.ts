@@ -878,8 +878,13 @@ async function landings({ d }: Pick<Opened, "d">): Promise<string[]> {
 	for (const [at, slide] of slides.entries()) {
 		await review(d.context, slide)
 
+		// (A jump to a slide the deck has not is written as one to the next.)
 		const land = (action: Action | undefined): number =>
-			action?.kind === "slide" ? slides.indexOf(action.slide) : action?.kind === "internal" && at + 1 < slides.length ? at + 1 : -1
+			action?.kind === "slide" && slides.includes(action.slide)
+				? slides.indexOf(action.slide)
+				: (action?.kind === "slide" || action?.kind === "internal") && at + 1 < slides.length
+					? at + 1
+					: -1
 
 		for (const { name, actions, text } of nodes.get(slide)?.shapes ?? [])
 			out.push(
@@ -2175,6 +2180,57 @@ it("text put back after typing over it was saved keeps what its fields say beyon
 	expect(await contentOf(o)).toBe(before)
 })
 
+describe("a paragraph whose style inherits what its text no longer has", () => {
+	const clear: Step = o => {
+		const id = idOf(o, "B")
+		const body = structuredClone(o.d.session.deck.nodes.get(o.slide)?.shapes.find(shape => shape.id === id)?.text) as TextBody
+
+		return {
+			family: "text",
+			kind: "setText",
+			target: { slide: o.slide, id },
+			body: { ...body, paragraphs: body.paragraphs.map(each => ({ ...each, runs: [{ kind: "r", text: "Plain", rPr: {} }] })) }
+		}
+	}
+
+	it.each([
+		["as opened", []],
+		["put back after its delete was saved", [remove("B"), "save", "undo"]],
+		["put back after typing over it was saved", [type, "save", "undo"]]
+	] as readonly (readonly [string, readonly Step[]])[])("is written plain, %s", async (_name, first) => {
+		const o = await opened()
+
+		await take(o, [...first, clear, "save"])
+		await take(o, ["undo", "save", "redo", "save"])
+
+		const plain = /<draw:frame draw:name="B".*?<\/draw:frame>/su.exec(await contentOf(o))?.[0] ?? ""
+
+		expect(plain).toContain(">Plain<")
+		expect(plain).not.toContain('"P1"')
+	})
+
+	it("keeps what else the style says", async () => {
+		const o = await opened(
+			odpBytes({
+				styles: '<style:style style:name="Shared" style:family="paragraph"><style:text-properties fo:font-size="15pt" style:text-scale="80%"/></style:style>',
+				automatic:
+					'<style:style style:name="P1" style:family="paragraph" style:parent-style-name="Shared"><style:paragraph-properties fo:orphans="3"/></style:style>',
+				body: `<draw:page draw:name="One" draw:master-page-name="M">${box("B", 5)}</draw:page>`
+			})
+		)
+
+		await take(o, [clear, "save"])
+
+		const content = await contentOf(o)
+		const name = /<text:p text:style-name="([^"]*)">Plain/u.exec(content)?.[1] ?? ""
+		const style = new RegExp(`<style:style [^>]*style:name="${name}".*?</style:style>`, "u").exec(content)?.[0] ?? ""
+
+		expect(style).toContain('fo:orphans="3"')
+		expect(style).toContain('style:text-scale="80%"')
+		expect(style).not.toContain("fo:font-size")
+	})
+})
+
 it("a title reset to the text area of its new master keeps the ids of its lists", async () => {
 	const list = (words: string, id: string, continued = ""): string =>
 		`<text:list xml:id="${id}"${continued}><text:list-header><text:p>${words}</text:p></text:list-header></text:list>`
@@ -2265,6 +2321,56 @@ describe("an ODP page put back on the markup it had", () => {
 				await take(o, ["redo", "save", "undo", "save"])
 				expect(await pageOf(o)).toBe(before)
 			})
+
+		// A table and a text whose elements hold what the model does not say of them.
+		const noted = (): Uint8Array =>
+			odpBytes({
+				automatic:
+					'<style:style style:name="P1" style:family="paragraph"><style:text-properties fo:font-size="20pt"/></style:style>' +
+					'<style:style style:name="ce1" style:family="table-cell"><style:table-cell-properties fo:background-color="#ff0000" fo:padding="0.2cm"/></style:style>',
+				body: `<draw:page draw:name="One" draw:master-page-name="M">${frame("B", 1, '<draw:text-box><text:p text:style-name="P1"><text:bookmark text:name="b1"/>Text</text:p></draw:text-box>')}${frame(
+					"T",
+					10,
+					'<table:table><table:table-column table:number-columns-repeated="2"/><table:table-header-rows><table:table-row><table:table-cell table:style-name="ce1"><text:p text:style-name="P1">a</text:p></table:table-cell><table:table-cell><text:p><text:bookmark text:name="b2"/>b</text:p></table:table-cell></table:table-row></table:table-header-rows>' +
+						"<table:table-row><table:table-cell><text:p>c</text:p></table:table-cell><table:table-cell><text:p>d<office:annotation><dc:creator>N</dc:creator><text:p>note</text:p></office:annotation></text:p></table:table-cell></table:table-row></table:table>"
+				)}</draw:page>`
+			})
+		const merge: Step = o => ({
+			family: "table",
+			kind: "merge",
+			target: { slide: o.slide, id: idOf(o, "T") },
+			range: { row: 0, col: 0, rows: 1, cols: 2 }
+		})
+
+		it.each([
+			["a cell typed in", typeCell],
+			["a cell filled", cellProps({ fill: RED })],
+			["cells merged", merge],
+			["a column taken out", columns("deleteColumns")],
+			["text typed over", type]
+		] as const)("%s and saved after it, both undone after that save, keep their markup", async (_name, edit) => {
+			for (const between of [[], [order("B", "front")]] as const) {
+				const o = await opened(noted())
+				const before = await pageOf(o)
+
+				await take(o, [
+					scaled(0.75),
+					"save",
+					edit,
+					"save",
+					...between,
+					...between.map(() => "undo" as const),
+					"undo",
+					"undo",
+					"save"
+				])
+				expect(await pageOf(o)).toBe(before)
+				await take(o, ["redo", "redo", "save", "undo", "undo", "save"])
+				expect(await pageOf(o)).toBe(before)
+				await take(o, [edit, "save", "undo", "save"])
+				expect(await pageOf(o)).toBe(before)
+			}
+		})
 
 		it("while it uploads, a table whose cells continue one list keeps its markup", async () => {
 			for (const steps of [[scaled(0.75)], [scaled(0.75), background(0, "solid")]]) {

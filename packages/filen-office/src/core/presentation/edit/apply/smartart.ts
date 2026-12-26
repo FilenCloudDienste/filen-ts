@@ -52,6 +52,13 @@ export interface SmartArtSourceReading {
 	// The part relationship `id` of package part `part` names ("/ppt/media/image1.png"), read before the op (a
 	// setPicture on a diagram whose data holds pictures); undefined when none or external.
 	diagramRelationshipTarget?(part: string, id: string): string | undefined
+	// The bytes of a picture part the package lacks (an imported slide's before its first save).
+	heldPicture?(part: string): HeldPicture | undefined
+}
+
+interface HeldPicture {
+	readonly bytes: Uint8Array
+	readonly contentType: string
 }
 
 type SmartArtSetPicture = Extract<SmartArtOp, { readonly kind: "setPicture" }>
@@ -355,18 +362,6 @@ function noteAsItWas(deck: Deck, held: string): void {
 	names.add(held)
 }
 
-// The frames (by object: an edit makes a new one; a copied slide's writer may emit a copy of the shape) a save's
-// writer wrote the held parts of, for the rebase to bind them to the parts written once that save lands.
-const writtenFrames = new WeakSet<object>()
-
-export function noteDiagramFrameWritten(frame: DiagramFrame): void {
-	writtenFrames.add(frame)
-}
-
-export function diagramFrameWritten(frame: DiagramFrame): boolean {
-	return writtenFrames.has(frame)
-}
-
 // The relationship (of a slide) a package data part's dsp:dataModelExt names its drawing by, as a save wrote it: a slide
 // that comes to name that data again (a redo after an undo-all) relates the drawing under that id.
 const packageDrawingRels = new WeakMap<Deck, Map<string, string>>()
@@ -386,24 +381,63 @@ export function packageDrawingRel(deck: Deck, data: string): string | undefined 
 	return packageDrawingRels.get(deck)?.get(data.toLowerCase())
 }
 
-// The shapes and diagram frames (by object) a save's snapshot saw: the rebase binds those it wrote to what was written;
-// one an edit or an undo put in since is not in the file written, but for the frame a redo of an insert made again
-// (`inserts`: the tokens of those it saw as inserted).
-// `frames`: what each frame of the package's parts named, by its slide and shape.
-const snapshotObjects = new WeakMap<
-	Deck,
-	{ readonly objects: WeakSet<object>; readonly inserts: ReadonlySet<string>; readonly frames: ReadonlyMap<string, DiagramFrame> }
->()
+// The frames (by object: an edit makes a new one; a copied slide's writer may emit a copy of the shape) a save's
+// writer wrote the held parts of, for the rebase to bind them to the parts written once that save lands.
+const writtenFrames = new WeakSet<object>()
 
-export function noteSnapshotFrames(deck: Deck): void {
+export function noteDiagramFrameWritten(frame: DiagramFrame): void {
+	writtenFrames.add(frame)
+}
+
+export function diagramFrameWritten(frame: DiagramFrame): boolean {
+	return writtenFrames.has(frame)
+}
+
+// The shapes and diagram frames (by object) a save's snapshot saw: the rebase onto that save's file binds those it wrote to
+// what was written; one an edit or an undo put in since is not in that file, but for the frame a redo of an insert made
+// again (`inserts`: the tokens of those it saw as inserted). Of each save its own: a later one may have snapshotted before
+// it lands.
+export interface DeckSnapshot {
+	readonly objects: WeakSet<object>
+	readonly inserts: ReadonlySet<string>
+	// What each frame of the package's parts named, by its slide and shape.
+	readonly frames: Map<string, DiagramFrame>
+	// The text and the table each shape had.
+	readonly contents: WeakMap<object, Pick<ShapeNode, "text" | "frame">>
+}
+
+const latestSnapshots = new WeakMap<Deck, DeckSnapshot>()
+
+export function latestSnapshot(deck: Deck): DeckSnapshot | undefined {
+	return latestSnapshots.get(deck)
+}
+
+// The rebase after a save bound the frame of shape `id` of `slide` to the parts written: a later save that saw it as it was
+// saw this one.
+export function noteDiagramFrameBound(deck: Deck, slide: SlideRef, id: number, before: DiagramFrame, frame: DiagramFrame): void {
+	const later = latestSnapshots.get(deck)
+
+	if (later?.objects.has(before) !== true) return
+
+	later.objects.add(frame)
+	later.frames.set(diagramKey(slide, id), frame)
+}
+
+export function noteSnapshotFrames(deck: Deck): DeckSnapshot {
 	const seen = new WeakSet<object>()
 	const inserts = new Set<string>()
 	const frames = new Map<string, DiagramFrame>()
+	const contents = new WeakMap<object, Pick<ShapeNode, "text" | "frame">>()
 	const visit = (slide: SlideRef, shapes: readonly ShapeNode[], depth: number): void => {
 		if (depth > MAX_GROUP_DEPTH) return
 
 		for (const shape of shapes) {
 			seen.add(shape)
+			if (shape.text !== undefined || shape.frame?.kind === "table")
+				contents.set(shape, {
+					...(shape.text === undefined ? {} : { text: shape.text }),
+					...(shape.frame === undefined ? {} : { frame: shape.frame })
+				})
 
 			if (shape.frame?.kind === "smartart") {
 				const token = asInserted.get(shape.frame)
@@ -419,19 +453,21 @@ export function noteSnapshotFrames(deck: Deck): void {
 
 	for (const node of deck.nodes.values()) visit(node.ref, node.shapes, 0)
 
-	snapshotObjects.set(deck, { objects: seen, inserts, frames })
+	const snapshot = { objects: seen, inserts, frames, contents }
+
+	latestSnapshots.set(deck, snapshot)
+
+	return snapshot
 }
 
-// Whether the last snapshot saw this shape or frame.
-export function inSnapshot(deck: Deck, object: object): boolean {
-	const seen = snapshotObjects.get(deck)
-
-	return seen !== undefined && (seen.objects.has(object) || seen.inserts.has(asInserted.get(object) ?? ""))
+// Whether a snapshot saw this shape or frame.
+export function inSnapshot(snapshot: DeckSnapshot | undefined, object: object): boolean {
+	return snapshot !== undefined && (snapshot.objects.has(object) || snapshot.inserts.has(asInserted.get(object) ?? ""))
 }
 
-// Whether the last snapshot saw shape `id` of `slide` name the very parts `frame` does (an edit undone since).
-export function namedInSnapshot(deck: Deck, slide: SlideRef, id: number, frame: DiagramFrame): boolean {
-	const seen = snapshotObjects.get(deck)?.frames.get(diagramKey(slide, id))
+// Whether a snapshot saw shape `id` of `slide` name the very parts `frame` does (an edit undone since).
+export function namedInSnapshot(snapshot: DeckSnapshot | undefined, slide: SlideRef, id: number, frame: DiagramFrame): boolean {
+	const seen = snapshot?.frames.get(diagramKey(slide, id))
 
 	return seen !== undefined && DIAGRAM_PARTS.every(role => seen[role] === frame[role])
 }
@@ -456,7 +492,26 @@ export function diagramOwnerTargets(deck: Deck, owner: string): ReadonlyMap<stri
 	return ownerTargets.get(deck)?.get(ownerKey(owner))
 }
 
-function noteOwnerTargets(deck: Deck, owner: string, targets: ReadonlyMap<string, string>): void {
+// The pictures no package had when an op read the data that names them, by part key: a save of the edit that dropped one
+// writes none of it, and its undo has it written.
+const unsavedPictures = new WeakMap<Deck, Map<string, HeldPicture>>()
+
+export function diagramPicture(deck: Deck, part: string): HeldPicture | undefined {
+	return unsavedPictures.get(deck)?.get(ownerKey(part))
+}
+
+function noteOwnerTargets(deck: Deck, owner: string, targets: ReadonlyMap<string, string>, reading: SmartArtSourceReading): void {
+	for (const part of targets.values()) {
+		const held = reading.heldPicture?.(part)
+
+		if (held === undefined) continue
+
+		const pictures = unsavedPictures.get(deck) ?? new Map<string, HeldPicture>()
+
+		pictures.set(ownerKey(part), held)
+		unsavedPictures.set(deck, pictures)
+	}
+
 	let owners = ownerTargets.get(deck)
 
 	if (owners === undefined) {
@@ -487,7 +542,7 @@ function noteTargets(deck: Deck, held: string, data: XmlDocument, owner: string 
 
 	if (pended === undefined || isRefused(pended)) return
 
-	noteOwnerTargets(deck, owner, targets)
+	noteOwnerTargets(deck, owner, targets, reading)
 
 	let map = relationshipTargets.get(deck)
 
@@ -681,7 +736,7 @@ function setPicture(deck: Deck, op: SmartArtSetPicture, context: ApplyContext): 
 			return part
 		})
 
-		noteOwnerTargets(deck, owner, read)
+		noteOwnerTargets(deck, owner, read, reading)
 
 		if (isRefused(pended)) return pended
 
@@ -745,6 +800,7 @@ function holdPackageData(
 // (`rewritten`: it has the part, with other bytes).
 export function holdRewrittenDiagrams(
 	deck: Deck,
+	snapshot: DeckSnapshot | undefined,
 	shapes: Iterable<ShapeNode>,
 	lost: (part: string, shape: ShapeNode) => { readonly document: XmlDocument; readonly rewritten: boolean } | undefined,
 	reading: Pick<SmartArtSourceReading, "holdDiagram">
@@ -752,7 +808,7 @@ export function holdRewrittenDiagrams(
 	for (const shape of shapes) {
 		const frame = shape.frame
 
-		if (frame?.kind !== "smartart" || inSnapshot(deck, frame)) continue
+		if (frame?.kind !== "smartart" || inSnapshot(snapshot, frame)) continue
 
 		const of = (role: DiagramPart): ReturnType<typeof lost> => {
 			const part = frame[role]

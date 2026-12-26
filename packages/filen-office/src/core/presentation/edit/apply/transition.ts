@@ -275,9 +275,11 @@ function applySet(deck: Deck, op: SetTransition, context: ApplyContext): ApplyRe
 	if (odp && raws !== undefined && reading !== undefined) {
 		for (const [index, node] of nodes.entries()) {
 			const raw = raws[index]
-			const failed = raw === undefined ? undefined : onHeldPage(deck, node, raw, reading)
+			const held = raw === undefined ? undefined : onHeldPage(deck, node, raw, reading)
 
-			if (failed !== undefined) return refused("stale", failed)
+			if (typeof held === "string") return refused("stale", held)
+
+			held?.()
 		}
 	}
 

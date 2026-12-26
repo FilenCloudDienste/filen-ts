@@ -77,7 +77,7 @@ export interface PartsApi {
 	targetFrom?(from: string, rId: string): string | undefined
 	// Drops the relationship `rId` of `owner` (a chart frame now names another part); its target goes with the parts
 	// only it kept when nothing else relates it once the save's edits are made.
-	unrelate?(rId: string): void
+	unrelate?(rId: string, undrawn?: boolean): void
 	// The one editor of a touched part (opened on first use).
 	editor(part: string): XmlEditor
 }

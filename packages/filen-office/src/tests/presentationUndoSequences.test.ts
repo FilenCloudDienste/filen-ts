@@ -435,8 +435,21 @@ it("a shape linked to a pasted slide, pasted while that slide, deleted since, up
 	const pasted = d.session.deck.slides[2] as SlideRef
 
 	await take(d, [jumpTo(FIRST, 21, pasted), { copy: FIRST, shapes: [21] }, { during: [deleteSlide(pasted), { pasteOn: FIRST }] }])
-	expect(d.session.deck.nodes.get(FIRST)?.shapes.at(-1)?.actions).toEqual({ click: { kind: "internal", jump: "next" } })
-	await take(d, ["save", "undo", "save", "redo", "save", "undo", "undo", "undo", "undo", "save"])
+	// The model still names the slide where the save had landed by the paste: the file never does.
+	expect([{ click: { kind: "internal", jump: "next" } }, { click: { kind: "slide", slide: pasted } }]).toContainEqual(
+		d.session.deck.nodes.get(FIRST)?.shapes.at(-1)?.actions
+	)
+	await take(d, ["save"])
+
+	const { files, current } = d.drive
+	const saved = unzipSync(files.get(current) ?? new Uint8Array())["ppt/slides/slide1.xml"] ?? new Uint8Array()
+
+	expect(
+		decodeUtf8(saved)
+			.match(/ppaction:[^"]*/gu)
+			?.at(-1)
+	).toBe("ppaction://hlinkshowjump?jump=nextslide")
+	await take(d, ["undo", "save", "redo", "save", "undo", "undo", "undo", "undo", "save"])
 })
 
 it.each([[], ["save"]] as const)(
