@@ -176,13 +176,15 @@ export interface ActionSummary {
 	readonly hover?: Action
 }
 
-// Where a click acts as a shape of a group (the group itself, or a member however deep): the shape's own box, px under
-// `matrix`, which places it on the slide.
+// Where a click acts as a shape of a group (the group itself, or a member however deep) or as ink: the shape's own box, px
+// under `matrix`, which places it on the slide.
 export interface ClickArea {
 	readonly id: number
 	readonly alt?: string
 	// Absent on a shape whose click only starts animations.
 	readonly click?: Action
+	// What the shape plays, when it is a medium.
+	readonly media?: SlideMediaInfo
 	readonly width: number
 	readonly height: number
 	readonly matrix: readonly number[]
@@ -208,6 +210,8 @@ export interface GroupMember {
 	readonly alt?: ShapeNode["alt"]
 	readonly locks?: ShapeLocks
 	readonly line?: true
+	// The box's `path`, in EMU of `xfrm` (the editor's renders of a slide).
+	readonly path?: readonly number[]
 	// An ODF connector's route of its own (the box's `route`).
 	readonly route?: Geometry
 	// The box's `adjust`.
@@ -245,15 +249,16 @@ export interface SlideLayer {
 	readonly role: LayerRole
 	readonly alt?: string
 	readonly actions?: ActionSummary
-	// On the layers of a group with a clickable shape: the click areas of the shapes each draws, back to front (the
-	// group's own on the first). They stand for `actions`, whose box is the layer's; read through clickLayers.
+	// On the layers of a group with a clickable shape or a medium, and of clickable ink drawn from its fallback picture
+	// (its layer is the slide's size): the click areas of the shapes each draws, back to front (a group's own on the
+	// first). They stand for `actions` and `media`, whose box is the layer's; read through clickLayers.
 	readonly clicks?: readonly ClickArea[]
 	// On clickLayers' layer of a group drawn on several layers: all it shows, where `drawing` and `text` are the first's.
 	readonly parts?: readonly LayerPart[]
 	// Paragraph or character runs of the text the timing animates on their own.
 	readonly subLayers?: readonly { readonly target: "para" | "char"; readonly range: readonly [number, number] }[]
 	readonly lock?: LockReason
-	// What the layer plays, when it is a medium.
+	// What the layer plays, when it is a medium. A medium in a group is on its click area (`clicks`).
 	readonly media?: SlideMediaInfo
 	// A group's: the roles of the graphic frames and media among its members however deep, drawn on this layer or on
 	// their own (what flipping the group would mirror).
@@ -312,12 +317,12 @@ export interface SlideLayer {
 	readonly cell?: readonly [number, number]
 }
 
-// What a click on a layer lands on, back to front: the layer itself, or a layer per click area, its shape's box and
-// action. One that is not `drawn` shows nothing, so nothing takes its siblings' paint for its own.
+// What a click on a layer lands on, back to front: the layer itself, or a layer per click area, its shape's box, action
+// and medium. One that is not `drawn` shows nothing, so nothing takes its siblings' paint for its own.
 export function clickLayers(layer: SlideLayer): readonly SlideLayer[] {
 	return layer.clicks === undefined
 		? [layer]
-		: layer.clicks.map(({ id, alt, click, width, height, matrix, drawn, parts }) => ({
+		: layer.clicks.map(({ id, alt, click, media, width, height, matrix, drawn, parts }) => ({
 				shape: { slide: layer.shape.slide, id },
 				role: layer.role,
 				drawing: { ...layer.drawing, ...(drawn === true ? {} : { itemCount: 0 }), width, height },
@@ -325,6 +330,7 @@ export function clickLayers(layer: SlideLayer): readonly SlideLayer[] {
 				...(drawn === true && layer.text !== undefined ? { text: layer.text } : {}),
 				...(alt === undefined ? {} : { alt }),
 				...(click === undefined ? {} : { actions: { click } }),
+				...(media === undefined ? {} : { media }),
 				...(parts === undefined ? {} : { parts }),
 				...(layer.box === undefined ? {} : { box: layer.box })
 			}))

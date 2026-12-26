@@ -313,3 +313,144 @@ describe("the areas of a group's animation triggers", () => {
 		expect(await areas(10)).toEqual([[10, 100, 100, 400, 40]])
 	})
 })
+
+describe("the media of a group", () => {
+	const VIDEO = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video"
+	const MEDIA = "http://schemas.microsoft.com/office/2007/relationships/media"
+	// A 200 x 100 px film with PowerPoint's own click action on it.
+	const film = (id: number, x: number, extra = ""): string =>
+		`<p:pic><p:nvPicPr><p:cNvPr id="${String(id)}" name="Film" descr="Film"${extra}><a:hlinkClick r:id="" action="ppaction://media"/></p:cNvPr><p:cNvPicPr/><p:nvPr><a:videoFile r:link="rId10"/>` +
+		'<p:extLst><p:ext uri="{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}"><p14:media xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" r:embed="rId11"/></p:ext></p:extLst></p:nvPr></p:nvPicPr>' +
+		`<p:blipFill><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>${xfrm(x * EMU, 100 * EMU, 200 * EMU, 100 * EMU)}${FILL}</p:spPr></p:pic>`
+	const mediaOf = async (shapes: string): Promise<{ readonly render: SlideRender; readonly media: unknown[] }> => {
+		const deck = await openDeck(
+			buildPptx({
+				slides: [
+					{
+						shapes,
+						rels: [...RELS, ["rId10", VIDEO, "../media/media1.mp4"], ["rId11", MEDIA, "../media/media1.mp4"]]
+					}
+				],
+				parts: { "ppt/media/media1.mp4": { data: new Uint8Array(32), type: "video/mp4" } }
+			})
+		)
+		const ref = deck.session.deck.slides[0]
+
+		if (ref === undefined) throw new Error("fixture")
+
+		const { render } = await exportSlide(deck, ref)
+
+		return {
+			render,
+			media: render.layers
+				.flatMap(clickLayers)
+				.flatMap(layer =>
+					layer.media === undefined
+						? []
+						: [
+								[
+									layer.shape.id,
+									layer.alt,
+									layer.media.part,
+									layer.actions,
+									...boundsOf(layer.matrix, layer.drawing.width, layer.drawing.height)
+								]
+							]
+				)
+		}
+	}
+
+	it("play each in its own box as its groups show it, and say nothing of the group's own layers", async () => {
+		// Its child space twice the group's size; the film within an inner group.
+		const inner = group(12, [100, 100, 400, 100], film(13, 100))
+		const { render, media } = await mediaOf(
+			group(10, [100, 100, 300, 50], inner + button({ id: 14, x: 500, to: 1 }), { child: [100, 100, 600, 100] })
+		)
+
+		expect(media).toEqual([[13, "Film", "/ppt/media/media1.mp4", undefined, 100, 100, 100, 50]])
+		// What the editor's media tabs look for on a selected group.
+		expect(render.layers.filter(layer => layer.box?.id === 10 && layer.media !== undefined)).toEqual([])
+		// The button beside it keeps its link.
+		expect(render.layers.flatMap(clickLayers).flatMap(layer => (layer.actions?.click === undefined ? [] : [layer.shape.id]))).toEqual([
+			14
+		])
+	})
+
+	it("leave out a hidden one, and a film in no group plays on its own layer", async () => {
+		expect((await mediaOf(group(10, [100, 100, 600, 100], film(13, 100, ' hidden="1"') + button({ id: 14, x: 500 })))).media).toEqual(
+			[]
+		)
+
+		const { render, media } = await mediaOf(film(13, 100))
+
+		expect(media).toHaveLength(1)
+		expect(render.layers.filter(layer => layer.media !== undefined && layer.clicks === undefined)).toHaveLength(1)
+	})
+})
+
+describe("the click area of ink drawn from its fallback picture", () => {
+	const P14 = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+	const box = '<a:off x="952500" y="952500"/><a:ext cx="1905000" cy="952500"/>'
+	// Ink whose part is missing; `placed`: it has a box of its own.
+	const ink = (link: string, turn = "", placed = true): string =>
+		`<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:p14="${P14}" Requires="p14"><p:contentPart r:id="rId10">` +
+		`<p14:nvContentPartPr><p14:cNvPr id="9" name="Ink">${link}</p14:cNvPr><p14:cNvContentPartPr/><p14:nvPr/></p14:nvContentPartPr>` +
+		`${placed ? `<p14:xfrm${turn}>${box}</p14:xfrm>` : ""}</p:contentPart></mc:Choice><mc:Fallback><p:pic><p:nvPicPr><p:cNvPr id="9" name="Ink"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>` +
+		`<p:blipFill><a:blip r:embed="rId11"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm${turn}>${box}</a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></mc:Fallback></mc:AlternateContent>`
+	const open = (shapes: string, after?: string): Promise<Awaited<ReturnType<typeof openDeck>>> =>
+		openDeck(
+			buildPptx({
+				slides: [
+					{
+						shapes,
+						...(after === undefined ? {} : { after }),
+						rels: [
+							...RELS,
+							["rId10", "http://schemas.microsoft.com/office/2011/relationships/ink", "../ink/missing.xml"],
+							["rId11", "image", "../media/image1.png"]
+						]
+					}
+				],
+				parts: { "ppt/media/image1.png": { data: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), type: "image/png" } }
+			})
+		)
+	const renderOf = async (shapes: string, after?: string): Promise<SlideRender> => {
+		const deck = await open(shapes, after)
+		const ref = deck.session.deck.slides[0]
+
+		if (ref === undefined) throw new Error("fixture")
+
+		return (await exportSlide(deck, ref)).render
+	}
+	const targets = (render: SlideRender): unknown[] =>
+		render.layers
+			.flatMap(clickLayers)
+			.filter(layer => layer.shape.id === 9)
+			.map(layer => [layer.actions?.click?.kind, ...boundsOf(layer.matrix, layer.drawing.width, layer.drawing.height)])
+
+	it("is the ink's own box, not the slide its picture is placed on, in the exported page too", { timeout: 60_000 }, async () => {
+		expect(targets(await renderOf(ink(linkTo(1))))).toEqual([["url", 100, 100, 200, 100]])
+		expect(targets(await renderOf(ink(linkTo(1), ' rot="5400000"')))).toEqual([["url", 150, 50, 100, 200]])
+
+		const pdf = await openPdf((await deckPdf(await open(ink(linkTo(1))))).bytes)
+		const page = await pdf.getPage(1)
+		const height = page.view[3] ?? 0
+		const links = (await page.getAnnotations()) as { readonly rect: readonly number[] }[]
+
+		expect(links.map(({ rect: [x0 = 0, y0 = 0, x1 = 0, y1 = 0] }) => [x0, height - y1, x1, height - y0].map(Math.round))).toEqual([
+			[75, 75, 225, 150]
+		])
+	})
+
+	it("holds an animation trigger's click, and ink without a box takes none", async () => {
+		const timing =
+			'<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst>' +
+			'<p:seq concurrent="1" nextAc="seek"><p:cTn id="2" restart="whenNotActive" fill="hold" evtFilter="cancelBubble" nodeType="interactiveSeq"><p:stCondLst><p:cond evt="onClick" delay="0"><p:tgtEl><p:spTgt spid="9"/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst/></p:cTn></p:seq>' +
+			"</p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"
+
+		expect(targets(await renderOf(ink(""), timing))).toEqual([[undefined, 100, 100, 200, 100]])
+		expect(targets(await renderOf(ink(linkTo(1), "", false)))).toEqual([])
+		// Nothing acts on it: its layer is as it was.
+		expect((await renderOf(ink(""))).layers.filter(layer => layer.clicks !== undefined)).toEqual([])
+	})
+})

@@ -875,6 +875,34 @@ describe("show media: hide while not playing and play full screen", () => {
 		play.mockRestore()
 	})
 
+	it("keeps the box of a video whose poster its group draws, for the click on it that plays it", async () => {
+		const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined)
+		const { slide, poster, box, layer } = stage({ hideWhenStopped: true })
+
+		// The group's bitmap (shape 3) holds the poster.
+		poster.dataset["foShowShape"] = "3"
+
+		const handle = showMediaMount(streams, { labels: LABELS, hoverControls: true }).mount(box, layer, SESSION, EVENTS)
+
+		expect([box.style.visibility, poster.style.opacity]).toEqual(["", ""])
+
+		handle.click()
+		await flush()
+
+		const video = box.querySelector("video")
+
+		expect(play).toHaveBeenCalledTimes(1)
+
+		video?.dispatchEvent(new Event("play"))
+		video?.dispatchEvent(new Event("pause"))
+
+		expect([box.style.visibility, poster.style.opacity]).toEqual(["", ""])
+
+		handle.release()
+		slide.remove()
+		play.mockRestore()
+	})
+
 	it("leaves the poster shown on the editor's canvas and when the option is off", () => {
 		const editor = stage({ hideWhenStopped: true })
 		const off = stage({})

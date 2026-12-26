@@ -189,6 +189,7 @@ class MountedMedia implements ShowMediaHandle {
 	// What the last command asked for, applied once the element can play.
 	private wanted: { playing: boolean; atMs?: number } = { playing: false }
 	// Hide While Not Playing (p:cMediaNode showWhenStopped="0", the show only): the poster bitmaps it hides with the box.
+	// Absent when none is its own (its group's bitmap draws it): the poster stays, and the box takes the click on it.
 	private readonly posters: readonly HTMLElement[] | undefined
 	// Play Full Screen (a video's fullScrn, the show only), and whether the element is over the slide now.
 	private readonly fullScreen: boolean
@@ -221,15 +222,15 @@ class MountedMedia implements ShowMediaHandle {
 		const playback = media.playback
 
 		this.fullScreen = show && media.kind === "video" && media.part !== undefined && playback?.fullScreen === true
+
 		// A linked medium never plays here, so it stays shown (its link with it).
-		this.posters =
-			show && media.part !== undefined && playback?.hideWhenStopped === true
-				? Array.from(
-						box.parentElement?.querySelectorAll<HTMLElement>(
-							`canvas.fo-show-bitmap[data-fo-show-shape="${String(this.shape)}"]`
-						) ?? []
-					)
-				: undefined
+		if (show && media.part !== undefined && playback?.hideWhenStopped === true) {
+			const posters = box.parentElement?.querySelectorAll<HTMLElement>(
+				`canvas.fo-show-bitmap[data-fo-show-shape="${String(this.shape)}"]`
+			)
+
+			if (posters !== undefined && posters.length > 0) this.posters = Array.from(posters)
+		}
 
 		if (media.part === undefined) this.linked()
 		else {

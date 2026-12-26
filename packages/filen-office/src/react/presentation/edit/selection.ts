@@ -98,6 +98,10 @@ export function slideShapes(render: SlideRender | undefined): readonly SlideShap
 			seen.roles.push(layer.role)
 			for (const role of layer.holds ?? []) seen.roles.push(role)
 
+			// Its actions are on one of its own layers.
+			if (layer.actions !== undefined && layer.shape.id === box.id && seen.shape.actions === undefined)
+				seen.shape = { ...seen.shape, actions: layer.actions }
+
 			return
 		}
 
@@ -201,6 +205,7 @@ function shapeIndex(render: SlideRender): ShapeIndex {
 				...(member.locks === undefined ? {} : { locks: member.locks }),
 				...(member.media === undefined ? {} : { media: member.media }),
 				...(member.line === true ? { line: true as const } : {}),
+				...(member.line === true && member.path !== undefined ? { path: member.path } : {}),
 				...(member.route === undefined ? {} : { route: member.route }),
 				...(member.adjust === undefined ? {} : { adjust: member.adjust }),
 				...(member.body === undefined ? {} : { body: member.body }),

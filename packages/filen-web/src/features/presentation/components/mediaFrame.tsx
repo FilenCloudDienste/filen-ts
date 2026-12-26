@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { createPortal } from "react-dom"
 import { useTranslation } from "react-i18next"
 import { PauseIcon, PlayIcon } from "lucide-react"
-import type { SlideLayer, SlideMediaInfo, SlideRender } from "@filen/office/core/presentation"
+import { clickLayers, type SlideLayer, type SlideMediaInfo, type SlideRender } from "@filen/office/core/presentation"
 import type { PresentationNotice, PresentationSessionApi } from "@filen/office/dom/presentation"
 import {
 	showMediaMount,
@@ -235,7 +235,9 @@ export function PresentationMediaFrames({
 	controlsHost?: HTMLElement | null
 }) {
 	const { t } = useTranslation("preview")
-	const media = render?.layers.flatMap(layer => (layer.media === undefined ? [] : [{ layer, media: layer.media }])) ?? []
+	// The media in groups too, each in its own box.
+	const media =
+		render?.layers.flatMap(clickLayers).flatMap(layer => (layer.media === undefined ? [] : [{ layer, media: layer.media }])) ?? []
 
 	if (render === undefined || session === undefined || media.length === 0 || scale <= 0) return null
 

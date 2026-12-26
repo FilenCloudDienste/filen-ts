@@ -221,4 +221,126 @@ describe("a group's click areas", () => {
 			])
 		}
 	})
+
+	it("play a grouped medium in its own box, in the layer element of its group", () => {
+		const media = { kind: "video", part: "/ppt/media/media1.mp4", contentType: "video/mp4" } as const
+		const film: ClickArea = { id: 14, alt: "Film", media, width: 160, height: 90, matrix: [1, 0, 0, 1, 300, 200] }
+		const { layers, ...slide } = grouped([GROUP, film, LABEL])
+		const [label] = layers
+
+		if (label === undefined) throw new Error("fixture")
+
+		const stage = buildStageSlide(document, { w: 1280, h: 720 }, [], { layer: -1, children: [{ layer: 0, children: [] }] }, 2)
+		const mounted: SlideLayer[] = []
+		const click = vi.fn()
+		const trigger = vi.fn()
+		const place = (triggers: readonly number[]): void => {
+			// The timing names the film (1), which has no element of its own, and its group (0).
+			stage.targets(
+				{ ...slide, layers: [{ ...label, shape: { slide: REF, id: 10 } }] },
+				layer => (layer.shape.id === 14 ? 1 : 0),
+				new Set(triggers),
+				{
+					action: () => undefined,
+					trigger,
+					link: () => undefined,
+					session: undefined,
+					media: {
+						mount: (_box, layer) => {
+							mounted.push(layer)
+
+							return { command: () => undefined, click, release: () => undefined }
+						}
+					},
+					mediaEvents: () => ({ ended: () => undefined, bookmark: () => undefined }),
+					labels: { action: (_action, layer) => String(layer.shape.id), trigger: () => "", link: () => "" }
+				}
+			)
+		}
+
+		place([])
+
+		const box = stage.mediaBoxes.get(14)
+
+		expect(mounted.map(layer => [layer.shape.id, layer.media, layer.drawing.width, layer.drawing.height])).toEqual([
+			[14, media, 160, 90]
+		])
+		expect(box === undefined ? undefined : placeOf(box)).toEqual(["160px", "90px", "matrix(1,0,0,1,300,200)"])
+		expect(box?.parentElement).toBe(stage.layers[0]?.[0])
+		expect([...stage.media.keys()]).toEqual([14])
+		// The group's link lies under it, the label's over it.
+		expect([...(stage.layers[0]?.[0]?.children ?? [])].map(child => child.getAttribute("aria-label"))).toEqual([
+			"10",
+			null,
+			"Film",
+			"12"
+		])
+		box?.click()
+		expect(click).toHaveBeenCalledTimes(1)
+
+		// PowerPoint's click trigger on the film itself.
+		place([14])
+		stage.mediaBoxes.get(14)?.click()
+		expect(trigger).toHaveBeenCalledWith(14)
+		expect(click).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("a shape drawn on several layers", () => {
+	// Two layers of shape 12, the first with its action when `acts`.
+	const pieces = (acts: boolean): SlideRender => {
+		const { layers, ...slide } = grouped([])
+		const [first] = layers
+
+		if (first === undefined) throw new Error("fixture")
+
+		const { clicks: _clicks, actions, ...piece } = first
+
+		return { ...slide, layers: [piece, { ...piece, ...(acts && actions !== undefined ? { actions } : {}) }, piece] }
+	}
+
+	it("starts its animations from one target", () => {
+		const trigger = vi.fn()
+		const targets = targetsOf(pieces(false), [12], { trigger })
+
+		expect(targets).toHaveLength(1)
+		targets[0]?.click()
+		expect(trigger).toHaveBeenCalledExactlyOnceWith(12)
+	})
+
+	it("names the target by the alternative text one of its layers holds", () => {
+		const { layers, ...slide } = pieces(false)
+		const [piece] = layers
+
+		if (piece === undefined) throw new Error("fixture")
+
+		const { alt: _alt, ...unnamed } = piece
+		const named = { ...unnamed, alt: "Org chart" }
+		// (The last: a group's cast effects under the layer with its click area.)
+		for (const drawn of [
+			[unnamed, unnamed, named],
+			[
+				{ ...unnamed, effectsOnly: true as const },
+				{ ...unnamed, clicks: [{ ...LABEL, alt: "Org chart", click: undefined }] }
+			]
+		]) {
+			const trigger = vi.fn()
+			const targets = targetsOf({ ...slide, layers: drawn as SlideLayer[] }, [12], { trigger })
+
+			expect(targets.map(target => target.getAttribute("aria-label"))).toEqual(["Org chart"])
+			targets[0]?.click()
+			expect(trigger).toHaveBeenCalledExactlyOnceWith(12)
+		}
+	})
+
+	it("follows its action alone when it also starts animations", () => {
+		const action = vi.fn()
+		const trigger = vi.fn()
+		const targets = targetsOf(pieces(true), [12], { action, trigger })
+
+		expect(targets).toHaveLength(1)
+		targets[0]?.click()
+		expect(action).toHaveBeenCalledTimes(1)
+		expect(trigger).not.toHaveBeenCalled()
+	})
 })

@@ -1,7 +1,7 @@
 import type { LayerState } from "../../../core/anim/model"
 import type { DocxLinkTarget } from "../../../core/docx/layout/pageData"
 import type { Action } from "../../../core/presentation/model"
-import { clickLayers, type SlideLayer, type SlideRender } from "../../../core/presentation/output"
+import { clickLayers, type SlideLayer, type SlideMediaInfo, type SlideRender } from "../../../core/presentation/output"
 import type { PresentationSessionApi, ShowLayer } from "../../../dom/presentation/protocol"
 import { EMPTY_DRAWING, layerCss, type LayerCss, type LayerNode } from "./layers"
 import type { PaintedSlide, SlidePainter } from "../SlideView"
@@ -41,7 +41,8 @@ export type ShowMediaControl =
 	| { readonly kind: "bookmark"; readonly direction: 1 | -1 }
 
 export interface ShowMediaMount {
-	// Once per media layer of a slide on stage, `box` an element over the layer (slide px, scaled by the stage).
+	// Once per medium of a slide on stage, `box` an element over its layer (clickLayers' for one in a group), slide px
+	// scaled by the stage.
 	mount(box: HTMLElement, layer: SlideLayer, session: PresentationSessionApi | undefined, events: ShowMediaEvents): ShowMediaHandle
 	// A slide's transition sound (an embedded WAV, `loop`: until the next sound), played as the slide enters.
 	sound?(session: PresentationSessionApi, sound: { readonly part: string; readonly loop: boolean }): ShowSoundHandle
@@ -498,17 +499,86 @@ export function buildStageSlide(
 				placed.push(target)
 			}
 
+			// A medium of `layer`'s box in `host`; `outer` the top-level shape it is or is in.
+			const mount = (host: HTMLElement, layer: SlideLayer, medium: SlideMediaInfo, outer: number): void => {
+				const id = layer.shape.id
+
+				if (targets.media === undefined || media.has(id)) return
+
+				const box = document.createElement("div")
+
+				box.className = "fo-show-media"
+				box.style.cssText = `${LAYER_STYLE};width:${String(layer.drawing.width)}px;height:${String(layer.drawing.height)}px;transform:${matrixCss(layer.matrix)}`
+				lower(host)
+				// Placed before the mount, which may style it and find its poster beside it.
+				host.appendChild(box)
+
+				const handle = targets.media.mount(box, layer, targets.session, targets.mediaEvents(id))
+				// A click on a medium never advances the slide: it is the medium's trigger, else plays or pauses it.
+				const press = (event: MouseEvent): void => {
+					event.stopPropagation()
+
+					if (triggers.has(id) || triggers.has(outer)) targets.trigger(triggers.has(id) ? id : outer)
+					else handle.click()
+				}
+				// The keyboard's way to the medium: a hotspot over its box that pointers pass through (the box keeps
+				// the pointer, with the native controls it shows on hover). The box itself holds the element and
+				// its controls, so it is no button.
+				const key = hotspot(document)
+
+				key.dataset["foMedia"] = String(id)
+				key.style.width = `${String(layer.drawing.width)}px`
+				key.style.height = `${String(layer.drawing.height)}px`
+				key.style.transform = matrixCss(layer.matrix)
+				key.style.pointerEvents = "none"
+				key.setAttribute("aria-label", targets.labels.media?.(layer) ?? layer.alt ?? medium.kind)
+				key.addEventListener("click", press)
+				box.addEventListener("click", press)
+				host.appendChild(key)
+				placed.push(box, key)
+				media.set(id, handle)
+				mediaBoxes.set(id, box)
+				mediaKeys.set(id, key)
+			}
+
+			// The slide's shapes whose click has its place: a shape's trigger is placed once however many layers draw it, and
+			// never on one with an action, which the click is then.
+			const clicked = new Set<number>()
+			// The alternative text of each, which one of its layers may hold alone.
+			const alts = new Map<number, string>()
+
+			for (const layer of render.layers)
+				if (layer.shape.slide === render.ref)
+					for (const target of clickLayers(layer)) {
+						if (target.actions?.click !== undefined) clicked.add(target.shape.id)
+						if (target.alt !== undefined && !alts.has(target.shape.id)) alts.set(target.shape.id, target.alt)
+					}
+
 			for (const layer of render.layers) {
 				const host = hostOf(layer)
 				const shape = layer.box?.id ?? layer.shape.id
 				const own = layer.shape.slide === render.ref
 
-				const medium = own && "media" in layer && layer.media !== undefined
+				for (const target of clickLayers(layer)) {
+					// A member the timing names but no layer draws on its own moves with its group.
+					const at = owner(target)
+					const over = (at < 0 ? element : byLayer[at]?.[0]) ?? hostOf({ ...target, shape: { ...target.shape, id: shape } })
 
-				for (const target of medium ? [] : clickLayers(layer)) {
+					if (own && target.media !== undefined) {
+						mount(over, target, target.media, shape)
+
+						continue
+					}
+
 					const action = target.actions?.click
 
-					if (action === undefined && !(own && (triggers.has(target.shape.id) || triggers.has(shape)))) continue
+					if (action === undefined) {
+						if (!own || !(triggers.has(target.shape.id) || triggers.has(shape)) || clicked.has(target.shape.id)) continue
+						// (Effects the shape casts, under its own layers.)
+						if (target.effectsOnly === true) continue
+
+						clicked.add(target.shape.id)
+					}
 
 					const button = hotspot(document)
 
@@ -525,16 +595,17 @@ export function buildStageSlide(
 						})
 					} else {
 						const id = triggers.has(target.shape.id) ? target.shape.id : shape
+						const alt = alts.get(target.shape.id)
 
 						button.dataset["foTrigger"] = String(id)
-						button.setAttribute("aria-label", targets.labels.trigger(target))
+						button.setAttribute("aria-label", targets.labels.trigger(alt === undefined ? target : { ...target, alt }))
 						button.addEventListener("click", event => {
 							event.stopPropagation()
 							targets.trigger(id)
 						})
 					}
 
-					place(hostOf(target), button)
+					place(over, button)
 				}
 
 				const links = linkBoxes(layer)
@@ -570,44 +641,6 @@ export function buildStageSlide(
 					}
 
 					place(host, frame)
-				}
-
-				if (medium && targets.media !== undefined && !media.has(layer.shape.id)) {
-					const box = document.createElement("div")
-					const id = layer.shape.id
-
-					box.className = "fo-show-media"
-					box.style.cssText = `${LAYER_STYLE};width:${String(layer.drawing.width)}px;height:${String(layer.drawing.height)}px;transform:${matrixCss(layer.matrix)}`
-					lower(host)
-					// Placed before the mount, which may style it and find its poster beside it.
-					host.appendChild(box)
-
-					const handle = targets.media.mount(box, layer, targets.session, targets.mediaEvents(id))
-					// A click on a medium never advances the slide: it is the medium's trigger, else plays or pauses it.
-					const press = (event: MouseEvent): void => {
-						event.stopPropagation()
-
-						if (triggers.has(id) || triggers.has(shape)) targets.trigger(triggers.has(id) ? id : shape)
-						else handle.click()
-					}
-					// The keyboard's way to the medium: a hotspot over its box that pointers pass through (the box keeps
-					// the pointer, with the native controls it shows on hover). The box itself holds the element and
-					// its controls, so it is no button.
-					const key = hotspot(document)
-
-					key.dataset["foMedia"] = String(id)
-					key.style.width = `${String(layer.drawing.width)}px`
-					key.style.height = `${String(layer.drawing.height)}px`
-					key.style.transform = matrixCss(layer.matrix)
-					key.style.pointerEvents = "none"
-					key.setAttribute("aria-label", targets.labels.media?.(layer) ?? layer.alt ?? layer.media.kind)
-					key.addEventListener("click", press)
-					box.addEventListener("click", press)
-					host.appendChild(key)
-					placed.push(box, key)
-					media.set(id, handle)
-					mediaBoxes.set(id, box)
-					mediaKeys.set(id, key)
 				}
 			}
 		},

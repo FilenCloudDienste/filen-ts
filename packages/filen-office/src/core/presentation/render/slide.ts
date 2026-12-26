@@ -70,8 +70,8 @@ import { RenderReport, layerEffects } from "./effects"
 import { drawShape3D, readShape3D, readText3D, shiftedItem } from "./threeD"
 import { drawFrame, olePicture } from "./frame"
 import { SmartArtTexts } from "./smartartText"
-import { ScratchWriter, colorXml, effectsXml, fillXml } from "./markup"
-import { InkRoom, inkFallback, writeInk } from "./ink"
+import { ScratchWriter, colorXml, effectsXml, fillXml, geometryXml } from "./markup"
+import { InkRoom, writeInk, writeInkFallback } from "./ink"
 import {
 	EFFECTS,
 	TEXT_MARK,
@@ -331,10 +331,23 @@ function lineOf(
 	const preset = reader.attr(reader.child(spPr, D.A, "prstGeom"), "prst")
 
 	if (!connector && (preset === undefined || !LINE_PRESETS.has(preset))) return undefined
-	// A connector with no geometry of its own, or a straight one, draws the segment.
-	if (spPr < 0 || (preset !== undefined ? STRAIGHT_PRESETS.has(preset) : reader.child(spPr, D.A, "custGeom") < 0)) return {}
 
-	const { program, adjust } = shapeGeometry(reader, spPr)
+	const path = strokeOf(reader, spPr, xfrm)
+
+	return path === undefined ? {} : { path }
+}
+
+// The stroke of a line with these shape properties in a box, as lineOf gives it; undefined where it draws the segment (a
+// straight preset, no geometry).
+function strokeOf(reader: DrawingReader, spPr: number, xfrm: Xfrm): number[] | undefined {
+	const preset = reader.attr(reader.child(spPr, D.A, "prstGeom"), "prst")
+
+	if (spPr < 0 || (preset !== undefined ? STRAIGHT_PRESETS.has(preset) : reader.child(spPr, D.A, "custGeom") < 0)) return undefined
+
+	return outlineStroke(shapeGeometry(reader, spPr), xfrm)
+}
+
+function outlineStroke({ program, adjust }: ReturnType<typeof shapeGeometry>, xfrm: Xfrm): number[] | undefined {
 	const list = strokeScratch
 
 	list.rewindPath(0, 0)
@@ -394,7 +407,7 @@ function lineOf(
 
 	list.rewindPath(0, 0)
 
-	return path.length >= 4 ? { path } : {}
+	return path.length >= 4 ? path : undefined
 }
 
 // The connection sites of a shape drawn from a preset geometry (its resolved spPr in the scratch tree): x y pairs in
@@ -557,10 +570,8 @@ function writeElement(
 
 			// Drawn from its source's drawable branch as written; a content part whose ink does not read, from the
 			// picture of its mc:Fallback.
-			const drawn =
-				reader(source).local(source.element) === "contentPart" ? inkFallback(source.reader, source.element) : source.element
-
-			if (drawn >= 0) writer.copy(source.reader, source.part, drawn)
+			if (reader(source).local(source.element) !== "contentPart") writer.copy(source.reader, source.part, source.element)
+			else writeInkFallback(writer, source, shape.xfrm)
 
 			return
 		}
@@ -1054,7 +1065,10 @@ async function renderOnce(
 			}
 
 			// The slide's own shapes carry their box for the editor (every layer the entry made, overlays included).
-			if (entry.owner === node) {
+			// One drawn in slide coordinates that has no box of its own has none here either.
+			const placed = placedBox(entry)
+
+			if (entry.owner === node && placed !== undefined) {
 				const shape = entry.shape
 				const body = bodyKindOf(shape)
 				const line = lineOf(entry, part.reader, part.document, part.trees[k] ?? -1, entry.xfrm)
@@ -1066,10 +1080,10 @@ async function renderOnce(
 						: undefined
 				const route = glue && deck.format === "odp" ? ownRoute(shape) : undefined
 				const adjust = glue && route === undefined ? adjustOf(entry, part.reader, part.document, part.trees[k] ?? -1) : undefined
-				const members = entryMembers(entry, services, glue, glue && deck.format === "odp")
+				const members = entryMembers(entry, services, glue, glue && deck.format === "odp", part.overPath[k] === true)
 				const box = {
 					id: shape.id,
-					xfrm: { ...entry.xfrm },
+					xfrm: { ...placed },
 					...(shape.alt === undefined ? {} : { alt: { ...shape.alt } }),
 					...(shape.locks === undefined ? {} : { locks: shape.locks }),
 					...(line === undefined ? {} : { line: true as const }),
@@ -1163,6 +1177,11 @@ class DrawingTally {
 	}
 }
 
+// The box an entry's shape has on the slide; undefined for one drawn in slide coordinates that has none of its own.
+function placedBox(entry: Entry): Xfrm | undefined {
+	return entry.slideSpace ? entry.shape.xfrm : entry.xfrm
+}
+
 // The layer matrix of an element: its offset and rotation, or none for a drawing in slide coordinates.
 function entryMatrix(entry: Entry): number[] {
 	const xfrm = entry.xfrm
@@ -1209,10 +1228,10 @@ function altOf(shape: ShapeNode): string | undefined {
 
 const NO_TRIGGERS: ReadonlySet<number> = new Set()
 
-// The click areas of a drawn group (SlideLayer.clicks): its own under everything it holds, then in z order those of its
-// members however deep, each on the layer that draws its shape, else the next one up, so what is drawn over a shape
-// lies over its area too. `triggers`: the shapes a click starts animations on. `turn`: what places the group past its
-// box (its 3D camera). The group's layers are layers[from..].
+// The click areas of a drawn group, or of ink drawn in slide coordinates (SlideLayer.clicks): its own under everything it
+// holds, then in z order those of its members however deep, its media included, each on the layer that draws its shape,
+// else the next one up, so what is drawn over a shape lies over its area too. `triggers`: the shapes a click starts
+// animations on. `turn`: what places the group past its box (its 3D camera). The group's layers are layers[from..].
 function placeClicks(
 	entry: Entry,
 	layers: SlideLayer[],
@@ -1234,10 +1253,11 @@ function placeClicks(
 	}
 
 	const areaOf = (shape: ShapeNode, chain: readonly Xfrm[], own: Xfrm, shown: boolean): ClickArea | undefined => {
-		// A medium in a group is drawn, never played.
+		// A medium's own click plays it.
 		const click = shape.actions?.click?.kind === "media" ? undefined : shape.actions?.click
+		const media = shape.media
 
-		if (click === undefined && !triggers.has(shape.id)) return undefined
+		if (click === undefined && media === undefined && !triggers.has(shape.id)) return undefined
 
 		const { x, y, cx, cy, rot } = shownThrough(chain, own)
 		const width = cx / EMU_PER_PX
@@ -1249,13 +1269,15 @@ function placeClicks(
 			id: shape.id,
 			...(alt === undefined ? {} : { alt }),
 			...(click === undefined ? {} : { click }),
+			...(media === undefined ? {} : { media: mediaInfo(media, entry.owner, shape.id) }),
 			width,
 			height,
 			matrix: turn === undefined ? matrix : multiply(turn, matrix),
 			...(shown ? { drawn: true as const } : {})
 		}
 	}
-	const whole = areaOf(entry.shape, [], entry.xfrm, true)
+	const placed = placedBox(entry)
+	const whole = placed === undefined ? undefined : areaOf(entry.shape, [], placed, true)
 	const areas: ClickArea[][] = drawn.map(() => [])
 
 	if (whole !== undefined) {
@@ -1296,7 +1318,8 @@ function placeClicks(
 	walk(entry.shape.children ?? [], [entry.xfrm])
 	areas.at(-1)?.push(...waiting)
 
-	if (areas.every(clicks => clicks.length === 0)) return
+	// One without a box takes no click: its layer's box is the slide.
+	if (placed !== undefined && areas.every(clicks => clicks.length === 0)) return
 
 	drawn.forEach((index, k) => {
 		layers[index] = { ...(layers[index] as SlideLayer), clicks: areas[k] ?? [] }
@@ -1346,20 +1369,46 @@ function heldRoles(shape: ShapeNode): LayerRole[] {
 const membersOf = new WeakMap<Entry, readonly GroupMember[]>()
 const editorMembersOf = new WeakMap<Entry, readonly GroupMember[]>()
 
-// `editor`: members carry their adjustable outline (memberAdjust). `routes`: they carry an ODF connector's route of
-// its own (ownRoute); those are built afresh for every render (a sent render's arrays are transferred), the rest are
-// kept per entry.
-function entryMembers(entry: Entry, services: RenderServices, editor: boolean, routes: boolean): readonly GroupMember[] | undefined {
+// `editor`: members carry their adjustable outline (memberAdjust) and, unless the group is refused for its path commands
+// (`overPath`), a bent line's stroke (memberStroke). `routes`: they carry an ODF connector's route of its own (ownRoute);
+// those are built afresh for every render (a sent render's arrays are transferred), the rest are kept per entry.
+function entryMembers(
+	entry: Entry,
+	services: RenderServices,
+	editor: boolean,
+	routes: boolean,
+	overPath: boolean
+): readonly GroupMember[] | undefined {
 	if (entry.shape.kind !== "grpSp" || entry.shape.children === undefined) return undefined
 
 	if (routes && holdsRoute(entry.shape.children, 0))
-		return groupMembers(entry.owner, services, entry.shape.children, [entry.xfrm], entry.shape.lock, 0, editor, true)
+		return groupMembers(
+			entry.owner,
+			services,
+			entry.shape.children,
+			[entry.xfrm],
+			entry.shape.lock,
+			0,
+			editor,
+			true,
+			editor && !overPath
+		)
 
 	const cache = editor ? editorMembersOf : membersOf
 	let members = cache.get(entry)
 
 	if (members === undefined) {
-		members = groupMembers(entry.owner, services, entry.shape.children, [entry.xfrm], entry.shape.lock, 0, editor, false)
+		members = groupMembers(
+			entry.owner,
+			services,
+			entry.shape.children,
+			[entry.xfrm],
+			entry.shape.lock,
+			0,
+			editor,
+			false,
+			editor && !overPath
+		)
 		cache.set(entry, members)
 	}
 
@@ -1421,6 +1470,42 @@ function memberAdjust(services: RenderServices, shape: ShapeNode): PresetGeometr
 	return source === undefined || source.properties < 0 ? undefined : presetAdjust(source.reader, source.properties)
 }
 
+// The compiled outline of an edit's geometry: read from markup once for as long as the model holds it, then evaluated in
+// each box it shows in.
+const outlinesOf = new WeakMap<Geometry, ReturnType<typeof shapeGeometry>>()
+
+function outlineOf(services: RenderServices, geometry: Geometry): ReturnType<typeof shapeGeometry> {
+	let outline = outlinesOf.get(geometry)
+
+	if (outline === undefined) {
+		const writer = new ScratchWriter(services)
+
+		writer.push(`<p:spPr>${geometryXml(geometry)}</p:spPr>`)
+
+		const document = parseXml(new TextEncoder().encode(writer.finish()))
+
+		outline = shapeGeometry(drawingReader(document), document.firstChildElement(document.documentElement()))
+		outlinesOf.set(geometry, outline)
+	}
+
+	return outline
+}
+
+// A member line's stroke in the box it shows in, when it is not the segment between its ends (the box's `path`): from its
+// edit's geometry, else its source's.
+function memberStroke(services: RenderServices, shape: ShapeNode, shown: Xfrm): readonly number[] | undefined {
+	const geometry = shape.props?.geometry
+
+	if (geometry !== undefined)
+		return geometry.kind === "preset" && STRAIGHT_PRESETS.has(geometry.preset)
+			? undefined
+			: outlineStroke(outlineOf(services, geometry), shown)
+
+	const source = levelSource(services, shape)
+
+	return source === undefined ? undefined : strokeOf(source.reader, source.properties, shown)
+}
+
 function groupMembers(
 	owner: SlideNode,
 	services: RenderServices,
@@ -1429,7 +1514,8 @@ function groupMembers(
 	groupLock: ShapeNode["lock"],
 	depth: number,
 	editor: boolean,
-	routes: boolean
+	routes: boolean,
+	strokes: boolean
 ): GroupMember[] {
 	const out: GroupMember[] = []
 
@@ -1444,19 +1530,23 @@ function groupMembers(
 		const lock = shape.lock ?? groupLock
 		const members =
 			shape.kind === "grpSp" && shape.children !== undefined
-				? groupMembers(owner, services, shape.children, [...chain, own], lock, depth + 1, editor, routes)
+				? groupMembers(owner, services, shape.children, [...chain, own], lock, depth + 1, editor, routes, strokes)
 				: undefined
 		const route = routes ? ownRoute(shape) : undefined
 		const adjust = editor && route === undefined ? memberAdjust(services, shape) : undefined
+		const line = memberLine(services, shape)
+		const xfrm = shownThrough(chain, own)
+		const path = line && strokes ? memberStroke(services, shape, xfrm) : undefined
 
 		out.push({
 			id: shape.id,
 			role: roleOf(owner, shape, true),
 			own: { ...own },
-			xfrm: shownThrough(chain, own),
+			xfrm,
 			...(shape.alt === undefined ? {} : { alt: { ...shape.alt } }),
 			...(shape.locks === undefined ? {} : { locks: shape.locks }),
-			...(memberLine(services, shape) ? { line: true as const } : {}),
+			...(line ? { line: true as const } : {}),
+			...(path === undefined ? {} : { path }),
 			...(route === undefined ? {} : { route }),
 			...(adjust === undefined ? {} : { adjust }),
 			...(body === undefined ? {} : { body }),
@@ -1830,7 +1920,7 @@ async function renderEntry(
 		overlay: overlay => renderOverlay(deck, slide, entry, overlay, placed, theme, services, images, slicing, report, layers, pageNumber)
 	})
 
-	if (entry.shape.children !== undefined)
+	if (entry.shape.children !== undefined || (entry.slideSpace && (base.actions?.click !== undefined || triggers.has(entry.shape.id))))
 		placeClicks(entry, layers, first, triggers, placed === matrix ? undefined : multiply(placed, invert(matrixOf(matrix)) ?? IDENTITY))
 }
 
@@ -1920,15 +2010,16 @@ async function layersOf(input: {
 	let cast = 0
 	let start = 0
 	let first = true
+	// The layers of the entry's own shape.
+	const ownLayers: number[] = []
 	// The entry's own effects go on its first drawing layer, past any overlay stacked before it.
 	let effectsLeft = effects !== undefined && split?.split !== true
 	const segment = (
 		end: number,
 		id: number
 	): Pick<SlideLayer, "shape" | "role" | "alt" | "actions" | "lock" | "media"> & Pick<SlideLayer, "drawing"> => {
-		// The entry's own base (its effects, alt, actions) only for its own layer: a group child's text layer is the child's.
-		const piece =
-			id === entry.shape.id ? (first ? base : layerBase(entry, id)) : layerBase(entry, id, childShape(entry.shape.children, id))
+		// The entry's own base only for its own layers: a group child's text layer is the child's.
+		const piece = id === entry.shape.id ? base : layerBase(entry, id, childShape(entry.shape.children, id))
 		const part = start === 0 && end === list.itemCount ? pieces : drawingSlice(pieces, start, end)
 
 		start = end
@@ -1936,6 +2027,8 @@ async function layersOf(input: {
 		return { ...piece, drawing: part }
 	}
 	const push = (layer: SlideLayer): void => {
+		if (layer.shape.id === entry.shape.id) ownLayers.push(layers.length)
+
 		layers.push(
 			effectsLeft && effects !== undefined
 				? { ...layer, effects, ...(input.effectsOnText === true ? { effectsOnText: true as const } : {}) }
@@ -2070,6 +2163,14 @@ async function layersOf(input: {
 
 	if (start < list.itemCount || first) push({ ...segment(list.itemCount, entry.shape.id), matrix })
 
+	// Drawn on several layers, the entry is described and clicked once: on the first without a text of its own (a
+	// description is told in place of a text), else on the first.
+	const speaks = ownLayers.find(index => layers[index]?.text === undefined) ?? ownLayers[0]
+
+	for (const index of ownLayers) {
+		if (index !== speaks) layers[index] = unspoken(layers[index] as SlideLayer)
+	}
+
 	// The overlays a cast holds are drawn after its layer: their drawings join its own now.
 	for (const { index, cast: held } of pending) {
 		const layer = layers[index]
@@ -2077,6 +2178,13 @@ async function layersOf(input: {
 
 		if (layer !== undefined && joined !== undefined) layers[index] = { ...layer, drawing: joined }
 	}
+}
+
+// A further layer of a shape: without the description and the actions another layer of it has.
+function unspoken<T extends { readonly alt?: string; readonly actions?: SlideLayer["actions"] }>(layer: T): Omit<T, "alt" | "actions"> {
+	const { alt: _alt, actions: _actions, ...rest } = layer
+
+	return rest
 }
 
 // The body's WordArt warp (drawingml/warp.ts): a hosted body's own, else the one its shape or nearest placeholder
@@ -2149,7 +2257,13 @@ async function renderOverlay(
 	const within = multiply(overlay.matrix, [cx > 0 ? overlay.width / cx : 1, 0, 0, cy > 0 ? overlay.height / cy : 1, 0, 0])
 	const placed = multiply(matrix, within)
 	const own = new DrawingList()
-	const overlayBase = layerBase({ ...entry, role: frame?.kind === "table" ? "table" : "smartart" }, overlay.shape.id)
+	// A frame without a description takes its group's, unless it is marked decorative.
+	const alt = altOf(overlay.shape) ?? (overlay.shape.alt?.decorative === true ? undefined : altOf(entry.shape))
+	const overlayBase: ReturnType<typeof layerBase> = {
+		...layerBase(entry, overlay.shape.id, overlay.shape),
+		role: frame?.kind === "table" ? "table" : "smartart",
+		...(alt === undefined ? {} : { alt })
+	}
 
 	own.width = cx / EMU_PER_PX
 	own.height = cy / EMU_PER_PX
@@ -2533,6 +2647,8 @@ async function renderTableLayer(
 		}
 	})
 
+	const cellBase = unspoken(base)
+
 	for (const cell of rendered.cells) {
 		if (clock.due) await clock.pause()
 
@@ -2553,7 +2669,7 @@ async function renderTableLayer(
 			const offset = Math.max(0, cell.anchor === "ctr" ? spare / 2 : cell.anchor === "b" ? spare : 0)
 
 			layers.push({
-				...base,
+				...cellBase,
 				drawing: emptyDrawing(0, 0),
 				...(hasText ? { text: result.page } : {}),
 				matrix,
@@ -2578,7 +2694,7 @@ async function renderTableLayer(
 		const offset = cell.anchor === "ctr" ? (available - used) / 2 : cell.anchor === "b" ? available - used : 0
 
 		layers.push({
-			...base,
+			...cellBase,
 			drawing: emptyDrawing(0, 0),
 			text: result.page,
 			matrix,

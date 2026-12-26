@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest"
 import type { DrawingData } from "../core/drawingml/data"
-import { ItemInt, ItemKind, rgbaHex } from "../core/drawingml/displayList"
+import { ITEM_FLOATS, ItemFloat, ItemInt, ItemKind, rgbaHex } from "../core/drawingml/displayList"
 import { DEFAULT_PRESENTATION_BUDGETS, type PresentationBudgets } from "../core/presentation/budget"
 import { parseInkml, strokesInBox, type InkDrawing } from "../core/presentation/inkml"
+import type { Xfrm } from "../core/presentation/model"
+import type { SlideRender } from "../core/presentation/output"
 import { renderSlide } from "../core/presentation/render/slide"
 import type { Slicing } from "../core/slicing"
 import { parseXml } from "../core/xml/index"
+import { hitPath, slideShapes } from "../react/presentation/edit/selection"
 import { openRenderDeck } from "./fixtures/presentation/renderDeck"
-import { buildPptx } from "./pptxFixtures"
+import { buildPptx, sp, xfrm } from "./pptxFixtures"
 
 const SLICING: Slicing = { pause: () => Promise.resolve(), sliceMs: 8, now: () => 0 }
 const EMU_PER_PX = 9525
@@ -165,16 +168,17 @@ const INK_PART =
 	'<inkml:brush xml:id="br0"><inkml:brushProperty name="width" value="0.1" units="cm"/><inkml:brushProperty name="color" value="#0070C0"/></inkml:brush></inkml:definitions>' +
 	'<inkml:trace contextRef="#ctx0" brushRef="#br0">0 0 0,\'50\'25\'1,"0"0"0</inkml:trace></inkml:ink>'
 
-async function renderInkLayers(
+// A slide of `shapes`, whose ink relates to `inkPart` (missing when undefined); `edit` changes the first shape's box.
+async function renderShapes(
 	inkPart: string | undefined,
-	count: number,
+	shapes: string,
 	budgets: Partial<PresentationBudgets> = {},
-	after: string = ""
-): Promise<DrawingData[]> {
+	edit?: Partial<Xfrm>
+): Promise<SlideRender> {
 	const bytes = buildPptx({
 		slides: [
 			{
-				shapes: contentPart("rIdInk").repeat(count) + after,
+				shapes,
 				rels: [
 					[
 						"rIdInk",
@@ -192,7 +196,21 @@ async function renderInkLayers(
 	})
 	const opened = (await openRenderDeck(bytes)) ?? never()
 	const services = { ...opened.services, budgets: { ...DEFAULT_PRESENTATION_BUDGETS, ...budgets } }
-	const render = await renderSlide(opened.deck, opened.deck.slides[0] ?? never(), services, SLICING)
+	const slide = opened.deck.slides[0] ?? never()
+	const shape = opened.deck.nodes.get(slide)?.shapes[0]
+
+	if (edit !== undefined && shape?.xfrm !== undefined) shape.xfrm = { ...shape.xfrm, ...edit }
+
+	return renderSlide(opened.deck, slide, services, SLICING)
+}
+
+async function renderInkLayers(
+	inkPart: string | undefined,
+	count: number,
+	budgets: Partial<PresentationBudgets> = {},
+	after: string = ""
+): Promise<DrawingData[]> {
+	const render = await renderShapes(inkPart, contentPart("rIdInk").repeat(count) + after, budgets)
 
 	return render.layers.filter(candidate => candidate.role === "ink").map(layer => layer.drawing)
 }
@@ -269,5 +287,84 @@ describe("ink content parts on a slide", () => {
 		expect((await renderInkLayers(dots, 2, { shapesPerSlide: 15 })).map(drawsPicture)).toEqual([false, true])
 		// A part of more traces than a slide may hold shapes is not read at all.
 		expect((await renderInkLayers(dots, 1, { shapesPerSlide: 5 })).map(drawsPicture)).toEqual([true])
+	})
+
+	it("gives ink drawn from its fallback picture its own box, so what is under it elsewhere takes the click", async () => {
+		const box = sp(
+			2,
+			"Box",
+			undefined,
+			`${xfrm(5_000_000, 4_000_000, 1_000_000, 1_000_000)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>`
+		)
+		const missing = await renderShapes(undefined, box + contentPart("rIdInk"))
+		const over = await renderShapes(INK_PART, box + contentPart("rIdInk"), { inkPointsPerSlide: 1 })
+
+		for (const render of [missing, over]) {
+			expect(drawsPicture(render.layers.find(layer => layer.role === "ink")?.drawing ?? never())).toBe(true)
+			expect(slideShapes(render).find(shape => shape.id === 9)?.xfrm).toEqual({
+				x: 952_500,
+				y: 476_250,
+				cx: 1_905_000,
+				cy: 952_500,
+				rot: 0,
+				flipH: false,
+				flipV: false
+			})
+			expect(hitPath(render, { x: 5_500_000, y: 4_500_000 }, 0).map(shape => shape.id)).toEqual([2])
+			expect(hitPath(render, { x: 1_000_000, y: 500_000 }, 0).map(shape => shape.id)).toEqual([9])
+		}
+	})
+
+	it("gives markup it draws but does not know no box", async () => {
+		const unknown = '<p:unknown><p:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:unknown>'
+		const box = sp(
+			2,
+			"Box",
+			undefined,
+			`${xfrm(5_000_000, 4_000_000, 1_000_000, 1_000_000)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>`
+		)
+		const render = await renderShapes(undefined, box + unknown)
+
+		expect(slideShapes(render).map(shape => shape.id)).toEqual([2])
+		expect(hitPath(render, { x: 100, y: 100 }, 0)).toEqual([])
+	})
+
+	// Where the fallback picture's corners show on the slide (EMU): its top-left and its bottom-right.
+	const cornersOf = (render: SlideRender): number[] => {
+		const layer = render.layers.find(candidate => candidate.role === "ink") ?? never()
+		const value = (field: number): number => layer.drawing.itemFloats[field] ?? 0
+
+		expect(layer.drawing.itemCount).toBe(1)
+		expect(layer.drawing.itemFloats.length).toBe(ITEM_FLOATS)
+		expect(layer.matrix).toEqual([1, 0, 0, 1, 0, 0])
+
+		return [
+			[value(ItemFloat.X), value(ItemFloat.Y)],
+			[value(ItemFloat.X) + value(ItemFloat.WIDTH), value(ItemFloat.Y) + value(ItemFloat.HEIGHT)]
+		].flatMap(([x = 0, y = 0]) => [
+			Math.round((value(ItemFloat.A) * x + value(ItemFloat.C) * y + value(ItemFloat.E)) * EMU_PER_PX),
+			Math.round((value(ItemFloat.B) * x + value(ItemFloat.D) * y + value(ItemFloat.F)) * EMU_PER_PX)
+		])
+	}
+
+	it("moves, sizes and turns the fallback picture with the ink's box", async () => {
+		const corners = async (edit: Partial<Xfrm> | undefined): Promise<number[]> =>
+			cornersOf(await renderShapes(undefined, contentPart("rIdInk"), {}, edit))
+		const near = (actual: number[], expected: number[]): void => {
+			expected.forEach((value, index) => expect(Math.abs((actual[index] ?? Number.NaN) - value)).toBeLessThan(20))
+		}
+		// The picture is the ink's box (952500, 476250, 1905000 x 952500) grown by the pen.
+		const [x0, y0, x1, y1] = [923_000, 446_000, 923_000 + 1_964_000, 446_000 + 1_012_000]
+
+		near(await corners(undefined), [x0, y0, x1, y1])
+		near(await corners({ x: 952_500 + 300_000, y: 476_250 - 100_000 }), [x0 + 300_000, y0 - 100_000, x1 + 300_000, y1 - 100_000])
+		near(await corners({ cx: 1_905_000 * 2 }), [952_500 + (x0 - 952_500) * 2, y0, 952_500 + (x1 - 952_500) * 2, y1])
+
+		// Half a turn about the box's centre.
+		const [cx, cy] = [952_500 + 1_905_000 / 2, 476_250 + 952_500 / 2]
+
+		near(await corners({ rot: 10_800_000 }), [2 * cx - x0, 2 * cy - y0, 2 * cx - x1, 2 * cy - y1])
+		// Mirrored across it.
+		near(await corners({ flipH: true }), [2 * cx - x0, y0, 2 * cx - x1, y1])
 	})
 })

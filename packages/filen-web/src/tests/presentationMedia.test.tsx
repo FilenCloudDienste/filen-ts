@@ -113,6 +113,25 @@ afterEach(() => {
 })
 
 describe("media frames over the slide", () => {
+	it("puts a play control over a medium in a group, in the medium's own box", () => {
+		const film = { id: 11, alt: "Grouped film", media: VIDEO, width: 160, height: 90, matrix: [1, 0, 0, 1, 200, 120] }
+
+		render(
+			<PresentationMediaFrames
+				render={renderOf([{ ...layerOf(10, undefined), role: "group", clicks: [film] }])}
+				session={{} as PresentationSessionApi}
+				scale={1}
+				notices={[]}
+			/>
+		)
+
+		const frame = screen.getByRole("button", { name: "Play Grouped film" }).closest<HTMLElement>("[style*='width']")
+
+		expect(frame?.style.width).toBe("160px")
+		expect(frame?.style.height).toBe("90px")
+		expect(frame?.style.transform.replace(/\s/gu, "")).toBe("matrix(1,0,0,1,200,120)")
+	})
+
 	it("shows a named play control and fetches nothing before it is pressed", async () => {
 		const media = vi.fn(() => Promise.resolve({ kind: "refused" as const, reason: "notFound" as const }))
 		const session = { media } as unknown as PresentationSessionApi

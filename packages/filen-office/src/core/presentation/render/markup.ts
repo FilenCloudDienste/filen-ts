@@ -9,6 +9,7 @@ import {
 	PATH_LINE,
 	PATH_MOVE,
 	PATH_QUAD,
+	PresentationError,
 	type ColorModel,
 	type EdgeFractions,
 	type Effect,
@@ -21,6 +22,7 @@ import {
 	type Refused,
 	type RunProps
 } from "../model"
+import { DEFAULT_PRESENTATION_BUDGETS } from "../budget"
 import type { RenderServices } from "./services"
 import type { PictureAdjust } from "../edit/ops"
 import { isRefused } from "../refusal"
@@ -63,9 +65,12 @@ export class ScratchWriter {
 	private nextId = 1
 	private readonly relationships = new Map<string, ScratchRelationship>()
 	private readonly targets = new Map<string, ImageTarget>()
+	// The characters copy() may still write.
+	private copyRoom: number
 
 	constructor(services: RenderServices) {
 		this.services = services
+		this.copyRoom = (services.budgets ?? DEFAULT_PRESENTATION_BUDGETS).copiedCharacters
 
 		for (const [prefix, uri] of TRANSITIONAL.values()) this.prefixes.set(uri, prefix)
 	}
@@ -126,7 +131,8 @@ export class ScratchWriter {
 		return prefix
 	}
 
-	// Copies an element of `part` with its subtree; false when it is deeper than the budget (nothing written).
+	// Copies an element of `part` with its subtree; false when it is deeper than the budget (nothing written). Throws once
+	// the copies together pass their budget, before the markup is joined and parsed.
 	copy(reader: DrawingReader, part: string, node: number): boolean {
 		const out: string[] = []
 
@@ -137,6 +143,12 @@ export class ScratchWriter {
 		return true
 	}
 
+	private charge(characters: number): void {
+		this.copyRoom -= characters
+
+		if (this.copyRoom < 0) throw new PresentationError("tooLarge", "copied markup on a slide")
+	}
+
 	private copyInto(reader: DrawingReader, part: string, node: number, out: string[], depth: number): boolean {
 		if (depth > MAX_COPY_DEPTH) return false
 
@@ -145,6 +157,8 @@ export class ScratchWriter {
 
 		if (name === undefined) return true
 
+		// Both its tags.
+		this.charge(2 * name.length + 5)
 		out.push("<", name)
 
 		let attributes: { name: string; value: string }[]
@@ -160,9 +174,10 @@ export class ScratchWriter {
 
 			if (written === undefined) continue
 
-			const value = written.relationship ? this.relationship(part, attribute.value) : attribute.value
+			const value = escapeAttribute(written.relationship ? this.relationship(part, attribute.value) : attribute.value)
 
-			out.push(" ", written.name, '="', escapeAttribute(value), '"')
+			this.charge(written.name.length + value.length + 4)
+			out.push(" ", written.name, '="', value, '"')
 		}
 
 		out.push(">")
@@ -173,7 +188,10 @@ export class ScratchWriter {
 			if (kind === NodeKind.Element) {
 				if (!this.copyInto(reader, part, child, out, depth + 1)) return false
 			} else if (kind === NodeKind.Text || kind === NodeKind.CData) {
-				out.push(escapeText(document.text(child)))
+				const text = escapeText(document.text(child))
+
+				this.charge(text.length)
+				out.push(text)
 			}
 		}
 

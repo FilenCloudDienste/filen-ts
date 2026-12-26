@@ -18,6 +18,9 @@ export interface PresentationBudgets {
 	readonly pathCommandsPerShape: number
 	readonly displayItemsPerSlide: number
 	readonly pathCommandsPerSlide: number
+	// Source markup written into the resolved document of a slide's own shapes, or of one level's art (render/markup.ts
+	// ScratchWriter.copy): a placeholder's inherited groups are written again for every shape that inherits them.
+	readonly copiedCharacters: number
 	readonly runsPerSlide: number
 	readonly cellsPerSlide: number
 	readonly charactersPerDeck: number
@@ -48,6 +51,9 @@ export const DEFAULT_PRESENTATION_BUDGETS: PresentationBudgets = {
 	pathCommandsPerShape: 100_000,
 	displayItemsPerSlide: 2_000_000,
 	pathCommandsPerSlide: 2_000_000,
+	// Twice an XML part: the copy of a part at its budget is longer than the part (names take prefixes, empty elements
+	// an end tag).
+	copiedCharacters: 2 * 64 * 1024 * 1024,
 	runsPerSlide: 500_000,
 	cellsPerSlide: 100_000,
 	charactersPerDeck: 50_000_000,

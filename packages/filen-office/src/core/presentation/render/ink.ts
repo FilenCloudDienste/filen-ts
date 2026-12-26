@@ -1,10 +1,13 @@
 import { D, type DrawingReader } from "../../drawingml/reader"
+import { quarterTurned } from "../../drawingml/unturnedBox"
+import { readXfrm } from "../../pptx/read/drawing"
+import { G, partReader } from "../../pptx/read/xml"
 import type { XmlDocument } from "../../xml/index"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../budget"
 import { parseInkml, strokesInBox, type InkDrawing } from "../inkml"
 import type { ShapeNode, Xfrm } from "../model"
 import type { ScratchWriter } from "./markup"
-import { drawableElement, writeXfrm } from "./resolve"
+import { drawableElement, writeXfrm, type LevelSource } from "./resolve"
 import type { RenderServices } from "./services"
 
 // An ink content part (p:contentPart, p14:contentPart) drawn from its InkML strokes: a group in the part's box holding
@@ -117,7 +120,7 @@ export class InkRoom {
 }
 
 // The drawable element of an mc:Fallback beside the mc:Choice holding `element`, or -1.
-export function inkFallback(reader: DrawingReader, element: number): number {
+function inkFallback(reader: DrawingReader, element: number): number {
 	const document = reader.document
 	const choice = document.parent(element)
 
@@ -129,6 +132,61 @@ export function inkFallback(reader: DrawingReader, element: number): number {
 		if (reader.is(branch, D.MC, "Fallback")) return document.firstChildElement(branch)
 
 	return -1
+}
+
+// The picture of the mc:Fallback beside an ink's content part, in its group's space (the slide's for a top-level ink):
+// where its source places it, moved, sized and turned as the ink's box is from the source's to `xfrm`.
+export function writeInkFallback(writer: ScratchWriter, source: LevelSource, xfrm: Xfrm | undefined): void {
+	const { reader, part, element } = source
+	const drawn = inkFallback(reader, element)
+
+	if (drawn < 0) return
+
+	const r = partReader(reader.document)
+	const p14 = r.child(element, G.P14, "xfrm")
+	const from = readXfrm(r, p14 >= 0 ? p14 : r.child(element, G.P, "xfrm"))
+	const space = from === undefined || xfrm === undefined ? undefined : spaceBetween(from, xfrm)
+
+	if (space === undefined) {
+		writer.copy(reader, part, drawn)
+
+		return
+	}
+
+	writer.push("<p:grpSp><p:grpSpPr>")
+	writeXfrm(writer, space, false)
+	writer.push("</p:grpSpPr>")
+	writer.copy(reader, part, drawn)
+	writer.push("</p:grpSp>")
+}
+
+// The group that shows a member with the box `from` in the box `to` (groupSpace.ts childInParent); undefined for the box
+// it has.
+function spaceBetween(from: Xfrm, to: Xfrm): Xfrm | undefined {
+	const flipH = from.flipH !== to.flipH
+	const flipV = from.flipV !== to.flipV
+	const rot = to.rot - (flipH === flipV ? from.rot : -from.rot)
+
+	if (from.x === to.x && from.y === to.y && from.cx === to.cx && from.cy === to.cy && rot === 0 && !flipH && !flipV) return undefined
+
+	// A member on its side has its width scaled as its group's height is.
+	const side = quarterTurned(from.rot / 60_000)
+	const [cx, cy] = side ? [to.cy, to.cx] : [to.cx, to.cy]
+	const [chCx, chCy] = side ? [from.cy, from.cx] : [from.cx, from.cy]
+
+	return {
+		x: to.x + (to.cx - cx) / 2,
+		y: to.y + (to.cy - cy) / 2,
+		cx,
+		cy,
+		rot,
+		flipH,
+		flipV,
+		chX: from.x + (from.cx - chCx) / 2,
+		chY: from.y + (from.cy - chCy) / 2,
+		chCx,
+		chCy
+	}
 }
 
 function emu(value: number): string {

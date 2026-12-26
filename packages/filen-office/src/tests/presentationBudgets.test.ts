@@ -306,6 +306,33 @@ describe("per-shape and per-slide render budgets", () => {
 		await expect(renderWith(shapes, {})).resolves.toBeDefined()
 		expect(await refusal(renderWith(shapes, { displayItemsPerSlide: 10 }))).toMatch(/^tooLarge: display items on a slide/u)
 	})
+
+	// `count` empty placeholders that take the geometry of one on their layout.
+	const inheriting = async (count: number, geometry: string, copiedCharacters: number): Promise<string> => {
+		const holder = sp(2, "Body", 'type="body" idx="1"', `${xfrm(0, 0, 100, 100)}${geometry}`)
+		const shapes = Array.from({ length: count }, (_, k) => sp(2 + k, `B${String(k)}`, 'type="body" idx="1"', "")).join("")
+		const opened = await openRenderDeck(buildPptx({ slides: [{ shapes }], layouts: [{ name: "L", type: "blank", shapes: holder }] }))
+		const ref = opened?.deck.slides[0]
+
+		if (opened === undefined || ref === undefined) throw new Error("not opened")
+
+		return refusal(renderSlide(opened.deck, ref, { ...opened.services, budgets: budgets({ copiedCharacters }) }, SLICING))
+	}
+
+	it("refuses a slide whose inherited markup, written again for every placeholder, passes the budget", async () => {
+		const path = (commands: number, attribute = ""): string =>
+			`<a:custGeom><a:pathLst><a:path w="10" h="10"${attribute}><a:moveTo><a:pt x="0" y="0"/></a:moveTo>${'<a:lnTo><a:pt x="10" y="10"/></a:lnTo>'.repeat(commands)}</a:path></a:pathLst></a:custGeom>`
+
+		expect(await inheriting(20, path(200), 100_000)).toBe("tooLarge: copied markup on a slide")
+		// Markup without path commands counts too: one long attribute.
+		expect(await inheriting(20, path(1, ` data="${"x".repeat(10_000)}"`), 100_000)).toBe("tooLarge: copied markup on a slide")
+		expect(await inheriting(5, path(200), 100_000)).toBe("rendered")
+		expect(await inheriting(20, path(200), DEFAULT_PRESENTATION_BUDGETS.copiedCharacters)).toBe("rendered")
+	})
+
+	it("holds the copy of a part at its own budget", () => {
+		expect(DEFAULT_PRESENTATION_BUDGETS.copiedCharacters).toBeGreaterThanOrEqual(2 * DEFAULT_PRESENTATION_BUDGETS.xmlPartBytes)
+	})
 })
 
 describe("decoded-pixel budget from image headers", () => {
