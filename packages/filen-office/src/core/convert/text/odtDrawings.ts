@@ -3,6 +3,7 @@ import { DEFAULT_COLOR_SCHEME_MAPPING, parseTheme } from "../../docx/theme/index
 import { drawingTheme, type DrawingTheme } from "../../drawingml/color"
 import { isHidden } from "../../drawingml/nonVisual"
 import { D, MIN_LINE_END_BASE, drawingReader } from "../../drawingml/reader"
+import { scaledMember } from "../../drawingml/unturnedBox"
 import { odfCustomAttributes } from "../../odf/presetShapes"
 import { cmLength, ShapeStyles, ShapeWriter, type Box } from "../../ods/convert/shapes"
 import { presentationChartObject } from "../../odp/write/chartObject"
@@ -410,12 +411,16 @@ export class OdtDrawings {
 			const own = memberXfrm(document, member)
 			const off = child(document, own, "off")
 			const ext = child(document, own, "ext")
-			const placed: Box = {
-				x: box.x + (number(document, off, "x", 0) - ox) * sx,
-				y: box.y + (number(document, off, "y", 0) - oy) * sy,
-				cx: number(document, ext, "cx", 0) * sx,
-				cy: number(document, ext, "cy", 0) * sy
-			}
+			const scaled = scaledMember(
+				number(document, off, "x", 0) - ox,
+				number(document, off, "y", 0) - oy,
+				number(document, ext, "cx", 0),
+				number(document, ext, "cy", 0),
+				number(document, own, "rot", 0) / 60_000,
+				sx,
+				sy
+			)
+			const placed: Box = { ...scaled, x: box.x + scaled.x, y: box.y + scaled.y }
 			let markup: string
 
 			switch (local) {

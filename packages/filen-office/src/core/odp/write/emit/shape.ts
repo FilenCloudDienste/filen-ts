@@ -23,6 +23,9 @@ import type { Fragment } from "../../read/context"
 import type { GivenIds, OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
 import { odpTargetId } from "../../../anim/odf"
 import { connectorRoute, connectorType, isStraightConnector, odpNamedShapes, type ConnectorRoute } from "./connector"
+import { memberFactors } from "../../../drawingml/unturnedBox"
+import { withChildSpace } from "../../../presentation/groupSpace"
+import { lineEnds as boxLineEnds } from "../../../presentation/edit/commands/shape"
 import { boxPoint, odfGlueAt, shownShapes, siteAt, type ShownShape } from "../../../presentation/connectors"
 import {
 	OdpStyles,
@@ -115,16 +118,17 @@ function apply(m: Affine, x: number, y: number): [number, number] {
 }
 
 // A group's mapping of its members' space (chOff/chExt) onto its own box, mirrored (flipH, flipV) and then turned about
-// the box's centre (ECMA-376 §20.1.7.6, the group's own transform after its child space).
-export function groupAffine(xfrm: Xfrm | undefined): Affine | Refused {
+// the box's centre (ECMA-376 §20.1.7.6, the group's own transform after its child space). An axis of no child extent
+// takes the scale `outerX` or `outerY`.
+export function groupAffine(xfrm: Xfrm | undefined, outerX = 1, outerY = 1): Affine | Refused {
 	if (xfrm === undefined) return IDENTITY
 
 	const chX = xfrm.chX ?? xfrm.x
 	const chY = xfrm.chY ?? xfrm.y
 	const chCx = xfrm.chCx ?? xfrm.cx
 	const chCy = xfrm.chCy ?? xfrm.cy
-	const sx = chCx === 0 ? 1 : xfrm.cx / chCx
-	const sy = chCy === 0 ? 1 : xfrm.cy / chCy
+	const sx = chCx === 0 ? outerX : xfrm.cx / chCx
+	const sy = chCy === 0 ? outerY : xfrm.cy / chCy
 	const cx = xfrm.x + xfrm.cx / 2
 	const cy = xfrm.y + xfrm.cy / 2
 	let scale: Affine = { a: sx, b: 0, c: 0, d: sy, e: xfrm.x - chX * sx, f: xfrm.y - chY * sy }
@@ -152,16 +156,27 @@ export function groupAffine(xfrm: Xfrm | undefined): Affine | Refused {
 	return compose(turn, scale)
 }
 
-// A box placed by `m`: its centre mapped, its extents scaled, its turn added (a mapping that only scales, moves and
-// turns, as a group's does).
+// The mapping of a group's members' space (groupAffine) inside `m`, a mapping of the groups around it: `m` places the
+// group's own box, which is not `m` after the group's own mapping where a turned group is scaled unevenly. A group of no
+// child extent on an axis takes the scale of `m` there.
+export function groupMapping(m: Affine, xfrm: Xfrm | undefined): Affine | Refused {
+	if (xfrm !== undefined && xfrm.rot !== 0 && !isIdentity(m))
+		return groupAffine(withChildSpace(placed(xfrm, m), xfrm), Math.hypot(m.a, m.b), Math.hypot(m.c, m.d))
+
+	const own = groupAffine(xfrm)
+
+	return isRefused(own) ? own : compose(m, own)
+}
+
+// A box placed by `m`: its centre mapped, its extents scaled (memberFactors: by its own turn, before `m`), its turn added
+// (a mapping that only scales, moves and turns, as a group's does).
 export function placed(xfrm: Xfrm, m: Affine): Xfrm {
 	if (isIdentity(m)) return xfrm
 
 	const [x, y] = apply(m, xfrm.x + xfrm.cx / 2, xfrm.y + xfrm.cy / 2)
-	const sx = Math.hypot(m.a, m.b)
-	const sy = Math.hypot(m.c, m.d)
-	const cx = Math.round(xfrm.cx * sx)
-	const cy = Math.round(xfrm.cy * sy)
+	const [fx, fy] = memberFactors(xfrm.rot / 60_000, Math.hypot(m.a, m.b), Math.hypot(m.c, m.d))
+	const cx = Math.round(xfrm.cx * fx)
+	const cy = Math.round(xfrm.cy * fy)
 	const turnOf = (radians: number): number => Math.round(((radians * 180) / Math.PI) * 60_000)
 	const angle = (rot: number): number => ((rot % 21_600_000) + 21_600_000) % 21_600_000
 	const box = { x: Math.round(x - cx / 2), y: Math.round(y - cy / 2), cx, cy }
@@ -221,23 +236,11 @@ export function pictureMirror(box: Xfrm): string | undefined {
 	return box.flipH ? "horizontal" : undefined
 }
 
-// A line's ends where `m` puts them (DrawingML's box with its flips and turn, §20.1.7.6).
+// A line's ends where `m` puts its box (placed), as the slide shows them.
 export function lineEnds(xfrm: Xfrm, m: Affine): [number, number, number, number] {
-	const radians = (xfrm.rot / 60_000) * (Math.PI / 180)
-	const cos = Math.cos(radians)
-	const sin = Math.sin(radians)
-	const cx = xfrm.x + xfrm.cx / 2
-	const cy = xfrm.y + xfrm.cy / 2
-	const end = (fx: number, fy: number): [number, number] => {
-		const dx = (fx - 0.5) * xfrm.cx
-		const dy = (fy - 0.5) * xfrm.cy
+	const { start, end } = boxLineEnds(placed(xfrm, m))
 
-		return apply(m, cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
-	}
-	const [x1, y1] = end(xfrm.flipH ? 1 : 0, xfrm.flipV ? 1 : 0)
-	const [x2, y2] = end(xfrm.flipH ? 0 : 1, xfrm.flipV ? 0 : 1)
-
-	return [x1, y1, x2, y2]
+	return [start.x, start.y, end.x, end.y]
 }
 
 // What of a shape differs from its source.
@@ -1054,13 +1057,12 @@ export class OdpShapeWriter {
 
 	// A group's members under the group's mapping.
 	private members(group: ShapeNode, m: Affine): EmitPiece[] | Refused {
-		const now = groupAffine(group.xfrm)
-
-		if (isRefused(now)) return now
-
 		// The members' own boxes are in the group's space (a group read from ODP maps it onto itself: its box is its
 		// members' bounds).
-		const mapping = compose(m, now)
+		const mapping = groupMapping(m, group.xfrm)
+
+		if (isRefused(mapping)) return mapping
+
 		const out: EmitPiece[] = []
 
 		for (const member of group.children ?? []) {
@@ -1094,7 +1096,7 @@ export class OdpShapeWriter {
 
 			if (routed && name === "draw:measure") return refused("unsupported", "a routed measure line")
 
-			const drawn = routed ? connectorRoute(shape, xfrm, m) : undefined
+			const drawn = routed ? connectorRoute(shape, placed(xfrm, m)) : undefined
 			const [x1, y1, x2, y2] = drawn?.ends ?? lineEnds(xfrm, m)
 			const out: AttributeChange[] = [
 				{ name: "svg:x1", value: cm(x1) },
@@ -1691,9 +1693,9 @@ export class OdpShapeWriter {
 
 		switch (shape.kind) {
 			case "grpSp": {
-				const now = groupAffine(shape.xfrm)
+				const mapping = groupMapping(m, shape.xfrm)
 
-				if (isRefused(now)) return now
+				if (isRefused(mapping)) return mapping
 
 				let members = ""
 
@@ -1708,8 +1710,8 @@ export class OdpShapeWriter {
 					this.grouping = needsId
 
 					const pieces = needsId
-						? this.element(member, compose(m, now), this.aspectsOf(member) ?? {}, true)
-						: this.element(member, compose(m, now))
+						? this.element(member, mapping, this.aspectsOf(member) ?? {}, true)
+						: this.element(member, mapping)
 
 					this.grouping = grouping
 
@@ -1732,7 +1734,7 @@ export class OdpShapeWriter {
 				if (shape.xfrm === undefined) return refused("unsupported", "a connector without a box")
 
 				const straight = isStraightConnector(shape)
-				const route = straight ? undefined : connectorRoute(shape, shape.xfrm, m)
+				const route = straight ? undefined : connectorRoute(shape, placed(shape.xfrm, m))
 
 				if (!straight && route === undefined) return refused("unsupported", "a connector whose route has no outline")
 
@@ -1901,7 +1903,7 @@ export class OdpShapeWriter {
 		else {
 			const [x1, y1, x2, y2] =
 				route?.ends ??
-				(isStraightConnector(shape) ? undefined : connectorRoute(shape, shape.xfrm, m)?.ends) ??
+				(isStraightConnector(shape) ? undefined : connectorRoute(shape, placed(shape.xfrm, m))?.ends) ??
 				lineEnds(shape.xfrm, m)
 			const outline = target.props?.geometry === undefined ? this.context.outline?.(target) : undefined
 			const sited = outline === undefined ? target : { ...target, props: { ...target.props, geometry: outline } }

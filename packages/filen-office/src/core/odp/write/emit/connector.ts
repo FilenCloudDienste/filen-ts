@@ -5,7 +5,6 @@ import { geometryInto } from "../../../presentation/geometryPaths"
 import { PATH_ARC, PATH_CUBIC, PATH_QUAD, type ShapeNode, type Xfrm } from "../../../presentation/model"
 import { odpTargetIds } from "../../../anim/odf"
 import type { TimingTree } from "../../../anim/model"
-import type { Affine } from "./shape"
 
 // A connector as ODF draws it (ODF 1.3 Part 3 draw:connector): its kind (draw:type: an elbow is "standard",
 // a curve "curve", a straight connector "line"), its ends (svg:x1 to svg:y2), its route in page space (svg:d, 1/100 mm
@@ -66,8 +65,8 @@ export function odpGlueTargets(shapes: readonly ShapeNode[]): Set<number> {
 
 const scratch = new DrawingList()
 
-// A connector's route as svg:d and svg:viewBox in page space (1/100 mm): its outline drawn in its box, placed by the
-// box's flips and turn and by `m`, its groups' mapping, and its ends (page EMU, x1 y1 x2 y2: where the route starts and
+// A connector's route as svg:d and svg:viewBox in page space (1/100 mm): its outline drawn in `box`, its box on
+// the page (placed), by the box's flips and turn, and its ends (page EMU, x1 y1 x2 y2: where the route starts and
 // ends, which need not be corners of its box). Undefined for a straight connector, or an outline that is neither a
 // preset nor a custom one.
 export interface ConnectorRoute {
@@ -76,14 +75,14 @@ export interface ConnectorRoute {
 	readonly ends: readonly [number, number, number, number]
 }
 
-export function connectorRoute(shape: ShapeNode, xfrm: Xfrm, m: Affine): ConnectorRoute | undefined {
+export function connectorRoute(shape: ShapeNode, box: Xfrm): ConnectorRoute | undefined {
 	const geometry = shape.props?.geometry
 
 	if (geometry === undefined || isStraightConnector(shape)) return undefined
 
 	const list = scratch
-	const w = Math.max(xfrm.cx, 0)
-	const h = Math.max(xfrm.cy, 0)
+	const w = Math.max(box.cx, 0)
+	const h = Math.max(box.cy, 0)
 
 	list.rewindPath(0, 0)
 
@@ -104,9 +103,9 @@ export function connectorRoute(shape: ShapeNode, xfrm: Xfrm, m: Affine): Connect
 	let end: [number, number] = [0, 0]
 	let subpath: [number, number] = [0, 0]
 	const page = (x: number, y: number): [number, number] => {
-		const local = sitePoint(xfrm, x * EMU_PER_PX, y * EMU_PER_PX)
-		const px = Math.round((m.a * local.x + m.c * local.y + m.e) / EMU_PER_HMM)
-		const py = Math.round((m.b * local.x + m.d * local.y + m.f) / EMU_PER_HMM)
+		const point = sitePoint(box, x * EMU_PER_PX, y * EMU_PER_PX)
+		const px = Math.round(point.x / EMU_PER_HMM)
+		const py = Math.round(point.y / EMU_PER_HMM)
 
 		if (px < left) left = px
 		if (px > right) right = px

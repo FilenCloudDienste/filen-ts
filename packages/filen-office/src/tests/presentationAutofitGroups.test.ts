@@ -92,6 +92,25 @@ function group(turn: number, flipH: boolean, flipV: boolean): Xfrm {
 	}
 }
 
+describe("a shape on its side sized to its text in groups scaled unevenly", () => {
+	it.each(["horz", "vert"])("grows as it does outside of them (%s)", async vertical => {
+		const wide = { ...group(0, false, false), cy: 4_000_000 }
+
+		for (const turn of [0, 90, 270])
+			for (const groups of [[wide], [wide, group(90, false, false)]]) {
+				const bodyPr = `vert="${vertical}"`
+				const own = box(turn, false, false)
+				const grouped = shownThrough(groups, await typedBox(groups, own, bodyPr))
+				const before = shownThrough(groups, own)
+				const alone = await typedBox([], before, bodyPr)
+
+				expect(alone.cx + alone.cy).toBeGreaterThan(before.cx + before.cy + 100_000)
+
+				for (const key of ["x", "y", "cx", "cy"] as const) expect(Math.abs(grouped[key] - alone[key])).toBeLessThanOrEqual(3)
+			}
+	})
+})
+
 describe("a shape sized to its text in flipped groups", () => {
 	const flips = [
 		[false, false],

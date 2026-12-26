@@ -204,6 +204,25 @@ describe("DOCX → ODT shapes, groups, charts and SmartArt", () => {
 		expect(lossy).toEqual([])
 	})
 
+	it("scales a group's member on its side along the group's axes", async () => {
+		// Half as wide as its child space, as high: 900,000 long on its side, as high as the group.
+		const group =
+			'<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1800000" cy="900000"/><a:chOff x="0" y="0"/><a:chExt cx="3600000" cy="900000"/></a:xfrm></wpg:grpSpPr>' +
+			wsp(
+				box(450_000, 270_000, 900_000, 360_000).replace("<a:xfrm>", '<a:xfrm rot="5400000">'),
+				'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>',
+				"",
+				"Upright"
+			) +
+			"</wpg:wgp>"
+		const { content, lossy } = await converted(`<w:p>${anchored(GROUP_URI, group, 1_800_000, 900_000)}</w:p>`)
+
+		expect(/<draw:custom-shape [^>]*>/u.exec(content)?.[0]).toMatch(/svg:width="2\.5cm" svg:height="0\.5cm"/u)
+		// Its top left corner the group's right of it: 360,000 from the group's left and 90,000 more across, at its top.
+		expect(/rotate \([^)]*\) translate \(([-\d.]+)cm ([-\d.]+)cm\)/u.exec(content)?.slice(1)).toEqual(["2.5", "0"])
+		expect(lossy).toEqual([])
+	})
+
 	it("leaves out a group's hidden members and their text, counted", async () => {
 		const group = (members: string, nv = ""): string =>
 			`<wpg:wgp>${nv}<wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1800000" cy="900000"/><a:chOff x="0" y="0"/><a:chExt cx="1800000" cy="900000"/></a:xfrm></wpg:grpSpPr>${members}</wpg:wgp>`

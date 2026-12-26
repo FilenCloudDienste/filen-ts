@@ -133,6 +133,26 @@ describe("ungrouping a sheet's group", () => {
 		session.close()
 	})
 
+	it("scales a member on its side along the group's axes", async () => {
+		// Twice as wide as its child space, as high: the member is 381000 long on its side, as high as the group.
+		const stretched = groupAnchor("")
+			.replace('<a:chExt cx="1219200"', '<a:chExt cx="609600"')
+			.replace(
+				'<a:xfrm><a:off x="0" y="0"/><a:ext cx="609600" cy="381000"/></a:xfrm>',
+				'<a:xfrm rot="5400000"><a:off x="0" y="95250"/><a:ext cx="381000" cy="190500"/></a:xfrm>'
+			)
+		const { session, sheets } = await openDrawings(bytesOf(stretched))
+		const sheet = sheets[0] ?? 0
+		const group = objectOf(await drawingsOf(session, sheet), "Group 1")
+
+		changeOf(await session.command({ type: "drawing.ungroup", sheet, key: group.key, stamp: group.stamp }))
+
+		const drawing = entries(await savedBytes(session))["xl/drawings/drawing1.xml"] ?? ""
+
+		expect(drawing).toContain('<a:xfrm rot="5400000"><a:off x="190500" y="0"/><a:ext cx="381000" cy="381000"/></a:xfrm>')
+		session.close()
+	})
+
 	it("hides the members of a hidden group", async () => {
 		const { session, sheets } = await openDrawings(bytesOf(groupAnchor("", "", ' name="Group 1" hidden="1"')))
 		const sheet = sheets[0] ?? 0

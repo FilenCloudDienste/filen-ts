@@ -1,4 +1,4 @@
-import { fittedGroupXfrm, holdingGroups, ownThrough, shownThrough } from "../../groupSpace"
+import { fittedGroupXfrm, groupsAround, holdingGroups, ownThrough, shownThrough } from "../../groupSpace"
 import { connectorEnds, followBox, reroutedConnector, sameBox } from "../../connectors"
 import { inheritLevels } from "../../inherit"
 import type { ConnectionEnd, Deck, Geometry, ShapeConnection, ShapeNode, SlideNode, Xfrm } from "../../model"
@@ -205,7 +205,7 @@ export function withGluedEnds<O extends DeckOp>(
 
 			priors.push({ id: group.id, xfrm: { ...prior } })
 
-			const next = fittedGroupXfrm(group)
+			const next = fittedGroupXfrm(group, groupsAround(node.shapes, group))
 
 			if (next !== undefined) group.xfrm = next
 		}

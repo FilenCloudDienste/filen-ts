@@ -1,5 +1,14 @@
 import { refitGroups } from "../../groupBounds"
-import { FULL_TURN, childInParent, fittedGroupXfrm, fromParent, holdingGroups, toParent, withChildSpace } from "../../groupSpace"
+import {
+	FULL_TURN,
+	fittedGroupXfrm,
+	fromParent,
+	groupsAround,
+	holdingGroups,
+	memberBeside,
+	pointThrough,
+	withChildSpace
+} from "../../groupSpace"
 import type { TimeNode } from "../../../anim/model"
 import { holdMarkup, holdsEffects, timingTargets, withoutShapes } from "../../../anim/prune"
 import { matchShapes } from "./match"
@@ -918,11 +927,13 @@ function ungroup(node: SlideNode, op: OpOf<"shape"> & { kind: "ungroup" }, conte
 
 	for (const { child, props } of takes) child.props = { ...child.props, ...props }
 
+	const around = groupsAround(node.shapes, at.shape)
+
 	// A child group without a child space keeps the one its own children were placed in (its box) as it scales.
 	for (const child of children) {
 		const own = child.xfrm as Xfrm
 
-		child.xfrm = childInParent(xfrm, child.kind === "grpSp" ? withChildSpace(own, own) : own)
+		child.xfrm = memberBeside(around, xfrm, child.kind === "grpSp" ? withChildSpace(own, own) : own)
 	}
 
 	siblings.splice(at.index, 1, ...children)
@@ -2244,11 +2255,11 @@ function slideCentres(deck: Deck, node: SlideNode, ids: ReadonlySet<number>): Ma
 
 			if (ids.has(shape.id)) {
 				const box = shape.xfrm ?? inheritedBox(deck, node, shape)
-				let centre = box === undefined ? { x: 0, y: 0 } : { x: box.x + box.cx / 2, y: box.y + box.cy / 2 }
 
-				for (let k = groups.length - 1; k >= 0; k--) centre = toParent(groups[k] as Xfrm, centre.x, centre.y)
-
-				out.set(shape.id, centre)
+				out.set(
+					shape.id,
+					box === undefined ? pointThrough(groups, 0, 0) : pointThrough(groups, box.x + box.cx / 2, box.y + box.cy / 2)
+				)
 			}
 
 			if (shape.children !== undefined && shape.xfrm !== undefined) walk(shape.children, [...groups, shape.xfrm])
@@ -2351,7 +2362,7 @@ function fitted<O extends ShapeOp>(
 		// Also of one the run leaves as it is: the inverse's own move fits it again, from boxes rounded otherwise.
 		priors.push({ id: group.id, xfrm: { ...prior } })
 
-		const next = fittedGroupXfrm(group)
+		const next = fittedGroupXfrm(group, groupsAround(node.shapes, group))
 
 		if (next !== undefined) group.xfrm = next
 	}

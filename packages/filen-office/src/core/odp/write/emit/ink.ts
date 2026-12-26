@@ -16,10 +16,9 @@ import { attributeMarkup, effectChanges, fillChanges, lineChanges, styleChanges,
 import {
 	IDENTITY,
 	boxMarkup,
-	compose,
 	emitOdpShape,
 	fillsOpenStroke,
-	groupAffine,
+	groupMapping,
 	hasOpenFigure,
 	newElementCommon,
 	placed,
@@ -55,14 +54,14 @@ function ancestry(shapes: readonly ShapeNode[], id: number, into: ShapeNode[]): 
 }
 
 function mappingOf(shapes: readonly ShapeNode[], shape: ShapeNode): Affine | Refused {
-	let m = IDENTITY
+	let m: Affine = IDENTITY
 
 	for (const group of ancestry(shapes, shape.id, []) ?? []) {
-		const inner = groupAffine(group.xfrm)
+		const inner = groupMapping(m, group.xfrm)
 
 		if (isRefused(inner)) return inner
 
-		m = compose(m, inner)
+		m = inner
 	}
 
 	return m

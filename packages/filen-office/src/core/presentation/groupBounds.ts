@@ -1,3 +1,4 @@
+import { memberFactors } from "../drawingml/unturnedBox"
 import type { ShapeNode, Xfrm } from "./model"
 
 // A group's box: the bounds of its children as they are drawn (rotated boxes by their corners), which is where
@@ -73,15 +74,16 @@ export function refitGroups(
 		if (holds && shape.kind === "grpSp" && straight(xfrm) && fits(shape)) {
 			const sx = xfrm.cx / xfrm.chCx
 			const sy = xfrm.cy / xfrm.chCy
-			// Each member as the writer places it: its centre through the mapping, its size scaled, its turn kept; the
-			// group's box is their drawn bounds (turned boxes by their corners), as the reader reads the file back.
+			// Each member as the writer places it: its centre through the mapping, its size scaled (memberFactors), its
+			// turn kept; the group's box is their drawn bounds (turned boxes by their corners), as the reader reads the file back.
 			const placed = shape.children.map(child => {
 				const own = child.xfrm
 
 				if (own === undefined) return child
 
-				const cx = own.cx * sx
-				const cy = own.cy * sy
+				const [fx, fy] = memberFactors(own.rot / 60_000, sx, sy)
+				const cx = own.cx * fx
+				const cy = own.cy * fy
 				const centerX = xfrm.x + (own.x + own.cx / 2 - xfrm.chX) * sx
 				const centerY = xfrm.y + (own.y + own.cy / 2 - xfrm.chY) * sy
 

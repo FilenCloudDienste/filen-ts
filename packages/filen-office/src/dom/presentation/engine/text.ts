@@ -9,11 +9,13 @@ import {
 	type RunProps,
 	type ShapeNode,
 	type ShapeRef,
-	type TextBody
+	type TextBody,
+	type Xfrm
 } from "../../../core/presentation/model"
 import type { SlideLayer, TextPage, TextSeed, TransferableTextLayout } from "../../../core/presentation/output"
 import { editableParagraphs } from "../../../core/presentation/text/editable"
 import type { DeckOp } from "../../../core/presentation/edit/ops"
+import { memberScale } from "../../../core/presentation/groupSpace"
 import { resolveShape } from "../../../core/presentation/inherit"
 import { refitNormAutofit, spAutoFitXfrm } from "../../../core/presentation/text/autofit"
 import { isStacked, turnOf } from "../../../core/presentation/text/vertical"
@@ -144,7 +146,7 @@ export async function autofitOp(session: EngineSession, op: DeckOp, slicing: Sli
 	const turned = stacked && turnOf(resolveBody(at.shape.text ?? op.body, found.context).bodyPr.vertical) !== 0
 	const box = turned ? { width: found.box.height, height: found.box.width } : found.box
 	const laid = layoutBody(resolved, box, found.environment, columnOptions(found, resolved, at.shape, found.options))
-	const { scale, mirrored } = childSpace(node.shapes, at.parent, turnOf(bodyPr.vertical) !== 0)
+	const { scale, mirrored } = childSpace(node.shapes, at.parent, xfrm.rot, turnOf(bodyPr.vertical) !== 0)
 	// A stacked shape grows down with its columns, which are never shorter than it is high.
 	const next = stacked
 		? spAutoFitXfrm(xfrm, "horz", box, laid.page.page.height, scale)
@@ -180,11 +182,10 @@ function sameFit(a: number, b: number): boolean {
 	return Math.round(a * 100_000) === Math.round(b * 100_000)
 }
 
-// A group child's EMU per slide EMU along x (`horizontal`) or y: each enclosing group's child extent over its extent;
-// and whether the groups' flips mirror it.
-function childSpace(shapes: readonly ShapeNode[], parent: number, horizontal: boolean): { scale: number; mirrored: boolean } {
-	let scale = 1
-	let mirrored = false
+// A group child's EMU per slide EMU along its own width (`horizontal`) or height, the child turned by `rot` in its
+// group; and whether the groups' flips mirror it.
+function childSpace(shapes: readonly ShapeNode[], parent: number, rot: number, horizontal: boolean): { scale: number; mirrored: boolean } {
+	const chain: Xfrm[] = []
 	let id = parent
 
 	while (id !== 0) {
@@ -192,17 +193,15 @@ function childSpace(shapes: readonly ShapeNode[], parent: number, horizontal: bo
 
 		if (group === undefined) break
 
-		const xfrm = group.shape.xfrm
-		const extent = horizontal ? xfrm?.cx : xfrm?.cy
-		const child = horizontal ? xfrm?.chCx : xfrm?.chCy
-
-		if (extent !== undefined && child !== undefined && extent > 0 && child > 0) scale *= child / extent
-		if (xfrm !== undefined && xfrm.flipH !== xfrm.flipV) mirrored = !mirrored
+		if (group.shape.xfrm !== undefined) chain.unshift(group.shape.xfrm)
 
 		id = group.parent
 	}
 
-	return { scale, mirrored }
+	const { fx, fy, mirrored } = memberScale(chain, rot)
+	const shown = horizontal ? fx : fy
+
+	return { scale: shown > 0 ? 1 / shown : 1, mirrored }
 }
 
 // The editor's start on one shape's body. The slide is rendered for the shape's text matrix (the render also reads

@@ -259,6 +259,27 @@ describe("DrawingML shapes", () => {
 		expect(paintOf(list, paths[1] ?? 0)).toEqual({ kind: "solid", color: rgba("0000FF") })
 	})
 
+	it("scales a member on its side along its group's axes, and a graphic on its side as its own box", () => {
+		const boxes = (list: DrawingList): number[][] =>
+			items(list, ItemKind.PATH).map(item =>
+				[...list.itemBounds.subarray(item * 4, item * 4 + 4)].map(value => Math.round(value) + 0)
+			)
+		const shape = (rot: number, x: number, y: number, w: number, h: number): string =>
+			wsp(
+				`<a:xfrm rot="${String(rot * 60_000)}"><a:off x="${String(x * EMU)}" y="${String(y * EMU)}"/><a:ext cx="${String(w * EMU)}" cy="${String(h * EMU)}"/></a:xfrm>` +
+					'<a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>'
+			)
+		// Twice as wide as its child space, as high; on their sides the members are as high as it.
+		const group = `<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${String(400 * EMU)}" cy="${String(100 * EMU)}"/><a:chOff x="0" y="0"/><a:chExt cx="${String(200 * EMU)}" cy="${String(100 * EMU)}"/></a:xfrm></wpg:grpSpPr>${shape(90, -30, 30, 100, 40)}${shape(270, 70, 30, 100, 40)}</wpg:wgp>`
+
+		expect(boxes(graphic(group, 400 * EMU, 100 * EMU).list)).toEqual([
+			[0, 0, 80, 100],
+			[200, 0, 280, 100]
+		])
+		// The host's extent is the graphic's box before its turn: 200 by 40 about (100, 20).
+		expect(boxes(graphic(shape(90, 0, 0, 100, 40), 200 * EMU, 40 * EMU).list)).toEqual([[80, -80, 120, 120]])
+	})
+
 	it("places the members of a group without height or width through its child space", () => {
 		// [x, y] of each member line's start and end on the page.
 		const lines = (list: DrawingList): number[][] =>

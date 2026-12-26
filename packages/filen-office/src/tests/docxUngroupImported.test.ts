@@ -160,6 +160,24 @@ describe("docx ungrouping a group of the source", () => {
 		expect(pageDigest(editor.layout)).toEqual(await savedDigest(after.bytes))
 	})
 
+	it("scales a member on its side along the group's axes", async () => {
+		// Half as wide as its child space, as high: the member, 457200 wide on its side, is as high as the group.
+		const upright = member(11, 228600, "FF0000")
+			.replace('<a:xfrm><a:off x="228600" y="0"/>', '<a:xfrm rot="5400000"><a:off x="228600" y="114300"/>')
+			.replace('<a:ext cx="914400" cy="457200"/>', '<a:ext cx="457200" cy="228600"/>')
+		const open = await opened(group(upright).replace('<a:chExt cx="1828800"', '<a:chExt cx="3657600"'))
+		const { editor } = open
+
+		expect(await run(editor, { type: "drawing.ungroup" })).toBe(true)
+
+		const after = await saved(editor, open)
+		const first = after.drawings[0]
+
+		expect(after.xml).toMatch(/<a:xfrm rot="5400000"><a:off [^>]*\/><a:ext cx="457200" cy="114300"\/><\/a:xfrm>/)
+		// Its middle at half of 457200 across, and down the middle of the group.
+		expect([first?.anchor?.horizontal?.offset, first?.anchor?.vertical?.offset]).toEqual([0, 171450])
+	})
+
 	it("takes a nested group out as a group of its own, which comes apart again and groups again", async () => {
 		const nested =
 			'<wpg:grpSp><wpg:cNvPr id="20" name="Inner"/><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="914400" y="0"/><a:ext cx="914400" cy="457200"/>' +

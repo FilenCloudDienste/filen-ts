@@ -321,6 +321,30 @@ describe("docx grouping drawings", () => {
 		expect(ungrouped.drawings.map(drawing => drawing.width)).toEqual([457200, 457200])
 	})
 
+	it("takes a member on its side out of a group made and stretched where the group shows it", async () => {
+		const upright = shape(1, 0).replace("<a:xfrm>", '<a:xfrm rot="5400000">')
+		const opened = await pagedEditor(docx(`<w:p>${upright}${shape(2, 1828800)}<w:r><w:t>Text</w:t></w:r></w:p>`))
+		const { editor } = opened
+
+		selectAll(editor)
+		expect(await run(editor, { type: "drawing.group" })).toBe(true)
+
+		const group = editor.snapshot().context.drawing
+
+		expect(await run(editor, { type: "drawing.resize", cx: Math.round((group?.cx ?? 0) / 2), cy: group?.cy ?? 0 })).toBe(true)
+
+		const [before] = (await saved(editor, opened)).drawings
+
+		expect(before?.graphic).toBe("group")
+		expect(await run(editor, { type: "drawing.ungroup" })).toBe(true)
+
+		// Half as wide on the page: the upright one half as thick, as long as it was.
+		expect((await saved(editor, opened)).drawings.map(drawing => [drawing.width, drawing.height])).toEqual([
+			[914400, 228600],
+			[457200, 457200]
+		])
+	})
+
 	it("keeps the alternative texts and titles of the drawings it groups on their own elements", async () => {
 		const described = shape(1, 0).replace('name="Rectangle 1"/>', 'name="Rectangle 1" descr="From &amp; file" title="First"/>')
 		const opened = await pagedEditor(

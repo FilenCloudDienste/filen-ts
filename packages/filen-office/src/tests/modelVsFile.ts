@@ -1,4 +1,4 @@
-import { compose, groupAffine, IDENTITY, placed, type Affine } from "../core/odp/write/emit/shape"
+import { groupMapping, IDENTITY, placed, type Affine } from "../core/odp/write/emit/shape"
 import type { ShapeNode, SlideRef } from "../core/presentation/model"
 import type { SmartArtInfo } from "../core/smartart/edit"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
@@ -68,9 +68,9 @@ async function shapeLines(
 		out.push(`${"  ".repeat(depth)}${shape.kind}${shape.hidden ? " hidden" : ""} "${plain(shape)}" ${place} ${frame}`)
 
 		if (shape.children !== undefined) {
-			const inner = groupAffine(shape.xfrm)
+			const inner = groupMapping(mapping, shape.xfrm)
 
-			await shapeLines(d, slide, shape.children, quantum, out, depth + 1, "kind" in inner ? mapping : compose(mapping, inner))
+			await shapeLines(d, slide, shape.children, quantum, out, depth + 1, "kind" in inner ? mapping : inner)
 		}
 	}
 }

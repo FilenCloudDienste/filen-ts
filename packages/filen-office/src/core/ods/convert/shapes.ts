@@ -2,7 +2,7 @@ import { readColorIn, type DrawingTheme } from "../../drawingml/color"
 import { rgbaAlpha, rgbaHex } from "../../drawingml/displayList"
 import { cNvPrOf, isHidden } from "../../drawingml/nonVisual"
 import type { DrawingReader } from "../../drawingml/reader"
-import { unturnedBox } from "../../drawingml/unturnedBox"
+import { scaledMember, unturnedBox } from "../../drawingml/unturnedBox"
 import { childByLocal } from "../../xlsx/refs/markup"
 import { escapeAttribute, escapeText, type XmlDocument } from "../../xml/index"
 import { paragraphText } from "../write/cells"
@@ -362,12 +362,16 @@ export class ShapeWriter {
 				const own = this.child(this.child(member, kind === "grpSp" ? "grpSpPr" : "spPr"), "xfrm")
 				const off = this.child(own, "off")
 				const ext = this.child(own, "ext")
-				const memberBox: Box = {
-					x: box.x + (number(document, off, "x", 0) - ox) * sx,
-					y: box.y + (number(document, off, "y", 0) - oy) * sy,
-					cx: number(document, ext, "cx", 0) * sx,
-					cy: number(document, ext, "cy", 0) * sy
-				}
+				const scaled = scaledMember(
+					number(document, off, "x", 0) - ox,
+					number(document, off, "y", 0) - oy,
+					number(document, ext, "cx", 0),
+					number(document, ext, "cy", 0),
+					number(document, own, "rot", 0) / 60_000,
+					sx,
+					sy
+				)
+				const memberBox: Box = { ...scaled, x: box.x + scaled.x, y: box.y + scaled.y }
 
 				inner += this.shape(member, memberBox, null, document.attribute(cNvPrOf(document, member), "name") ?? "")
 			}

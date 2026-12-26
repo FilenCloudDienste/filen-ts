@@ -1,18 +1,29 @@
+import { memberFactors } from "../drawingml/unturnedBox"
 import { groupBounds } from "./groupBounds"
 import type { ShapeNode, Xfrm } from "./model"
 
 // A group's child space (ECMA-376 Part 1 §20.1.7.5 a:chOff/a:chExt) and its parent's: a member's box is scaled from
 // the child extent onto the group's extent, mirrored by the group's flips and turned with the group about its centre,
-// as PowerPoint places it (a turned member keeps its own box, scaled along the parent's axes). `chain` lists the
-// enclosing groups' own boxes, outermost first: what the editor needs to show a member on the slide and to write the
-// box a drag of it gives back into its group's terms.
+// as PowerPoint places it: a turned member keeps its own box, scaled along the group's axes (memberFactors), so one on
+// its side has its width scaled as the group's height is. That goes by the member's own turn in each group: nested
+// groups place from the outermost inwards, as the painter does. `chain` lists the enclosing groups' own boxes,
+// outermost first: what the editor needs to show a member on the slide and to write the box a drag of it gives back
+// into its group's terms.
 
 export const FULL_TURN = 21_600_000
 
-function scaleOf(group: Xfrm): { sx: number; sy: number } {
+interface Scale {
+	readonly sx: number
+	readonly sy: number
+}
+
+const UNSCALED: Scale = { sx: 1, sy: 1 }
+
+// `outer`: the scale of the group's own parent space, which its members keep on an axis it has no child extent on.
+function scaleOf(group: Xfrm, outer: Scale = UNSCALED): Scale {
 	return {
-		sx: group.chCx === undefined || group.chCx === 0 ? 1 : group.cx / group.chCx,
-		sy: group.chCy === undefined || group.chCy === 0 ? 1 : group.cy / group.chCy
+		sx: group.chCx === undefined || group.chCx === 0 ? outer.sx : group.cx / group.chCx,
+		sy: group.chCy === undefined || group.chCy === 0 ? outer.sy : group.cy / group.chCy
 	}
 }
 
@@ -21,8 +32,7 @@ function normalizedTurn(rot: number): number {
 }
 
 // A point of a group's child space in its parent's space: scaled, mirrored, then turned about the group's centre.
-export function toParent(group: Xfrm, px: number, py: number): { x: number; y: number } {
-	const { sx, sy } = scaleOf(group)
+export function toParent(group: Xfrm, px: number, py: number, { sx, sy }: Scale = scaleOf(group)): { x: number; y: number } {
 	let x = group.x + (px - (group.chX ?? group.x)) * sx
 	let y = group.y + (py - (group.chY ?? group.y)) * sy
 	const cx = group.x + group.cx / 2
@@ -44,8 +54,7 @@ export function toParent(group: Xfrm, px: number, py: number): { x: number; y: n
 }
 
 // toParent undone: a point of the group's parent space in its child space.
-export function fromParent(group: Xfrm, px: number, py: number): { x: number; y: number } {
-	const { sx, sy } = scaleOf(group)
+export function fromParent(group: Xfrm, px: number, py: number, { sx, sy }: Scale = scaleOf(group)): { x: number; y: number } {
 	const cx = group.x + group.cx / 2
 	const cy = group.y + group.cy / 2
 	let x = px
@@ -92,19 +101,26 @@ export function withChildSpace(xfrm: Xfrm, prior: Xfrm | undefined): Xfrm {
 	}
 }
 
-// A member's box in its group's parent space. A mirrored group mirrors its members: each flips too, and its turn runs
-// the other way. A member group keeps its own child space.
-export function childInParent(group: Xfrm, child: Xfrm): Xfrm {
-	const { sx, sy } = scaleOf(group)
-	const centre = toParent(group, child.x + child.cx / 2, child.y + child.cy / 2)
-	const cx = Math.round(child.cx * sx)
-	const cy = Math.round(child.cy * sy)
+const unrounded = (value: number): number => value
+
+// A member's box in its group's parent space, in whole EMU or as `round` leaves it. A mirrored group mirrors its members:
+// each flips too, and its turn runs the other way. A member group keeps its own child space.
+export function childInParent(
+	group: Xfrm,
+	child: Xfrm,
+	scale: Scale = scaleOf(group),
+	round: (value: number) => number = Math.round
+): Xfrm {
+	const centre = toParent(group, child.x + child.cx / 2, child.y + child.cy / 2, scale)
+	const [fx, fy] = memberFactors(child.rot / 60_000, scale.sx, scale.sy)
+	const cx = round(child.cx * fx)
+	const cy = round(child.cy * fy)
 	const mirrored = group.flipH !== group.flipV
 
 	return withChildFields(
 		{
-			x: Math.round(centre.x - cx / 2),
-			y: Math.round(centre.y - cy / 2),
+			x: round(centre.x - cx / 2),
+			y: round(centre.y - cy / 2),
 			cx,
 			cy,
 			rot: normalizedTurn((mirrored ? -child.rot : child.rot) + group.rot),
@@ -116,13 +132,13 @@ export function childInParent(group: Xfrm, child: Xfrm): Xfrm {
 }
 
 // childInParent undone: the member's own box for a box in its group's parent space.
-export function childFromParent(group: Xfrm, shown: Xfrm): Xfrm {
-	const { sx, sy } = scaleOf(group)
-	const centre = fromParent(group, shown.x + shown.cx / 2, shown.y + shown.cy / 2)
-	const cx = Math.round(shown.cx / sx)
-	const cy = Math.round(shown.cy / sy)
-	const mirrored = group.flipH !== group.flipV
+export function childFromParent(group: Xfrm, shown: Xfrm, scale: Scale = scaleOf(group)): Xfrm {
+	const centre = fromParent(group, shown.x + shown.cx / 2, shown.y + shown.cy / 2, scale)
 	const turn = shown.rot - group.rot
+	const rot = normalizedTurn(group.flipH !== group.flipV ? -turn : turn)
+	const [fx, fy] = memberFactors(rot / 60_000, scale.sx, scale.sy)
+	const cx = Math.round(shown.cx / fx)
+	const cy = Math.round(shown.cy / fy)
 
 	return withChildFields(
 		{
@@ -130,7 +146,7 @@ export function childFromParent(group: Xfrm, shown: Xfrm): Xfrm {
 			y: Math.round(centre.y - cy / 2),
 			cx,
 			cy,
-			rot: normalizedTurn(mirrored ? -turn : turn),
+			rot,
 			flipH: group.flipH !== shown.flipH,
 			flipV: group.flipV !== shown.flipV
 		},
@@ -138,35 +154,114 @@ export function childFromParent(group: Xfrm, shown: Xfrm): Xfrm {
 	)
 }
 
-// A member's box as it shows on the slide: its own box through every enclosing group, innermost first.
+// A group as it shows on the slide, and the scale its members show at.
+interface ShownGroup {
+	readonly group: Xfrm
+	readonly scale: Scale
+}
+
+// `own` placed in the group around it (undefined on the slide itself).
+function groupIn(outer: ShownGroup | undefined, own: Xfrm): ShownGroup {
+	const group =
+		outer === undefined
+			? own
+			: childInParent(
+					outer.group,
+					{ ...own, chX: own.chX ?? own.x, chY: own.chY ?? own.y, chCx: own.chCx ?? own.cx, chCy: own.chCy ?? own.cy },
+					outer.scale,
+					unrounded
+				)
+
+	return { group, scale: scaleOf(group, outer?.scale) }
+}
+
+// The innermost group of `chain` as it shows: each group placed in the one around it, the outermost first. Undefined
+// without groups.
+function shownGroup(chain: readonly Xfrm[]): ShownGroup | undefined {
+	let shown: ShownGroup | undefined
+
+	for (const own of chain) shown = groupIn(shown, own)
+
+	return shown
+}
+
+// A member's box as it shows on the slide: its own box through every enclosing group.
 export function shownThrough(chain: readonly Xfrm[], own: Xfrm): Xfrm {
-	let xfrm = own
+	const shown = shownGroup(chain)
 
-	for (let k = chain.length - 1; k >= 0; k--) xfrm = childInParent(chain[k] as Xfrm, xfrm)
+	return shown === undefined ? own : childInParent(shown.group, own, shown.scale)
+}
 
-	return xfrm
+// A point of the innermost group's child space on the slide.
+export function pointThrough(chain: readonly Xfrm[], x: number, y: number): { x: number; y: number } {
+	const shown = shownGroup(chain)
+
+	return shown === undefined ? { x, y } : toParent(shown.group, x, y, shown.scale)
+}
+
+// The slide's EMU per EMU of a member's own width and height, the member turned by `rot` in the innermost group, and
+// whether the groups' flips mirror it.
+export function memberScale(chain: readonly Xfrm[], rot: number): { readonly fx: number; readonly fy: number; readonly mirrored: boolean } {
+	const shown = shownGroup(chain)
+
+	if (shown === undefined) return { fx: 1, fy: 1, mirrored: false }
+
+	const [fx, fy] = memberFactors(rot / 60_000, shown.scale.sx, shown.scale.sy)
+
+	return { fx, fy, mirrored: shown.group.flipH !== shown.group.flipV }
 }
 
 // The member's own box for a box shown on the slide (shownThrough undone).
 export function ownThrough(chain: readonly Xfrm[], shown: Xfrm): Xfrm {
-	let xfrm = shown
+	const inner = shownGroup(chain)
 
-	for (const group of chain) xfrm = childFromParent(group, xfrm)
-
-	return xfrm
+	return inner === undefined ? shown : childFromParent(inner.group, shown, inner.scale)
 }
 
 // A move by (dx, dy) on the slide in the innermost group's child space.
 export function ownDelta(chain: readonly Xfrm[], dx: number, dy: number): { dx: number; dy: number } {
-	let from = { x: 0, y: 0 }
-	let to = { x: dx, y: dy }
+	const inner = shownGroup(chain)
 
-	for (const group of chain) {
-		from = fromParent(group, from.x, from.y)
-		to = fromParent(group, to.x, to.y)
-	}
+	if (inner === undefined) return { dx: Math.round(dx), dy: Math.round(dy) }
+
+	const from = fromParent(inner.group, 0, 0, inner.scale)
+	const to = fromParent(inner.group, dx, dy, inner.scale)
 
 	return { dx: Math.round(to.x - from.x), dy: Math.round(to.y - from.y) }
+}
+
+// The box a member of `group` takes beside it, in the innermost group of `chain`, to show where it does in `group`. In a
+// group scaled unevenly that is not the box `group` alone gives it: the scale there goes along the axes of `group`, turned
+// as it may be, and along the ones around it after. One without extent on an axis has no way back; its members there take
+// the box `group` gives them.
+export function memberBeside(chain: readonly Xfrm[], group: Xfrm, member: Xfrm): Xfrm {
+	const outer = shownGroup(chain)
+
+	if (outer === undefined || outer.scale.sx === outer.scale.sy || outer.scale.sx === 0 || outer.scale.sy === 0)
+		return childInParent(group, member)
+
+	const inner = groupIn(outer, group)
+
+	return childFromParent(outer.group, childInParent(inner.group, member, inner.scale, unrounded), outer.scale)
+}
+
+// The boxes of the groups around `shape`, outermost first.
+export function groupsAround(shapes: readonly ShapeNode[], shape: ShapeNode): Xfrm[] {
+	const walk = (members: readonly ShapeNode[], groups: readonly Xfrm[]): readonly Xfrm[] | undefined => {
+		if (members.includes(shape)) return groups
+
+		for (const member of members) {
+			if (member.children === undefined || groups.length >= 256) continue
+
+			const found = walk(member.children, member.xfrm === undefined ? groups : [...groups, member.xfrm])
+
+			if (found !== undefined) return found
+		}
+
+		return undefined
+	}
+
+	return [...(walk(shapes, []) ?? [])]
 }
 
 // The groups holding a shape of `ids` however deep, innermost first (a deeper group before any that holds it).
@@ -185,10 +280,10 @@ export function holdingGroups(shapes: readonly ShapeNode[], ids: ReadonlySet<num
 }
 
 // A group's box fitted to its members as PowerPoint keeps it: the child space becomes the members' bounds and the box
-// is where the old mapping places them (the centre through the old turn and flips, the extent at the old scale), so
-// nothing moves on the slide. Undefined when it has no box, no placed member, members of no extent on an axis (their
-// scale could not be kept), or the box already fits.
-export function fittedGroupXfrm(group: ShapeNode): Xfrm | undefined {
+// is where the old mapping places them (the centre through the old turn and flips, the extent at the old scale), in the
+// groups of `chain` around it, so nothing moves on the slide. Undefined when it has no box, no placed member, members of
+// no extent on an axis (their scale could not be kept), or the box already fits.
+export function fittedGroupXfrm(group: ShapeNode, chain: readonly Xfrm[] = []): Xfrm | undefined {
 	const xfrm = group.xfrm
 
 	if (xfrm === undefined || group.children === undefined || !group.children.some(child => child.xfrm !== undefined)) return undefined
@@ -204,14 +299,11 @@ export function fittedGroupXfrm(group: ShapeNode): Xfrm | undefined {
 	)
 		return undefined
 
-	const { sx, sy } = scaleOf(xfrm)
-	const centre = toParent(xfrm, bounds.x + bounds.cx / 2, bounds.y + bounds.cy / 2)
-	const cx = Math.round(bounds.cx * sx)
-	const cy = Math.round(bounds.cy * sy)
+	const { x, y, cx, cy } = memberBeside(chain, xfrm, bounds)
 
 	return {
-		x: Math.round(centre.x - cx / 2),
-		y: Math.round(centre.y - cy / 2),
+		x,
+		y,
 		cx,
 		cy,
 		rot: xfrm.rot,

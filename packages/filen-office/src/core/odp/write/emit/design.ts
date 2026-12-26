@@ -48,7 +48,7 @@ import { EMU_PER_PT } from "../../read/fills"
 import { masterStyleOf } from "../../read/shapes"
 import { BOXED, LINES, cornerRadiusOn } from "./box"
 import { pictureFillEntry } from "./picture"
-import { IDENTITY, compose, groupAffine, lineEnds, placed, type Affine } from "./shape"
+import { IDENTITY, groupMapping, lineEnds, placed, type Affine } from "./shape"
 import { isRefused } from "../../../presentation/refusal"
 
 // The design family's ODF: a page's background as its drawing-page style's fill (ODF 1.3 Part 3 §20.137 draw:fill,
@@ -899,11 +899,11 @@ function moveShapes(
 		}
 
 		if (name === "draw:g") {
-			const group = groupAffine(xfrm)
+			const group = groupMapping(mapping, xfrm)
 
 			if (isRefused(group)) return group
 
-			const refusal = moveShapes(shape.children ?? [], fragment, set, page, compose(mapping, group))
+			const refusal = moveShapes(shape.children ?? [], fragment, set, page, group)
 
 			if (refusal !== undefined) return refusal
 

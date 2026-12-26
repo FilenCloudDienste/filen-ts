@@ -26,6 +26,7 @@ import { readBlip } from "./picture"
 import { D, EMU_PER_PX, MIN_LINE_END_BASE, drawingReader, type DrawingReader } from "./reader"
 import { DEFAULT_TEXT, readBodyProps, readTextBody, resolveTypeface, type TextDefaults } from "./text"
 import { verticalRotation } from "./paintShared"
+import { quarterTurned, scaledMember } from "./unturnedBox"
 import { readWarp, warpApproximated } from "./warp"
 
 // DrawingML shape trees (§20.1.2.2, §20.5 wps/wpg, §20.4 pictures, the dsp: SmartArt drawing) to the display
@@ -93,6 +94,9 @@ interface Frame {
 	readonly scaleY: number
 	readonly offsetX: number
 	readonly offsetY: number
+	// A group's child space, whose scale a turned member takes along the group's axes (memberFactors); the host's fit of a
+	// graphic onto its extent scales the graphic's box before its turn.
+	readonly grouped: boolean
 	// The parent's local extent (EMU), which an element without an xfrm fills.
 	readonly width: number
 	readonly height: number
@@ -719,15 +723,23 @@ class ShapeWalker {
 	}
 
 	// The box of an element in its parent's local frame (EMU), from its xfrm (the whole parent frame when
-	// it has none).
-	private box(xfrm: Xfrm | undefined, frame: Frame): { x: number; y: number; w: number; h: number } {
+	// it has none). `rotation`: its turn in that frame, in degrees.
+	private box(xfrm: Xfrm | undefined, frame: Frame, rotation = xfrm?.rotation ?? 0): { x: number; y: number; w: number; h: number } {
 		if (xfrm === undefined) return { x: 0, y: 0, w: frame.width, h: frame.height }
 
+		const { scaleX, scaleY } = frame
+
+		if (frame.grouped && scaleX !== scaleY && quarterTurned(rotation)) {
+			const { x, y, cx, cy } = scaledMember(xfrm.x, xfrm.y, xfrm.w, xfrm.h, rotation, scaleX, scaleY)
+
+			return { x: frame.offsetX + x, y: frame.offsetY + y, w: cx, h: cy }
+		}
+
 		return {
-			x: frame.offsetX + xfrm.x * frame.scaleX,
-			y: frame.offsetY + xfrm.y * frame.scaleY,
-			w: xfrm.w * frame.scaleX,
-			h: xfrm.h * frame.scaleY
+			x: frame.offsetX + xfrm.x * scaleX,
+			y: frame.offsetY + xfrm.y * scaleY,
+			w: xfrm.w * scaleX,
+			h: xfrm.h * scaleY
 		}
 	}
 
@@ -765,6 +777,7 @@ class ShapeWalker {
 				scaleY,
 				offsetX: -xfrm.childX * scaleX,
 				offsetY: -xfrm.childY * scaleY,
+				grouped: true,
 				width: box.w,
 				height: box.h,
 				groupFill: frame.groupFill,
@@ -982,7 +995,7 @@ class ShapeWalker {
 		const mirrored = frame.flipH !== frame.flipV
 
 		if (textXfrm !== undefined) {
-			const textBox = this.box(textXfrm, frame)
+			const textBox = this.box(textXfrm, frame, turn + textXfrm.rotation)
 
 			textMatrix = multiply(
 				frame.matrix,
@@ -1164,6 +1177,7 @@ function rootFrame(width: number, height: number): Frame {
 		scaleY: 1,
 		offsetX: 0,
 		offsetY: 0,
+		grouped: false,
 		width,
 		height,
 		groupFill: NO_PAINT,

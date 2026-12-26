@@ -18,6 +18,7 @@ import { NO_SOURCE, docxSchema } from "../edit/schema"
 import { cellOverrides, propertySource } from "../edit/tables/map"
 import { drawingStory } from "../model/story"
 import { memberInParent, readMemberXfrm } from "../../drawingml/memberTransform"
+import { memberFactors } from "../../drawingml/unturnedBox"
 import type { Xfrm } from "../../presentation/model"
 import { LINE_FLOATS, LINE_INTS, LineFloat, LineInt } from "../../text/index"
 import { SOURCE_MARK_FLOATS, SourceMark } from "../layout/index"
@@ -622,8 +623,9 @@ export function ungroupDrawing(context: DocumentCommandContext): Transaction | n
 	const z = drawingZ(edit, groupNode, group)
 	const out = members.map((member, k) => {
 		const inner = drawingState(edit, member)
-		const cx = Math.max(1, Math.round(inner.cx * sx))
-		const cy = Math.max(1, Math.round(inner.cy * sy))
+		const [fx, fy] = memberFactors(inner.rot, sx, sy)
+		const cx = Math.max(1, Math.round(inner.cx * fx))
+		const cy = Math.max(1, Math.round(inner.cy * fy))
 		// The member's middle from the group's, turned with it.
 		const dx = ((inner.posX ?? 0) + inner.cx / 2) * sx - group.cx / 2
 		const dy = ((inner.posY ?? 0) + inner.cy / 2) * sy - group.cy / 2

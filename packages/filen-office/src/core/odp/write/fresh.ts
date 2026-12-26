@@ -56,8 +56,7 @@ import {
 	boxMarkup,
 	canonicalBox,
 	markupOf,
-	compose,
-	groupAffine,
+	groupMapping,
 	newElementCommon,
 	odpWritesAction,
 	pictureMirror,
@@ -1192,9 +1191,9 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 			}
 
 			if (flat.kind === "grpSp") {
-				const now = groupAffine(flat.xfrm)
+				const mapping = groupMapping(m, flat.xfrm)
 
-				if (isRefused(now)) {
+				if (isRefused(mapping)) {
 					count(report.omitted, "mirrored group")
 
 					continue
@@ -1206,7 +1205,7 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 					(flattener.members(shape, node) ?? []).map(child => ({ shape: child, node })),
 					styles,
 					owner,
-					compose(m, now)
+					mapping
 				)
 
 				flattener.groupFills.pop()

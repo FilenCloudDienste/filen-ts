@@ -190,7 +190,7 @@ describe("XLSX → ODS drawing objects", () => {
 	})
 
 	it("keeps the box of what is written unturned, sized by its anchor, or placed in a group", async () => {
-		const column = size((await drawn(twoCell(shape("sp", {})))).content, "It")[0] ?? ""
+		const [column = "", rows = ""] = size((await drawn(twoCell(shape("sp", {})))).content, "It")
 		const line = async (kind: "sp" | "cxnSp", prst: string): Promise<string> =>
 			/<draw:line [^>]*>/u.exec((await drawn(twoCell(shape(kind, { rot: 90, prst })))).content)?.[0] ?? ""
 
@@ -201,10 +201,21 @@ describe("XLSX → ODS drawing objects", () => {
 
 		const member = shape("sp", { rot: 90 })
 		const inGroup = async (rot: number): Promise<string[]> => size((await drawn(twoCell(group(member, "", "", rot)))).content, "It")
-		const [width = ""] = await inGroup(0)
+		const [width = "", height = ""] = await inGroup(0)
 
-		expect(width).toBe(column)
+		// Scaled by its group, along the group's axes (its anchor turns nothing): 720,000 long in a group 360,000 high.
+		expect(Number.parseFloat(width)).toBeCloseTo(2 * Number.parseFloat(rows), 2)
+		expect(Number.parseFloat(height)).toBeCloseTo(Number.parseFloat(column) / 2, 2)
 		expect(await inGroup(90)).toEqual(await inGroup(0))
+	})
+
+	it("scales a group's member on its side along the group's axes", async () => {
+		// Twice as wide as its child space, as high.
+		const wide = (rot: number): string =>
+			group(shape("sp", { rot, cx: 360_000, cy: 180_000 })).replace('<a:chExt cx="720000"', '<a:chExt cx="360000"')
+
+		expect(size((await drawn(oneCell(wide(0)))).content, "It")).toEqual(["2cm", "0.5cm"])
+		expect(size((await drawn(oneCell(wide(90)))).content, "It")).toEqual(["1cm", "1cm"])
 	})
 
 	it("writes the opacity of a fill and an outline from the colour each is drawn with", async () => {

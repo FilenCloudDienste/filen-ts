@@ -22,7 +22,7 @@ import type {
 import { boxesMovedSinceBase, textScaleOf } from "../../presentation/edit/apply/design"
 import { odfCustomCommands } from "../../odf/presetShapes"
 import { bulletSize, jumpIndex, paragraphNumbers } from "./emit/text"
-import { IDENTITY, canonicalBox, compose, fillsOpenStroke, groupAffine, hasOpenFigure, lineEnds, placed, type Affine } from "./emit/shape"
+import { IDENTITY, canonicalBox, fillsOpenStroke, groupMapping, hasOpenFigure, lineEnds, placed, type Affine } from "./emit/shape"
 import { connectorRoute, isStraightConnector } from "./emit/connector"
 import { equationCharacters } from "../../presentation/math"
 import { isRefused } from "../../presentation/refusal"
@@ -86,8 +86,8 @@ function isLine(shape: ShapeNode): boolean {
 
 // A routed connector's route against the file's: the same commands through points within the tolerance (1/100 mm).
 function routeDiffers(expected: ShapeNode, read: ShapeNode, m: Affine, readM: Affine): boolean {
-	const want = expected.xfrm === undefined ? undefined : connectorRoute(expected, expected.xfrm, m)
-	const got = read.xfrm === undefined ? undefined : connectorRoute(read, read.xfrm, readM)
+	const want = expected.xfrm === undefined ? undefined : connectorRoute(expected, placed(expected.xfrm, m))
+	const got = read.xfrm === undefined ? undefined : connectorRoute(read, placed(read.xfrm, readM))
 
 	if (want === undefined || got === undefined) return want !== got
 
@@ -479,13 +479,10 @@ function shapeDiffers(expected: ShapeNode, read: ShapeNode, m: Affine, readM: Af
 	if (!same(mediaMeaning(expected.media), mediaMeaning(read.media))) return "media"
 
 	if (expected.kind === "grpSp") {
-		const now = groupAffine(expected.xfrm)
-		const was = groupAffine(read.xfrm)
+		const inner = groupMapping(m, expected.xfrm)
+		const readInner = groupMapping(readM, read.xfrm)
 
-		if (isRefused(now) || isRefused(was)) return "group"
-
-		const inner = compose(m, now)
-		const readInner = compose(readM, was)
+		if (isRefused(inner) || isRefused(readInner)) return "group"
 
 		return shapesDiffer(expected.children ?? [], read.children ?? [], inner, readInner)
 	}
