@@ -57,6 +57,12 @@ export interface CommonTimeNode {
 	autoRev?: boolean
 	syncBehavior?: "canSlip" | "locked"
 	masterRel?: "sameClick" | "lastClick" | "nextClick"
+	// Where an ODF page has a next-click after-effect: in its master's group, a later one of that click or the next click.
+	// No part of what it does, so no comparison of models counts it (core/anim/odf.ts).
+	nextAt?: "beside" | "after" | "next"
+	// Of an ODF element's children that are no time node (LibreOffice's physics), what each plays on, in order (null: not
+	// known). The writer names it by this; no comparison of a page with what was read of it counts it.
+	plays?: readonly (AnimTarget | null)[]
 	// The rest of CT_TLCommonTimeNodeData (ECMA-376 §19.5.33) as written: only a behaviour's tmFilter plays here, all
 	// are written back (a regenerated mc:Fallback, a node written from the model keep them).
 	evtFilter?: string
@@ -283,6 +289,10 @@ export interface TimegraphSource {
 	readonly geometry: Float64Array
 	// animClr/set colours resolved against the slide's theme and colour map: [JSON.stringify(ColorModel), Rgba].
 	readonly colors: readonly (readonly [string, Rgba])[]
+	// Per layer of `layers`, the fill, stroke and text colour (LAYER_PAINTS Rgba) it is drawn in where a colour animation
+	// starts from it: NaN for one it does not have, or not one alone (a gradient, a picture, runs in several colours).
+	// Absent when none does.
+	readonly paints?: Float64Array
 	// The transition the slide is entered with (as the player draws it: a kind it does not draw is its fallback).
 	readonly transition?: Transition
 	// The slide's own transition when the player draws its fallback instead (a p14/p15 kind without a renderer).
@@ -293,6 +303,9 @@ export interface TimegraphSource {
 	// session; absent for a deck the worker does not scan (ODP, PowerPoint 97–2003 converted in memory: none of them).
 	readonly transitionKinds?: readonly string[]
 }
+
+// TimegraphSource.paints per layer: fill, stroke, text colour.
+export const LAYER_PAINTS = 3
 
 // One animated attribute of one layer over one behaviour's active interval.
 export interface Track {
@@ -336,8 +349,9 @@ export interface LayerState {
 	}
 	// A sampled font size the layer's text is laid out again at: `scale` times its own size, plus `points`.
 	readonly fontSize?: { readonly scale: number; readonly points: number }
-	// toggle: play when paused or stopped, else pause (a togglePause call). `activation`: when the command's node began
-	// (graph ms), so each trigger activation is a new command even when it says the same.
+	// toggle: play when paused or stopped, else pause (a togglePause call). `activation` tells one start of the command's
+	// node from the next (about the graph ms it was scheduled for then), so each trigger activation is a new command even
+	// when it says the same; a click that brings the rest of its step forward leaves it.
 	readonly media?: {
 		readonly command: "play" | "pause" | "stop" | "resume" | "seek" | "toggle"
 		readonly atMs?: number

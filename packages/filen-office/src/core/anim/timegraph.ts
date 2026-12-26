@@ -11,6 +11,7 @@ import {
 	VAR_Y,
 	attributeEntry,
 	byHsl,
+	byRgb,
 	colorFields,
 	compileFormula,
 	isMediaBehavior,
@@ -18,23 +19,25 @@ import {
 	lerpHsl,
 	lerpRgb,
 	type AttributeEntry,
+	type ColorField,
 	type Formula
 } from "./attributes"
-import type {
-	AnimTarget,
-	Behavior,
-	CompiledTimegraph,
-	LayerIndex,
-	LayerState,
-	TimeAnimateValue,
-	TimeCondition,
-	TimeEvent,
-	TimegraphInstance,
-	TimegraphSnapshot,
-	TimegraphSource,
-	TimeNode,
-	TimingBudgets,
-	Track
+import {
+	LAYER_PAINTS,
+	type AnimTarget,
+	type Behavior,
+	type CompiledTimegraph,
+	type LayerIndex,
+	type LayerState,
+	type TimeAnimateValue,
+	type TimeCondition,
+	type TimeEvent,
+	type TimegraphInstance,
+	type TimegraphSnapshot,
+	type TimegraphSource,
+	type TimeNode,
+	type TimingBudgets,
+	type Track
 } from "./model"
 import { parseMotionPath, pointAt, type MotionPath } from "./motion"
 import { DRAWING_RUN, RUN_INTS, RunInt, isRunLayer } from "./runs"
@@ -50,7 +53,8 @@ import { DRAWING_RUN, RUN_INTS, RunInt, isRunLayer } from "./runs"
 //
 // Choices where §19.5 leaves one (as PowerPoint plays them):
 // - "next" while the current main-sequence step still runs, with nextAc="seek": the step jumps to its end state and
-//   the click is spent; nextAc="none" ends the step (keeping it running when concurrent) and begins the next.
+//   the click is spent (after-effects waiting for the next click wait on); nextAc="none" ends the step (keeping it
+//   running when concurrent) and begins the next.
 // - A container without dur ends when all of its begun children have ended (endsync "last" over timed children);
 //   children waiting on an event do not hold it open. A repeating container (an "until next click" emphasis) repeats
 //   that span.
@@ -60,6 +64,15 @@ import { DRAWING_RUN, RUN_INTS, RunInt, isRunLayer } from "./runs"
 // - prev drops the event that began the current main-sequence step and everything after it, and replays the log, so
 //   the state equals the snapshot taken at that step boundary (fill="remove" effects of earlier steps included).
 // - spd scales a behaviour's own time only.
+// - A trigger's sequence without next conditions (ODF has none) advances on its trigger, as PowerPoint writes one, also
+//   when the trigger stands on its steps (LibreOffice): such a one begins with it, again only when it asks for a restart.
+// - A colour animation without a start begins from the colour the behaviours begun before it leave, else the layer's
+//   own; where that is unknown its end colour applies at once, and an offset does nothing.
+// - Of the behaviours that hold one channel of a layer the one begun last shows. What a click brings forward as it
+//   jumps a step to its end begins with that click for this, in its order, whatever its times became (Instance.rank);
+//   what the click begins from there on (a listener of the step's end, a next click at the same time) comes after it.
+// - A play command ends when a stop begins on its medium, the medium ends or its trigger is clicked again, so each
+//   click plays; the player leaves a medium that plays on.
 // - snapshot().step counts the main-sequence steps begun; it is mainSteps + 1 once a "next" found no step left (the
 //   player then advances the slide). sample() returns the layers some behaviour targets, in layer order.
 
@@ -92,6 +105,8 @@ export interface CompileOptions {
 	readonly geometry?: (shape: number) => { readonly x: number; readonly y: number; readonly cx: number; readonly cy: number } | undefined
 	// Theme colours of animClr/set values; sRGB values resolve without it.
 	readonly color?: (color: ColorModel) => Rgba | undefined
+	// TimegraphSource.paints.
+	readonly paints?: Float64Array | undefined
 }
 
 interface CompiledBehavior {
@@ -112,6 +127,12 @@ interface CompiledBehavior {
 	readonly points?: Float64Array
 	readonly from?: Rgba
 	readonly to?: Rgba
+	// An animClr's offset when it is a colour.
+	readonly by?: Rgba
+	// The colours of its layers the behaviour sets.
+	readonly fields: readonly ColorField[]
+	// What a command or a media node asks of its medium.
+	readonly media?: NonNullable<LayerState["media"]>
 	readonly path?: MotionPath
 	// Under a by-letter or by-word build: per layer of `layers`, how long after the behaviour's begin its element
 	// begins (ms).
@@ -165,6 +186,17 @@ class Graph implements CompiledTimegraph {
 	readonly onBegin: ReadonlyMap<number, readonly number[]>
 	readonly onEnd: ReadonlyMap<number, readonly number[]>
 	readonly behaviors: readonly CompiledBehavior[]
+	// The behaviours (indices) that set colours, when one of them starts from the colour it finds; else empty.
+	readonly tinted: readonly number[]
+	// CompileOptions.paints.
+	readonly paints: Float64Array | undefined
+	// Per stop command node the play commands on its medium, and the other way round.
+	readonly playsOf: ReadonlyMap<number, readonly number[]>
+	readonly stopsOf: ReadonlyMap<number, readonly number[]>
+	// Per event key of a medium's end, the play commands on it.
+	readonly endsPlay: ReadonlyMap<string, readonly number[]>
+	// Per sequence but the main one, the play commands under its last child: its trigger begins them again.
+	readonly replays: ReadonlyMap<number, readonly number[]>
 	readonly layerCount: number
 	readonly initiallyHidden: Uint8Array
 	// Per layer: base centre and size in slide px.
@@ -209,6 +241,12 @@ class Graph implements CompiledTimegraph {
 		this.onBegin = fields.onBegin
 		this.onEnd = fields.onEnd
 		this.behaviors = fields.behaviors
+		this.tinted = fields.tinted
+		this.paints = fields.paints
+		this.playsOf = fields.playsOf
+		this.stopsOf = fields.stopsOf
+		this.endsPlay = fields.endsPlay
+		this.replays = fields.replays
 		this.layerCount = fields.layerCount
 		this.initiallyHidden = fields.initiallyHidden
 		this.base = fields.base
@@ -250,6 +288,16 @@ function colorOf(value: unknown, options: CompileOptions): Rgba | undefined {
 	const color = value as ColorModel
 
 	return options.color?.(color) ?? (color.kind === "srgb" && (color.mods ?? []).length === 0 ? hexRgba(color.rgb) : undefined)
+}
+
+// What a p:cmd asks of its medium; any other call plays it.
+function mediaCommand(text: string): NonNullable<LayerState["media"]> {
+	const command = text.trim()
+	const from = /^playFrom\(\s*([\d.]+)\s*\)$/u.exec(command)
+
+	if (from) return { command: "play", atMs: Number(from[1]) * 1000 }
+
+	return { command: command === "stop" ? "stop" : command === "togglePause" ? "toggle" : command === "resume" ? "resume" : "play" }
 }
 
 // A size in points ("24pt"), or undefined for any other text.
@@ -345,6 +393,9 @@ function trackKind(behavior: Behavior): Track["kind"] {
 function propagationLimit(count: number): number {
 	return 64 * count + 65_536
 }
+
+// What a click brings forward ranks within this long after it (ms): before anything that begins later.
+const BROUGHT_MS = 1e-3
 
 // A node condition that closed a cycle: waits for an event nothing fires, so it never resolves.
 const CYCLE: Condition = { key: "\u0000cycle", node: -1, onBegin: true, delay: 0 }
@@ -638,6 +689,38 @@ export function compile(slide: SlideNode, layers: LayerIndex, budgets: TimingBud
 
 	breakCycles(count, begins, ends)
 
+	for (let n = 0; n < count; n++) {
+		const ctn = (nodes[n] as TimeNode).ctn
+
+		if (ctn.nodeType !== "interactiveSeq" || (nexts[n] ?? []).length > 0) continue
+
+		const steps = childLists[n] ?? []
+		const first = begins[steps[0] ?? -1] ?? []
+		let clicks = (begins[n] ?? []).filter(c => c.key !== undefined)
+
+		if (clicks.length === 0 && first.length > 0 && first.every(c => c.key !== undefined)) {
+			clicks = first
+			begins[n] = first
+
+			for (const [k, step] of steps.entries()) {
+				if ((begins[step] ?? []).some(c => c.key !== undefined))
+					begins[step] = [{ key: undefined, node: -1, onBegin: true, delay: k === 0 ? 0 : Number.POSITIVE_INFINITY }]
+			}
+
+			if (ctn.restart === undefined) restart[n] = RESTART_NEVER
+		}
+
+		if (clicks.length === 0) continue
+
+		const p = parent[n] ?? -1
+
+		// It waits for its trigger, however soon the rest of the slide's timing is over.
+		if (Number.isNaN(dur[p] ?? 0)) dur[p] = Number.POSITIVE_INFINITY
+
+		nexts[n] = clicks
+		seek[n] = 1
+	}
+
 	const index = (lists: readonly (readonly Condition[])[]): Map<string, number[]> => {
 		const out = new Map<string, number[]>()
 
@@ -841,6 +924,9 @@ export function compile(slide: SlideNode, layers: LayerIndex, budgets: TimingBud
 	const extension = new Float64Array(count)
 
 	const behaviors: CompiledBehavior[] = []
+	// Per shape, the command nodes that play and stop its medium.
+	const plays = new Map<number, number[]>()
+	const stops = new Map<number, number[]>()
 	const tracks: Track[] = []
 	const firstVisibility = new Int8Array(layerCount).fill(-1)
 	const aspect = slidePx.h > 0 ? slidePx.w / slidePx.h : 1
@@ -885,7 +971,8 @@ export function compile(slide: SlideNode, layers: LayerIndex, budgets: TimingBud
 
 				keyframes.forEach((tav, k) => {
 					times[k] = tav.tm === "indefinite" ? Number.NaN : tav.tm / 100000
-					fmlas.push(tav.fmla === undefined ? undefined : formula(tav.fmla))
+					// PowerPoint writes the animation's one formula on its first keyframe.
+					fmlas.push(tav.fmla === undefined ? fmlas[k - 1] : formula(tav.fmla))
 
 					const val = tav.val
 
@@ -924,11 +1011,37 @@ export function compile(slide: SlideNode, layers: LayerIndex, budgets: TimingBud
 			case "animClr": {
 				const from = colorOf(behavior.from, options)
 				const to = colorOf(behavior.to, options)
+				const by = colorOf(behavior.by, options)
 
-				extra = { ...(from === undefined ? {} : { from }), ...(to === undefined ? {} : { to }) }
+				extra = {
+					...(from === undefined ? {} : { from }),
+					...(to === undefined ? {} : { to }),
+					...(by === undefined ? {} : { by })
+				}
 
 				break
 			}
+			case "cmd": {
+				const media = mediaCommand(behavior.cmd)
+				const shape = targetShape(target)
+
+				extra = { media }
+
+				if (shape >= 0 && media.command !== "toggle") {
+					const of = media.command === "stop" ? stops : plays
+					const at = of.get(shape)
+
+					if (at === undefined) of.set(shape, [n])
+					else at.push(n)
+				}
+
+				break
+			}
+			case "audio":
+			case "video":
+				// It plays on from its begin by itself: the same command for as long as it lasts.
+				extra = { media: { command: "play", atMs: 0 } }
+				break
 			case "set": {
 				const to = behavior.to
 
@@ -962,6 +1075,7 @@ export function compile(slide: SlideNode, layers: LayerIndex, budgets: TimingBud
 			behavior,
 			attribute,
 			entry,
+			fields: colorFields(entry, target.kind),
 			layers: targets,
 			...extra,
 			...(iterated === undefined ? {} : { offsets: iterated.offsets })
@@ -975,6 +1089,36 @@ export function compile(slide: SlideNode, layers: LayerIndex, budgets: TimingBud
 		}
 	}
 
+	const playsOf = new Map<number, readonly number[]>()
+	const stopsOf = new Map<number, readonly number[]>()
+	const endsPlay = new Map<string, readonly number[]>()
+	const replays = new Map<number, number[]>()
+
+	for (const [shape, playing] of plays) {
+		const stopping = stops.get(shape)
+
+		endsPlay.set(`mediaEnd:${String(shape)}`, playing)
+
+		for (const n of playing) {
+			for (let at = n, p = parent[at] ?? -1; p >= 0; at = p, p = parent[at] ?? -1) {
+				if (kind[p] !== KIND_SEQ || p === mainSeq || (childLists[p] ?? []).at(-1) !== at) continue
+
+				const under = replays.get(p)
+
+				if (under === undefined) replays.set(p, [n])
+				else under.push(n)
+			}
+		}
+
+		if (stopping === undefined) continue
+
+		for (const n of playing) stopsOf.set(n, stopping)
+		for (const n of stopping) playsOf.set(n, playing)
+	}
+
+	const tinted = behaviors.some(({ behavior, from }) => behavior.type === "animClr" && from === undefined)
+		? behaviors.flatMap(({ fields }, k) => (fields.length > 0 ? [k] : []))
+		: []
 	const initiallyHidden = new Uint8Array(layerCount)
 
 	for (let layer = 0; layer < layerCount; layer++) initiallyHidden[layer] = firstVisibility[layer] === 1 ? 1 : 0
@@ -1059,6 +1203,12 @@ export function compile(slide: SlideNode, layers: LayerIndex, budgets: TimingBud
 		onBegin: listeners(true),
 		onEnd: listeners(false),
 		behaviors,
+		tinted,
+		paints: options.paints,
+		playsOf,
+		stopsOf,
+		endsPlay,
+		replays,
 		layerCount,
 		initiallyHidden,
 		base,
@@ -1092,7 +1242,8 @@ export function compileSource(slide: SlideRef, source: TimegraphSource, budgets:
 	return compile(node, source.layers, budgets, {
 		slideSize: source.slideSize,
 		geometry: shape => boxes.get(shape),
-		color: color => colors.get(JSON.stringify(color))
+		color: color => colors.get(JSON.stringify(color)),
+		paints: source.paints
 	})
 }
 
@@ -1108,6 +1259,10 @@ interface SampleState {
 	fontSize: LayerState["fontSize"] | undefined
 	media: LayerState["media"] | undefined
 }
+
+// The single-valued channels of a layer's state: its medium, each colour and text style, its font size.
+const CHANNELS = 8
+const Channel = { fill: 0, stroke: 1, textColor: 2, fontWeight: 3, fontStyle: 4, underline: 5, fontSize: 6, media: 7 } as const
 
 function eventKey(event: TimeEvent): string | undefined {
 	switch (event.kind) {
@@ -1136,6 +1291,14 @@ class Instance implements TimegraphInstance {
 	// Per node: begin and end in slide ms (NaN unresolved), the index of a sequence's current child, whether it ever began.
 	private begin: Float64Array
 	private end: Float64Array
+	// Per node, from its start on: when it was to begin then (not before `floor`), whatever a click made of its times
+	// since; where the click that brought the rest of its step forward ranks (Infinity for none), and the share of its
+	// time after that click rank() keeps.
+	private readonly started: Float64Array
+	private readonly cut: Float64Array
+	private readonly share: Float64Array
+	// Where the last of what a click brought forward ranks: what starts after that click stands no lower.
+	private floor = Number.NEGATIVE_INFINITY
 	private current: Int32Array
 	private began: Uint8Array
 	// A repeating container's simple duration once its children resolve it (NaN otherwise).
@@ -1171,15 +1334,19 @@ class Instance implements TimegraphInstance {
 	// Per layer: dx, dy, sx, sy, rotation, xshear, yshear, opacity.
 	private readonly transform: Float64Array
 	private readonly visible: Int8Array
-	// Per layer: the begin of the behaviour that last set its visibility / opacity (the latest begun wins).
+	// Per layer: the rank of the behaviour that last set its visibility / opacity / Channel (the latest begun wins).
 	private readonly visibleAt: Float64Array
 	private readonly opacityAt: Float64Array
+	private readonly channelAt: Float64Array
 	// Per layer and transform channel (dx, dy, sx, sy, rotation, xshear, yshear): the value a non-additive anim holds and
-	// its begin. SMIL replaces such an animation by the one begun later rather than composing them; motion paths,
+	// its rank. SMIL replaces such an animation by the one begun later rather than composing them; motion paths,
 	// animRot / animScale and additive anims compose on top.
 	private readonly held: Float64Array
 	private readonly heldAt: Float64Array
 	private readonly states: SampleState[]
+	// The behaviours in the order they are sampled: the file's, but Graph.tinted by their rank among their places, so
+	// each starts from the colour of those begun before it.
+	private readonly order: Int32Array
 
 	constructor(graph: Graph) {
 		const layers = graph.layerCount
@@ -1187,6 +1354,9 @@ class Instance implements TimegraphInstance {
 		this.graph = graph
 		this.begin = new Float64Array(graph.count).fill(Number.NaN)
 		this.end = new Float64Array(graph.count).fill(Number.NaN)
+		this.started = new Float64Array(graph.count)
+		this.cut = new Float64Array(graph.count)
+		this.share = new Float64Array(graph.count)
 		this.current = new Int32Array(graph.count).fill(-1)
 		this.began = new Uint8Array(graph.count)
 		this.simple = new Float64Array(graph.count).fill(Number.NaN)
@@ -1198,9 +1368,11 @@ class Instance implements TimegraphInstance {
 		this.visible = new Int8Array(layers)
 		this.visibleAt = new Float64Array(layers)
 		this.opacityAt = new Float64Array(layers)
+		this.channelAt = new Float64Array(layers * CHANNELS)
 		this.held = new Float64Array(layers * 7)
 		this.heldAt = new Float64Array(layers * 7)
 		this.states = []
+		this.order = Int32Array.from(graph.behaviors, (_, k) => k)
 
 		for (const track of graph.tracks) this.used[track.layer] = 1
 
@@ -1221,6 +1393,7 @@ class Instance implements TimegraphInstance {
 		this.began.fill(0)
 		this.simple.fill(Number.NaN)
 		this.now = 0
+		this.floor = Number.NEGATIVE_INFINITY
 		this.step = 0
 		this.stepEvents = []
 		this.queue.length = 0
@@ -1281,6 +1454,8 @@ class Instance implements TimegraphInstance {
 		this.spend()
 		this.clear(n)
 		this.begin[n] = at
+		this.started[n] = Math.max(at, this.floor)
+		this.cut[n] = Number.POSITIVE_INFINITY
 		this.began[n] = 1
 
 		const p = g.parent[n] ?? -1
@@ -1296,6 +1471,15 @@ class Instance implements TimegraphInstance {
 			this.end[n] = at + active
 
 			if (Number.isFinite(active)) this.queue.push(n)
+		}
+
+		// A stop ends the play commands on its medium, one still to come included.
+		for (const play of g.playsOf.get(n) ?? []) if (this.active(play, at)) this.finish(play, at)
+
+		for (const stop of g.stopsOf.get(n) ?? []) {
+			const when = this.begin[stop] ?? Number.NaN
+
+			if (when > at && this.active(n, when)) this.finish(n, when)
 		}
 
 		const children = g.children[n] ?? []
@@ -1334,6 +1518,15 @@ class Instance implements TimegraphInstance {
 		if (Number.isNaN(active) && g.kind[n] !== KIND_BEHAVIOR) this.containerChanged(n)
 
 		for (const listener of g.onBegin.get(n) ?? []) this.notices.push(listener, n, at)
+	}
+
+	// Where behaviour node `n`, its element `offset` later, stands among those begun: its begin, but what a click brought
+	// forward right after that click, in its order.
+	private rank(n: number, offset: number): number {
+		const at = (this.started[n] ?? 0) + offset
+		const cut = this.cut[n] ?? Number.POSITIVE_INFINITY
+
+		return at <= cut ? at : cut + (at - cut) * (this.share[n] ?? 0)
 	}
 
 	// A click at `t`: the sub-nodes armed by masters that began before it begin by their delays from it.
@@ -1588,14 +1781,55 @@ class Instance implements TimegraphInstance {
 
 		if (shift <= 0) return
 
+		const armed = this.armed
+
+		for (let k = 0; k + 1 < armed.length; k += 2) {
+			const master = this.graph.parent[armed[k] as number] ?? -1
+
+			if (this.begin[master] === armed[k + 1] && this.within(master, n)) armed[k + 1] = (armed[k + 1] as number) - shift
+		}
+
+		const stops: number[] = []
+		const cut = Math.max(t, this.floor)
+
+		this.floor = cut + BROUGHT_MS
+
 		visit(n, node => {
-			this.begin[node] = (this.begin[node] ?? 0) - shift
+			const begin = this.begin[node] ?? 0
+
+			this.begin[node] = begin - shift
 
 			const end = this.end[node] ?? Number.NaN
 
 			if (Number.isFinite(end)) this.end[node] = end - shift
+
+			if (this.cut[node] === Number.POSITIVE_INFINITY) {
+				this.cut[node] = cut
+				this.share[node] = BROUGHT_MS / shift
+			}
+
+			if (begin > t && this.graph.playsOf.has(node)) stops.push(node)
 		})
+
+		for (const stop of stops) for (const play of this.graph.playsOf.get(stop) ?? []) if (this.active(play, t)) this.finish(play, t)
+
 		this.queue.push(n)
+	}
+
+	// `n` is `ancestor` or under it.
+	private within(n: number, ancestor: number): boolean {
+		let at = n
+
+		while (at > ancestor) at = this.graph.parent[at] ?? -1
+
+		return at === ancestor
+	}
+
+	// The current child of an active sequence at `t`, begun and still playing.
+	private playing(seq: number, t: number): number | undefined {
+		const child = this.graph.children[seq]?.[this.current[seq] ?? -1]
+
+		return child !== undefined && this.active(seq, t) && this.running(child, t) ? child : undefined
 	}
 
 	// "next" (or a shape click) on an active sequence.
@@ -1605,15 +1839,16 @@ class Instance implements TimegraphInstance {
 		const index = this.current[seq] ?? -1
 		const child = children[index]
 		const pending = child !== undefined && Number.isNaN(this.begin[child] ?? Number.NaN)
+		const playing = this.playing(seq, t)
 
-		if (child !== undefined && !pending && this.running(child, t)) {
+		if (playing !== undefined) {
 			if (g.seek[seq] === 1) {
-				this.seekToEnd(child, t)
+				this.seekToEnd(playing, t)
 
 				return
 			}
 
-			if (g.concurrent[seq] !== 1) this.finish(child, t)
+			if (g.concurrent[seq] !== 1) this.finish(playing, t)
 		}
 
 		// The current child waits for this event, or the one after it.
@@ -1655,9 +1890,6 @@ class Instance implements TimegraphInstance {
 
 		if (key === undefined) return
 
-		// After-effects waiting for this click (dim, hide on next click) begin with it.
-		if (key === "next" && this.armed.length > 0) this.click(t)
-
 		// Ends first: "until next click" ends with the click that also begins the next step.
 		for (const n of g.endOn.get(key) ?? []) {
 			if (!this.active(n, t)) continue
@@ -1667,7 +1899,22 @@ class Instance implements TimegraphInstance {
 			this.finish(n, t + (c !== undefined && Number.isFinite(c.delay) ? c.delay : 0))
 		}
 
+		for (const n of g.endsPlay.get(key) ?? []) if (this.active(n, t)) this.finish(n, t)
+
+		// A play command under a trigger clicked again does not hold its sequence: the click begins it anew.
+		for (const seq of g.beginOn.get(key) ?? []) {
+			if (g.restart[seq] === RESTART_NEVER) continue
+
+			for (const n of g.replays.get(seq) ?? []) if (this.active(n, t)) this.finish(n, t)
+		}
+
 		this.drain()
+
+		// After-effects waiting for this click (dim, hide on next click) begin with it, unless it only finishes the step.
+		if (key === "next" && this.armed.length > 0 && !(g.seek[g.mainSeq] === 1 && this.playing(g.mainSeq, t) !== undefined)) {
+			this.click(t)
+			this.drain()
+		}
 
 		const advanced = new Set<number>()
 
@@ -1710,6 +1957,23 @@ class Instance implements TimegraphInstance {
 			this.log.push([event, at])
 			this.apply(event, at, this.log.length - 1)
 		}
+
+		this.arrange()
+	}
+
+	// Graph.tinted by rank (ties in the file's order), in the places they hold in `order`.
+	private arrange(): void {
+		const tinted = this.graph.tinted
+
+		if (tinted.length < 2) return
+
+		const rankOf = (k: number): number => this.rank(this.graph.behaviors[k]?.node ?? -1, 0)
+
+		;[...tinted]
+			.sort((a, b) => rankOf(a) - rankOf(b))
+			.forEach((k, at) => {
+				this.order[tinted[at] as number] = k
+			})
 	}
 
 	fire(event: TimeEvent, atMs: number): void {
@@ -1729,12 +1993,20 @@ class Instance implements TimegraphInstance {
 		const key = eventKey(event)
 
 		// Events nothing listens for are not kept (hover over a shape without a trigger).
-		if (key !== undefined && !g.beginOn.has(key) && !g.nextOn.has(key) && !g.endOn.has(key) && !(key === "next" && g.hasNextClick))
+		if (
+			key !== undefined &&
+			!g.beginOn.has(key) &&
+			!g.nextOn.has(key) &&
+			!g.endOn.has(key) &&
+			!g.endsPlay.has(key) &&
+			!(key === "next" && g.hasNextClick)
+		)
 			return
 		if (this.log.length >= g.budgets.eventsPerShow) tooLarge("timing events", g.budgets.eventsPerShow)
 
 		this.log.push([event, atMs])
 		this.apply(event, atMs, this.log.length - 1)
+		this.arrange()
 	}
 
 	// --- Sampling ---
@@ -1845,6 +2117,7 @@ class Instance implements TimegraphInstance {
 		transform.fill(0)
 		visibleAt.fill(Number.NEGATIVE_INFINITY)
 		opacityAt.fill(Number.NEGATIVE_INFINITY)
+		this.channelAt.fill(Number.NEGATIVE_INFINITY)
 		heldAt.fill(Number.NEGATIVE_INFINITY)
 
 		for (let layer = 0; layer < layers; layer++) {
@@ -1860,7 +2133,8 @@ class Instance implements TimegraphInstance {
 			state.media = undefined
 		}
 
-		for (const compiled of g.behaviors) {
+		for (const at of this.order) {
+			const compiled = g.behaviors[at] as CompiledBehavior
 			const n = compiled.node
 			const p = g.parent[n] ?? -1
 			const x = p < 0 ? t : (local[p] ?? t)
@@ -1882,7 +2156,7 @@ class Instance implements TimegraphInstance {
 					if (Number.isNaN(u)) continue
 				}
 
-				const begin = (this.begin[n] ?? 0) + offset
+				const rank = this.rank(n, offset)
 				const o = layer * 8
 				const state = states[layer] as SampleState
 
@@ -1891,25 +2165,16 @@ class Instance implements TimegraphInstance {
 					case "anim": {
 						const value = behavior.type === "set" ? this.setValue(compiled) : this.animValue(compiled, u, layer)
 
-						this.assign(compiled, layer, value, begin, transform, visible, visibleAt, opacityAt, state)
+						this.assign(compiled, layer, value, rank, transform, visible, visibleAt, opacityAt, state)
 
 						break
 					}
 					case "animClr": {
-						const from = compiled.from
+						for (const field of compiled.fields) {
+							const color = this.colorAt(compiled, compiled.from ?? this.underlying(state, layer, field), u)
 
-						if (from === undefined) break
-
-						const color =
-							compiled.to !== undefined
-								? behavior.clrSpc === "hsl"
-									? lerpHsl(from, compiled.to, u, behavior.dir ?? "cw")
-									: lerpRgb(from, compiled.to, u)
-								: behavior.by !== undefined && !("kind" in behavior.by)
-									? byHsl(from, behavior.by, u)
-									: from
-
-						this.color(compiled, state, color)
+							if (color !== undefined && this.takes(layer, field, rank)) (state.dom ??= {})[field] = color
+						}
 
 						break
 					}
@@ -1951,32 +2216,18 @@ class Instance implements TimegraphInstance {
 						state.filter = { name: behavior.filter, progress: u, reverse: behavior.transition === "out" }
 
 						// An entrance filter shows the shape while it plays.
-						if (behavior.transition === "in" && begin >= (visibleAt[layer] ?? 0)) {
+						if (behavior.transition === "in" && rank >= (visibleAt[layer] ?? 0)) {
 							visible[layer] = 1
-							visibleAt[layer] = begin
+							visibleAt[layer] = rank
 						}
 
 						break
 					}
-					case "cmd": {
-						const command = behavior.cmd.trim()
-						const from = /^playFrom\(\s*([\d.]+)\s*\)$/u.exec(command)
-
-						state.media = from
-							? { command: "play", atMs: Number(from[1]) * 1000 }
-							: command === "stop"
-								? { command: "stop" }
-								: command === "togglePause"
-									? { command: "toggle", activation: begin }
-									: command === "resume"
-										? { command: "resume" }
-										: { command: "play" }
-
-						break
-					}
+					case "cmd":
 					case "audio":
 					case "video":
-						state.media = { command: "play", atMs: Math.max(0, x - begin) }
+						if (compiled.media !== undefined && this.takes(layer, "media", rank))
+							state.media = { ...compiled.media, activation: (this.started[n] ?? 0) + offset }
 						break
 				}
 			}
@@ -2015,6 +2266,45 @@ class Instance implements TimegraphInstance {
 		}
 
 		return out
+	}
+
+	// Whether a behaviour of `rank` holds a layer's channel: none begun later has it.
+	private takes(layer: number, channel: keyof typeof Channel, rank: number): boolean {
+		const i = layer * CHANNELS + Channel[channel]
+
+		if (!(rank >= (this.channelAt[i] ?? 0))) return false
+
+		this.channelAt[i] = rank
+
+		return true
+	}
+
+	// The colour an animation without a start begins from: the one sampled so far, else the layer's own.
+	private underlying(state: SampleState, layer: number, field: ColorField): Rgba | undefined {
+		const sampled = state.dom?.[field]
+
+		if (typeof sampled === "number") return sampled
+
+		const own = this.graph.paints?.[layer * LAYER_PAINTS + Channel[field]] ?? Number.NaN
+
+		return Number.isNaN(own) ? undefined : own
+	}
+
+	// An animClr's colour at progress `u` from `from`, or undefined when it leaves the layer as it is.
+	private colorAt(compiled: CompiledBehavior, from: Rgba | undefined, u: number): Rgba | undefined {
+		const behavior = compiled.behavior
+
+		if (behavior.type !== "animClr") return undefined
+
+		const to = compiled.to
+
+		if (to !== undefined)
+			return from === undefined ? to : behavior.clrSpc === "hsl" ? lerpHsl(from, to, u, behavior.dir ?? "cw") : lerpRgb(from, to, u)
+		if (behavior.by === undefined) return compiled.from
+		if (from === undefined) return undefined
+		if (!("kind" in behavior.by)) return byHsl(from, behavior.by, u)
+
+		return compiled.by === undefined ? undefined : byRgb(from, compiled.by, u)
 	}
 
 	private setValue(compiled: CompiledBehavior): number | string | Rgba | undefined {
@@ -2082,7 +2372,7 @@ class Instance implements TimegraphInstance {
 		compiled: CompiledBehavior,
 		layer: number,
 		value: number | string | Rgba | undefined,
-		begin: number,
+		rank: number,
 		transform: Float64Array,
 		visible: Int8Array,
 		visibleAt: Float64Array,
@@ -2097,17 +2387,17 @@ class Instance implements TimegraphInstance {
 
 		switch (entry?.route) {
 			case "visibility":
-				if (begin >= (visibleAt[layer] ?? 0)) {
+				if (rank >= (visibleAt[layer] ?? 0)) {
 					visible[layer] = value === "hidden" || value === 0 ? 0 : 1
-					visibleAt[layer] = begin
+					visibleAt[layer] = rank
 				}
 				break
 			case "opacity": {
 				const number = typeof value === "number" ? value : Number(value)
 
-				if (Number.isFinite(number) && begin >= (opacityAt[layer] ?? 0)) {
+				if (Number.isFinite(number) && rank >= (opacityAt[layer] ?? 0)) {
 					transform[o + 7] = number
-					opacityAt[layer] = begin
+					opacityAt[layer] = rank
 				}
 
 				break
@@ -2172,9 +2462,9 @@ class Instance implements TimegraphInstance {
 				} else {
 					const i = layer * 7 + channel
 
-					if (begin >= (this.heldAt[i] ?? 0)) {
+					if (rank >= (this.heldAt[i] ?? 0)) {
 						this.held[i] = amount
-						this.heldAt[i] = begin
+						this.heldAt[i] = rank
 					}
 				}
 
@@ -2184,19 +2474,27 @@ class Instance implements TimegraphInstance {
 				const size = typeof value === "string" ? pointsOf(value) : undefined
 				const scale = size === undefined ? Number(value) : 0
 
-				if (Number.isFinite(scale)) state.fontSize = { scale, points: size ?? (compiled.points === undefined ? 0 : this.points) }
+				if (Number.isFinite(scale) && this.takes(layer, "fontSize", rank))
+					state.fontSize = { scale, points: size ?? (compiled.points === undefined ? 0 : this.points) }
 
 				break
 			}
 			case "dom":
-				this.domValue(compiled, entry, state, value)
+				this.domValue(compiled, entry, layer, rank, state, value)
 				break
 			default:
 				break
 		}
 	}
 
-	private domValue(compiled: CompiledBehavior, entry: AttributeEntry, state: SampleState, value: number | string): void {
+	private domValue(
+		compiled: CompiledBehavior,
+		entry: AttributeEntry,
+		layer: number,
+		rank: number,
+		state: SampleState,
+		value: number | string
+	): void {
 		const dom = (state.dom ??= {})
 
 		switch (entry.dom) {
@@ -2204,28 +2502,22 @@ class Instance implements TimegraphInstance {
 			case "stroke":
 			case "textColor":
 			case "dim":
-				if (typeof value === "number") this.color(compiled, state, value)
+				if (typeof value === "number") for (const field of compiled.fields) if (this.takes(layer, field, rank)) dom[field] = value
 				break
 			case "fontWeight":
-				dom["fontWeight"] = value === "bold" ? 700 : value === "normal" ? 400 : typeof value === "number" ? value : 400
+				if (this.takes(layer, "fontWeight", rank))
+					dom["fontWeight"] = value === "bold" ? 700 : value === "normal" ? 400 : typeof value === "number" ? value : 400
 				break
 			case "fontStyle":
-				dom["fontStyle"] = value === "italic" ? "italic" : "normal"
+				if (this.takes(layer, "fontStyle", rank)) dom["fontStyle"] = value === "italic" ? "italic" : "normal"
 				break
 			case "underline":
-				dom["underline"] = value === 1 || (typeof value === "string" && value !== "none" && value !== "false")
+				if (this.takes(layer, "underline", rank))
+					dom["underline"] = value === 1 || (typeof value === "string" && value !== "none" && value !== "false")
 				break
 			default:
 				break
 		}
-	}
-
-	private color(compiled: CompiledBehavior, state: SampleState, color: Rgba): void {
-		const behavior = compiled.behavior
-
-		if (isMediaBehavior(behavior)) return
-
-		for (const field of colorFields(compiled.entry, behavior.common.target.kind)) (state.dom ??= {})[field] = color
 	}
 
 	// T(centre + d) · R · K · S · T(−centre), as [a, b, c, d, e, f].

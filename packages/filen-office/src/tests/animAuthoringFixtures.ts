@@ -4,6 +4,8 @@ import { emitPptx } from "../core/pptx/write/emit"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../core/presentation/budget"
 import { effectNodes } from "../core/presentation/edit/commands/timing"
 import type { SlideNode } from "../core/presentation/model"
+import { DEFAULT_CLR_MAP } from "../core/presentation/theme"
+import { timingColor } from "../dom/presentation/engine/show"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { editHarness, type EditHarness } from "./presentationEditFixtures"
 
@@ -77,7 +79,10 @@ function rounded(states: readonly LayerState[]): unknown {
 export function stepEnds(slide: SlideNode, timing: TimingTree | undefined = slide.timing): { steps: number; samples: unknown[] } {
 	const node: SlideNode = { ...slide, ...(timing === undefined ? {} : { timing }) }
 	const layers = layersOf(node)
-	const graph = compile(node, layers, DEFAULT_PRESENTATION_BUDGETS.timing)
+	// Theme colours as the show plays them without a theme: what a saved ODP holds in their place.
+	const graph = compile(node, layers, DEFAULT_PRESENTATION_BUDGETS.timing, {
+		color: color => timingColor(color, { theme: undefined, clrMap: DEFAULT_CLR_MAP })
+	})
 	const instance = instantiate(graph)
 	const samples: unknown[] = []
 

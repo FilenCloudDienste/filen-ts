@@ -437,6 +437,13 @@ export function byHsl(from: number, by: { readonly h: number; readonly s: number
 	return hslToRgba({ h: a.h + (by.h / 60000) * t, s: a.s + (by.s / 100000) * t, l: a.l + (by.l / 100000) * t }, from & 255)
 }
 
+// A colour moved by another (p:animClr p:by with a colour) at `t`: each channel by its share, the opacity kept.
+export function byRgb(from: number, by: number, t: number): number {
+	const channel = (shift: number): number => Math.min(255, Math.round(((from >>> shift) & 255) + ((by >>> shift) & 255) * t))
+
+	return ((channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | (from & 255)) >>> 0
+}
+
 // SMIL acceleration and deceleration (p:cTn accel/decel as fractions 0..1): the eased progress of `p`.
 export function ease(p: number, accel: number, decel: number): number {
 	if (accel <= 0 && decel <= 0) return p

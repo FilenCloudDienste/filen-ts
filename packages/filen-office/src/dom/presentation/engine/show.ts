@@ -1,14 +1,15 @@
-import type {
-	AnimTarget,
-	Behavior,
-	CompiledTimegraph,
-	LayerIndex,
-	TimeNode,
-	TimegraphSource,
-	TimingTree,
-	Transition
+import {
+	LAYER_PAINTS,
+	type AnimTarget,
+	type Behavior,
+	type CompiledTimegraph,
+	type LayerIndex,
+	type TimeNode,
+	type TimegraphSource,
+	type TimingTree,
+	type Transition
 } from "../../../core/anim/model"
-import { attributeEntry, colorFields, isMediaBehavior } from "../../../core/anim/attributes"
+import { attributeEntry, colorFields, isMediaBehavior, type ColorField } from "../../../core/anim/attributes"
 import {
 	DRAWING_RUN,
 	RUN_INTS,
@@ -25,26 +26,31 @@ import { elementEffectsBounds, reflectionAlpha } from "../../../core/drawingml/c
 import {
 	DrawingList,
 	EMU_PER_PX,
+	ITEM_FILL_MODIFIER_MASK,
 	ITEM_FLOATS,
 	ITEM_INTS,
+	ItemFlag,
 	ItemFloat,
 	ItemInt,
 	ItemKind,
 	drawingDataOf,
 	measurePath,
 	multiply,
+	rgba,
 	type DrawingData,
+	type Paint,
 	type Rgba
 } from "../../../core/drawingml/index"
 import { clamp, invert, MAX_COORD, type Matrix } from "../../../core/drawingml/paintShared"
 import { findShape } from "../../../core/presentation/edit/changes"
+import { DEFAULT_THEME_COLORS } from "../../../core/presentation/edit/ops"
 import { PresentationError, type ColorModel, type ShapeNode, type SlideNode, type SlideRef } from "../../../core/presentation/model"
 import type { RenderEffects, SlideLayer, SlideRender, TextPage } from "../../../core/presentation/output"
 import { fileFallback } from "../../../core/pptx/read/transition"
 import { playableTransition, transitionOption } from "../../../core/anim/presets/transitions/catalog"
 import { deckWebglTransitions, morphShapes, pptxGeometry } from "../../../core/anim/morphShapes"
 import { pptxParts } from "./open/pptx"
-import { effectiveClrMap, resolveColor, themeOf, toRgba } from "../../../core/presentation/theme"
+import { effectiveClrMap, resolveColor, themeOf, themeSlot, toRgba, type ColorContext } from "../../../core/presentation/theme"
 import { OBJECT_FLOATS, OBJECT_INTS, ObjectInt } from "../../../core/docx/layout/output"
 import { MATH_OBJECT } from "../../../core/presentation/text/page"
 import { sliceClock } from "../../../core/slicing"
@@ -75,7 +81,8 @@ import { readPart, renderSlideFor, viewParts } from "./view"
 // The slide show's side of the worker. timegraph(): the slide's timing compiled once against its layers (the budgets
 // refuse a hostile tree here, before the page plays it) and answered with the source the page compiles its own
 // instance from (compile() output holds closures and never crosses a realm): the timing, the layer index, the
-// shapes' boxes as rendered and the theme colours of its colour values. layers(): the slide drawn as bitmaps the stage
+// shapes' boxes as rendered, the theme colours of its colour values and the colours a colour animation without a start
+// begins from. layers(): the slide drawn as bitmaps the stage
 // composites: each animated shape (and each paragraph range built on its own) on a canvas cropped to its bounds plus
 // effect extents, the static drawing between them as runs (shape -1; the first run carries the background), all in
 // z-order. A shape inside an animated group is its own layer when the timing names it; the page composes it with the
@@ -392,9 +399,30 @@ function lineOffsetX(page: TextPage, line: number, offset: number, measure: Text
 	return x
 }
 
+// The source of a text page a run (charRg offsets, inclusive) lies in, and the run's extent [from, to) in its text. A
+// paragraph's generated marker (bullet or number) belongs to its first letter.
+function runSpan(
+	data: TextPage["page"],
+	starts: Int32Array,
+	range: readonly [number, number]
+): { readonly paragraph: number; readonly from: number; readonly to: number } {
+	let paragraph = 0
+
+	while (paragraph + 2 < starts.length && (starts[paragraph + 1] ?? 0) <= range[0]) paragraph++
+
+	const begin = starts[paragraph] ?? 0
+	const length = (starts[paragraph + 1] ?? begin + 1) - begin - 1
+	const marker = Math.max(0, (data.sourceTexts[paragraph] ?? "").length - length)
+
+	return {
+		paragraph,
+		from: range[0] - begin <= 0 ? 0 : marker + range[0] - begin,
+		to: range[1] - begin + 1 >= length ? Number.POSITIVE_INFINITY : marker + range[1] - begin + 1
+	}
+}
+
 // The lines of a run (charRg offsets, inclusive) on its shape's text page: per line its extent; a run that reaches a
-// line's start or end extends BAND_REACH past it, so neighbouring runs share every glyph exactly once. A paragraph's
-// generated marker (bullet or number) belongs to its first letter.
+// line's start or end extends BAND_REACH past it, so neighbouring runs share every glyph exactly once.
 export function runClips(
 	layer: SlideLayer,
 	starts: Int32Array,
@@ -406,16 +434,7 @@ export function runClips(
 	if (page === undefined) return []
 
 	const data = page.page
-	let paragraph = 0
-
-	while (paragraph + 2 < starts.length && (starts[paragraph + 1] ?? 0) <= range[0]) paragraph++
-
-	const begin = starts[paragraph] ?? 0
-	const length = (starts[paragraph + 1] ?? begin + 1) - begin - 1
-	const text = data.sourceTexts[paragraph] ?? ""
-	const marker = Math.max(0, text.length - length)
-	const from = range[0] - begin <= 0 ? 0 : marker + range[0] - begin
-	const to = range[1] - begin + 1 >= length ? Number.POSITIVE_INFINITY : marker + range[1] - begin + 1
+	const { paragraph, from, to } = runSpan(data, starts, range)
 	const out: RunClip[] = []
 
 	for (let line = 0; line < data.lineCount; line++) {
@@ -596,6 +615,168 @@ function timingColors(timing: TimingTree | undefined): ColorModel[] {
 	return out
 }
 
+// One colour out of all it is given; NaN for none, for several, and once it was given a paint that is no colour.
+class OneColor {
+	value = Number.NaN
+	private mixed = false
+
+	add(color: Rgba | undefined): void {
+		if (color === undefined || (!Number.isNaN(this.value) && this.value !== color)) this.mixed = true
+
+		this.value = this.mixed ? Number.NaN : (color ?? Number.NaN)
+	}
+}
+
+function solidColor(paint: Paint | undefined): Rgba | undefined {
+	return paint?.kind === "solid" ? paint.color : undefined
+}
+
+function opaqueColor(paint: Paint | undefined): Rgba | undefined {
+	const color = solidColor(paint)
+
+	return color === undefined ? undefined : (color | 255) >>> 0
+}
+
+// The colours of what the show's fill and stroke animations paint over: a drawing's paths. Opaque: the page draws a
+// path's transparency beside its colour (fill-opacity, stroke-opacity), and the animated colour leaves it there.
+function drawingColors(drawing: DrawingData, fill: OneColor, stroke: OneColor): void {
+	const { itemInts: ints, paints, strokes } = drawing
+
+	for (let i = 0; i < drawing.itemCount * ITEM_INTS; i += ITEM_INTS) {
+		const flags = ints[i + ItemInt.FLAGS] ?? 0
+
+		if (ints[i + ItemInt.KIND] !== ItemKind.PATH || (flags & ItemFlag.HIDDEN) !== 0) continue
+
+		const filled = ints[i + ItemInt.FILL] ?? -1
+		const stroked = ints[i + ItemInt.STROKE] ?? -1
+
+		// A path lightened or darkened (a cube's sides) is one of several tones.
+		if (filled >= 0) fill.add((flags & ITEM_FILL_MODIFIER_MASK) === 0 ? opaqueColor(paints[filled]) : undefined)
+		if (stroked >= 0) stroke.add(opaqueColor(paints[strokes[stroked]?.paint ?? -1]))
+	}
+}
+
+// The colours of a text page's letters in `span` (all of it without one).
+function textColors(text: TextPage, out: OneColor, span?: (source: number, start: number, end: number) => boolean): void {
+	const data = text.page
+
+	for (let line = 0; line < data.lineCount; line++) {
+		const li = line * LINE_INTS
+		const source = data.lineInts[li + LineInt.SOURCE] ?? -1
+		const letters = data.sourceTexts[source] ?? ""
+		const first = data.lineInts[li + LineInt.FIRST_FRAGMENT] ?? 0
+		const end = first + (data.lineInts[li + LineInt.FRAGMENT_COUNT] ?? 0)
+
+		for (let f = first * FRAGMENT_INTS; f < end * FRAGMENT_INTS; f += FRAGMENT_INTS) {
+			if (((data.fragmentInts[f + FragmentInt.INFO] ?? 0) & FRAGMENT_KIND_MASK) !== FragmentKind.TEXT) continue
+
+			const start = data.fragmentInts[f + FragmentInt.TEXT_START] ?? 0
+			const stop = data.fragmentInts[f + FragmentInt.TEXT_END] ?? 0
+
+			if (span?.(source, start, stop) === false || letters.slice(start, stop).trim() === "") continue
+
+			const style = text.styles[data.fragmentInts[f + FragmentInt.STYLE] ?? -1]
+
+			out.add(
+				style === undefined || style.color === ""
+					? undefined
+					: style.paint === undefined
+						? rgba(style.color, style.alpha ?? 1)
+						: solidColor(text.paints[style.paint])
+			)
+		}
+	}
+}
+
+// TimegraphSource.paints: the colours the layers of the shapes a colour animation without a start names are drawn in, as
+// the page paints them (a shape with what its group draws of it, a paragraph or run its own text).
+export function layerPaints(
+	timing: TimingTree | undefined,
+	layers: LayerIndex,
+	render: SlideRender,
+	shapes: readonly ShapeNode[]
+): Float64Array | undefined {
+	const wanted = new Map<number, Set<ColorField>>()
+
+	forEachBehavior(timing, behavior => {
+		if (behavior.type !== "animClr" || behavior.from !== undefined) return
+
+		const { target, attrNames } = behavior.common
+
+		if (target.kind === "slide" || target.kind === "sound") return
+
+		for (const field of colorFields(attributeEntry(attrNames[0] ?? ""), target.kind)) {
+			const fields = wanted.get(target.shape)
+
+			if (fields === undefined) wanted.set(target.shape, new Set([field]))
+			else fields.add(field)
+		}
+	})
+
+	if (wanted.size === 0) return undefined
+
+	const whole = new Map<number, number>()
+	const out = new Float64Array(layers.shapes.length * LAYER_PAINTS).fill(Number.NaN)
+
+	layers.shapes.forEach((shape, k) => {
+		if (layers.ranges?.[k] === undefined && !whole.has(shape)) whole.set(shape, k)
+	})
+
+	for (const [shape, fields] of wanted) {
+		const own = whole.get(shape)
+
+		if (own === undefined) continue
+
+		const fill = new OneColor()
+		const stroke = new OneColor()
+		const text = new OneColor()
+
+		for (const layer of render.layers) {
+			if (layer.shape.slide !== render.ref || layer.effectsOnly === true) continue
+			if ((whole.get(layer.shape.id) ?? whole.get(layer.box?.id ?? -1)) !== own) continue
+
+			drawingColors(layer.drawing, fill, stroke)
+
+			if (layer.text !== undefined) textColors(layer.text, text)
+		}
+
+		out.set(
+			[
+				fields.has("fill") ? fill.value : Number.NaN,
+				fields.has("stroke") ? stroke.value : Number.NaN,
+				fields.has("textColor") ? text.value : Number.NaN
+			],
+			own * LAYER_PAINTS
+		)
+
+		const page = fields.has("textColor") ? textLayerOf(render, shape)?.text : undefined
+		const body = page === undefined ? undefined : findShape(shapes, shape)?.shape.text
+
+		if (page === undefined || body === undefined) continue
+
+		const starts = paragraphStarts(body)
+
+		layers.shapes.forEach((other, k) => {
+			const range = layers.ranges?.[k]
+
+			// A shape's drawing without its text has none.
+			if (other !== shape || range === undefined || range.start < 0) return
+
+			const letters = new OneColor()
+			const run = range.unit === "char" ? runSpan(page.page, starts, [range.start, range.end]) : undefined
+
+			textColors(page, letters, (source, start, end) =>
+				run === undefined
+					? source >= range.start && source <= range.end
+					: source === run.paragraph && end > run.from && start < run.to
+			)
+			out[k * LAYER_PAINTS + 2] = letters.value
+		})
+	}
+
+	return out
+}
+
 // Per layer, the layer it moves with: a paragraph range its shape's whole layer, a shape the whole layer of its nearest
 // ancestor the timing animates; -1 for none.
 export function layerParents(layers: LayerIndex, shapes: readonly ShapeNode[]): Int32Array {
@@ -752,6 +933,21 @@ async function slideRender(context: CallContext, ref: SlideRef): Promise<{ reado
 
 // --- timegraph ---
 
+const THEMELESS: ReadonlyMap<string, string> = new Map(Object.entries(DEFAULT_THEME_COLORS))
+
+// A colour value of a timing as the show plays it. Without a theme (an ODP deck has none) a slot is our own theme's, as
+// the ODF writer has it.
+export function timingColor(color: ColorModel, context: ColorContext): Rgba | undefined {
+	const slot = context.theme === undefined && color.kind === "scheme" ? themeSlot(color.slot, context.clrMap) : undefined
+	const own = THEMELESS.get(slot ?? "")
+	const resolved = resolveColor(
+		own === undefined ? color : { kind: "srgb", rgb: own, ...(color.mods === undefined ? {} : { mods: color.mods }) },
+		context
+	)
+
+	return resolved === undefined ? undefined : toRgba(resolved)
+}
+
 async function timegraph(context: CallContext, ref: SlideRef): Promise<CompiledTimegraph> {
 	const session = context.session
 	const parts = viewParts(session.deck)
@@ -776,9 +972,9 @@ async function timegraph(context: CallContext, ref: SlideRef): Promise<CompiledT
 
 		if (colors.has(key)) continue
 
-		const resolved = resolveColor(color, colorContext)
+		const resolved = timingColor(color, colorContext)
 
-		if (resolved !== undefined) colors.set(key, toRgba(resolved))
+		if (resolved !== undefined) colors.set(key, resolved)
 	}
 
 	const authored = node.transition
@@ -787,6 +983,7 @@ async function timegraph(context: CallContext, ref: SlideRef): Promise<CompiledT
 	const fallback =
 		authored === undefined || document === undefined || pptx === undefined ? undefined : fileFallback(authored, document, pptx.epoch)
 	const transition = authored === undefined ? undefined : playableTransition(authored, stageDraws, fallback)
+	const paints = layerPaints(timing, layers, render, node.shapes)
 	const kinds = await transitionKinds(context)
 	// Any slide's morph may start from this one (a show can go to any slide), so the objects are described whenever
 	// the deck morphs anywhere, and never otherwise.
@@ -800,6 +997,7 @@ async function timegraph(context: CallContext, ref: SlideRef): Promise<CompiledT
 		slideSize: { cx: session.deck.size.cx, cy: session.deck.size.cy },
 		geometry: shapeGeometry(render, new Set(layers.shapes)),
 		colors: [...colors],
+		...(paints === undefined ? {} : { paints }),
 		...(transition === undefined ? {} : { transition }),
 		...(authored === undefined || authored === transition ? {} : { authored }),
 		...(morph === undefined ? {} : { morph }),

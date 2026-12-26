@@ -254,6 +254,8 @@ interface Playing {
 	readonly steps: number
 	// The media commands sent, by shape.
 	readonly media: Map<number, string>
+	// Where the last play sent to a medium began (LayerState.media atMs), by shape, unless previous took it back.
+	readonly plays: Map<number, number | undefined>
 	// While no probe found the slide settled again.
 	busyUntil: number
 	// Shapes whose font-size effect was reported.
@@ -680,8 +682,15 @@ export class ShowPlayer implements ShowController {
 
 		// Without animation a slide holds its end state: back goes to the previous slide.
 		if (playing?.instance !== undefined && playing.step > 0 && this.props.options.withoutAnimation !== true) {
-			playing.instance.fire({ kind: "prev" }, this.now() - playing.clock)
+			const t = this.now() - playing.clock
+
+			playing.instance.fire({ kind: "prev" }, t)
 			playing.step = stepOf(playing.instance)
+
+			if (playing.plays.size > 0)
+				for (const state of playing.instance.sample(t))
+					if (state.media === undefined) playing.plays.delete(playing.prepared.source?.layers.shapes[state.layer] ?? -1)
+
 			this.emit({
 				type: "step",
 				index: playing.prepared.index,
@@ -1041,6 +1050,7 @@ export class ShowPlayer implements ShowController {
 			step: 0,
 			steps: prepared.graph?.mainSteps ?? 0,
 			media: new Map(),
+			plays: new Map(),
 			busyUntil: 0,
 			scaled: new Set(),
 			began: false
@@ -1917,6 +1927,14 @@ export class ShowPlayer implements ShowController {
 			if (handle === undefined || playing.media.get(shape) === key) continue
 
 			playing.media.set(shape, key)
+
+			if (state.media.command === "play") {
+				// The play it already plays by (its trigger clicked again) leaves it where it is.
+				if (playing.plays.has(shape) && playing.plays.get(shape) === state.media.atMs && handle.playing?.() === true) continue
+
+				playing.plays.set(shape, state.media.atMs)
+			}
+
 			handle.command(state.media)
 		}
 	}

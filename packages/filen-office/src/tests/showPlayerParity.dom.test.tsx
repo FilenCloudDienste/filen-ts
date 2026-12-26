@@ -115,13 +115,25 @@ interface FakeMedium {
 	readonly log: string[]
 	playing: boolean
 	released: boolean
+	// It comes to its end.
+	end(): void
 }
 
 function fakeMedia(): { readonly mount: ShowMediaMount; readonly media: FakeMedium[] } {
 	const media: FakeMedium[] = []
 	const mount: ShowMediaMount = {
-		mount: (box, layer) => {
-			const medium: FakeMedium = { part: layer.media?.part ?? "", box, log: [], playing: false, released: false }
+		mount: (box, layer, _session, events) => {
+			const medium: FakeMedium = {
+				part: layer.media?.part ?? "",
+				box,
+				log: [],
+				playing: false,
+				released: false,
+				end: () => {
+					medium.playing = false
+					events.ended()
+				}
+			}
 
 			media.push(medium)
 
@@ -502,6 +514,126 @@ describe("Show without narration", () => {
 		expect(mounted).toHaveLength(1)
 		expect(mounted[0]?.log.includes("play")).toBe(plays)
 	})
+})
+
+describe("media the timing plays", () => {
+	const video = (b: TimingBuilder) => b.behavior({ type: "video", target: { kind: "shape", shape: 4 } }, { stCondLst: [{ delay: 0 }] })
+
+	it("starts a medium its timing begins by a delay once, then rests, and leaves a user's pause", async () => {
+		const { mount: media, media: mounted } = fakeMedia()
+		const b = new TimingBuilder()
+		const show = await mount(new Map([[slides[0]!.ref, { timing: b.root([b.mainSeq([]), video(b)]), media: true }]]), { media })
+
+		await settle(3000)
+		expect(mounted[0]?.log).toEqual(["play"])
+
+		const frames = vi.spyOn(window, "requestAnimationFrame")
+
+		await settle(5000)
+		expect(frames).not.toHaveBeenCalled()
+		frames.mockRestore()
+
+		show.key("p", { code: "KeyP", altKey: true })
+		expect(mounted[0]?.playing).toBe(false)
+		await settle(3000)
+		expect(mounted[0]).toMatchObject({ playing: false, log: ["play", "toggle"] })
+	})
+
+	it("plays a medium on every click of its Play trigger, after its end and after its Stop trigger", async () => {
+		const { mount: media, media: mounted } = fakeMedia()
+		const b = new TimingBuilder()
+		const command = (cmd: string, dur: number) =>
+			b.behavior(
+				{ type: "cmd", common: { target: { kind: "shape", shape: 4 }, attrNames: [] }, cmdType: "call", cmd },
+				{ dur, stCondLst: [{ delay: 0 }] }
+			)
+		const timing = b.root([b.mainSeq([]), b.interactive(2, [command("playFrom(0.0)", 5000)]), b.interactive(3, [command("stop", 1)])])
+		const show = await mount(new Map([[slides[0]!.ref, { timing, media: true }]]), { media })
+		const triggers = show.stage.querySelectorAll<HTMLElement>("button.fo-slide-hotspot:not([data-fo-media])")
+
+		expect(triggers).toHaveLength(2)
+
+		for (const [trigger, log] of [
+			[0, ["play"]],
+			[0, ["play", "play"]],
+			[1, ["play", "play", "stop"]],
+			[0, ["play", "play", "stop", "play"]]
+		] as const) {
+			act(() => triggers[trigger]?.click())
+			await settle(5000)
+			expect(mounted[0]?.log).toEqual(log)
+			act(() => mounted[0]?.end())
+			await settle(2000)
+		}
+	})
+
+	it("leaves a medium that plays to a click on its Play trigger, and plays a paused one on the first", async () => {
+		const { mount: media, media: mounted } = fakeMedia()
+		const b = new TimingBuilder()
+		const command = (cmd: string, dur: number) =>
+			b.behavior(
+				{ type: "cmd", common: { target: { kind: "shape", shape: 4 }, attrNames: [] }, cmdType: "call", cmd },
+				{ dur, stCondLst: [{ delay: 0 }] }
+			)
+		const timing = b.root([
+			b.mainSeq([b.click([[0, [b.effect(4, { nodeType: "clickEffect" }, 0, [command("playFrom(0.0)", 60_000)])]]])]),
+			b.interactive(2, [command("playFrom(0.0)", 60_000)]),
+			b.interactive(3, [command("togglePause", 1)])
+		])
+		const show = await mount(new Map([[slides[0]!.ref, { timing, media: true }]]), { media })
+		const triggers = show.stage.querySelectorAll<HTMLElement>("button.fo-slide-hotspot:not([data-fo-media])")
+		const click = async (trigger: number): Promise<readonly string[] | undefined> => {
+			act(() => triggers[trigger]?.click())
+			await settle(1000)
+
+			return mounted[0]?.log.splice(0)
+		}
+
+		expect(await click(0)).toEqual(["play"])
+
+		for (let k = 0; k < 3; k++) expect(await click(0)).toEqual([])
+
+		expect(await click(1)).toEqual(["toggle"])
+		expect(await click(0)).toEqual(["play"])
+		// Paused and played on.
+		expect(await click(1)).toEqual(["toggle"])
+		expect(await click(1)).toEqual(["toggle"])
+		expect(await click(0)).toEqual([])
+
+		// Paused by the show's keys.
+		show.key("p", { code: "KeyP", altKey: true })
+		await settle(1000)
+		expect(mounted[0]?.log.splice(0)).toEqual(["toggle"])
+		expect(await click(0)).toEqual(["play"])
+
+		// The main sequence's own play finds it playing.
+		show.key("ArrowRight")
+		await settle(1000)
+		expect(mounted[0]).toMatchObject({ playing: true, log: [] })
+	})
+
+	it("sends a play its step takes back and plays again", async () => {
+		const { mount: media, media: mounted } = fakeMedia()
+		const show = await mount(new Map([[slides[0]!.ref, { timing: played(new TimingBuilder()), media: true }]]), { media })
+
+		show.key("ArrowRight")
+		await settle(1000)
+		expect(mounted[0]?.log).toEqual(["play"])
+		show.key("PageUp")
+		await settle(1000)
+		show.key("ArrowRight")
+		await settle(1000)
+		expect(mounted[0]?.log).toEqual(["play", "play"])
+	})
+
+	function played(b: TimingBuilder): TimingTree {
+		const play = b.behavior(
+			{ type: "cmd", common: { target: { kind: "shape", shape: 4 }, attrNames: [] }, cmdType: "call", cmd: "playFrom(0.0)" },
+			{ dur: 500, stCondLst: [{ delay: 0 }] }
+		)
+
+		return b.root([b.mainSeq([b.click([[0, [b.effect(4, { nodeType: "clickEffect" }, 0, [play])]]])])])
+	}
 })
 
 describe("media keys", () => {
