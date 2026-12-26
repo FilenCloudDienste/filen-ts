@@ -2057,16 +2057,17 @@ function withoutEffects(
 	const removedRoots = new Set(roots)
 	let bytes = 0
 	// An effect an edit changed since it was read is no more its element's bytes: what is under it, still as read, holds its
-	// own.
+	// own. An ODF one holds its element's too: the writer takes from it what the model does not hold (core/anim/odf.ts).
 	const hold = (live: TimeNode, held: TimeNode): void => {
-		const changed = live.ctn.src?.changed === true
-		const source = live.ctn.src === undefined || changed ? undefined : heldBytes(context, live.ctn.src)
+		const src = live.ctn.src
+		const changed = src?.changed === true
+		const source = src === undefined || (changed && src.format !== "odp") ? undefined : heldBytes(context, src)
 		const raw = source instanceof Uint8Array ? source : (live.ctn.raw ?? new Uint8Array(0))
 
 		holdMarkup(held.ctn, raw)
 		bytes += raw.length
 
-		if (!changed || raw.length > 0) return
+		if (!changed || (raw.length > 0 && src.format !== "odp")) return
 
 		const under = [...held.ctn.children, ...(held.ctn.subTnLst ?? [])]
 

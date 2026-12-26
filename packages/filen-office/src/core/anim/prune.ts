@@ -13,6 +13,24 @@ export function holdMarkup(ctn: CommonTimeNode, raw: Uint8Array): void {
 	ctn.raw = raw
 }
 
+// A timing without the markup held for its nodes (`tree` itself when there is none), which only its own format writes.
+export function withoutHeldMarkup(tree: TimingTree): TimingTree {
+	const visit = (node: TimeNode): TimeNode => {
+		const { raw, ...ctn } = node.ctn
+		const children = ctn.children.map(visit)
+		const subs = ctn.subTnLst?.map(visit)
+
+		return raw === undefined &&
+			children.every((child, k) => child === ctn.children[k]) &&
+			(subs === undefined || subs.every((sub, k) => sub === ctn.subTnLst?.[k]))
+			? node
+			: ({ ...node, ctn: { ...ctn, children, ...(subs === undefined ? {} : { subTnLst: subs }) } } as TimeNode)
+	}
+	const root = visit(tree.root)
+
+	return root === tree.root ? tree : { ...tree, root }
+}
+
 // The source of a changed copy of a node: the element it came from, whose bytes it no longer is.
 export function changedSource(ctn: CommonTimeNode): Pick<CommonTimeNode, "src"> {
 	return ctn.src === undefined || ctn.src.changed === true ? {} : { src: { ...ctn.src, changed: true } }
@@ -140,6 +158,11 @@ function triggeredBy(conditions: readonly TimeCondition[], gone: ReadonlySet<num
 	return conditions.some(condition => isGone(condition.tgtEl, gone))
 }
 
+// Whether a node plays only what the model does not hold (LibreOffice's physics), on nothing but targets that are gone.
+function playsOnly({ kind, ctn: { children, plays } }: TimeNode, gone: (target: AnimTarget) => boolean): boolean {
+	return kind !== "behavior" && children.length === 0 && plays?.every(target => target !== null && gone(target)) === true
+}
+
 // Whether anything of `tree` names a shape of `gone`.
 export function timingTargets(tree: TimingTree | undefined, gone: ReadonlySet<number>): boolean {
 	if (tree === undefined || gone.size === 0) return false
@@ -151,6 +174,7 @@ export function timingTargets(tree: TimingTree | undefined, gone: ReadonlySet<nu
 		const ctn = node.ctn
 
 		if (triggeredBy(ctn.stCondLst, gone) || triggeredBy(ctn.endCondLst, gone)) return true
+		if (playsOnly(node, target => isGone(target, gone))) return true
 		if (node.kind === "behavior" && isGone(isMediaBehavior(node.behavior) ? node.behavior.target : node.behavior.common.target, gone))
 			return true
 
@@ -180,6 +204,7 @@ export function withoutTargets(tree: TimingTree, gone: (target: AnimTarget) => b
 		const ctn = node.ctn
 
 		if (
+			playsOnly(node, gone) ||
 			triggered(ctn.stCondLst) ||
 			triggered(ctn.endCondLst) ||
 			(node.kind === "behavior" && gone(isMediaBehavior(node.behavior) ? node.behavior.target : node.behavior.common.target))
@@ -296,7 +321,7 @@ export function bindWrittenTiming(mine: TimingTree, theirs: TimingTree, sameMode
 
 	const own = (node: TimeNode): unknown => ({
 		...node,
-		ctn: { ...node.ctn, children: undefined, subTnLst: undefined, raw: undefined }
+		ctn: { ...node.ctn, children: undefined, subTnLst: undefined, raw: undefined, nextAt: undefined, plays: undefined }
 	})
 
 	const changed = (node: TimeNode): boolean => node.ctn.src?.changed === true

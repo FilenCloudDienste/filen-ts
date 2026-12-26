@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest"
 import type { TimeNode, TimingTree } from "../core/anim/model"
-import { odpTargetId, odpTimingMarkup, presetFromOdf, presetToOdf, readOdpTiming } from "../core/anim/odf"
+import {
+	filterFromOdf,
+	filterToOdf,
+	odpTargetId,
+	odpTimingMarkup,
+	presetFromOdf,
+	presetToOdf,
+	readOdpTiming,
+	type OdpTimingContext
+} from "../core/anim/odf"
 import { compile, instantiate } from "../core/anim/timegraph"
 import { Fragment } from "../core/odp/read/context"
 import type { EmitPiece } from "../core/pptx/write/types"
@@ -311,6 +320,317 @@ describe("ODF timing", () => {
 		expect(values("18pt;24pt")).toEqual(["18pt", "24pt"])
 		expect(values("18;24")).toEqual(["18pt", "24pt"])
 		expect(values("-1.5pt;-6pt")).toEqual([-1.5, "-6pt"])
+	})
+
+	// A one-effect main sequence holding `behaviors`, and the page saved after `edit`.
+	const effectPage = (behaviors: string): Page =>
+		pageOf(
+			'<anim:par presentation:node-type="timing-root"><anim:seq presentation:node-type="main-sequence"><anim:par smil:begin="next"><anim:par smil:begin="0s">' +
+				`<anim:par smil:begin="0s" presentation:node-type="on-click">${behaviors}</anim:par></anim:par></anim:par></anim:seq></anim:par>`
+		)
+	const saved = (page: Page, edit: (tree: TimingTree) => void, colorHex?: OdpTimingContext["colorHex"]): string => {
+		const edited = read(page)
+
+		edit(edited)
+
+		return text(
+			page,
+			odpTimingMarkup(
+				{ fragment: page.fragment, shapes: page.shapes, ...(colorHex === undefined ? {} : { colorHex }) },
+				edited,
+				read(page)
+			)
+		)
+	}
+	const effect = (tree: TimingTree): TimeNode => find(tree, node => node.ctn.nodeType === "clickEffect")
+	const behaviorOf = (tree: TimingTree): Record<string, unknown> => {
+		const node = find(tree, candidate => candidate.kind === "behavior")
+
+		return node.kind === "behavior" ? (node.behavior as unknown as Record<string, unknown>) : {}
+	}
+	const longer = (tree: TimingTree): void => {
+		find(tree, node => node.kind === "behavior").ctn.dur = 4000
+	}
+
+	it("reads the way a circle, oval or plus effect goes as LibreOffice writes it", () => {
+		for (const [type, subtype, reverse, filter] of [
+			["ellipseWipe", "horizontal", false, "circle(out)"],
+			["ellipseWipe", "horizontal", true, "circle(in)"],
+			["ellipseWipe", "vertical", false, "circle(out)"],
+			["ellipseWipe", "vertical", true, "circle(in)"],
+			["fourBoxWipe", "cornersIn", false, "plus(in)"],
+			["fourBoxWipe", "cornersIn", true, "plus(out)"],
+			["fourBoxWipe", "cornersOut", false, "plus(out)"],
+			["fourBoxWipe", "cornersOut", true, "plus(in)"],
+			// Names without an entry of their own: the way they go is kept where the type has both.
+			["irisWipe", "star", false, "box(out)"],
+			["irisWipe", "star", true, "box(in)"],
+			["slideWipe", "fromTop", true, "slide(fromTop)"],
+			["pinWheelWipe", "sixBlade", true, "wheel(1)"],
+			["snakeWipe", "topLeftVertical", true, "snakeWipe(topLeftVertical)"]
+		] as const)
+			expect([type, subtype, reverse, filterFromOdf(type, subtype, reverse)]).toEqual([type, subtype, reverse, filter])
+
+		expect(filterToOdf("circle(out)")).toEqual({ type: "ellipseWipe", subtype: "circle", reverse: false })
+		expect(filterToOdf("plus(out)")).toEqual({ type: "fourBoxWipe", subtype: "cornersOut", reverse: false })
+	})
+
+	it("keeps a transition filter's own type, subtype and direction through an edit of its duration", () => {
+		for (const filter of [
+			'smil:type="ellipseWipe" smil:subtype="horizontal"',
+			'smil:type="ellipseWipe" smil:subtype="vertical" smil:direction="reverse"',
+			'smil:type="fourBoxWipe" smil:subtype="cornersIn" smil:direction="reverse"',
+			'smil:type="snakeWipe" smil:subtype="topLeftVertical" smil:direction="reverse"',
+			'smil:type="spiralWipe" smil:subtype="topLeftClockwise"',
+			'smil:type="clockWipe" smil:subtype="clockwiseTwelve" smil:direction="reverse"'
+		]) {
+			const page = effectPage(`<anim:transitionFilter smil:dur="0.5s" smil:targetElement="id1" ${filter}/>`)
+			const out = saved(page, longer)
+
+			expect(out).toContain(`<anim:transitionFilter smil:dur="4s" smil:targetElement="id1" ${filter}/>`)
+
+			// Another filter is written as the table has it.
+			const changed = saved(page, tree => {
+				behaviorOf(tree)["filter"] = "wipe(up)"
+			})
+
+			expect(changed).toContain('smil:type="barWipe" smil:subtype="topToBottom"/>')
+		}
+	})
+
+	it("reads and writes what a colour animation adds, as LibreOffice's Darken and Complementary Color hold it", () => {
+		for (const [by, held] of [
+			["hsl(0,-12.549%,-25.098%)", { h: 0, s: -12549, l: -25098 }],
+			["hsl(-120,0%,0%)", { h: -7200000, s: 0, l: 0 }],
+			["#0a0b0c", { kind: "srgb", rgb: "0A0B0C" }]
+		] as const) {
+			const page = effectPage(
+				`<anim:animateColor smil:dur="2s" smil:targetElement="id1" smil:attributeName="fill-color" smil:by="${by}" anim:color-interpolation="hsl"/>`
+			)
+
+			expect(behaviorOf(read(page))["by"]).toEqual(held)
+			expect(saved(page, longer)).toContain(
+				`<anim:animateColor smil:dur="4s" smil:targetElement="id1" smil:attributeName="fill-color" smil:by="${by}"`
+			)
+
+			const fresh = text(undefined, odpTimingMarkup({ fragment: undefined, shapes: page.shapes }, read(page), undefined))
+
+			expect(fresh).toContain(`smil:by="${by}"`)
+		}
+
+		expect(
+			behaviorOf(read(effectPage('<anim:animateColor smil:targetElement="id1" smil:by=" hsl( 10 , 5% , -0.5 % ) "/>')))["by"]
+		).toEqual({
+			h: 600000,
+			s: 5000,
+			l: -500
+		})
+	})
+
+	it("keeps a colour it cannot read or write as the source has it, and drops one that was taken away", () => {
+		const page = effectPage(
+			'<anim:animateColor smil:dur="2s" smil:targetElement="id1" smil:attributeName="color" smil:from="rgb(1,2,3)" smil:to="#112233" smil:by="hsl(x)"/>'
+		)
+		const kept = saved(page, longer)
+
+		expect(kept).toContain('smil:from="rgb(1,2,3)"')
+		expect(kept).toContain('smil:to="#112233"')
+		expect(kept).toContain('smil:by="hsl(x)"')
+		expect(
+			saved(page, tree => {
+				behaviorOf(tree)["to"] = { kind: "scheme", slot: "phClr" }
+			})
+		).toContain('smil:to="#112233"')
+		expect(
+			saved(page, tree => {
+				delete behaviorOf(tree)["to"]
+			})
+		).not.toContain("smil:to")
+	})
+
+	it("writes a theme colour as the colour it stands for, by the page's theme where it has one", () => {
+		const page = effectPage('<anim:animateColor smil:dur="2s" smil:targetElement="id1" smil:attributeName="fill-color"/>')
+		const recolored = (tree: TimingTree): void => {
+			Object.assign(behaviorOf(tree), {
+				from: { kind: "scheme", slot: "bg1" },
+				to: { kind: "scheme", slot: "accent2" },
+				by: {
+					kind: "srgb",
+					rgb: "FFFFFF",
+					mods: [
+						{ name: "lumMod", value: 50000 },
+						{ name: "alpha", value: 40000 }
+					]
+				}
+			})
+		}
+		const own = saved(page, recolored)
+
+		expect(own).toContain('smil:from="#ffffff" smil:to="#f97316" smil:by="#808080"')
+		expect(saved(page, recolored, color => (color.kind === "scheme" ? "ED7D31" : undefined))).toMatch(
+			/smil:from="#ed7d31" smil:to="#ed7d31"(?! smil:by)/u
+		)
+
+		const set = effectPage('<anim:set smil:targetElement="id1" smil:attributeName="color" smil:to="#112233"/>')
+
+		expect(
+			saved(set, tree => {
+				behaviorOf(tree)["to"] = { kind: "scheme", slot: "accent1" }
+			})
+		).toContain('smil:to="#2563eb"')
+	})
+
+	const PHYSICS = '<loext:animatePhysics smil:dur="4s" smil:fill="hold" smil:targetElement="id1" anim:bounciness="0.6"/>'
+	const SET = '<anim:set smil:dur="0.001s" smil:targetElement="id1" smil:attributeName="visibility" smil:to="visible"/>'
+
+	it("keeps the children of an edited effect it does not model, of a shape no longer on the page too", () => {
+		const delayed = (tree: TimingTree): void => {
+			effect(tree).ctn.stCondLst = [{ delay: 500 }]
+		}
+
+		for (const inner of [PHYSICS, PHYSICS + SET, SET + PHYSICS])
+			expect(saved(effectPage(inner), delayed)).toContain(
+				`<anim:par smil:begin="0.5s" presentation:node-type="on-click">${inner}</anim:par>`
+			)
+
+		const page = effectPage(SET + PHYSICS)
+		const removed = saved(page, tree => {
+			effect(tree).ctn.children = []
+		})
+
+		expect(removed).toContain(PHYSICS)
+		expect(removed).not.toContain("anim:set")
+
+		const edited = read(page)
+		const second = { ...page, shapes: page.shapes.slice(1) }
+
+		delayed(edited)
+		expect(text(page, odpTimingMarkup({ fragment: page.fragment, shapes: second.shapes }, edited, read(second)))).toContain(PHYSICS)
+	})
+
+	it("keeps such a child at its place between the siblings that stay", () => {
+		const own = '<loext:own loext:kept="1"/>'
+		const par = (id: string): string => `<anim:par xml:id="${id}"/>`
+		const page = pageOf(
+			`<anim:par presentation:node-type="timing-root"><anim:seq presentation:node-type="main-sequence">${par("a")}${par("b")}${own}${par("c")}</anim:seq></anim:par>`
+		)
+		const inside = (edit: (children: TimeNode[]) => TimeNode[]): string => {
+			const out = saved(page, tree => {
+				const main = find(tree, node => node.ctn.nodeType === "mainSeq")
+
+				main.ctn.children = edit(main.ctn.children)
+			})
+
+			return out.slice(out.indexOf("<anim:par xml:id"), out.indexOf("</anim:seq>"))
+		}
+
+		expect(inside(([a, , c]) => [a as TimeNode, c as TimeNode])).toBe(par("a") + own + par("c"))
+		expect(inside(([a, b, c]) => [c as TimeNode, a as TimeNode, b as TimeNode])).toBe(par("c") + par("a") + par("b") + own)
+	})
+
+	it("keeps the parameters of an edited command", () => {
+		const command = (name: string): string =>
+			`<anim:command smil:targetElement="id1" anim:command="${name}"><anim:param anim:name="verb" anim:value="2"/></anim:command>`
+		const page = effectPage(command("play"))
+		const out = saved(page, tree => {
+			behaviorOf(tree)["cmd"] = "stop"
+		})
+
+		expect(out).toContain(command("stop"))
+		// One without any still closes itself.
+		expect(
+			saved(effectPage(command("play").replace(/<anim:param[^>]*>/u, "")), tree => {
+				behaviorOf(tree)["cmd"] = "stop"
+			})
+		).toContain('anim:command="stop"/>')
+	})
+
+	it("writes an effect edited since an undo put it back from held markup over that markup", () => {
+		const wipe =
+			'<anim:transitionFilter smil:dur="0.5s" smil:targetElement="id1" smil:type="snakeWipe" smil:subtype="topLeftVertical" smil:direction="reverse"/>'
+		const own = '<loext:own loext:kept="1"/>'
+		const inner = `${SET}${PHYSICS}${wipe}${own}`
+		const page = effectPage(inner)
+		const raw = (declared: string): Uint8Array =>
+			encodeUtf8(
+				`<anim:par ${declared} xml:id="e1" smil:begin="0s" presentation:node-type="on-click" loext:extra="kept">${inner}</anim:par>`
+			)
+		const heldFragment = (bytes: Uint8Array): Fragment => {
+			const document = parseXml(encodeUtf8(`<held>${decodeUtf8(bytes)}</held>`))
+
+			return new Fragment(document, new Namespaces(document, { lenient: true }), "held", -1, "content", -1)
+		}
+		const again = (
+			held: Uint8Array,
+			edit: (node: TimeNode) => void,
+			{ sources = false, ids }: { readonly sources?: boolean; readonly ids?: ReadonlyMap<number, string> } = {}
+		): string => {
+			const edited = read(page)
+			const node = effect(edited)
+			const strip = (at: TimeNode): void => {
+				delete at.ctn.src
+
+				if (!sources) at.ctn.children.forEach(strip)
+			}
+
+			strip(node)
+			node.ctn.raw = held
+			edit(node)
+
+			const out = text(
+				page,
+				odpTimingMarkup(
+					{ fragment: page.fragment, shapes: page.shapes, heldFragment, ...(ids === undefined ? {} : { ids }) },
+					edited,
+					read(page)
+				)
+			)
+
+			return out.slice(out.indexOf("<anim:par", out.indexOf('smil:begin="0s"') + 1), out.indexOf("</anim:par></anim:par></anim:par>"))
+		}
+		const declared = `${ODP_NS} xmlns:other="urn:other"`
+
+		expect(again(raw(declared), () => undefined)).toContain('xml:id="e1" smil:begin="0s"')
+		expect(
+			again(raw(declared), node => {
+				node.ctn.stCondLst = [{ delay: 500 }]
+			})
+		).toBe(`<anim:par smil:begin="0.5s" presentation:node-type="on-click" xmlns:other="urn:other" loext:extra="kept">${inner}`)
+		expect(
+			again(raw(declared), node => {
+				for (const child of node.ctn.children) child.ctn.dur = 4000
+			})
+		).toContain(`${PHYSICS}${wipe.replace("0.5s", "4s")}${own}`)
+		// One keeps its place beside a sibling a save has a source for since.
+		expect(
+			again(
+				raw(declared),
+				node => {
+					node.ctn.stCondLst = [{ delay: 500 }]
+				},
+				{ sources: true }
+			)
+		).toContain(`loext:extra="kept">${inner}`)
+		// One names the shape as the effect beside it does (a copied page's shapes have ids of their own).
+		expect(again(raw(declared), () => undefined, { ids: new Map([[page.shapes[0]?.id ?? 0, 'a"b']]) })).toContain(
+			inner.replaceAll('"id1"', '"a&quot;b"')
+		)
+		// A node taken out of it does not come back.
+		expect(
+			again(raw(declared), node => {
+				node.ctn.children = node.ctn.children.slice(0, 1)
+			})
+		).not.toContain("snakeWipe")
+	})
+
+	it("writes a wipe PowerPoint has no name for by its own, without a source too", () => {
+		const page = effectPage('<anim:transitionFilter smil:targetElement="id1" smil:type="snakeWipe" smil:subtype="topLeftVertical"/>')
+
+		expect(text(undefined, odpTimingMarkup({ fragment: undefined, shapes: page.shapes }, read(page), undefined))).toContain(
+			'smil:type="snakeWipe" smil:subtype="topLeftVertical"'
+		)
+		expect(filterToOdf("spiralWipe")).toEqual({ type: "spiralWipe", reverse: false })
+		expect(filterToOdf("image(x)")).toBeUndefined()
 	})
 
 	it("maps ECMA presets to LibreOffice's names and back", () => {

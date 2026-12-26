@@ -1,3 +1,4 @@
+import { withoutHeldMarkup } from "../../anim/prune"
 import type { FreshForeignParts } from "../../pptx/write/fresh"
 import type { Action, Deck, Paragraph, Run, RunProps, ShapeNode, SlideNode, TableModel, TextBody } from "../../presentation/model"
 import type { ConversionReport } from "./report"
@@ -293,10 +294,18 @@ export function odpToPptxAdapter(deck: Deck, report: ConversionReport, parts: Fr
 		const same = shapes.length === node.shapes.length && shapes.every((shape, index) => shape === node.shapes[index])
 		const layoutType = node.layoutType === undefined || LAYOUT_TYPES.has(node.layoutType) ? node.layoutType : undefined
 
-		if (same && layoutType === node.layoutType) return node
+		// (What an undo holds of it is OpenDocument markup.)
+		const timing = node.timing === undefined ? undefined : withoutHeldMarkup(node.timing)
 
-		const { layoutType: _layoutType, ...rest } = node
+		if (same && layoutType === node.layoutType && timing === node.timing) return node
 
-		return { ...rest, shapes, ...(layoutType === undefined ? {} : { layoutType }) }
+		const { layoutType: _layoutType, timing: _timing, ...rest } = node
+
+		return {
+			...rest,
+			shapes,
+			...(layoutType === undefined ? {} : { layoutType }),
+			...(timing === undefined ? {} : { timing })
+		}
 	}
 }

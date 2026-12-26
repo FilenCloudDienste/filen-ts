@@ -2,7 +2,9 @@ import { appendAll } from "../arrays"
 import type { Fragment } from "../odp/read/context"
 import type { EmitPiece } from "../pptx/write/types"
 import type { ColorModel, ShapeNode, SourceRef } from "../presentation/model"
+import { DEFAULT_THEME_COLORS } from "../presentation/edit/ops"
 import { tooDeep, tooLarge } from "../presentation/refusal"
+import { DEFAULT_CLR_MAP, resolveColor, themeSlot } from "../presentation/theme"
 import { OdfNs, canonicalName } from "../odf/index"
 import { decodeCharacterData, decodeUtf8, encodeUtf8, escapeAttribute } from "../xml/index"
 import { attributeEntry, attributeFromOdf, attributeToOdf, colorFields, isMediaBehavior } from "./attributes"
@@ -436,20 +438,47 @@ const FILTERS: readonly (readonly [string, string, string, boolean])[] = [
 	["slide(fromRight)", "slideWipe", "fromRight", false]
 ]
 
+// Read only: LibreOffice's circle and oval are ellipses by their axis, its plus the corner boxes either way.
+const READ_FILTERS: typeof FILTERS = [
+	["circle(in)", "ellipseWipe", "horizontal", true],
+	["circle(out)", "ellipseWipe", "horizontal", false],
+	["circle(in)", "ellipseWipe", "vertical", true],
+	["circle(out)", "ellipseWipe", "vertical", false],
+	["plus(out)", "fourBoxWipe", "cornersIn", true],
+	["plus(in)", "fourBoxWipe", "cornersOut", true]
+]
+
 export function filterToOdf(filter: string): { readonly type: string; readonly subtype?: string; readonly reverse: boolean } | undefined {
 	const entry = FILTERS.find(([name]) => name === filter) ?? FILTERS.find(([name]) => name === filter.replace(/\(.*$/u, ""))
 
-	return entry === undefined ? undefined : { type: entry[1], ...(entry[2] === "" ? {} : { subtype: entry[2] }), reverse: entry[3] }
+	if (entry !== undefined) return { type: entry[1], ...(entry[2] === "" ? {} : { subtype: entry[2] }), reverse: entry[3] }
+
+	// A SMIL wipe without an entry, named as filterFromOdf() does.
+	const [, type, subtype] = /^(\w+Wipe)(?:\((\w+)\))?$/u.exec(filter) ?? []
+
+	return type === undefined ? undefined : { type, ...(subtype === undefined ? {} : { subtype }), reverse: false }
 }
 
 export function filterFromOdf(type: string, subtype: string | undefined, reverse: boolean): string {
-	const exact = FILTERS.find(([, t, s, r]) => t === type && (s === "" || s === subtype) && r === reverse)
-	const loose = exact ?? FILTERS.find(([, t, s]) => t === type && (s === "" || s === subtype)) ?? FILTERS.find(([, t]) => t === type)
+	const exact = ([, t, s, r]: (typeof FILTERS)[number]): boolean => t === type && (s === "" || s === subtype) && r === reverse
+	const loose =
+		FILTERS.find(exact) ??
+		READ_FILTERS.find(exact) ??
+		FILTERS.find(([, t, s]) => t === type && (s === "" || s === subtype)) ??
+		FILTERS.find(([, t, , r]) => t === type && r === reverse) ??
+		FILTERS.find(([, t]) => t === type)
 
 	return loose?.[0] ?? `${type}${subtype === undefined ? "" : `(${subtype})`}`
 }
 
+// The filter of an anim:transitionFilter's attributes.
+function odfFilter(a: ReadonlyMap<string, string>): string {
+	return filterFromOdf(a.get("smil:type") ?? "fade", a.get("smil:subtype"), a.get("smil:direction") === "reverse")
+}
+
 // --- Values ---
+
+type ColorOffset = NonNullable<Extract<Behavior, { type: "animClr" }>["by"]>
 
 // A SMIL clock value (smil:dur, smil:begin offsets): "0.5s", "500ms", "2", "00:00:01.5", "indefinite".
 export function parseClock(text: string | undefined): TimeValue | undefined {
@@ -565,8 +594,28 @@ function colorFromOdf(text: string | undefined): ColorModel | undefined {
 	return match === null ? undefined : { kind: "srgb", rgb: (match[1] ?? "").toUpperCase() }
 }
 
-function colorToOdf(color: ColorModel | undefined): string | undefined {
-	return color?.kind === "srgb" ? `#${color.rgb.toLowerCase()}` : undefined
+// What an animateColor adds: an HSL offset "hsl(0,-12.549%,-25.098%)" (degrees, percent), else a colour.
+function colorOffsetFromOdf(text: string | undefined): ColorOffset | undefined {
+	const match =
+		text === undefined
+			? null
+			: /^\s*hsl\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*%\s*,\s*(-?\d+(?:\.\d+)?)\s*%\s*\)\s*$/u.exec(text)
+
+	if (match === null) return colorFromOdf(text)
+
+	const scaled = (group: number, by: number): number => Math.round(Number(match[group]) * by)
+	const [h, s, l] = [scaled(1, 60_000), scaled(2, 1000), scaled(3, 1000)]
+
+	return Number.isFinite(h + s + l) ? { h, s, l } : undefined
+}
+
+// A colour as six hex digits where the page has no theme (ODF has none): a theme slot is our own theme's.
+function themelessHex(color: ColorModel): string | undefined {
+	const slot = color.kind === "scheme" ? themeSlot(color.slot, DEFAULT_CLR_MAP) : undefined
+	const rgb = slot === undefined ? undefined : (DEFAULT_THEME_COLORS as Readonly<Record<string, string>>)[slot]
+	const own: ColorModel = rgb === undefined ? color : { kind: "srgb", rgb, ...(color.mods === undefined ? {} : { mods: color.mods }) }
+
+	return resolveColor(own, { theme: undefined, clrMap: DEFAULT_CLR_MAP })?.hex
 }
 
 function fraction(text: string | undefined): number | undefined {
@@ -714,8 +763,7 @@ class OdfTimingReader {
 		if (this.count >= this.budgets.nodesPerSlide) tooLarge("time nodes on a slide", this.budgets.nodesPerSlide)
 
 		const id = ++this.count
-		const attributes = fragment.attributes(node)
-		const xmlId = attributes.get("xml:id") ?? attributes.get("anim:id")
+		const xmlId = xmlIdOf(fragment, node)
 
 		this.order.set(node, id)
 
@@ -859,9 +907,28 @@ class OdfTimingReader {
 			parent.ctn.children.splice(parent.ctn.children.indexOf(time), 1)
 			time.ctn.masterRel = inside && !waits ? "sameClick" : "nextClick"
 
+			const at = inside ? undefined : this.placeOf(element, ownerElement)
+
+			if (at !== undefined) time.ctn.nextAt = at
 			if (waits) time.ctn.stCondLst = [{ delay: 0 }]
 			;(owner.ctn.subTnLst ??= []).push(time)
 		}
+	}
+
+	// Where a next-click after-effect outside its master is: in the master's group, a later one of that click, or the next
+	// click.
+	private placeOf(own: number, master: number): CommonTimeNode["nextAt"] {
+		const { document } = this.fragment
+		const [group, masters] = [document.parent(own), document.parent(master)]
+
+		if (group === masters) return "beside"
+		if (document.start(group) < document.start(masters)) return undefined
+
+		const [click, theirs] = [document.parent(group), document.parent(masters)]
+
+		if (click === theirs) return "after"
+
+		return click >= 0 && document.nextSiblingElement(theirs) === click ? "next" : undefined
 	}
 
 	private read(node: number): TimeNode | undefined {
@@ -945,6 +1012,14 @@ class OdfTimingReader {
 
 					if (time !== undefined) ctn.children.push(time)
 				}
+
+				const plays = unmodeledChildren(fragment, node).map(({ target: id }) => {
+					const target = this.target(id, undefined)
+
+					return target.kind === "slide" ? null : target
+				})
+
+				if (plays.some(target => target !== null)) ctn.plays = plays
 			} finally {
 				this.iterated = outer
 			}
@@ -1031,6 +1106,7 @@ class OdfTimingReader {
 			case "anim:animateColor": {
 				const from = colorFromOdf(a.get("smil:from"))
 				const to = colorFromOdf(a.get("smil:to"))
+				const by = colorOffsetFromOdf(a.get("smil:by"))
 
 				return {
 					type: "animClr",
@@ -1040,7 +1116,8 @@ class OdfTimingReader {
 						? { dir: a.get("anim:color-interpolation-direction") === "counter-clockwise" ? ("ccw" as const) : ("cw" as const) }
 						: {}),
 					...(from === undefined ? {} : { from }),
-					...(to === undefined ? {} : { to })
+					...(to === undefined ? {} : { to }),
+					...(by === undefined ? {} : { by })
 				}
 			}
 			case "anim:animateMotion": {
@@ -1091,16 +1168,8 @@ class OdfTimingReader {
 					...(to === undefined ? {} : { to })
 				}
 			}
-			case "anim:transitionFilter": {
-				const type = a.get("smil:type") ?? "fade"
-
-				return {
-					type: "animEffect",
-					common,
-					transition: a.get("smil:mode") === "out" ? "out" : "in",
-					filter: filterFromOdf(type, a.get("smil:subtype"), a.get("smil:direction") === "reverse")
-				}
-			}
+			case "anim:transitionFilter":
+				return { type: "animEffect", common, transition: a.get("smil:mode") === "out" ? "out" : "in", filter: odfFilter(a) }
 			case "anim:command": {
 				const command = a.get("anim:command") ?? "custom"
 
@@ -1365,8 +1434,15 @@ export interface OdpTimingContext {
 	// An id no element of the document holds, `base` itself when it is free: what the nodes the timing refers to are
 	// named by when it is given.
 	readonly newId?: (base: string) => string
-	// Markup an undo held for one element, read on its own; undefined when it does not read.
+	// The id for a node whose held markup has `id`: that one unless something else of the document has it.
+	readonly heldId?: (id: string) => string
+	// Markup an undo held for one element, read on its own; undefined when it does not read. Without it none is written.
 	readonly heldFragment?: (raw: Uint8Array) => Fragment | undefined
+	// The fragment a source ref names, also of markup an undo held: the names its elements had there.
+	readonly sourceFragment?: (src: SourceRef) => Fragment | undefined
+	// A colour as six hex digits by the page's own theme and colour map; without it (an ODF page has none) a theme slot is
+	// our own theme's. undefined: a colour that stands for none, whose attribute is left out.
+	readonly colorHex?: (color: ColorModel) => string | undefined
 }
 
 const refKey = (src: SourceRef): string =>
@@ -1459,6 +1535,9 @@ export function odpTimingNumberedAs(read: TimingTree, tree: TimingTree | undefin
 	return { ...read, root: visit(read.root) }
 }
 
+// Where a node was read from, and what else of it only the writer goes by.
+const NOT_COMPARED: ReadonlySet<string> = new Set(["src", "nextAt", "plays"])
+
 // A node without where it was read from, its nodes numbered in order (a page read again numbers them anew).
 function numbered(root: TimeNode): unknown {
 	const order = new Map<number, number>()
@@ -1474,7 +1553,7 @@ function numbered(root: TimeNode): unknown {
 
 		return Object.fromEntries(
 			Object.entries(value)
-				.filter(([name]) => name !== "src" && name !== "raw")
+				.filter(([name]) => name !== "raw" && !NOT_COMPARED.has(name))
 				.map(([name, item]) => [name, visit(item, name)])
 		)
 	}
@@ -1549,23 +1628,27 @@ export function odpParagraphSource(shape: ShapeNode, index: number, was: ShapeNo
 }
 
 // The paragraphs a slide's timing targets one by one (their written text:p elements need the ids odpParagraphId gives).
-export function odpParagraphTargets(tree: TimingTree | undefined): readonly { readonly shape: number; readonly paragraph: number }[] {
-	const out = new Map<string, { readonly shape: number; readonly paragraph: number }>()
-	const stack = tree === undefined ? [] : [tree.root]
+// `played`: with those only something plays on that is no time node (physics, CommonTimeNode.plays), marked so.
+export function odpParagraphTargets(
+	tree: TimingTree | undefined,
+	played = false
+): readonly { readonly shape: number; readonly paragraph: number; readonly played?: true }[] {
+	const out = new Map<string, { readonly shape: number; readonly paragraph: number; readonly played?: true }>()
+	const only = new Map<string, { readonly shape: number; readonly paragraph: number; readonly played: true }>()
 
-	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
-		if (node.kind === "behavior" && !isMediaBehavior(node.behavior)) {
-			const target = node.behavior.common.target
+	if (tree !== undefined)
+		eachNode(tree.root, node => {
+			const target = node.kind === "behavior" && !isMediaBehavior(node.behavior) ? node.behavior.common.target : undefined
 
-			if (target.kind === "text" && target.unit === "para" && target.start === target.end)
+			if (target?.kind === "text" && target.unit === "para" && target.start === target.end)
 				out.set(odpParagraphKey(target.shape, target.start), { shape: target.shape, paragraph: target.start })
-		}
 
-		appendAll(stack, node.ctn.children)
-		appendAll(stack, node.ctn.subTnLst ?? [])
-	}
+			for (const each of played ? (node.ctn.plays ?? []) : [])
+				if (each?.kind === "text")
+					only.set(odpParagraphKey(each.shape, each.start), { shape: each.shape, paragraph: each.start, played: true })
+		})
 
-	return [...out.values()]
+	return [...out.values(), ...[...only].flatMap(([key, target]) => (out.has(key) ? [] : [target]))]
 }
 
 // The shapes a slide's timing targets (their written elements need the ids odpTargetId gives).
@@ -1618,10 +1701,45 @@ function sameModel(a: unknown, b: unknown): boolean {
 	const left = a as Record<string, unknown>
 	const right = b as Record<string, unknown>
 
-	for (const key of Object.keys(left)) if (key !== "src" && !sameModel(left[key], right[key])) return false
-	for (const key of Object.keys(right)) if (key !== "src" && left[key] === undefined && right[key] !== undefined) return false
+	for (const key of Object.keys(left)) if (!NOT_COMPARED.has(key) && !sameModel(left[key], right[key])) return false
+	for (const key of Object.keys(right)) if (!NOT_COMPARED.has(key) && left[key] === undefined && right[key] !== undefined) return false
 
 	return true
+}
+
+// The element a node is written from the model over: its source, or the one of markup an undo held that it was read from.
+interface Origin {
+	readonly fragment: Fragment
+	readonly node: number
+	// Of held markup, what the element's children that are no time node play on by now (playedOn).
+	readonly plays?: ReadonlyMap<number, string | undefined>
+}
+
+// The name a time node's element has.
+function xmlIdOf(fragment: Fragment, element: number): string | undefined {
+	const attributes = fragment.attributes(element)
+
+	return attributes.get("xml:id") ?? attributes.get("anim:id")
+}
+
+// The children of a time node's element that are no time node themselves and play on something (physics).
+function unmodeledChildren(fragment: Fragment, element: number): { readonly child: number; readonly target: string }[] {
+	const { document } = fragment
+	const out: { readonly child: number; readonly target: string }[] = []
+
+	for (let child = document.firstChildElement(element); child >= 0; child = document.nextSiblingElement(child)) {
+		const name = fragment.name(child)
+		const target = CONTAINERS.has(name) || BEHAVIORS.has(name) ? undefined : fragment.attributes(child).get("smil:targetElement")
+
+		if (target !== undefined) out.push({ child, target })
+	}
+
+	return out
+}
+
+// Whether an after-effect's element waits (in its master, on a slide without a next click).
+function waitsIn(fragment: Fragment, element: number): boolean {
+	return element >= 0 && /^\s*indefinite\s*$/u.test(fragment.attributes(element).get("smil:begin") ?? "")
 }
 
 class OdfTimingWriter {
@@ -1630,10 +1748,14 @@ class OdfTimingWriter {
 	private readonly targetIds: ReadonlyMap<number, string>
 	private readonly shapeNodes = new Map<number, ShapeNode>()
 	private readonly paragraphIds: ReadonlyMap<string, string> | undefined
+	private readonly givenIds: ReadonlyMap<number, string> | undefined
 	private readonly prefix: string
 	private readonly heldFragment: OdpTimingContext["heldFragment"]
+	private readonly colorHex: NonNullable<OdpTimingContext["colorHex"]>
 	// ctn ids named by a node condition, and the xml:id each is written with.
 	private readonly referenced = new Map<number, string>()
+	// Those of them put back by an undo under another name than the held markup gives: something else has that one now.
+	private readonly renumbered = new Set<number>()
 
 	// The source's id maps, for reading its begin and end lists again.
 	private readonly reader: OdfTimingReader | undefined
@@ -1642,12 +1764,22 @@ class OdfTimingWriter {
 	private readonly masters = new Map<TimeNode, number>()
 	private readonly placed = new Map<TimeNode, TimeNode[]>()
 	private readonly waiting = new Set<TimeNode>()
+	// The elements of the next-click after-effects as read.
+	private readonly readAfterEffects: number[] = []
+	private readonly sourceFragment: OdpTimingContext["sourceFragment"]
+	// The elements with a child that is no time node and plays on a shape that goes by another name now.
+	private readonly renamed: number[] = []
+	// Of nodes under held markup that no longer says what they do, their elements in it.
+	private readonly heldOrigins = new Map<TimeNode, Origin>()
 
 	constructor(context: OdpTimingContext, tree: TimingTree, read: TimingTree | undefined) {
 		this.fragment = context.fragment
 		this.prefix = context.idPrefix ?? ""
 		this.heldFragment = context.heldFragment
+		this.sourceFragment = context.sourceFragment
+		this.colorHex = context.colorHex ?? themelessHex
 		this.paragraphIds = context.paragraphIds
+		this.givenIds = context.ids
 
 		const root = this.fragment === undefined ? -1 : this.sourceOf(tree.root)
 
@@ -1664,7 +1796,11 @@ class OdfTimingWriter {
 			if (node.ctn.src !== undefined) index.set(node.ctn.src.node, node)
 
 			for (const child of node.ctn.children) visitPristine(child)
-			for (const child of node.ctn.subTnLst ?? []) visitPristine(child)
+			for (const child of node.ctn.subTnLst ?? []) {
+				if (child.ctn.masterRel === "nextClick" && child.ctn.src !== undefined) this.readAfterEffects.push(child.ctn.src.node)
+
+				visitPristine(child)
+			}
 		}
 
 		if (pristine !== undefined) visitPristine(pristine.root)
@@ -1688,6 +1824,15 @@ class OdfTimingWriter {
 		const collect = (node: TimeNode): void => {
 			byId.set(node.ctn.id, node)
 
+			const source = node.ctn.plays === undefined ? -1 : this.sourceOf(node)
+
+			if (source >= 0 && this.fragment !== undefined) {
+				const children = unmodeledChildren(this.fragment, source)
+				const plays = this.playedOn(children, node)
+
+				if (children.some(({ child, target }) => (plays.get(child) ?? target) !== target)) this.renamed.push(source)
+			}
+
 			for (const c of [...node.ctn.stCondLst, ...node.ctn.endCondLst]) if (c.tn !== undefined) this.referenced.set(c.tn, "")
 
 			for (const child of node.ctn.children) collect(child)
@@ -1706,21 +1851,20 @@ class OdfTimingWriter {
 		for (const id of this.referenced.keys()) {
 			const node = byId.get(id)
 			const source = node === undefined ? -1 : this.sourceOf(node)
-			const own =
-				source < 0 || this.fragment === undefined
-					? node === undefined
-						? undefined
-						: heldId(node)
-					: this.fragment.attributes(source).get("xml:id")
-
+			const held = (source < 0 || this.fragment === undefined) && node !== undefined ? heldId(node) : undefined
+			const own = held ?? (source < 0 || this.fragment === undefined ? undefined : xmlIdOf(this.fragment, source))
 			const made = `${this.prefix}anim${String(id)}`
+			const name = (held === undefined ? own : context.heldId?.(held)) ?? own ?? context.newId?.(made) ?? made
 
-			this.referenced.set(id, own ?? context.newId?.(made) ?? made)
+			if (held !== undefined && name !== held) this.renumbered.add(id)
+
+			this.referenced.set(id, name)
 		}
 	}
 
-	// "On next click" after-effects go to the first group of the main sequence's next click (where LibreOffice plays
-	// them); without one they wait in their master.
+	// "On next click" after-effects go to the first group of the main sequence's next click; without one they wait in their
+	// master. One the page has beside its master, in a later group of its click or in the next click of a triggered sequence
+	// (as LibreOffice also writes them) stays there.
 	private placeAfterEffects(root: TimeNode): void {
 		const nexts: TimeNode[] = []
 		const stack: TimeNode[] = [root]
@@ -1733,24 +1877,44 @@ class OdfTimingWriter {
 
 		if (nexts.length === 0) return
 
-		const find = (node: TimeNode): TimeNode | undefined =>
-			node.ctn.nodeType === "mainSeq" ? node : node.ctn.children.map(find).find(found => found !== undefined)
-		const clicks = find(root)?.ctn.children ?? []
-		const clickOf = new Map<number, number>()
+		// Each node of a click with what it is in, the click, the one after it and whether that is the main sequence's.
+		const places = new Map<
+			number,
+			{ readonly parent: TimeNode; readonly click: TimeNode; readonly next?: TimeNode; readonly main: boolean }
+		>()
+		const sequences: TimeNode[] = [root]
 
-		clicks.forEach((click, k) => {
-			const inner: TimeNode[] = [click]
+		for (let sequence = sequences.pop(); sequence !== undefined; sequence = sequences.pop()) {
+			const clicks = sequence.ctn.children
+			const main = sequence.ctn.nodeType === "mainSeq"
 
-			for (let node = inner.pop(); node !== undefined; node = inner.pop()) {
-				clickOf.set(node.ctn.id, k)
-				appendAll(inner, node.ctn.children)
+			if (sequence.kind !== "seq" && !main) {
+				appendAll(sequences, clicks)
+
+				continue
 			}
-		})
+
+			for (const [k, click] of clicks.entries()) {
+				const next = clicks[k + 1]
+				const inner: (readonly [TimeNode, TimeNode])[] = [[click, sequence]]
+
+				for (let at = inner.pop(); at !== undefined; at = inner.pop()) {
+					const [node, parent] = at
+
+					places.set(node.ctn.id, { parent, click, main, ...(next === undefined ? {} : { next }) })
+					for (const child of node.ctn.children) inner.push([child, node])
+				}
+			}
+		}
 
 		for (const sub of nexts) {
-			const click = clickOf.get(this.masters.get(sub) ?? -1)
-			const next = click === undefined ? undefined : clicks[click + 1]
-			const target = next === undefined ? undefined : (next.ctn.children[0] ?? next)
+			const at = places.get(this.masters.get(sub) ?? -1)
+			const read = sub.ctn.nextAt
+			const next = at?.main === true || read === "next" ? at?.next : undefined
+			const groups = at?.click.ctn.children ?? []
+			const group = at === undefined ? -1 : groups.indexOf(at.parent)
+			const own = group < 0 ? undefined : read === "beside" ? groups[group] : read === "after" ? groups[group + 1] : undefined
+			const target = own ?? next?.ctn.children[0] ?? next
 
 			if (target === undefined) {
 				this.waiting.add(sub)
@@ -1764,23 +1928,43 @@ class OdfTimingWriter {
 		}
 	}
 
-	// Whether the source element of `node` already holds the after-effects written in it.
+	// Whether the source element of `node` holds the next-click after-effects written in it as they are now, and no other one
+	// (whose master went to another click, or went).
 	private holds(node: TimeNode, source: number): boolean {
-		const document = this.fragment?.document
+		const fragment = this.fragment
 
-		for (const sub of this.placed.get(node) ?? []) {
-			const own = this.sourceOf(sub)
+		if (fragment === undefined) return false
 
-			if (
-				document === undefined ||
-				own < 0 ||
-				document.start(own) < document.start(source) ||
-				document.end(own) > document.end(source)
-			)
-				return false
-		}
+		const master = this.masters.has(node) ? fragment.attributes(source).get("presentation:master-element") : undefined
 
-		return true
+		// One whose master goes by another name now.
+		if (master !== undefined && master !== this.referenced.get(this.masters.get(node) ?? -1)) return false
+		// One that waits now where it did not, or the other way round.
+		if (node.ctn.masterRel === "nextClick" && this.masters.has(node) && this.waiting.has(node) !== waitsIn(fragment, source))
+			return false
+
+		const { document } = fragment
+		const within = (own: number): boolean => document.start(own) >= document.start(source) && document.end(own) <= document.end(source)
+
+		if (this.renamed.some(within)) return false
+		if (this.readAfterEffects.length === 0 && this.placed.size === 0 && this.waiting.size === 0) return true
+
+		const written = new Set<number>()
+		let same = true
+
+		eachNode(node, at => {
+			// (A behaviour's stand beside it.)
+			const waiting = at === node && at.kind === "behavior" ? [] : (at.ctn.subTnLst ?? []).filter(sub => this.waiting.has(sub))
+
+			for (const sub of [...(this.placed.get(at) ?? []), ...waiting]) {
+				const own = this.sourceOf(sub)
+
+				written.add(own)
+				same &&= own >= 0 && own !== source && within(own) && sameModel(sub, this.pristine.get(own)) && this.holds(sub, own)
+			}
+		})
+
+		return same && this.readAfterEffects.every(own => own === source || !within(own) || written.has(own))
 	}
 
 	private sourceOf(node: TimeNode): number {
@@ -1788,6 +1972,12 @@ class OdfTimingWriter {
 		const fragment = this.fragment
 
 		return fragment?.holds(src) ? src.node : -1
+	}
+
+	private originOf(node: TimeNode): Origin | undefined {
+		const source = this.sourceOf(node)
+
+		return source >= 0 && this.fragment !== undefined ? { fragment: this.fragment, node: source } : this.heldOrigins.get(node)
 	}
 
 	// The element an iterated container's first behaviour animates.
@@ -1822,12 +2012,49 @@ class OdfTimingWriter {
 		return this.targetIds.get(target.shape) ?? `${this.prefix}id${String(target.shape)}`
 	}
 
-	// Whether markup an undo held for a node still says what the node does: not one with edits no save had written when the
-	// undo's step came, nor one whose targets go by other names now.
-	private readsAs(raw: Uint8Array, node: TimeNode): boolean {
-		if (this.heldFragment === undefined) return true
+	private attributesOf(src: SourceRef | undefined): ReadonlyMap<string, string> | undefined {
+		const fragment = src === undefined || this.fragment?.holds(src) === true ? this.fragment : this.sourceFragment?.(src)
 
-		const fragment = this.heldFragment(raw)
+		return src !== undefined && fragment?.holds(src) === true ? fragment.attributes(src.node) : undefined
+	}
+
+	// What the element of a target is named by when written (undefined: nothing, or it is not on the page).
+	private writtenName(target: AnimTarget | null | undefined): string | undefined {
+		if (target === null || target === undefined || target.kind === "slide" || target.kind === "sound") return undefined
+
+		const shape = this.shapeNodes.get(target.shape)
+
+		if (shape === undefined) return undefined
+
+		if (target.kind === "text" && target.unit === "para") {
+			const attributes = this.attributesOf(odpOwnParagraphSource(shape, target.start))
+
+			return (
+				this.paragraphIds?.get(odpParagraphKey(shape.id, target.start)) ?? attributes?.get("xml:id") ?? attributes?.get("text:id")
+			)
+		}
+
+		const attributes = this.attributesOf(shape.src)
+
+		return this.givenIds?.get(shape.id) ?? attributes?.get("xml:id") ?? attributes?.get("draw:id")
+	}
+
+	// What the children of an element of `node` that are no time node play on by now (undefined: not known), by child: what
+	// each played on when read, else by the names `targets` gives.
+	private playedOn(
+		children: ReturnType<typeof unmodeledChildren>,
+		node: TimeNode,
+		targets?: ReadonlyMap<string, string>
+	): Map<number, string | undefined> {
+		const plays = node.ctn.plays?.length === children.length ? node.ctn.plays : []
+
+		return new Map(children.map(({ child, target }, k) => [child, this.writtenName(plays[k]) ?? targets?.get(target)]))
+	}
+
+	// Whether markup an undo held for a node still says what the node does: not one with edits no save had written when the
+	// undo's step came or made since, nor one whose targets go by other names now. Of those the nodes keep its elements.
+	private readsAs(raw: Uint8Array, node: TimeNode): boolean {
+		const fragment = this.heldFragment?.(raw)
 
 		if (fragment === undefined) return true
 
@@ -1856,7 +2083,105 @@ class OdfTimingWriter {
 
 		if (read !== undefined) reader.afterEffectsOf(read)
 
-		return read !== undefined && sameModel(numbered(read), numbered(node))
+		if (read === undefined) return false
+
+		const pairs: [TimeNode, TimeNode][] = []
+		const same = alike(read, node, pairs)
+
+		const kept = same ? pairs : this.partsOf(read, node, fragment)
+		const named = kept.flatMap(([theirs, mine]) =>
+			theirs.ctn.src === undefined || mine.kind !== "behavior"
+				? []
+				: [[fragment.attributes(theirs.ctn.src.node).get("smil:targetElement") ?? "", this.iteratedName(mine) ?? ""] as const]
+		)
+		// (By the names its behaviours have for theirs, where it is not known what one played on.)
+		const targets = new Map(named.filter(([was, now]) => was !== "" && now !== ""))
+		const held = kept.flatMap(([theirs, mine]) => {
+			const own = theirs.ctn.src?.node
+			const children = own === undefined || mine.kind === "behavior" ? [] : unmodeledChildren(fragment, own)
+
+			return own === undefined ? [] : [{ mine, own, children, plays: this.playedOn(children, mine, targets) }]
+		})
+
+		if (
+			same &&
+			sameModel(numbered(read), numbered(node)) &&
+			this.holdsPlaced(fragment, pairs) &&
+			!this.namesRenumbered(node) &&
+			held.every(({ children, plays }) => children.every(({ child, target }) => plays.get(child) === target))
+		)
+			return true
+
+		for (const { mine, own, plays } of held) this.heldOrigins.set(mine, { fragment, node: own, plays })
+
+		return false
+	}
+
+	// Whether anything in `node`'s subtree is, begins or ends with, or is an after-effect of an effect of another name now.
+	private namesRenumbered(node: TimeNode): boolean {
+		if (this.renumbered.size === 0) return false
+
+		let found = false
+
+		eachNode(node, at => {
+			found ||=
+				this.renumbered.has(at.ctn.id) ||
+				this.renumbered.has(this.masters.get(at) ?? -1) ||
+				[...at.ctn.stCondLst, ...at.ctn.endCondLst].some(({ tn }) => tn !== undefined && this.renumbered.has(tn))
+		})
+
+		return found
+	}
+
+	// The nodes read from held markup that is built otherwise now, each with the one it is of: all of them while only
+	// after-effects differ (this one's, in another click's markup, or another's in this).
+	private partsOf(read: TimeNode, node: TimeNode, fragment: Fragment): [TimeNode, TimeNode][] {
+		const pairs: [TimeNode, TimeNode][] = []
+		const pair = (theirs: TimeNode, mine: TimeNode): boolean => {
+			const own = theirs.ctn.children.filter(
+				({ ctn: { src } }) => src === undefined || !fragment.attributes(src.node).has("presentation:master-element")
+			)
+			const subs = theirs.ctn.subTnLst ?? []
+			const held = (mine.ctn.subTnLst ?? []).filter(sub => sub.ctn.masterRel !== "nextClick" || this.waiting.has(sub))
+
+			pairs.push([theirs, mine])
+
+			return (
+				theirs.kind === mine.kind &&
+				own.length === mine.ctn.children.length &&
+				own.every((child, k) => pair(child, mine.ctn.children[k] as TimeNode)) &&
+				(subs.length !== held.length || subs.every((sub, k) => pair(sub, held[k] as TimeNode)))
+			)
+		}
+
+		return pair(read, node) ? pairs : [[read, node]]
+	}
+
+	// Whether held markup has the next-click after-effects of a subtree (and no other) where they are written now. `pairs`:
+	// the nodes read from it, each with the subtree's.
+	private holdsPlaced(fragment: Fragment, pairs: readonly (readonly [TimeNode, TimeNode])[]): boolean {
+		if (this.placed.size === 0 && this.waiting.size === 0) return true
+
+		const elements = new Map(pairs.map(([theirs, mine]) => [mine, theirs.ctn.src?.node ?? -1]))
+		let within = 0
+
+		for (const [node, element] of elements) {
+			for (const sub of this.placed.get(node) ?? []) {
+				const own = elements.get(sub) ?? -1
+
+				if (own < 0 || fragment.document.parent(own) !== element || waitsIn(fragment, own)) return false
+
+				within++
+			}
+
+			for (const sub of node.ctn.subTnLst ?? []) {
+				if (sub.ctn.masterRel !== "nextClick") continue
+				if (!this.waiting.has(sub)) within--
+				else if (!waitsIn(fragment, elements.get(sub) ?? -1)) return false
+			}
+		}
+
+		return within === 0
 	}
 
 	private conditionList(conditions: readonly TimeCondition[]): string | undefined {
@@ -1964,22 +2289,23 @@ class OdfTimingWriter {
 	private hasOwnXmlId(node: TimeNode): boolean {
 		const source = this.sourceOf(node)
 
-		return source >= 0 && this.fragment !== undefined && this.fragment.attributes(source).has("xml:id")
+		return source >= 0 && this.fragment !== undefined && xmlIdOf(this.fragment, source) !== undefined
 	}
 
 	// The source element's start tag up to its ">" or "/>", when its attributes are exactly the ones `head` writes.
-	private sourceHead(source: number, head: string): Uint8Array | undefined {
-		const fragment = this.fragment
-
-		if (fragment === undefined) return undefined
-
-		const document = fragment.document
+	private sourceHead({ fragment, node: source }: Origin, head: string, around: number): Uint8Array | undefined {
+		const { document } = fragment
+		// (Held markup has the declarations it is read with.)
+		const scope = fragment === this.fragment ? undefined : this.scopeAt(around)
 		const written = [...head.matchAll(/\s([^\s=]+)="([^"]*)"/gu)].map(match => {
 			const value = encodeUtf8(match[2] ?? "")
 
 			return `${match[1] ?? ""}\u0000${decodeCharacterData(value, 0, value.length, true)}`
 		})
-		const own = document.attributes(source).map(attribute => `${attribute.name}\u0000${attribute.value}`)
+		const own = document
+			.attributes(source)
+			.filter(({ name, value }) => scope === undefined || !/^xmlns(?::|$)/u.test(name) || scope.get(name.slice(6)) !== value)
+			.map(attribute => `${attribute.name}\u0000${attribute.value}`)
 
 		if (written.length !== own.length) return undefined
 
@@ -1988,7 +2314,8 @@ class OdfTimingWriter {
 
 		if (written.some((entry, k) => entry !== own[k])) return undefined
 
-		const tag = document.bytes.subarray(document.start(source), document.openEnd(source))
+		const raw = document.bytes.subarray(document.start(source), document.openEnd(source))
+		const tag = scope === undefined ? raw : inScope(raw, scope)
 		let end = tag.length - 1
 
 		if (document.isSelfClosing(source)) {
@@ -2001,12 +2328,13 @@ class OdfTimingWriter {
 	}
 
 	// The source element's attributes the writer does not model, as written (a preset id the table has no number for
-	// included, and anim:sub-item unless the writer wrote one).
-	private unmodeled(source: number, wroteSubItem: boolean): string {
-		const fragment = this.fragment
+	// included, and anim:sub-item unless the writer wrote one). `around` as in node().
+	private unmodeled(origin: Origin | undefined, wroteSubItem: boolean, around: number): string {
+		if (origin === undefined) return ""
 
-		if (fragment === undefined || source < 0) return ""
-
+		const { fragment, node: source } = origin
+		const held = fragment !== this.fragment
+		const scope = held ? this.scopeAt(around) : undefined
 		let out = ""
 
 		for (const written of fragment.document.attributes(source)) {
@@ -2015,7 +2343,7 @@ class OdfTimingWriter {
 
 			// The element's own namespace declarations travel with it.
 			if (written.name === "xmlns" || prefix === "xmlns") {
-				out += attribute(written.name, written.value)
+				if (scope?.get(prefix === "" ? "" : written.name.slice(6)) !== written.value) out += attribute(written.name, written.value)
 
 				continue
 			}
@@ -2025,6 +2353,8 @@ class OdfTimingWriter {
 				prefix === "" ? local : prefix === "xml" ? `xml:${local}` : canonicalName(fragment.namespaces.uri(source, prefix), local)
 
 			if (name === "anim:sub-item" && wroteSubItem) continue
+			// (Held markup's own id is written where something names it.)
+			if (held && (name === "xml:id" || name === "anim:id")) continue
 			// Preset ids and subtypes are the model's too (presetName/presetSubtypeName hold names without a number).
 			if (MODELED.has(name)) continue
 
@@ -2034,7 +2364,92 @@ class OdfTimingWriter {
 		return out
 	}
 
-	private behaviorAttributes(behavior: Behavior): string {
+	// ODF colours have no alpha: it is left off.
+	private color(color: ColorModel): string | undefined {
+		const hex = this.colorHex(color)
+
+		return hex === undefined ? undefined : `#${hex.toLowerCase()}`
+	}
+
+	private colorOffset(by: ColorOffset): string | undefined {
+		return "kind" in by ? this.color(by) : `hsl(${decimal(by.h / 60_000)},${decimal(by.s / 1000)}%,${decimal(by.l / 1000)}%)`
+	}
+
+	// The namespaces in scope where a node with nothing written from the page `around` it, or in that element, goes.
+	private scopeAt(around: number): ReadonlyMap<string, string> | undefined {
+		return this.fragment?.namespaces.inScope(around < 0 ? this.fragment.document.documentElement() : around)
+	}
+
+	// An element's children that are no time node (loext:animatePhysics, anim:param), which one written over it keeps: each by
+	// the last sibling before it that stays (-1: before them all). One goes with all else that played on its target while
+	// what played on another stays (a shape deleted): LibreOffice shows no slide with an animation of nothing.
+	private keptChildren(origin: Origin | undefined, node: TimeNode): ReadonlyMap<number, EmitPiece[]> {
+		const out = new Map<number, EmitPiece[]>()
+
+		if (origin === undefined) return out
+
+		const { fragment, node: source } = origin
+		const { document } = fragment
+		const plays = origin.plays ?? (node.ctn.plays === undefined ? undefined : this.playedOn(unmodeledChildren(fragment, source), node))
+		const stay = new Set(node.ctn.children.map(child => this.placeIn(origin, child)))
+		const targetOf = (child: number): string => fragment.attributes(child).get("smil:targetElement") ?? ""
+		const staying = new Set([...stay].flatMap(child => (child < 0 ? [] : [targetOf(child)])))
+		const gone = new Set<string>()
+		let after = -1
+
+		for (let child = document.firstChildElement(source); child >= 0 && staying.size > 0; child = document.nextSiblingElement(child)) {
+			const name = fragment.name(child)
+
+			if ((CONTAINERS.has(name) || BEHAVIORS.has(name)) && !staying.has(targetOf(child))) gone.add(targetOf(child))
+		}
+
+		for (let child = document.firstChildElement(source); child >= 0; child = document.nextSiblingElement(child)) {
+			const name = fragment.name(child)
+
+			if (CONTAINERS.has(name) || BEHAVIORS.has(name)) {
+				if (stay.has(child)) after = child
+
+				continue
+			}
+
+			const was = targetOf(child)
+
+			if (was !== "" && gone.has(was)) continue
+
+			const target = plays?.get(child)
+
+			// (Held markup may play on an element the page has no more.)
+			if (was !== "" && fragment !== this.fragment && target === undefined) continue
+
+			const piece =
+				target !== undefined && target !== was
+					? encodeUtf8(
+							decodeUtf8(document.raw(child)).replace(
+								/([\w.-]+:targetElement\s*=\s*)(?:"[^"]*"|'[^']*')/u,
+								(_, name: string) => `${name}"${escapeAttribute(target)}"`
+							)
+						)
+					: fragment === this.fragment
+						? { hole: child }
+						: document.raw(child)
+			const list = out.get(after)
+
+			if (list === undefined) out.set(after, [piece])
+			else list.push(piece)
+		}
+
+		return out
+	}
+
+	// The element of a node in the markup `origin` is of, or -1. (In held markup also one a save has a source for since.)
+	private placeIn(origin: Origin, node: TimeNode): number {
+		const own = origin.fragment === this.fragment ? this.originOf(node) : this.heldOrigins.get(node)
+
+		return own?.fragment === origin.fragment ? own.node : -1
+	}
+
+	// `own`: the attributes of the source element the behaviour is rebuilt from, when it is one of the same kind.
+	private behaviorAttributes(behavior: Behavior, own: ReadonlyMap<string, string> | undefined): string {
 		if (isMediaBehavior(behavior)) {
 			return attribute("xlink:href", behavior.target.kind === "sound" ? behavior.target.name : undefined)
 		}
@@ -2059,7 +2474,7 @@ class OdfTimingWriter {
 						behavior.to === undefined
 							? undefined
 							: typeof behavior.to === "object"
-								? colorToOdf(behavior.to)
+								? (this.color(behavior.to) ?? own?.get("smil:to"))
 								: first === "style.fontSize"
 									? animatedToOdf(first, behavior.to)
 									: String(behavior.to)
@@ -2067,10 +2482,10 @@ class OdfTimingWriter {
 				)
 			case "anim": {
 				const values = behavior.tavLst.map(tav =>
-					tav.val === undefined ? "" : typeof tav.val === "object" ? (colorToOdf(tav.val) ?? "") : animatedToOdf(first, tav.val)
+					tav.val === undefined ? "" : typeof tav.val === "object" ? (this.color(tav.val) ?? "") : animatedToOdf(first, tav.val)
 				)
 				const times = behavior.tavLst.map(tav => (tav.tm === "indefinite" ? "0" : decimal(tav.tm / 100000)))
-				const own = (value: string | undefined): string | undefined =>
+				const single = (value: string | undefined): string | undefined =>
 					value === undefined ? undefined : animatedToOdf(first, value)
 				const fmla = behavior.tavLst.find(tav => tav.fmla !== undefined)?.fmla
 
@@ -2079,25 +2494,39 @@ class OdfTimingWriter {
 					attribute("smil:attributeName", name) +
 					(values.length > 0
 						? attribute("smil:values", values.join(";")) + attribute("smil:keyTimes", times.join(";"))
-						: attribute("smil:from", own(behavior.from)) +
-							attribute("smil:to", own(behavior.to)) +
-							attribute("smil:by", own(behavior.by))) +
+						: attribute("smil:from", single(behavior.from)) +
+							attribute("smil:to", single(behavior.to)) +
+							attribute("smil:by", single(behavior.by))) +
 					attribute("anim:formula", fmla === undefined ? undefined : formulaToOdf(fmla)) +
 					attribute("smil:calcMode", behavior.calcmode === "discrete" ? "discrete" : undefined)
 				)
 			}
-			case "animClr":
+			case "animClr": {
+				// As the source has it when it reads as the model holds it (not at all included) or the model's cannot be written.
+				const color = (key: "from" | "to" | "by"): string => {
+					const value = behavior[key]
+					const was = own?.get(`smil:${key}`)
+					const reads = key === "by" ? colorOffsetFromOdf(was) : colorFromOdf(was)
+
+					return attribute(
+						`smil:${key}`,
+						sameModel(reads, value) ? was : value === undefined ? undefined : (this.colorOffset(value) ?? was)
+					)
+				}
+
 				return (
 					head +
 					attribute("smil:attributeName", name) +
-					attribute("smil:from", colorToOdf(behavior.from)) +
-					attribute("smil:to", colorToOdf(behavior.to)) +
+					color("from") +
+					color("to") +
+					color("by") +
 					attribute("anim:color-interpolation", behavior.clrSpc) +
 					attribute(
 						"anim:color-interpolation-direction",
 						behavior.dir === undefined ? undefined : behavior.dir === "ccw" ? "counter-clockwise" : "clockwise"
 					)
 				)
+			}
 			case "animMotion":
 				// ODF 1.3 requires smil:attributeName on anim:animateMotion (common-anim-named-target-attlist); a motion that
 				// names none is written "translate", which reads back as naming none. svg:path is SVG path data, which has
@@ -2134,12 +2563,16 @@ class OdfTimingWriter {
 			}
 			case "animEffect": {
 				const filter = filterToOdf(behavior.filter ?? "fade") ?? { type: "fade", subtype: "crossfade", reverse: false }
+				// The source's own names while they read as the model's filter: types without an entry, other subtypes of one.
+				const kept = own !== undefined && odfFilter(own) === behavior.filter ? own : undefined
 
 				return (
 					head +
-					attribute("smil:type", filter.type) +
-					attribute("smil:subtype", filter.subtype) +
-					attribute("smil:direction", filter.reverse ? "reverse" : undefined) +
+					(kept === undefined
+						? attribute("smil:type", filter.type) +
+							attribute("smil:subtype", filter.subtype) +
+							attribute("smil:direction", filter.reverse ? "reverse" : undefined)
+						: ["smil:type", "smil:subtype", "smil:direction"].map(key => attribute(key, kept.get(key))).join("")) +
 					attribute("smil:mode", behavior.transition === "out" ? "out" : undefined)
 				)
 			}
@@ -2197,15 +2630,12 @@ class OdfTimingWriter {
 
 		const source = this.sourceOf(node)
 		const before = source >= 0 ? this.pristine.get(source) : undefined
-		const held = source < 0 ? heldMarkup(node.ctn) : undefined
+		// (A page of another document has no use for it: a converted deck's is another format's.)
+		const held = source < 0 && this.heldFragment !== undefined ? heldMarkup(node.ctn) : undefined
 
 		// A node whose source a save took out, put back by an undo: written as its source was while that says the same.
 		if (held !== undefined && this.readsAs(held, node)) {
-			out.push(
-				this.fragment === undefined
-					? held
-					: inScope(held, this.fragment.namespaces.inScope(around < 0 ? this.fragment.document.documentElement() : around))
-			)
+			out.push(this.fragment === undefined ? held : inScope(held, this.scopeAt(around) ?? new Map()))
 
 			return
 		}
@@ -2230,10 +2660,12 @@ class OdfTimingWriter {
 						? "anim:iterate"
 						: "anim:par"
 		const fragment = this.fragment
-		const sameElement = source >= 0 && fragment !== undefined && fragment.name(source) === name
+		const origin = this.originOf(node)
+		const own = origin?.fragment.name(origin.node) === name ? origin : undefined
+		const sameElement = own !== undefined && source >= 0
 		let head = `<${name}${this.ctnAttributes(node)}`
 
-		if (node.kind === "behavior") head += this.behaviorAttributes(node.behavior)
+		if (node.kind === "behavior") head += this.behaviorAttributes(node.behavior, own?.fragment.attributes(own.node))
 
 		if (node.ctn.iterate !== undefined && node.kind !== "behavior") {
 			const iterate = node.ctn.iterate
@@ -2250,8 +2682,9 @@ class OdfTimingWriter {
 		}
 
 		head += this.unmodeled(
-			sameElement ? source : -1,
-			node.kind === "behavior" && !isMediaBehavior(node.behavior) && node.behavior.common.target.kind === "text"
+			own,
+			node.kind === "behavior" && !isMediaBehavior(node.behavior) && node.behavior.common.target.kind === "text",
+			around
 		)
 
 		// After-effects: in their master, after its children (a behaviour's beside it), and those of the click before.
@@ -2259,9 +2692,10 @@ class OdfTimingWriter {
 		const children = node.ctn.children
 		const after = [...(node.kind === "behavior" ? [] : subs), ...(this.placed.get(node) ?? [])]
 		// The source's own start tag when it says the same (its attribute order and quoting kept).
-		const open = sameElement ? (this.sourceHead(source, head) ?? head) : head
+		const open = own === undefined ? head : (this.sourceHead(own, head, around) ?? head)
+		const kept = this.keptChildren(own, node)
 
-		if (children.length === 0 && after.length === 0 && node.kind === "behavior") {
+		if (children.length === 0 && after.length === 0 && kept.size === 0 && node.kind === "behavior") {
 			out.push(typeof open === "string" ? `${open}/>` : concatBytes(open, encodeUtf8("/>")))
 
 			for (const sub of subs) this.afterEffect(sub, out, around)
@@ -2278,7 +2712,17 @@ class OdfTimingWriter {
 			}
 		}
 
-		for (const child of children) this.node(child, out, sameElement ? source : around)
+		appendAll(out, kept.get(-1) ?? [])
+
+		for (const child of children) {
+			// (Before writing it: a child with held markup of its own may then go by that.)
+			const place = own === undefined ? -1 : this.placeIn(own, child)
+
+			this.node(child, out, sameElement ? source : around)
+
+			if (place >= 0) appendAll(out, kept.get(place) ?? [])
+		}
+
 		for (const sub of after) this.afterEffect(sub, out, sameElement ? source : around)
 
 		out.push(`</${name}>`)

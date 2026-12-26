@@ -1533,10 +1533,30 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 			// ODF has no media bookmarks: each such effect starts on a click of its clip instead (anim/odf.ts).
 			for (let k = bookmarkTriggers(kept).length; k > 0; k--)
 				count(report.approximated, "animation triggered by a bookmark, started on click instead")
-			if (kept !== undefined)
-				timing = odpTimingMarkup({ fragment: undefined, shapes: slide.shapes, idPrefix: idPrefix(slide) }, kept, undefined)
+			if (kept !== undefined) {
+				const colors = flattener.colorContext(slide)
+
+				timing = odpTimingMarkup(
+					{
+						fragment: undefined,
+						shapes: slide.shapes,
+						idPrefix: idPrefix(slide),
+						colorHex: color => {
+							const resolved = srgb(color, colors)
+
+							if (resolved?.kind === "srgb") return resolved.rgb
+
+							count(report.omitted, "animation colour")
+
+							return undefined
+						}
+					},
+					kept,
+					undefined
+				)
 					.map(piece => (typeof piece === "string" ? piece : piece instanceof Uint8Array ? decodeUtf8(piece) : ""))
 					.join("")
+			}
 		}
 
 		if (transitionPar !== undefined)

@@ -21,6 +21,7 @@ const LITERALS: Readonly<Record<string, ConversionLossKind>> = {
 	"transparent cell fill": "fill",
 	"action hover": "action",
 	"animation of a shape not written": "animation",
+	"animation colour": "animation",
 	"mirrored group": "shape",
 	"picture fill": "fill",
 	picture: "picture",

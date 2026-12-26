@@ -4,6 +4,7 @@ import { Namespaces, encodeUtf8, parseXml } from "../../../xml/index"
 import { concatBytes } from "../../../xml/bytes"
 import { Fragment } from "../../read/context"
 import type { OdpEmitFamily } from "../emit"
+import { OdpStyles } from "../styles"
 
 // Held markup carries the declarations it reads with.
 function heldFragment(raw: Uint8Array): Fragment | undefined {
@@ -43,9 +44,11 @@ export const emitOdpTiming: OdpEmitFamily = {
 					fragment,
 					shapes: slide.shapes,
 					heldFragment,
+					sourceFragment: src => (context.styles instanceof OdpStyles ? context.styles.env.sourceFragment(src) : undefined),
 					...(context.targetIds === undefined ? {} : { ids: context.targetIds }),
 					...(context.paragraphIds === undefined ? {} : { paragraphIds: context.paragraphIds }),
-					...(context.newId === undefined ? {} : { newId: context.newId })
+					...(context.newId === undefined ? {} : { newId: context.newId }),
+					...(context.heldId === undefined ? {} : { heldId: context.heldId })
 				},
 				slide.timing,
 				pristine

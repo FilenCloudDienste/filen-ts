@@ -66,6 +66,8 @@ export interface OdpEmitContext {
 	readonly givenIds?: GivenIds
 	// An id no element of the document holds, `base` itself when it is free (a new page's: its timing's nodes).
 	readonly newId?: (base: string) => string
+	// The id an effect an undo put back goes by: the one its held markup has while nothing else of the document has it.
+	readonly heldId?: (id: string) => string
 	// Counts what the page is written as only an approximation of (a converted deck's report).
 	readonly approximated?: (what: string) => void
 	// A shape's outline where its props do not hold it (a converted deck's, from its source).

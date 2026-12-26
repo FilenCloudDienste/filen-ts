@@ -631,6 +631,8 @@ class Splicer {
 	private readonly fragments = new WeakMap<XmlDocument, Fragment>()
 	private readonly notesNames = new Map<string, string>()
 	private ids: Set<string> | undefined
+	// Those this save named an element with.
+	private readonly handed = new Set<string>()
 	// Those of the file alone.
 	private fileIds: ReadonlySet<string> | undefined
 	// Those shapes written from markup of their own took on the pages written so far (ownIds()).
@@ -1076,7 +1078,7 @@ class Splicer {
 		for (const id of pageIds) taken.add(id)
 
 		const named = odpNamedShapes(node)
-		const targeted = new Set(odpParagraphTargets(node.timing).map(({ shape, paragraph }) => odpParagraphKey(shape, paragraph)))
+		const targeted = new Set(odpParagraphTargets(node.timing, true).map(({ shape, paragraph }) => odpParagraphKey(shape, paragraph)))
 		// The id for an element with `own`, `was` the one its element on the page has; undefined: it keeps its own.
 		const chosen = (own: string, isNamed: boolean, was: () => string | undefined): string | undefined => {
 			const before = isNamed || taken.has(own) ? was() : undefined
@@ -1306,7 +1308,7 @@ class Splicer {
 			return name === undefined || page.taken.has(name) || this.ownTaken.has(name) ? undefined : name
 		}
 
-		for (const { shape: id, paragraph } of odpParagraphTargets(node.timing)) {
+		for (const { shape: id, paragraph, played } of odpParagraphTargets(node.timing, true)) {
 			const shape = shapeById(node.shapes, id)
 
 			if (shape === undefined || (shape.src !== undefined && shape.src.format !== "odp")) continue
@@ -1314,7 +1316,7 @@ class Splicer {
 			const onPage = shape.src === undefined || fragment.holds(shape.src)
 
 			if (shape.text?.paragraphs[paragraph] === undefined) {
-				if (onPage && !timed) continue
+				if (played === true || (onPage && !timed)) continue
 
 				return refused("malformed", `a paragraph target past the text of shape ${String(id)}`)
 			}
@@ -1353,6 +1355,29 @@ class Splicer {
 		return name
 	}
 
+	// The id of an effect an undo put back whose held markup has `id`: that one while no element of the content but the
+	// page's timing as it was (which the effect's is written over) has it, nor one this save named (the ids of held markup
+	// it reads count as held in `ids`: the effect's own among them).
+	private heldName(place: string, root: Uint8Array | undefined, id: string): string {
+		const key = `${place}:held:${id}`
+		const known = this.givenIds.get(key)
+
+		if (known !== undefined) return known
+
+		const ids = (this.ids ??= contentIds(this.parts.content.bytes))
+
+		this.fileIds ??= contentIds(this.parts.content.bytes)
+
+		const isFree = !this.handed.has(id) && (!this.fileIds.has(id) || (root !== undefined && contentIds(root).has(id)))
+		const name = isFree ? id : this.newId(id)
+
+		ids.add(name)
+		this.handed.add(name)
+		this.givenIds.set(key, name)
+
+		return name
+	}
+
 	// An id no element of the content holds: `base` when it is free, else `base` with a number.
 	newId(base?: string): string {
 		if (base === undefined) return this.freshId()
@@ -1363,6 +1388,7 @@ class Splicer {
 		for (let n = 2; ids.has(name); n++) name = `${base}_${String(n)}`
 
 		ids.add(name)
+		this.handed.add(name)
 
 		return name
 	}
@@ -1375,6 +1401,7 @@ class Splicer {
 
 			if (!ids.has(id)) {
 				ids.add(id)
+				this.handed.add(id)
 
 				return id
 			}
@@ -1394,7 +1421,10 @@ class Splicer {
 		transition = false,
 		par: string | undefined = undefined
 	): boolean | Refused {
-		const own = timingPieces(node, context)
+		const before = odpTimingRoot(fragment, page)
+		const place = `${fragment.part}:${String(fragment.offset)}:${String(fragment.epoch)}`
+		const heldId = (id: string): string => this.heldName(place, before < 0 ? undefined : fragment.document.raw(before), id)
+		const own = timingPieces(node, { ...context, heldId })
 
 		if (isRefused(own)) return own
 
@@ -1630,7 +1660,13 @@ class Splicer {
 			this.deck,
 			node,
 			name,
-			{ ...this.context, targetIds: own.shapes, paragraphIds: own.paragraphs, givenIds },
+			{
+				...this.context,
+				targetIds: own.shapes,
+				paragraphIds: own.paragraphs,
+				givenIds,
+				heldId: id => this.heldName(`new:${String(node.ref)}`, undefined, id)
+			},
 			base => this.newId(base),
 			shape => aspects.get(shape)
 		)

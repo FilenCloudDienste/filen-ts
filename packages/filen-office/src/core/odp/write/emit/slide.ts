@@ -233,7 +233,7 @@ export function newPage(
 			])
 		}
 
-		for (const { shape: id, paragraph } of odpParagraphTargets(node.timing)) {
+		for (const { shape: id, paragraph } of odpParagraphTargets(node.timing, true)) {
 			const target = newId(`id${String(id)}p${String(paragraph)}`)
 			const shape = shapeById(node.shapes, id)
 			const aspects = shape === undefined ? undefined : aspectsOf(shape)
@@ -252,7 +252,13 @@ export function newPage(
 		}
 	}
 
-	const context: OdpEmitContext = { ...given, targetIds, paragraphIds, givenIds, ...(newId === undefined ? {} : { newId }) }
+	const context: OdpEmitContext = {
+		...given,
+		targetIds,
+		paragraphIds,
+		givenIds,
+		...(newId === undefined ? {} : { newId })
+	}
 	const styles = context.styles as OdpStyles
 	// A page names a master page (§19.185 draw:master-page-name is required): its layout's, else the deck's first.
 	const master = masterPageName(deck, node, styles) ?? styles.sheet.masterOrder[0]
