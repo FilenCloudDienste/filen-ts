@@ -3,7 +3,7 @@ import { contrastRatio, duplicateTitles } from "../core/presentation/accessibili
 import { slideRef } from "../core/presentation/model"
 import { deckAccessibility } from "../dom/presentation/engine/accessibility"
 import { body, buildPptx, para, sp, THEME, tree, xfrm } from "./pptxFixtures"
-import { editHarness } from "./presentationEditFixtures"
+import { BROKEN_SLIDE, damagedDeck, editHarness } from "./presentationEditFixtures"
 
 // Check Accessibility: objects without alternative text, slides without a title or with another slide's title,
 // text hard to tell from what is behind it, and a title a screen reader does not read first.
@@ -184,6 +184,34 @@ describe("Check Accessibility", () => {
 			reason: "aborted"
 		})
 		harness.close()
+	})
+
+	it("checks the slides beside one that cannot be read, and refuses when none can be", async () => {
+		const harness = await editHarness(damagedDeck())
+		const report = await deckAccessibility(harness.context)
+
+		expect(report.issues.filter(issue => issue.kind === "duplicateTitle").map(issue => issue.index)).toEqual([0, 2])
+		expect(report.issues.every(issue => issue.index === 0 || issue.index === 2)).toBe(true)
+		expect(report.unreadable).toBe(true)
+		harness.close()
+
+		const unreadable = await editHarness(buildPptx({ slides: [BROKEN_SLIDE] }))
+
+		await expect(deckAccessibility(unreadable.context)).rejects.toMatchObject({ reason: "malformed" })
+		unreadable.close()
+	})
+
+	it("says that a slide was not checked when the others have no issues", async () => {
+		const clean = slide(title(2, "Fine"))
+		const harness = await editHarness(buildPptx({ slides: [clean, BROKEN_SLIDE] }))
+
+		expect(await deckAccessibility(harness.context)).toEqual({ issues: [], capped: false, unreadable: true })
+		harness.close()
+
+		const whole = await editHarness(buildPptx({ slides: [clean] }))
+
+		expect(await deckAccessibility(whole.context)).toEqual({ issues: [], capped: false })
+		whole.close()
 	})
 
 	it("measures contrast as WCAG does and finds titles alike in case and white space", () => {

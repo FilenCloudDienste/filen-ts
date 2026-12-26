@@ -354,6 +354,33 @@ describe("exporting as video and as a document", () => {
 		expect(text).not.toContain("Hidden")
 	})
 
+	it("writes no outline that lacks a slide it could not read, unless that slide is left out", async () => {
+		mocks.downloadBlob.mockReset()
+
+		const session = {
+			outlineText: () =>
+				Promise.resolve([
+					{
+						index: 0,
+						ref: 1,
+						revision: 1,
+						title: { id: 2, body: { paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "Shown", rPr: {} }] }] }, locked: false }
+					},
+					{ index: 1, ref: 2, revision: 0, unreadable: true }
+				])
+		}
+		const run = renderHook(() => usePresentationRtfExport(target(session))).result.current
+
+		run?.({ kind: "outline", leaveOut: new Set() })
+		await settle()
+		expect(mocks.downloadBlob).not.toHaveBeenCalled()
+		expect(mocks.toast.error).toHaveBeenCalledExactlyOnceWith(i18n.t("preview:previewPptxExportFailed"))
+
+		run?.({ kind: "outline", leaveOut: new Set([slideRef(2)]) })
+		await settle()
+		expect(mocks.downloadBlob).toHaveBeenCalledOnce()
+	})
+
 	it("asks the jobs worker for handouts", async () => {
 		mocks.runPresentationJob.mockResolvedValue({ kind: "done", bytes: 0, contentType: "application/rtf" })
 

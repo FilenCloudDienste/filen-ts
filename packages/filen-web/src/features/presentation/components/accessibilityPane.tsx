@@ -75,6 +75,8 @@ export function AccessibilityPane({
 	if (!pane.open || editor === undefined) return null
 
 	const report = pane.report
+	// Nothing found, with a slide the check could not read.
+	const unchecked = report?.unreadable === true && report.issues.length === 0
 	const close = (): void => {
 		store.setOpen(false)
 		onLeave()
@@ -172,12 +174,12 @@ export function AccessibilityPane({
 					<XIcon />
 				</TooltipIconButton>
 			</div>
-			{report === undefined ? (
+			{report === undefined || unchecked ? (
 				<p
 					role="status"
 					className="p-3 text-sm text-muted-foreground"
 				>
-					{t(pane.failed ? "previewPptxAccessibilityFailed" : "previewPptxAccessibilityLoading")}
+					{t(pane.failed || unchecked ? "previewPptxAccessibilityFailed" : "previewPptxAccessibilityLoading")}
 				</p>
 			) : report.issues.length === 0 ? (
 				<p

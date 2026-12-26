@@ -52,6 +52,8 @@ export interface AccessibilityReport {
 	readonly issues: readonly AccessibilityIssue[]
 	// More issues were found than a report holds.
 	readonly capped: boolean
+	// A slide could not be read, so its issues are not known.
+	readonly unreadable?: true
 }
 
 // Issues a report holds.

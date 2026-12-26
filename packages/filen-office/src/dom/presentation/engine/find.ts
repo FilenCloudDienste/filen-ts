@@ -25,20 +25,23 @@ import {
 	type SlideTexts
 } from "../protocol"
 import type { CallContext, EngineSession, FindCapability } from "../engine"
-import { holdSlide, useSlide } from "./residency"
+import { holdSlide } from "./residency"
 import { pptxParts } from "./open/pptx"
+import { SlideReads } from "./slideReads"
 import { restoredPart } from "./smartart"
 import { viewParts, type ViewParts } from "./view"
 
 // Find across the deck, slide by slide in deck order. Per match, PRESENTATION_FIND_INTS ints: the slide's index in the
 // deck, the shape's id, the paragraph, the match's start and end in that paragraph's find text (core edit/find.ts),
-// and FIND_IN_* flags (FIND_LOCKED: the shape is locked, so the match is never replaced). Within a slide: its shapes back to front, groups entered in place; then its notes body (flag
+// and FIND_IN_* flags (FIND_LOCKED: the shape is locked, or of a kind whose text cannot be edited, so the match is
+// never replaced). Within a slide: its shapes back to front, groups entered in place; then its notes body (flag
 // FIND_IN_NOTES, the shape id is the notes body's, the slide index is the slide's: a text.replace target names the
 // slide's ref with `notes: true`). In a table (FIND_IN_TABLE) the paragraph counts the table's paragraphs across its
 // cells in row-major order (edit/find.ts tableParagraph turns it into a cell). In SmartArt (FIND_IN_SMARTART) the
 // shape is the diagram's frame and the paragraph is the index of the text-bearing point (node and assistant points in
-// data order); its find text is the point's paragraphs joined by "\n". Slides are parsed as they are reached, and the
-// search yields to the scheduler between slides once its slice is used.
+// data order); its find text is the point's paragraphs joined by "\n". Slides are parsed as they are reached, those that
+// cannot be read passed over (slideReads.ts), and the search yields to the scheduler between slides once its slice is
+// used.
 
 const ALL_SCOPES: ReadonlySet<NonNullable<FindOptions["scope"]>[number]> = new Set(["slides", "notes", "tables", "smartart"])
 
@@ -154,8 +157,10 @@ async function searchShapes(search: Search, shapes: readonly ShapeNode[], slide:
 		const frame = shape.frame
 		// A locked shape's matches are found and flagged: no edit may replace them.
 		const locked = shape.lock === undefined ? 0 : FIND_LOCKED
+		// The text ops edit the body of an sp only (an ODP connector, line or measure has a label too).
+		const bodyFlags = shape.kind === "sp" ? locked : FIND_LOCKED
 
-		if (shape.text !== undefined && search.scopes.has("slides") && !searchBody(search, shape.text, slide, shape.id, locked))
+		if (shape.text !== undefined && search.scopes.has("slides") && !searchBody(search, shape.text, slide, shape.id, bodyFlags))
 			return false
 
 		if (frame?.kind === "table" && search.scopes.has("tables")) {
@@ -184,21 +189,6 @@ async function searchShapes(search: Search, shapes: readonly ShapeNode[], slide:
 	return true
 }
 
-// A slide as find reads it: parsed when reached, the least recently used beyond the session's budget let go of.
-// The caller holds `ref` (holdSlide) until it has read the slide's notes.
-async function slideNode(
-	session: EngineSession,
-	parts: ViewParts | undefined,
-	ref: SlideRef,
-	clock: SliceClock
-): Promise<SlideNode | undefined> {
-	const node = session.deck.nodes.get(ref) ?? (parts === undefined ? undefined : await parts.slide(ref, clock))
-
-	if (node !== undefined) useSlide(session, ref)
-
-	return node
-}
-
 export async function findInDeck(context: CallContext, query: string, options: FindOptions = {}): Promise<Int32Array> {
 	const matcher = matcherOf({ query, ...options })
 	const limit = Math.max(0, Math.trunc(options.limit ?? PRESENTATION_FIND_LIMIT))
@@ -216,6 +206,7 @@ export async function findInDeck(context: CallContext, query: string, options: F
 		clock: sliceClock(context.slicing),
 		diagrams: new Map()
 	}
+	const reads = new SlideReads(context.session, search.parts)
 
 	// The slide list is read again after each pause: an edit in between may have added or removed slides.
 	for (let index = 0; index < deck.slides.length; index++) {
@@ -230,11 +221,13 @@ export async function findInDeck(context: CallContext, query: string, options: F
 		const release = holdSlide(context.session, ref)
 
 		try {
-			if (!(await searchSlide(search, deck, await slideNode(context.session, search.parts, ref, search.clock), index))) break
+			if (!(await searchSlide(search, deck, await reads.node(ref, search.clock), index))) break
 		} finally {
 			release()
 		}
 	}
+
+	reads.settle()
 
 	return results.finish()
 }
@@ -267,7 +260,7 @@ async function diagramLines(
 }
 
 // The text of slides `from` to `to` (deck indices), cut at `maxChars`: read as find reads them (a slide parsed as it is
-// reached, never an edit state), yielding between slides once the slice is used.
+// reached, never an edit state), yielding between slides once the slice is used. One that cannot be read is marked.
 export async function textOfSlides(context: CallContext, from: number, to: number, maxChars: number): Promise<SlideTexts> {
 	const deck = context.session.deck
 	const walk = {
@@ -276,7 +269,8 @@ export async function textOfSlides(context: CallContext, from: number, to: numbe
 		clock: sliceClock(context.slicing),
 		diagrams: new Map<string, readonly string[]>()
 	}
-	const slides: { index: number; text: string; notes: string }[] = []
+	const reads = new SlideReads(context.session, walk.parts)
+	const slides: SlideTexts["slides"][number][] = []
 	let room = Math.max(0, Math.trunc(maxChars))
 
 	for (let index = Math.max(0, from); index <= to && index < deck.slides.length; index++) {
@@ -293,7 +287,7 @@ export async function textOfSlides(context: CallContext, from: number, to: numbe
 		let fullNotes = ""
 
 		try {
-			const node = await slideNode(context.session, walk.parts, ref, walk.clock)
+			const node = await reads.node(ref, walk.clock)
 
 			if (node !== undefined) {
 				lines = []
@@ -307,7 +301,10 @@ export async function textOfSlides(context: CallContext, from: number, to: numbe
 			release()
 		}
 
-		if (lines === undefined) continue
+		if (lines === undefined) {
+			slides.push({ index, text: "", notes: "", unreadable: true })
+			continue
+		}
 
 		const fullText = lines.join("\n")
 		const text = cut(fullText, room)
@@ -322,6 +319,8 @@ export async function textOfSlides(context: CallContext, from: number, to: numbe
 		if (text.length < fullText.length || notes.length < fullNotes.length) return { slides, truncated: true }
 	}
 
+	reads.settle()
+
 	return { slides, truncated: false }
 }
 
@@ -331,10 +330,11 @@ function outlinePlaceholder(shape: ShapeNode | undefined): OutlinePlaceholder | 
 
 // Every slide's title and body placeholder (core edit/commands/outlineText.ts), read as find reads slides. A slide still
 // parsed at the revision `known` gives for it answers `unchanged`, unread, as does one `known` names that the session
-// let go of: only a slide no edit touched is let go of (residency.ts), and it parses again as it was read.
+// let go of: only a slide no edit touched is let go of (residency.ts), and it parses again as it was read. One that
+// cannot be read is marked.
 export async function outlineOfSlides(context: CallContext, known?: ReadonlyMap<SlideRef, number>): Promise<OutlineSlideText[]> {
 	const deck = context.session.deck
-	const parts = viewParts(deck)
+	const reads = new SlideReads(context.session, viewParts(deck))
 	const releases = pptxParts(deck) !== undefined
 	const clock = sliceClock(context.slicing)
 	const out: OutlineSlideText[] = []
@@ -347,13 +347,17 @@ export async function outlineOfSlides(context: CallContext, known?: ReadonlyMap<
 		const held = known?.get(ref)
 
 		if (held !== undefined && (parsed === undefined ? releases : parsed.revision === held)) {
+			reads.answered = true
 			out.push({ index, ref, revision: held, unchanged: true })
 			continue
 		}
 
-		const node = await slideNode(context.session, parts, ref, clock)
+		const node = await reads.node(ref, clock)
 
-		if (node === undefined) continue
+		if (node === undefined) {
+			out.push({ index, ref, revision: 0, unreadable: true })
+			continue
+		}
 
 		const title = outlinePlaceholder(outlineTitleShape(node.shapes))
 		const body = outlinePlaceholder(outlineBodyShape(node.shapes))
@@ -366,6 +370,8 @@ export async function outlineOfSlides(context: CallContext, known?: ReadonlyMap<
 			...(body === undefined ? {} : { body })
 		})
 	}
+
+	reads.settle()
 
 	return out
 }

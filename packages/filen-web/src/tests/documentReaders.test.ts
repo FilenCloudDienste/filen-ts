@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
+import { splitDocumentText } from "@filen/shared/assistant"
 import { LINE_INTS } from "@filen/office/core/text"
 import type { DocxDocument } from "@filen/office/react/docx"
 import type { SheetSessionApi } from "@filen/office/core/sheet"
@@ -210,6 +211,27 @@ describe("the slides reader", () => {
 			truncated: false
 		})
 		expect(text).toHaveBeenCalledWith(1, 2, 500)
+	})
+
+	it("keeps a unit for each slide that cannot be read, so the others keep their numbers", async () => {
+		const text = () =>
+			Promise.resolve({
+				slides: [
+					{ index: 1, text: "Second", notes: "" },
+					{ index: 2, text: "", notes: "", unreadable: true as const },
+					{ index: 3, text: "Fourth", notes: "" },
+					{ index: 4, text: "", notes: "", unreadable: true as const }
+				],
+				truncated: false
+			})
+		const read = await slidesDocumentReader({ text }, 5).text({ from: 2, to: 5 }, signal(), 500)
+
+		expect(splitDocumentText(read, 2)).toEqual([
+			{ unit: 2, label: "slide 2", text: "Second" },
+			{ unit: 3, label: "slide 3", text: "(This slide could not be read.)" },
+			{ unit: 4, label: "slide 4", text: "Fourth" },
+			{ unit: 5, label: "slide 5", text: "(This slide could not be read.)" }
+		])
 	})
 })
 

@@ -54,6 +54,8 @@ interface FakeEngine {
 	outlineFails: boolean
 	// Slide 1's title placeholder holds no text body.
 	outlineEmptyTitle: boolean
+	// The slide an outline read answers as unreadable.
+	outlineUnreadable?: number | undefined
 	disposed: number
 }
 
@@ -221,6 +223,7 @@ vi.mock("@/features/presentation/lib/presentationEngine", () => ({
 					index: ref - 1,
 					ref,
 					revision: 0,
+					...(ref === engine.outlineUnreadable ? { unreadable: true } : {}),
 					title: {
 						id: 2,
 						body:
@@ -445,6 +448,7 @@ afterEach(() => {
 	engine.outlineLate = false
 	engine.outlineFails = false
 	engine.outlineEmptyTitle = false
+	engine.outlineUnreadable = undefined
 	engine.disposed = 0
 	settings.autosave = true
 	setOfficeViewSettings(DEFAULT_OFFICE_VIEW_SETTINGS)
@@ -1637,6 +1641,17 @@ describe("presentation editor views", () => {
 
 		expect(await screen.findByText("The slides' text could not be read.")).toBeTruthy()
 		expect(screen.queryByText("Reading the slides…")).toBeNull()
+	})
+
+	it("leaves a slide that cannot be read out of the outline, the others keeping their numbers", async () => {
+		engine.outlineUnreadable = 2
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		expect(await screen.findByRole("textbox", { name: "Slide 1 title" })).toBeTruthy()
+		expect(screen.getByRole("textbox", { name: "Slide 3 title" })).toBeTruthy()
+		expect(within(screen.getByRole("list", { name: "Outline" })).getAllByRole("listitem")).toHaveLength(2)
 	})
 
 	it("shows the outline read-only in a deck that can only be viewed", async () => {

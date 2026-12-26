@@ -10,12 +10,15 @@ import {
 	tableParagraph,
 	type FindQuery
 } from "../core/presentation/edit/find"
-import type { Paragraph, ShapeNode, SourceRef, TextBody } from "../core/presentation/model"
+import { PresentationError, type Paragraph, type ShapeNode, type SourceRef, type TextBody } from "../core/presentation/model"
 import { sessionEdits } from "../dom/presentation/engine/edit"
 import { findInDeck } from "../dom/presentation/engine/find"
+import { pptxParts } from "../dom/presentation/engine/open/pptx"
 import { FIND_IN_NOTES, FIND_IN_TABLE, FIND_LOCKED, PRESENTATION_FIND_INTS } from "../dom/presentation/protocol"
+import { odpBytes, page, plainText } from "./odpFixtures"
+import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
-import { editHarness, shapeById, type EditHarness } from "./presentationEditFixtures"
+import { BROKEN_SLIDE, damagedDeck, editHarness, shapeById, type EditHarness } from "./presentationEditFixtures"
 import { differingParts, partsOf, saveEdits, text } from "./pptxWriteFixtures"
 
 // Find and replace over text bodies: matching (case, whole words, never across a break, a field or kept content),
@@ -221,6 +224,84 @@ describe("presentation find in a deck", () => {
 
 		expect(found[0]).toEqual([0, 2, 0, 3, 8, FIND_LOCKED])
 		expect(found.slice(1).every(row => ((row[5] ?? 0) & FIND_LOCKED) === 0)).toBe(true)
+		h.close()
+	})
+
+	it.each(["draw:connector", "draw:line", "draw:measure"])("flags a %s's label as not replaceable, and the rest replaces", async name => {
+		const cell = (content: string): string => `<table:table-cell><text:p>${content}</text:p></table:table-cell>`
+		const d = await driveSession(
+			odpBytes({
+				body: page(
+					'<draw:frame svg:x="1cm" svg:y="1cm" svg:width="5cm" svg:height="2cm"><draw:text-box><text:p>apple box</text:p></draw:text-box></draw:frame>' +
+						`<${name} svg:x1="1cm" svg:y1="5cm" svg:x2="6cm" svg:y2="5cm"><text:p>apple</text:p></${name}>` +
+						`<draw:frame svg:x="1cm" svg:y="8cm" svg:width="5cm" svg:height="2cm"><table:table><table:table-column/><table:table-row>${cell("apple cell")}</table:table-row></table:table></draw:frame>`
+				)
+			})
+		)
+		const slide = d.session.deck.slides[0]
+
+		if (slide === undefined) throw new Error("no slide")
+
+		const found = rows(await findInDeck(d.context, "apple"))
+		const shapes = d.session.deck.nodes.get(slide)?.shapes ?? []
+
+		expect(found.map(row => row[5])).toEqual([0, FIND_LOCKED, FIND_IN_TABLE])
+
+		const targets = found.filter(row => ((row[5] ?? 0) & FIND_LOCKED) === 0).map(row => ({ target: { slide, id: row[1] ?? 0 } }))
+
+		expect(await d.command({ family: "text", kind: "replace", query: "apple", replacement: "pear", targets })).toMatchObject({
+			ok: true
+		})
+		expect(shapes.slice(0, 2).map(shape => plainText(shape))).toEqual(["pear box", "apple"])
+	})
+
+	it("searches the slides beside one that cannot be read, each at its own index", async () => {
+		const h = await editHarness(damagedDeck())
+
+		expect(rows(await findInDeck(h.context, "apple"))).toEqual([
+			[0, 2, 0, 0, 5, 0],
+			[2, 2, 0, 0, 5, 0],
+			[2, 3, 0, 0, 5, FIND_IN_NOTES]
+		])
+		expect(await findInDeck(h.context, "nowhere")).toHaveLength(0)
+		h.close()
+	})
+
+	it("refuses a deck with no slide it can read", async () => {
+		const h = await editHarness(buildPptx({ slides: [BROKEN_SLIDE, BROKEN_SLIDE] }))
+
+		await expect(findInDeck(h.context, "apple")).rejects.toMatchObject({ reason: "malformed" })
+		h.close()
+	})
+
+	it.each([new PresentationError("aborted"), new PresentationError("stale"), new PresentationError("closed"), new Error("offline")])(
+		"passes on a slide's read that failed for another reason (%s)",
+		async failure => {
+			const h = await editHarness(damagedDeck())
+			const parts = pptxParts(h.session.deck)
+
+			if (parts === undefined) throw new Error("no parts")
+
+			const read = parts.slide.bind(parts)
+
+			parts.slide = (ref, slicing) => (ref === h.session.deck.slides[2] ? Promise.reject(failure) : read(ref, slicing))
+
+			await expect(findInDeck(h.context, "apple")).rejects.toBe(failure)
+			h.close()
+		}
+	)
+
+	it("stops once aborted past a slide that cannot be read", async () => {
+		const h = await editHarness(damagedDeck())
+		let checks = 0
+		const signal = {
+			get aborted() {
+				return ++checks > 2
+			},
+			onAbort: () => undefined
+		}
+
+		await expect(findInDeck({ ...h.context, signal }, "apple")).rejects.toMatchObject({ reason: "aborted" })
 		h.close()
 	})
 })

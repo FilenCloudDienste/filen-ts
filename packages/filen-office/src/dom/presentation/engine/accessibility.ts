@@ -13,13 +13,13 @@ import { DeckTally } from "../../../core/presentation/budget"
 import { PresentationError, type Deck, type SlideRef } from "../../../core/presentation/model"
 import type { AccessibilityCapability, CallContext } from "../engine"
 import { pptxParts } from "./open/pptx"
-import { useSlide } from "./residency"
+import { SlideReads } from "./slideReads"
 import { viewParts } from "./view"
 
 // Check Accessibility over the whole deck (core/presentation/accessibility.ts), slide by slide in deck order, parsing
-// the slides not parsed yet as find does and yielding to the scheduler between slides once its slice is used. A shape's
-// fill is read from its source markup (a pptx part as opened or last saved); one it cannot read leaves its text's
-// contrast unchecked.
+// the slides not parsed yet as find does (one that cannot be read is passed over and the report says so, slideReads.ts)
+// and yielding to the scheduler between slides once its slice is used. A shape's fill is read from its source markup (a
+// pptx part as opened or last saved); one it cannot read leaves its text's contrast unchecked.
 
 function readingOf(deck: Deck): AccessibilityReading {
 	const parts = viewParts(deck)
@@ -59,35 +59,37 @@ function readingOf(deck: Deck): AccessibilityReading {
 
 export async function deckAccessibility(context: CallContext): Promise<AccessibilityReport> {
 	const deck = context.session.deck
-	const parts = viewParts(deck)
+	const reads = new SlideReads(context.session, viewParts(deck))
 	const reading = readingOf(deck)
 	const clock = sliceClock(context.slicing)
 	const issues: AccessibilityIssue[] = []
 	const titles: { slide: SlideRef; index: number; title: string }[] = []
+	const report = (): AccessibilityReport => ({
+		issues: issues.length > MAX_ACCESSIBILITY_ISSUES ? issues.slice(0, MAX_ACCESSIBILITY_ISSUES) : issues,
+		capped: issues.length > MAX_ACCESSIBILITY_ISSUES,
+		...(reads.refused ? { unreadable: true } : {})
+	})
 
 	for (const [index, ref] of deck.slides.entries()) {
 		if (context.signal.aborted) throw new PresentationError("aborted", "accessibility")
 		if (clock.due) await clock.pause()
 
-		const node = deck.nodes.get(ref) ?? (parts === undefined ? undefined : await parts.slide(ref, clock))
+		const node = await reads.node(ref, clock)
 
 		if (node === undefined) continue
-
-		useSlide(context.session, ref)
 
 		const slide = slideAccessibility(deck, node, index, reading)
 
 		issues.push(...slide.issues)
 
 		if (slide.title !== undefined) titles.push({ slide: ref, index, title: slide.title })
-		if (issues.length > MAX_ACCESSIBILITY_ISSUES) return { issues: issues.slice(0, MAX_ACCESSIBILITY_ISSUES), capped: true }
+		if (issues.length > MAX_ACCESSIBILITY_ISSUES) return report()
 	}
 
+	reads.settle()
 	issues.push(...duplicateTitles(titles))
 
-	return issues.length > MAX_ACCESSIBILITY_ISSUES
-		? { issues: issues.slice(0, MAX_ACCESSIBILITY_ISSUES), capped: true }
-		: { issues, capped: false }
+	return report()
 }
 
 export const accessibilityCapability: AccessibilityCapability = {

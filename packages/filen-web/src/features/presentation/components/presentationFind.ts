@@ -28,10 +28,10 @@ import { useLatestRef } from "@/lib/useLatestRef"
 // found again when the deck changes (once typing pauses, and before a step or a replace), which moves no view and
 // keeps the match the bar stands on. Replace sends the open
 // body's pending text, then one command: a text.replace (slide shapes, notes, table cells) and a smartart.replace per
-// diagram, batched when there are both (one undo step); the shell reports its refusal. A match in a locked shape
-// (FIND_LOCKED) is found but neither opened nor replaced: Replace all leaves those shapes out and says how many matches
-// it skipped, Replace on one says it cannot. Replace all over more matches than a find lists refuses (its targets would
-// be partial).
+// diagram, batched when there are both (one undo step); the shell reports its refusal. A match in a locked shape,
+// or one of a kind whose text cannot be edited (FIND_LOCKED), is found but neither opened nor replaced: Replace all
+// leaves those shapes out and says how many matches it skipped, Replace on one says it cannot. Replace all over more
+// matches than a find lists refuses (its targets would be partial).
 
 export interface PresentationFindEditor {
 	readonly text: TextEditing
@@ -118,7 +118,7 @@ export function replaceable(match: FindMatch): boolean {
 }
 
 // Replace-all targets: one per shape (notes bodies apart); slide shapes, notes and tables in a text.replace, each
-// SmartArt diagram in a smartart.replace of its own. Matches in locked shapes are no target: `skipped` counts them,
+// SmartArt diagram in a smartart.replace of its own. Matches flagged FIND_LOCKED are no target: `skipped` counts them,
 // `replaced` the others.
 export function replaceTargets(
 	matches: Int32Array,
@@ -427,7 +427,7 @@ export function usePresentationFind(input: PresentationFindInput): DocxFindContr
 		shell.selection.show(slide)
 		shell.selection.set([match.shape])
 
-		// A locked shape's text does not open: the worker would refuse it.
+		// Text that cannot be edited does not open: the worker would refuse it.
 		if ((match.flags & (FIND_IN_TABLE | FIND_IN_SMARTART | FIND_LOCKED)) !== 0) return
 
 		const shape = { slide, id: match.shape }

@@ -16,7 +16,8 @@ import { useLatestRef } from "@/lib/useLatestRef"
 // lines selected, and Shift+Enter breaks a line inside its paragraph. A field's edit goes in as one step when it is
 // left (Enter in a title goes on to the body), the view closes, or a save, an undo or a redo starts. Focusing a slide's
 // text shows that slide. The slides' text is read once as the view opens and again after each change, only the slides
-// changed since being read anew; a change while a read runs aborts it for the next.
+// changed since being read anew; a change while a read runs aborts it for the next. A slide that cannot be read has no
+// place in it.
 
 // The slides' outline as last read, by deck index, kept with the revisions it was read at; "failed" when no read has
 // answered and the last one failed.
@@ -47,7 +48,7 @@ function useOutlineText(deck: PresentationDocument, store: PresentationStore): r
 				for (const slide of answer) {
 					const full = slide.unchanged === true ? held.current.get(slide.ref) : slide
 
-					if (full === undefined) continue
+					if (full === undefined || full.unreadable === true) continue
 
 					const placed = full.index === slide.index ? full : { ...full, index: slide.index }
 

@@ -1,5 +1,6 @@
 import { toast } from "sonner"
 import { outlineRtf, type SlideRef } from "@filen/office/core/presentation"
+import { PresentationCallError } from "@filen/office/dom/presentation"
 import { exportToast, type PresentationExportTarget } from "@/features/presentation/hooks/usePresentationPdfExport"
 import { blobSink, runPresentationJob } from "@/features/presentation/lib/presentationJobs"
 import { usePreviewDownloadable } from "@/features/preview/lib/accessMode"
@@ -34,6 +35,10 @@ async function exportRtf(target: PresentationExportTarget, choice: RtfExportChoi
 			signal.throwIfAborted()
 
 			const kept = choice.leaveOut.size === 0 ? slides : slides.filter(slide => !choice.leaveOut.has(slide.ref))
+
+			// Never a document that silently lacks a slide.
+			if (kept.some(slide => slide.unreadable === true)) throw new PresentationCallError("malformed", "outlineText")
+
 			const chunks = outlineRtf(kept.map(slide => ({ title: slide.title?.body, body: slide.body?.body })))
 
 			downloadBlob(name, new Blob(chunks as Uint8Array<ArrayBuffer>[], { type: RTF }))

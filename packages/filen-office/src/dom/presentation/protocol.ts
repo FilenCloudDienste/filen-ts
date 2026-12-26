@@ -253,7 +253,8 @@ export const PRESENTATION_FIND_LIMIT = 10_000
 // Slides' text for a reader (the assistant), by index in the deck: each slide's shapes (tables cell by cell, groups
 // entered, SmartArt points) a line per paragraph, and its speaker notes.
 export interface SlideTexts {
-	readonly slides: readonly { readonly index: number; readonly text: string; readonly notes: string }[]
+	// `unreadable`: the slide could not be read (its text and notes are empty).
+	readonly slides: readonly { readonly index: number; readonly text: string; readonly notes: string; readonly unreadable?: true }[]
 	// Cut at the characters asked for: the last slide's text (or notes) ends early and the slides after it are left out.
 	readonly truncated: boolean
 }
@@ -268,12 +269,13 @@ export interface OutlinePlaceholder {
 }
 
 // A slide of the Outline view, by index in the deck. `unchanged`: the slide is still at the revision the caller knew,
-// and its placeholders are left out.
+// and its placeholders are left out. `unreadable`: the slide could not be read (its revision is 0, naming no reading).
 export interface OutlineSlideText {
 	readonly index: number
 	readonly ref: SlideRef
 	readonly revision: number
 	readonly unchanged?: true
+	readonly unreadable?: true
 	readonly title?: OutlinePlaceholder
 	readonly body?: OutlinePlaceholder
 }
@@ -319,7 +321,8 @@ export const PRESENTATION_FIND_INTS = 6
 export const FIND_IN_NOTES = 1
 export const FIND_IN_TABLE = 2
 export const FIND_IN_SMARTART = 4
-// The match is in a shape no edit may change (ShapeNode.lock): found, never replaced.
+// The match is in a shape no edit may change (ShapeNode.lock), or of a kind whose text cannot be edited: found, never
+// replaced.
 export const FIND_LOCKED = 8
 
 // A media stream registered on the port: its size and type, and whether ranges can be served.
@@ -455,14 +458,14 @@ export interface PresentationSessionApi {
 	// deck and the history as they were before it, its discarded redo branch back, no redo step left. Refused "stale"
 	// otherwise (anything done, undone or redone since). The notes pane's notes started and left with nothing typed.
 	retract(revision: number): Promise<CommandResult>
-	// PRESENTATION_FIND_INTS per match.
+	// PRESENTATION_FIND_INTS per match. A slide that cannot be read is passed over; refused when none can be.
 	find(query: string, options?: FindOptions): Promise<Int32Array>
 	// The text of slides `from` to `to` (indices in the deck, inclusive), at most `maxChars` characters of it. Reads
-	// slides as find does: no edit state starts.
+	// slides as find does: no edit state starts. A slide that cannot be read is marked; refused when none can be.
 	text(from: number, to: number, maxChars: number): Promise<SlideTexts>
 	// Every slide's title and body placeholder for the Outline view, read as find reads slides. `known`: the slide
 	// revisions the caller holds; a slide still parsed at that revision, or let go of since (no edit touched it), answers
-	// `unchanged`.
+	// `unchanged`, one that cannot be read `unreadable`; refused when none can be.
 	outlineText(known?: ReadonlyMap<SlideRef, number>): Promise<readonly OutlineSlideText[]>
 	media(part: string, port: PortLike): Promise<PortStreamMeta | MediaRefusal>
 	// Registers a medium for media.insert (InsertedMedia without poster or duration: the page probes those).

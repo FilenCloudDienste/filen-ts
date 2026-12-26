@@ -141,6 +141,18 @@ export function editDeck(): Uint8Array {
 	return buildPptx(editDeckOptions())
 }
 
+export const BROKEN_SLIDE = { shapes: "<p:sp><p:broken></p:sp>" }
+export const DEEP_SLIDE = { shapes: "<p:grpSp>".repeat(2000) + "</p:grpSp>".repeat(2000) }
+
+// Four slides, the second one's markup broken and the fourth one's nested too deeply; the others share a title.
+export function damagedDeck(): Uint8Array {
+	const readable = (text: string) => ({
+		shapes: sp(2, "Title 1", 'type="title"', "", body(para("Apple"))) + sp(3, "Content 2", 'idx="1"', "", body(para(text)))
+	})
+
+	return buildPptx({ slides: [readable("First"), BROKEN_SLIDE, { ...readable("Last"), notes: para("apple notes") }, DEEP_SLIDE] })
+}
+
 export function shapeById(shapes: readonly ShapeNode[], id: number): ShapeNode | undefined {
 	for (const shape of shapes) {
 		if (shape.id === id) return shape

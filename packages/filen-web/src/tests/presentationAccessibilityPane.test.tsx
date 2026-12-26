@@ -154,6 +154,13 @@ describe("the Accessibility pane", () => {
 		expect(await screen.findByText(/No accessibility issues found/u)).toBeTruthy()
 	})
 
+	it("does not say so when a slide could not be read", async () => {
+		mount({ issues: [], capped: false, unreadable: true })
+
+		expect(await screen.findByText("The presentation could not be checked.")).toBeTruthy()
+		expect(screen.queryByText(/No accessibility issues found/u)).toBeNull()
+	})
+
 	it("checks again once a burst of edits settles, and not while closed", async () => {
 		vi.useFakeTimers()
 
