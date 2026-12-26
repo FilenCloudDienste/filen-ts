@@ -642,9 +642,11 @@ describe("page break preview", () => {
 		const query = vi.spyOn(model.session, "query")
 		const reads = (): number => query.mock.calls.filter(([name]) => name === "print.settings").length
 		const shown = new Set<PageBreakLines | null>()
+		// (The one it has now: the sheet's own may still change once, which is read anew.)
+		const { layout } = model.getSnapshot()
 		const view = renderHook(
 			({ edits }) => {
-				const lines = usePageBreaks(model, 0, model.getSnapshot().layout, edits, true)
+				const lines = usePageBreaks(model, 0, layout, edits, true)
 
 				useEffect(() => {
 					shown.add(lines)
