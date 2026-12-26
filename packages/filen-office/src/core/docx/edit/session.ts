@@ -1252,6 +1252,20 @@ export class DocxEditorSession {
 		return this.dirty(this.current.doc)
 	}
 
+	// The document the user's edit `tr` would leave (nothing changes); undefined when it would be refused.
+	tried(tr: Transaction): Node | undefined {
+		// A tracked edit takes change ids: the next real one takes them again.
+		const ids = this.context.ids.saved()
+
+		try {
+			const result = this.current.applyTransaction(this.transformer === undefined ? tr : this.transformer(tr, this))
+
+			return result.transactions.length === 0 ? undefined : result.state.doc
+		} finally {
+			this.context.ids.restore(ids)
+		}
+	}
+
 	// ---- internals --------------------------------------------------------------------------------------
 
 	// Runs a keystroke through the transformers and plugins and drops it: the code a first edit runs is compiled
@@ -1264,15 +1278,7 @@ export class DocxEditorSession {
 
 		if (at === null) return
 
-		const tr = state.tr.setSelection(at).insertText("a")
-		// A tracked keystroke takes a change id: the next real one takes it again.
-		const ids = this.context.ids.saved()
-
-		try {
-			state.applyTransaction(this.transformer === undefined ? tr : this.transformer(tr, this))
-		} finally {
-			this.context.ids.restore(ids)
-		}
+		this.tried(state.tr.setSelection(at).insertText("a"))
 
 		indexOriginals(this.story)
 	}

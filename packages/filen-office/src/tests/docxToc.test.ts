@@ -10,7 +10,7 @@ import { sessionBookmarks } from "../core/docx/fields/bookmarks"
 import { parseFieldCode } from "../core/docx/fields/evaluate"
 import { tocOptions, tocRegions } from "../core/docx/fields/toc"
 import { PagedGeometry } from "../core/docx/paged/geometry"
-import { isDeleted, markable } from "../core/docx/review/track"
+import { flushComposition, isDeleted, markable } from "../core/docx/review/track"
 import { NUMBERING_PART, STYLES_PART } from "./docxEditFixtures"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { pagedEditor, savedDigest, pageDigest, settleAll } from "./pagedFixtures"
@@ -505,6 +505,403 @@ describe("tables of contents", () => {
 				"2.1\tBeta two",
 				"3.\tGamma three"
 			])
+		})
+	})
+
+	describe("inserted at another one", () => {
+		const TABLE =
+			p("Before") +
+			'<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" </w:instrText></w:r>' +
+			'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>One</w:t></w:r></w:p>' +
+			'<w:p><w:r><w:t>Two</w:t></w:r></w:p><w:p><w:r><w:t>Three</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>' +
+			p("After") +
+			heading(1, "Results")
+		const COMMANDS: readonly DocxEditorCommand[] = [
+			{ type: "toc.insert", levels: 3, hyperlinks: true },
+			{ type: "toc.insertFigures", label: "Figure", hyperlinks: true }
+		]
+
+		function lockedIn(doc: ProseMirrorNode): number {
+			let count = 0
+
+			doc.descendants(node => {
+				if (node.type === nodes.locked_block) count++
+
+				return !node.isLeaf
+			})
+
+			return count
+		}
+
+		// Selects from offset `start` of the text `from` to offset `end` of the text `to`.
+		function select(editor: PagedEditor, from: string, start: number, to = from, end = start): void {
+			const session = editor.session
+			const doc = session.state.doc
+
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(doc, find(doc, from) + start, find(doc, to) + end)))
+		}
+
+		it("is refused within its entries, and where the selection would take a part of it", async () => {
+			for (const source of ["file", "inserted"])
+				for (const [tracking, from, start, to, end] of [
+					[false, "One", 0, "One", 0],
+					[false, "One", 2, "One", 2],
+					[false, "Two", 0, "Two", 0],
+					[true, "Two", 1, "Two", 1],
+					[false, "Three", 5, "Three", 5],
+					[false, "One", 1, "Three", 2],
+					[true, "One", 1, "Two", 3],
+					[false, "Before", 3, "Two", 2],
+					[true, "Before", 3, "Two", 2],
+					[false, "Two", 0, "After", 5],
+					[true, "Two", 0, "After", 2]
+				] as const) {
+					let opened = await open(spec(TABLE))
+
+					if (source === "inserted") {
+						const headings = p("Before") + ["One", "Two", "Three"].map(text => heading(1, text)).join("") + p("After")
+
+						opened = await open(spec(headings))
+						select(opened.editor, "Before", 6)
+						expect(await opened.editor.execute(COMMANDS[0] as DocxEditorCommand)).toBe(true)
+						await settleAll(opened.editor)
+					}
+
+					const { editor, context } = opened
+
+					context.review.tracking = tracking
+					context.identity.author = "Ann Lee"
+					select(editor, from, start, to, end)
+
+					const doc = editor.session.state.doc
+
+					for (const command of COMMANDS) {
+						expect(editor.canExecute(command.type)).toBe(false)
+						expect(await editor.execute(command)).toBe(false)
+					}
+
+					expect(editor.session.state.doc).toBe(doc)
+				}
+		})
+
+		it("is refused when the caret got into the entries while the pages were laid out", async () => {
+			const { editor } = await open(spec(TABLE))
+
+			select(editor, "Before", 2)
+
+			const doc = editor.session.state.doc
+			const inserted = editor.execute(COMMANDS[0] as DocxEditorCommand)
+
+			select(editor, "Two", 1)
+			expect(await inserted).toBe(false)
+			expect(editor.session.state.doc).toBe(doc)
+		})
+
+		it("goes before it, after it, or in place of it, and saves", async () => {
+			for (const tracking of [false, true])
+				for (const [from, start, to, end, tables] of [
+					["Before", 6, "Before", 6, 2],
+					["Before", 3, "Before", 3, 2],
+					// Before its first paragraph's begin, and after its end.
+					["One", -3, "One", -3, 2],
+					["Three", 6, "Three", 6, 2],
+					["After", 0, "After", 0, 2],
+					["After", 2, "After", 2, 2],
+					// Its paragraphs whole, its end with a part of its entries, and from a paragraph's start into it.
+					["One", -3, "After", 0, 1],
+					["Two", 1, "After", 2, 1],
+					["Before", 0, "Two", 2, 1]
+				] as const)
+					for (const command of COMMANDS) {
+						const opened = await open(spec(TABLE))
+						const { editor, context } = opened
+
+						context.review.tracking = tracking
+						context.identity.author = "Ann Lee"
+						select(editor, from, start, to, end)
+						expect(editor.canExecute(command.type)).toBe(true)
+						expect(await editor.execute(command)).toBe(true)
+						await settleAll(editor)
+						expect(tocRegions(editor.session)).toHaveLength(tables)
+
+						const reopened = (await open(await save(opened))).editor.session
+
+						expect(tocRegions(reopened)).toHaveLength(tables)
+						expect(lockedIn(reopened.state.doc)).toBe(0)
+					}
+		})
+
+		it("goes in or is refused by what is left when the selection leaves a content control or a cell", async () => {
+			const control = (content: string): string =>
+				`<w:sdt><w:sdtPr><w:id w:val="7"/></w:sdtPr><w:sdtContent>${content}</w:sdtContent></w:sdt>`
+			const cell = (content: string): string =>
+				`<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tcPr/>${content}</w:tc></w:tr></w:tbl>`
+			const toc = TABLE.slice(p("Before").length, TABLE.indexOf(p("After")))
+			const rest = p("After") + heading(1, "Results")
+			const cover = p("Cover") + p("Title")
+
+			for (const holds of [control, cell])
+				for (const [body, tracking, from, to, end, allowed] of [
+					// From another container's last paragraph to an entry's start: the new table goes before it.
+					[holds(cover) + toc + rest, true, "Title", "Two", 0, true],
+					[holds(cover) + toc + rest, false, "Title", "Two", 0, true],
+					// From an entry's start to the end of another container's first paragraph.
+					[toc + holds(cover) + rest, false, "Two", "Cover", 5, true],
+					// Out of the container of the table.
+					[p("Before") + holds(toc) + rest, true, "Two", "After", 0, false],
+					[p("Before") + holds(toc) + rest, false, "Two", "After", 0, false],
+					[p("Before") + holds(toc) + rest, true, "Before", "Two", 0, false]
+				] as const) {
+					const opened = await open(spec(body))
+					const { editor, context } = opened
+					const command = COMMANDS[0] as DocxEditorCommand
+					const doc = editor.session.state.doc
+
+					context.review.tracking = tracking
+					context.identity.author = "Ann Lee"
+					select(editor, from, 0, to, end)
+					expect(editor.canExecute(command.type)).toBe(allowed)
+					expect(await editor.execute(command)).toBe(allowed)
+
+					if (!allowed) {
+						expect(editor.session.state.doc).toBe(doc)
+
+						continue
+					}
+
+					await settleAll(editor)
+
+					const reopened = (await open(await save(opened))).editor.session
+
+					expect(tocRegions(reopened)).toHaveLength(1)
+					expect(reopened.state.doc.textContent).toContain("Results")
+					expect(lockedIn(reopened.state.doc)).toBe(0)
+				}
+		})
+
+		it("is refused from one table into another in a container of its own", async () => {
+			const control = (content: string): string =>
+				`<w:sdt><w:sdtPr><w:id w:val="7"/></w:sdtPr><w:sdtContent>${content}</w:sdtContent></w:sdt>`
+			const toc = TABLE.slice(p("Before").length, TABLE.indexOf(p("After")))
+			const figures = toc.replace("Two", "Second")
+
+			for (const body of [control(toc) + figures, toc + control(figures)])
+				for (const tracking of [false, true]) {
+					const { editor, context } = await open(spec(body + p("After") + heading(1, "Results")))
+					const doc = editor.session.state.doc
+
+					context.review.tracking = tracking
+					context.identity.author = "Ann Lee"
+					select(editor, "Two", 0, "Second", 0)
+
+					expect(editor.canExecute("toc.insert")).toBe(false)
+					expect(await editor.execute(COMMANDS[0] as DocxEditorCommand)).toBe(false)
+					expect(editor.session.state.doc).toBe(doc)
+				}
+		})
+
+		it("leaves text composed in an entry to be recorded when asked meanwhile", async () => {
+			const opened = await open(spec(TABLE))
+			const { editor, context } = opened
+			const { session } = editor
+
+			context.review.tracking = true
+			context.identity.author = "Ann Lee"
+			select(editor, "Two", 1)
+
+			const at = session.state.selection.from
+
+			for (const [k, text] of ["x", "y"].entries()) {
+				session.dispatch(session.state.tr.insertText(text, at + k).setMeta("composition", 1))
+				expect(editor.canExecute("toc.insert")).toBe(false)
+			}
+
+			expect(flushComposition(session)).toBe(true)
+
+			const inserted: string[] = []
+
+			session.state.doc.descendants(node => {
+				if (node.isText && node.marks.some(mark => mark.type.name === "insertion")) inserted.push(node.text ?? "")
+			})
+
+			expect(inserted).toEqual(["xy"])
+		})
+
+		it("is refused in the entries of the only table when the file has it recorded deleted", async () => {
+			const deleted = (content: string): string =>
+				`<w:p><w:del w:id="9" w:author="A" w:date="2024-01-01T00:00:00Z">${content}</w:del></w:p>`
+			const char = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`
+			const text = (value: string): string => `<w:r><w:delText>${value}</w:delText></w:r>`
+			const code = '<w:r><w:delInstrText xml:space="preserve"> TOC \\o "1-3" </w:delInstrText></w:r>'
+			const { editor } = await open(
+				spec(
+					p("Before") +
+						deleted(char("begin") + code + char("separate") + text("One")) +
+						deleted(text("Two")) +
+						deleted(text("Three") + char("end")) +
+						heading(1, "Results")
+				)
+			)
+
+			expect(tocRegions(editor.session)).toHaveLength(0)
+
+			for (const [word, offset, allowed] of [
+				["Two", 0, false],
+				["One", 3, false],
+				["Results", 0, true]
+			] as const) {
+				select(editor, word, offset)
+				await settleAll(editor)
+				expect(editor.canExecute("toc.insert")).toBe(allowed)
+			}
+		})
+
+		it("is refused among the entries of one recorded deleted, whose paragraphs split after the deleted text", async () => {
+			for (const [text, offset, allowed] of [
+				["One", 1, false],
+				["Two", 0, false],
+				["Three", 2, true]
+			] as const) {
+				const opened = await open(spec(TABLE))
+				const { editor, context } = opened
+				const session = editor.session
+
+				context.review.tracking = true
+				context.identity.author = "Ann Lee"
+				session.dispatch(session.state.tr.delete(find(session.state.doc, "One") - 3, find(session.state.doc, "Three") + 6))
+				context.review.tracking = false
+				expect(tocRegions(session)).toHaveLength(0)
+				select(editor, text, offset)
+				expect(await editor.execute(COMMANDS[0] as DocxEditorCommand)).toBe(allowed)
+				await settleAll(editor)
+
+				const reopened = (await open(await save(opened))).editor.session
+
+				expect(tocRegions(reopened)).toHaveLength(allowed ? 1 : 0)
+				expect(lockedIn(reopened.state.doc)).toBe(0)
+			}
+		})
+
+		it("goes after field characters without a whole table, and saves", async () => {
+			const char = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`
+			const text = (value: string): string => `<w:r><w:t>${value}</w:t></w:r>`
+			const begin = `${char("begin")}<w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" </w:instrText></w:r>${char("separate")}`
+			const unclosed = `<w:p>${begin}${text("Open")}</w:p>${p("Next")}`
+			const stray = `<w:p>${text("Or")}${char("separate")}${text("ph")}</w:p>`
+			const endDeleted = TABLE.replace(
+				char("end"),
+				`<w:del w:id="9" w:author="A" w:date="2024-01-01T00:00:00Z">${char("end")}</w:del>`
+			)
+
+			for (const [body, tables, selections] of [
+				// A table without its end, alone and after a whole one.
+				[
+					unclosed + TABLE,
+					1,
+					[
+						["Open", 1, "Open", 1],
+						["Next", 2, "Next", 2],
+						["Next", 0, "Before", 3],
+						["After", 2, "Results", 3]
+					]
+				],
+				[
+					TABLE + unclosed,
+					1,
+					[
+						["Open", 0, "Open", 0],
+						["Next", 1, "Next", 3]
+					]
+				],
+				// A separate character of no field, before and after a whole table.
+				[
+					stray + TABLE,
+					1,
+					[
+						["ph", 1, "ph", 1],
+						["Before", 2, "Before", 4]
+					]
+				],
+				[
+					TABLE + stray + p("Last"),
+					1,
+					[
+						["ph", 1, "ph", 1],
+						["Last", 0, "Last", 4]
+					]
+				],
+				// The end alone recorded deleted.
+				[
+					endDeleted,
+					1,
+					[
+						["After", 1, "After", 1],
+						["After", 1, "After", 3],
+						["Results", 0, "Results", 2]
+					]
+				]
+			] as const)
+				for (const [from, start, to, end] of selections)
+					for (const command of COMMANDS) {
+						const opened = await open(spec(body))
+						const editor = opened.editor
+
+						expect(tocRegions(editor.session)).toHaveLength(tables)
+						select(editor, from, start, to, end)
+						expect(editor.canExecute(command.type)).toBe(true)
+						expect(await editor.execute(command)).toBe(true)
+						await settleAll(editor)
+
+						const reopened = (await open(await save(opened))).editor.session
+
+						expect(tocRegions(reopened)).toHaveLength(tables + 1)
+						expect(lockedIn(reopened.state.doc)).toBe(0)
+					}
+		})
+
+		it("is refused in the entries around a paragraph kept locked, and replaces them with the table's begin", async () => {
+			// An entry whose field shares its last run with text.
+			const locked =
+				'<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _Toc1 </w:instrText>' +
+				'<w:fldChar w:fldCharType="separate"/><w:t>3</w:t><w:fldChar w:fldCharType="end"/><w:t>x</w:t></w:r></w:p>'
+			const body = TABLE.replace("<w:p><w:r><w:t>Three", `${locked}<w:p><w:r><w:t>Three`)
+			const command = COMMANDS[0] as DocxEditorCommand
+
+			for (const [text, offset] of [
+				["One", 1],
+				["Two", 0],
+				["Three", 2]
+			] as const) {
+				const { editor } = await open(spec(body))
+
+				expect(lockedIn(editor.session.state.doc)).toBe(1)
+				select(editor, text, offset)
+				expect(editor.canExecute(command.type)).toBe(false)
+				expect(await editor.execute(command)).toBe(false)
+			}
+
+			const opened = await open(spec(body))
+
+			select(opened.editor, "Before", 2, "One", 1)
+			expect(await opened.editor.execute(command)).toBe(true)
+			await settleAll(opened.editor)
+
+			const reopened = (await open(await save(opened))).editor.session
+
+			expect(tocRegions(reopened)).toHaveLength(1)
+			expect(lockedIn(reopened.state.doc)).toBe(1)
+		})
+
+		it("lets an index go into its entries, which is one field", async () => {
+			const opened = await open(spec(TABLE))
+
+			select(opened.editor, "Two", 1)
+			expect(await opened.editor.execute({ type: "index.insert" })).toBe(true)
+
+			const reopened = (await open(await save(opened))).editor.session
+
+			expect(tocRegions(reopened)).toHaveLength(1)
+			expect(lockedIn(reopened.state.doc)).toBe(0)
 		})
 	})
 

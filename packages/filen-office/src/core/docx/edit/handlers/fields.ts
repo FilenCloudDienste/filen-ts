@@ -1,5 +1,5 @@
 import { closeHistory } from "prosemirror-history"
-import { Fragment, Slice, type Node } from "prosemirror-model"
+import { Fragment, Slice, type Node, type ResolvedPos } from "prosemirror-model"
 import { NodeSelection, type EditorState, type Transaction } from "prosemirror-state"
 import {
 	addBookmark,
@@ -42,7 +42,7 @@ import {
 	type TocRegion
 } from "../../fields/toc"
 import { FieldKind, fieldInfo, shownFieldText } from "../../layout/fields"
-import { Item } from "../../model/index"
+import { FieldCharType, Item, type StoryPart } from "../../model/index"
 import type { PagedEditor } from "../../paged/editor"
 import { isDeleted, revisionStamp, type RevisionStamp } from "../../review/track"
 import { AttrChanges } from "../attrs"
@@ -209,6 +209,196 @@ function fieldsToSwitch(session: DocxEditorSession): { readonly fields: Node[]; 
 // Update Table stays offered in a story a table was inserted into.
 function hasToc(session: DocxEditorSession): boolean {
 	return mayHoldToc(session) || onToc(session.state)
+}
+
+// The field characters of a paragraph kept locked whose field is not in it whole, in order.
+function spanningChars(part: StoryPart, locked: Node): string[] {
+	const from = locked.attrs["src"] as number
+	const out: string[] = []
+
+	if (from < 0) return out
+
+	const to = part.end(from)
+
+	for (let item = from; item < to; item++) {
+		if (part.kinds[item] !== Item.FieldChar) continue
+
+		const type = part.fieldCharType(item)
+		const field = part.fieldOf(item)
+		const end = part.fields.end[field] ?? -1
+
+		if (field >= 0 && (part.fields.begin[field] ?? -1) >= from && end >= 0 && end < to) continue
+
+		out.push(type === FieldCharType.Begin ? "begin" : type === FieldCharType.End ? "end" : "separate")
+	}
+
+	return out
+}
+
+// Calls `visit` with the kinds of the field characters before or after `$pos` (in a paragraph), nearest first, in its
+// paragraph and its siblings that way, until it returns true. A table of contents built as paragraphs holds paragraphs
+// alone, some of the file's maybe kept locked.
+function eachFieldChar($pos: ResolvedPos, step: -1 | 1, part: StoryPart, visit: (kind: string) => boolean): void {
+	const container = $pos.node(-1)
+	let index = $pos.index(-1)
+	let block: Node | null = $pos.parent
+	let child = step < 0 ? $pos.index() - 1 : $pos.index()
+
+	while (block !== null) {
+		if (block.type === nodes.paragraph) {
+			for (; child >= 0 && child < block.childCount; child += step) {
+				const node = block.child(child)
+
+				if (node.type === nodes.field_char && visit(node.attrs["kind"] as string)) return
+			}
+		} else if (block.type === nodes.locked_block && block.attrs["kind"] === "paragraph") {
+			const kinds = spanningChars(part, block)
+
+			for (const kind of step < 0 ? kinds.reverse() : kinds) if (visit(kind)) return
+		} else return
+
+		block = container.maybeChild((index += step))
+		child = step < 0 ? (block?.childCount ?? 0) - 1 : 0
+	}
+}
+
+// Whether `$pos` (in a paragraph) is within a table of contents built as paragraphs, one recorded deleted too. Not after
+// a field character of an incomplete one (without its begin or end).
+function inToc($pos: ResolvedPos, part: StoryPart): boolean {
+	let depth = 0
+
+	eachFieldChar($pos, -1, part, kind => {
+		if (kind === "begin") depth = 1
+
+		return kind === "begin" || kind === "end"
+	})
+
+	if (depth === 0) return false
+
+	eachFieldChar($pos, 1, part, kind => {
+		if (kind === "begin") depth++
+		else if (kind === "end") depth--
+
+		return depth === 0
+	})
+
+	return depth === 0
+}
+
+// The kind of the last field character of `node` before offset `end` that begins or ends a field, in any container.
+function lastBound(node: Node, end: number, part: StoryPart): string | undefined {
+	let offset = node.content.size
+
+	for (let index = node.childCount - 1; index >= 0; index--) {
+		const child = node.child(index)
+		let kind: string | undefined
+
+		offset -= child.nodeSize
+
+		if (offset >= end) continue
+		if (child.type === nodes.field_char) kind = child.attrs["kind"] as string
+		else if (child.type === nodes.locked_block) kind = spanningChars(part, child).findLast(held => held !== "separate")
+		else if (!child.isLeaf) kind = lastBound(child, end - offset - 1, part)
+		if (kind === "begin" || kind === "end") return kind
+	}
+
+	return undefined
+}
+
+// Where the first node in `parent` that `matches` is, in document order, from the start of its content, or -1. (Unlike
+// descendants, it goes no further: a table is most often at the start of a long document.)
+function findNode(parent: Node, matches: (node: Node) => boolean): number {
+	let offset = 0
+
+	for (let index = 0; index < parent.childCount; index++) {
+		const child = parent.child(index)
+
+		if (matches(child)) return offset
+
+		const inside = child.isLeaf ? -1 : findNode(child, matches)
+
+		if (inside >= 0) return offset + 1 + inside
+
+		offset += child.nodeSize
+	}
+
+	return -1
+}
+
+// Whether inserting at a state's selection cuts a table of contents (see cutsToc), as tried last: both commands ask at
+// every change of the selection.
+const tries = new WeakMap<EditorState, { readonly tracking: boolean; readonly cuts: boolean }>()
+
+// Whether a table of contents inserted at the selection would go into the entries of another, which read back as locked
+// blocks, or be lost with one the selection takes a part of. Tried where the selection starts or ends in one: whether it
+// goes before or after the other one, or replaces it, depends on tracking and on what holds the two ends.
+function cutsToc(session: DocxEditorSession): boolean {
+	const { state, context } = session
+
+	// (The part has fields, but no table, where one is recorded deleted.)
+	if (session.story.part.fields.count === 0 && !mayHoldToc(session) && !onToc(state, true)) return false
+
+	const tracking = context.review.tracking
+	const known = tries.get(state)
+
+	if (known?.tracking === tracking) return known.cuts
+
+	const cuts = triesCutting(session)
+
+	if (cuts !== undefined) tries.set(state, { tracking, cuts })
+
+	return cuts === true
+}
+
+// Tries the insertion (nothing changes). Undefined when it would be refused (no author to track it for).
+function triesCutting(session: DocxEditorSession): boolean | undefined {
+	const state = session.state
+	const part = session.story.part
+	const { $from, $to, empty } = state.selection
+
+	const within = inToc($from, part)
+
+	if (!within && (empty || !inToc($to, part))) return false
+	// What goes in at a caret among the text of its entries is between its begin and end as the caret is: not tried. (Beside
+	// its field characters, or text recorded deleted, a table may lose some of them with the split.)
+	const beside = empty ? [$from.nodeBefore, $from.nodeAfter].filter(node => node !== null) : []
+
+	if (beside.length > 0 && beside.every(node => node.type !== nodes.field_char && !isDeleted(node)))
+		return updateStamp(session) === null ? undefined : true
+
+	const tr = state.tr
+
+	if (!empty) tr.deleteSelection()
+
+	const at = insertionPoint(tr)
+
+	if (at === undefined) return false
+
+	const begin = nodes.field_char.create({ kind: "begin", instruction: "TOC" })
+
+	tr.insert(at, [
+		nodes.paragraph.create(null, [
+			begin,
+			nodes.field_char.create({ kind: "instruction", instruction: "TOC" }),
+			nodes.field_char.create({ kind: "separate" })
+		]),
+		nodes.paragraph.create(null, nodes.field_char.create({ kind: "end" }))
+	])
+
+	const doc = session.tried(tr)
+
+	if (doc === undefined) return undefined
+
+	const found = findNode(doc, node => node.attrs === begin.attrs)
+
+	if (found < 0) return true
+
+	// (Also behind the start of one whose end the selection took with it, or left in another container.)
+	return (
+		inToc(doc.resolve(found), part) ||
+		(within && lastBound(doc, found, part) === "begin") ||
+		!inToc(doc.resolve(found + begin.nodeSize), part)
+	)
 }
 
 // Applies `tr` to `session` as part of the undo step `joined` began, when nothing changed the document since.
@@ -581,7 +771,7 @@ async function insertToc(editor: PagedEditor, instruction: string): Promise<bool
 
 	await editor.whenSettled()
 
-	if (session.readOnly || editor.session !== session || !inParagraph(session.state)) return false
+	if (session.readOnly || editor.session !== session || !inParagraph(session.state) || cutsToc(session)) return false
 
 	return (await placeToc(editor, session, instruction, undefined, undefined)) !== undefined
 }
@@ -798,6 +988,9 @@ function unlinkFields(editor: PagedEditor): boolean {
 }
 
 const insertable = (context: DocumentCommandContext): boolean => writable(context) && inParagraph(context.session.state)
+// A table of contents lists the body's headings, or captions.
+const tocInsertable = (context: DocumentCommandContext): boolean =>
+	insertable(context) && !context.editor.suspended && context.session === context.editor.body.session && !cutsToc(context.session)
 // Updates read the laid-out pages and wait for layout to catch up: none while paged layout is suspended (another
 // surface shows the document), where they would wait until it resumes.
 const updatable = (context: DocumentCommandContext): boolean => writable(context) && !context.editor.suspended
@@ -851,11 +1044,11 @@ const document: DocumentHandlers = {
 		run: context => unlinkFields(context.editor)
 	},
 	"toc.insert": {
-		enabled: context => insertable(context) && !context.editor.suspended && context.session === context.editor.body.session,
+		enabled: tocInsertable,
 		run: (context, command) => insertToc(context.editor, tocInstruction(command.levels, command.hyperlinks))
 	},
 	"toc.insertFigures": {
-		enabled: context => insertable(context) && !context.editor.suspended && context.session === context.editor.body.session,
+		enabled: tocInsertable,
 		run: (context, command) => insertToc(context.editor, figuresInstruction(command.label, command.hyperlinks))
 	},
 	// Word's default index: a heading per letter. Its entries are the body's: inserted there alone.
