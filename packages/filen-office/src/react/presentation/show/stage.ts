@@ -49,6 +49,8 @@ export interface ShowMediaMount {
 
 export interface ShowSoundHandle {
 	stop(): void
+	// Its slide was left: one that plays goes on, one not started yet stays silent (unless it loops).
+	leave?(): void
 }
 
 // What the click targets do (the player wires them).

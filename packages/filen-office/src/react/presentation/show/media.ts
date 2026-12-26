@@ -70,6 +70,8 @@ const AUDIO_BAR_BOX_PX = 120
 // the lowest 75 px or so of the picture, on a lower box its middle too: the press that should pause it would be lost.
 const VIDEO_BAR_BOX_PX = 180
 const BOOKMARK_SLACK_MS = 250
+// How long after its slide entered a transition sound that had to be prepared still starts.
+const SOUND_LATE_MS = 2000
 const BOX_STYLE = "position:absolute;inset:0;width:100%;height:100%"
 const VIDEO_STYLE = `${BOX_STYLE};object-fit:contain;background:transparent`
 // Play Full Screen (p:video fullScrn): over the whole slide, letterboxed on black.
@@ -111,6 +113,55 @@ function fitsBar(layer: SlideLayer, kind: SlideMediaInfo["kind"]): boolean {
 	const { width, height } = layer.drawing
 
 	return kind === "video" ? height >= VIDEO_BAR_BOX_PX : width >= AUDIO_BAR_BOX_PX && height >= AUDIO_BAR_BOX_PX
+}
+
+// Follows a medium's preparation until it is ready or ended without the medium (one of the two is told, once). Answers
+// what leaves it early; undefined when it is over already, or the page tells no preparation.
+function followPreparation(
+	streams: ShowMediaStreams,
+	media: SlideMediaInfo,
+	events: { progress?(progress: number): void; ready(): void; stopped(): void }
+): (() => void) | undefined {
+	// It may be over before the subscription is returned.
+	const state: { over: boolean; unsubscribe?: () => void } = { over: false }
+	const leave = (): void => {
+		state.over = true
+		state.unsubscribe?.()
+		delete state.unsubscribe
+	}
+	const unsubscribe = streams.prepared?.(
+		media,
+		progress => {
+			if (state.over) return
+
+			if (progress < 1) {
+				events.progress?.(progress)
+
+				return
+			}
+
+			leave()
+			events.ready()
+		},
+		() => {
+			if (state.over) return
+
+			leave()
+			events.stopped()
+		}
+	)
+
+	if (unsubscribe === undefined) return undefined
+
+	if (state.over) {
+		unsubscribe()
+
+		return undefined
+	}
+
+	state.unsubscribe = unsubscribe
+
+	return leave
 }
 
 // One mounted medium.
@@ -565,43 +616,25 @@ class MountedMedia implements ShowMediaHandle {
 	// Follows the preparation: its progress on the chip, and the play asked for once it is done. One that ended without
 	// the medium says so and leaves it to the next play to ask again.
 	private watchPreparation(): void {
-		if (this.preparing !== undefined || this.streams.prepared === undefined) return
+		if (this.preparing !== undefined) return
 
-		// It may be over before the subscription is returned.
-		let over = false
-		const end = (): void => {
-			over = true
-			this.preparing?.()
-			this.preparing = undefined
-		}
-		const unsubscribe = this.streams.prepared(
-			this.media,
-			progress => {
-				if (this.released || over) return
+		this.preparing = followPreparation(this.streams, this.media, {
+			progress: progress => {
+				const label = this.options.labels.preparingProgress
 
-				if (progress < 1) {
-					const label = this.options.labels.preparingProgress
-
-					this.say(label === undefined ? this.options.labels.preparing : label(Math.floor(progress * 100)))
-
-					return
-				}
-
-				end()
+				this.say(label === undefined ? this.options.labels.preparing : label(Math.floor(progress * 100)))
+			},
+			ready: () => {
+				this.preparing = undefined
 				void this.apply()
 			},
-			() => {
-				if (this.released || over) return
-
-				end()
+			stopped: () => {
+				this.preparing = undefined
 				this.wanted = { playing: false }
 				this.say(this.options.labels.unavailable)
 				this.status("unavailable")
 			}
-		)
-
-		if (over) unsubscribe()
-		else this.preparing = unsubscribe
+		})
 	}
 
 	// A network error on a stream that played: the service worker may have dropped its registration while idle, so
@@ -721,17 +754,25 @@ export function showMediaMount(streams: ShowMediaStreams, options: ShowMediaOpti
 }
 
 // A transition sound: an <audio> element off the page over the medium's stream (the same range path as a medium on a
-// slide), let go when it ends (unless looped) or is stopped. One that cannot be streamed stays silent.
+// slide), let go when it ends (unless looped) or is stopped. One still being prepared is asked for once more when it is
+// ready, and started if its transition is not long over (a loop plays on over the next slides, so it still starts). One
+// that cannot be streamed stays silent.
 function transitionSound(
 	streams: ShowMediaStreams,
 	session: PresentationSessionApi,
 	sound: { readonly part: string; readonly loop: boolean }
 ): ShowSoundHandle {
+	const media: SlideMediaInfo = { kind: "audio", part: sound.part, contentType: "audio/wav" }
+	const asked = performance.now()
 	let stopped = false
 	let element: HTMLAudioElement | undefined
 	let stream: { release(): void } | undefined
+	// Leaves the preparation while it is waited for.
+	let preparing: (() => void) | undefined
 	const stop = (): void => {
 		stopped = true
+		preparing?.()
+		preparing = undefined
 
 		// Off the page nothing else pauses it: a pause lost while a loop seeks back to 0 would leave it playing.
 		if (element !== undefined) {
@@ -744,8 +785,26 @@ function transitionSound(
 		element = undefined
 	}
 
-	void streams.url(session, { kind: "audio", part: sound.part, contentType: "audio/wav" }).then(result => {
-		if (result.kind !== "url") return
+	const start = async (waited: boolean): Promise<void> => {
+		const result = await streams.url(session, media)
+
+		if (result.kind !== "url") {
+			if (result.reason !== "preparing" || waited || stopped) return
+
+			preparing = followPreparation(streams, media, {
+				ready: () => {
+					preparing = undefined
+
+					if (sound.loop || performance.now() - asked <= SOUND_LATE_MS) void start(true)
+				},
+				stopped: () => {
+					preparing = undefined
+				}
+			})
+
+			return
+		}
+
 		if (stopped) {
 			result.release()
 
@@ -760,7 +819,14 @@ function transitionSound(
 		audio.src = result.url
 		audio.addEventListener("ended", stop, { once: true })
 		void audio.play().catch(() => undefined)
-	})
+	}
 
-	return { stop }
+	void start(false)
+
+	return {
+		stop,
+		leave: () => {
+			if (element === undefined && !sound.loop) stop()
+		}
+	}
 }

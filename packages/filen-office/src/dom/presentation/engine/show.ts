@@ -67,6 +67,7 @@ import type { CallContext, EngineSession, ShowCapability } from "../engine"
 import type { BitmapLike, LayerPlan, ShowLayer } from "../protocol"
 import { packAtlas } from "../../../core/anim/morph"
 import { MAX_CANVAS_SIDE, presentationRealm, type RasterCanvas } from "../services"
+import { prepareSlideMedia } from "../media"
 import { awayFrom, decodeSlidePictures, paintLayerEffects, paintLayerText, paintSlideCanvas, reflectionMatrix } from "../thumbs"
 import { parsedForStamp, sessionPictures, thumbStampOf } from "./thumbs"
 import { readPart, renderSlideFor, viewParts } from "./view"
@@ -725,6 +726,10 @@ async function slideRender(context: CallContext, ref: SlideRef): Promise<{ reado
 	if (!session.deck.slides.includes(ref)) throw new PresentationError("notFound", "slide")
 
 	const parsed = await parsedForStamp(parts, ref, context.slicing)
+
+	// A show reaches slides the editor never rendered: their deflated media start preparing here.
+	prepareSlideMedia(session, ref)
+
 	const held = renders.get(session)
 	const key = (node: SlideNode): string => `${String(session.deck.revision)}:${thumbStampOf(session.deck, node)}`
 	const before = key(parsed)

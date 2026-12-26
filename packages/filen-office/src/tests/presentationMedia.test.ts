@@ -6,8 +6,11 @@ import { crc32, ZipArchive, bytesSource } from "@filen/office/core/opc"
 import { mediaPlayback } from "../core/presentation/edit/apply/media"
 import type { FileLike, InsertedMedia } from "../core/presentation/edit/ops"
 import type { ShapeNode, SlideRef } from "../core/presentation/model"
-import type { CallSignal, EngineSession, MediaPortServer, Task } from "../dom/presentation/engine"
+import type { CallContext, CallSignal, EngineSession, MediaPortServer, Task } from "../dom/presentation/engine"
+import { findInDeck } from "../dom/presentation/engine/find"
 import { mediaCapability } from "../dom/presentation/engine/media"
+import { RESIDENT_SLIDES } from "../dom/presentation/engine/residency"
+import { showCapability } from "../dom/presentation/engine/show"
 import { viewCapability } from "../dom/presentation/engine/view"
 import { indexesOver } from "../dom/presentation/media"
 import type { MediaRefusal, PortLike, PortStreamMeta, PresentationEvent } from "../dom/presentation/protocol"
@@ -16,7 +19,9 @@ import { fixedHuffman } from "./fixedHuffman"
 import { editHarness, type EditHarness } from "./presentationEditFixtures"
 import { body, buildPptx, para, sp } from "./pptxFixtures"
 import { image } from "./presentationObjectsFixtures"
+import { odpBytes } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
+import { ODP_DECK } from "./odpWriteFixtures"
 import { danglingReferences, partsOf, text } from "./pptxWriteFixtures"
 import { buildZip } from "./zipBuilder"
 
@@ -48,8 +53,8 @@ const VIDEO_PIC = (id: number, video: string, media: string, poster: string): st
 const VIDEO = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video"
 const MEDIA = "http://schemas.microsoft.com/office/2007/relationships/media"
 
-// One slide with a video (its bytes as given) and a picture beside it.
-function videoDeck(video: Uint8Array, contentType = "video/mp4"): Uint8Array {
+// A slide with a video (its bytes as given) and a picture beside it, the first of `slides`.
+function videoDeck(video: Uint8Array, slides = 1): Uint8Array {
 	return buildPptx({
 		slides: [
 			{
@@ -59,10 +64,11 @@ function videoDeck(video: Uint8Array, contentType = "video/mp4"): Uint8Array {
 					["rId11", MEDIA, "../media/media1.mp4"],
 					["rId12", "image", "../media/image1.png"]
 				]
-			}
+			},
+			...Array.from({ length: slides - 1 }, () => ({ shapes: sp(2, "Title 1", 'type="title"', "", body(para("No media"))) }))
 		],
 		parts: {
-			"ppt/media/media1.mp4": { data: video, type: contentType },
+			"ppt/media/media1.mp4": { data: video, type: "video/mp4" },
 			"ppt/media/image1.png": { data: image().bytes, type: "image/png" }
 		}
 	})
@@ -81,23 +87,27 @@ interface Served {
 	readonly read: (start: number, end: number, signal: CallSignal) => Promise<Uint8Array>
 }
 
-interface MediaHarness {
-	readonly h: EditHarness
+interface SessionMedia {
 	readonly session: EngineSession
 	readonly served: Served[]
 	readonly tasks: Task[]
 	readonly events: PresentationEvent[]
+	readonly context: CallContext
 	media(part: string): Promise<PortStreamMeta | MediaRefusal>
 	register(file: FileLike): Promise<InsertedMedia | MediaRefusal>
 	runTasks(): Promise<void>
+}
+
+interface MediaHarness extends SessionMedia {
+	readonly h: EditHarness
 }
 
 const PORT: PortLike = { postMessage: () => undefined, close: () => undefined }
 const SIGNAL: CallSignal = { aborted: false, onAbort: () => undefined }
 const SLICING = { pause: () => Promise.resolve(), sliceMs: 8, now: () => Date.now() }
 
-async function mediaHarness(bytes: Uint8Array): Promise<MediaHarness> {
-	const h = await editHarness(bytes)
+// The media of a session whose background tasks run when asked to.
+function mediaOf(opened: Pick<EditHarness, "session" | "context">): SessionMedia {
 	const served: Served[] = []
 	const tasks: Task[] = []
 	const events: PresentationEvent[] = []
@@ -106,8 +116,8 @@ async function mediaHarness(bytes: Uint8Array): Promise<MediaHarness> {
 			served.push({ read })
 		}
 	}
-	const session: EngineSession = Object.assign(h.session, {
-		services: { ...h.session.services, media: server },
+	const session: EngineSession = Object.assign(opened.session, {
+		services: { ...opened.session.services, media: server },
 		schedule: (_lane: unknown, task: Task) => {
 			tasks.push(task)
 		},
@@ -115,13 +125,11 @@ async function mediaHarness(bytes: Uint8Array): Promise<MediaHarness> {
 			events.push(event)
 		}
 	})
-	const context = { ...h.context, session, lane: "background" as const }
-
-	for (let index = 0; index < session.deck.slides.length; index++) await h.slide(index)
+	const context = { ...opened.context, session, lane: "background" as const }
 
 	return {
-		h,
 		session,
+		context,
 		served,
 		tasks,
 		events,
@@ -131,6 +139,14 @@ async function mediaHarness(bytes: Uint8Array): Promise<MediaHarness> {
 			for (const task of tasks.splice(0)) await task(SLICING, SIGNAL)
 		}
 	}
+}
+
+async function mediaHarness(bytes: Uint8Array): Promise<MediaHarness> {
+	const h = await editHarness(bytes)
+
+	for (let index = 0; index < h.session.deck.slides.length; index++) await h.slide(index)
+
+	return { h, ...mediaOf(h) }
 }
 
 function fileLike(bytes: Uint8Array, name: string, type: string, reads: { count: number; bytes: number }): FileLike {
@@ -411,6 +427,33 @@ describe("presentation media serving", () => {
 		expect(await harness.media("/ppt/media/media1.mp4")).toEqual({ kind: "refused", reason: "notMedia" })
 	})
 
+	it.each(["stored", "deflated"])("serves a %s video whose slide the session let go of", { timeout: 60_000 }, async kind => {
+		const video = mp4(300_000)
+
+		if (kind === "deflated") video.fill(7, 1000, 290_000)
+
+		const harness = await mediaHarness(
+			kind === "stored" ? storedMedia(videoDeck(video, RESIDENT_SLIDES + 4)) : videoDeck(video, RESIDENT_SLIDES + 4)
+		)
+		const deck = harness.session.deck
+
+		await findInDeck(harness.context, "Media")
+
+		expect(deck.nodes.has(deck.slides[0] as SlideRef)).toBe(false)
+
+		if (kind === "deflated") {
+			expect(await harness.media("/ppt/media/media1.mp4")).toEqual({ kind: "refused", reason: "preparing" })
+			await harness.runTasks()
+		}
+
+		expect(await harness.media("/ppt/media/media1.mp4")).toEqual({ size: video.length, contentType: "video/mp4", seekable: true })
+		expect(equal(await (harness.served[0] as Served).read(290_000, 300_000, SIGNAL), video.subarray(290_000))).toBe(true)
+		// Served without parsing its slide again.
+		expect(deck.nodes.has(deck.slides[0] as SlideRef)).toBe(false)
+		expect(await harness.media("/ppt/media/image1.png")).toEqual({ kind: "refused", reason: "notFound" })
+		expect(await harness.media("/ppt/media/nothing.mp4")).toEqual({ kind: "refused", reason: "notFound" })
+	})
+
 	it("registers a device file in one pass and serves it as inserted:<id>", async () => {
 		const video = mp4(9 * 1024 * 1024, 3)
 		const reads = { count: 0, bytes: 0 }
@@ -448,6 +491,90 @@ describe("presentation media serving", () => {
 		const registered = await harness.register(fileLike(mp3, "song.mp3", "", { count: 0, bytes: 0 }))
 
 		expect(registered).toMatchObject({ kind: "audio", contentType: "audio/mpeg" })
+	})
+})
+
+describe("transition sounds of the package", () => {
+	const PPTX_SOUND = "/ppt/media/audio1.wav"
+	const ODP_SOUND = "/Media/chime.wav"
+
+	function wav(): Uint8Array {
+		const bytes = new Uint8Array(40_044)
+
+		bytes.set(new TextEncoder().encode("RIFF"))
+		bytes.set(new TextEncoder().encode("WAVEfmt "), 8)
+		bytes.set(new TextEncoder().encode("data"), 36)
+
+		for (let k = 44; k < bytes.length; k++) bytes[k] = (k * 7) & 0xff
+
+		return bytes
+	}
+
+	function pptxDeck(): Uint8Array {
+		const title = sp(2, "Title 1", 'type="title"', "", body(para("Chime")))
+
+		return buildPptx({
+			slides: [
+				{ shapes: title },
+				{
+					shapes: title,
+					after: '<p:transition><p:fade/><p:sndAc><p:stSnd><p:snd r:embed="rId10" name="chime.wav"/></p:stSnd></p:sndAc></p:transition>',
+					rels: [["rId10", "audio", "../media/audio1.wav"]]
+				}
+			],
+			parts: { "ppt/media/audio1.wav": { data: wav(), type: "audio/wav" } }
+		})
+	}
+
+	function odpDeck(): Uint8Array {
+		const settings = ODP_DECK.body.indexOf("<presentation:settings")
+		const page =
+			'<draw:page draw:name="Timed" draw:master-page-name="M" xml:id="pid1" draw:id="pid1"><anim:par presentation:node-type="timing-root">' +
+			'<anim:par smil:begin="pid1.begin"><anim:transitionFilter smil:dur="1.6s" smil:type="fade" smil:subtype="crossfade"/><anim:audio xlink:href="Media/chime.wav"/></anim:par>' +
+			"</anim:par></draw:page>"
+
+		return odpBytes({
+			...ODP_DECK,
+			body: ODP_DECK.body.slice(0, settings) + page + ODP_DECK.body.slice(settings),
+			extra: [{ name: "Media/chime.wav", data: wav(), mediaType: "audio/wav" }]
+		})
+	}
+
+	const CASES = [
+		{ format: "pptx", method: "stored" },
+		{ format: "pptx", method: "deflated" },
+		{ format: "odp", method: "stored" },
+		{ format: "odp", method: "deflated" }
+	] as const
+
+	it.each(CASES)("serves a $format's $method one, ready once the show has its slide", async ({ format, method }) => {
+		const files = Object.entries(unzipSync(format === "pptx" ? pptxDeck() : odpDeck()))
+		const deck = zipSync(
+			Object.fromEntries(
+				files.map(([name, data]) => [
+					name,
+					[data, { level: name === "mimetype" || (method === "stored" && name.endsWith(".wav")) ? 0 : 6 }] as const
+				])
+			)
+		)
+		const part = format === "pptx" ? PPTX_SOUND : ODP_SOUND
+		const opened = format === "pptx" ? await editHarness(deck) : await driveSession(deck, "odp")
+		const harness = mediaOf(opened)
+		const graph = await showCapability.timegraph(harness.context, harness.session.deck.slides.at(-1) as SlideRef)
+
+		expect((graph.source?.authored ?? graph.source?.transition)?.sound).toMatchObject({ kind: "embedded", part })
+
+		if (method === "deflated") {
+			// Started by the show, which may reach a slide the editor never rendered.
+			expect(harness.tasks).toHaveLength(1)
+			expect(await harness.media(part)).toEqual({ kind: "refused", reason: "preparing" })
+			expect(harness.tasks).toHaveLength(1)
+		}
+
+		await harness.runTasks()
+
+		expect(await harness.media(part)).toEqual({ size: 40_044, contentType: "audio/wav", seekable: true })
+		expect(equal(await (harness.served[0] as Served).read(0, 40_044, SIGNAL), wav())).toBe(true)
 	})
 })
 

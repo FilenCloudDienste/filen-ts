@@ -1025,7 +1025,10 @@ export class ShowPlayer implements ShowController {
 		const now = this.now()
 
 		if (this.run !== undefined) this.finishTransition(now)
-		if (from !== undefined && from.prepared !== prepared) this.leave(from, true)
+		if (from !== undefined && from.prepared !== prepared) {
+			this.leave(from, true)
+			this.sounding?.leave?.()
+		}
 
 		this.countCarried(prepared)
 

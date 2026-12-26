@@ -502,6 +502,120 @@ describe("show media", () => {
 	})
 })
 
+// A transition sound whose stream is still being prepared: started once it is ready, unless the show went past it.
+describe("show media: a transition sound still preparing", () => {
+	const PART = "/ppt/media/audio1.wav"
+
+	beforeEach(() => {
+		vi.useFakeTimers()
+		vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined)
+		vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined)
+	})
+
+	afterEach(() => {
+		vi.useRealTimers()
+	})
+
+	async function preparing(loop = false) {
+		const state = { ready: false }
+		const prepared: { progress: (value: number) => void; stopped: (() => void) | undefined }[] = []
+		const released = vi.fn()
+		const unsubscribe = vi.fn()
+		const url = vi.fn(() =>
+			Promise.resolve(
+				state.ready
+					? { kind: "url" as const, url: "blob:chime", release: released }
+					: { kind: "refused" as const, reason: "preparing" as const }
+			)
+		)
+		const streams: ShowMediaStreams = {
+			url,
+			prepared: (media, progress, stopped) => {
+				expect(media.part).toBe(PART)
+				prepared.push({ progress, stopped })
+				progress(0)
+
+				return unsubscribe
+			}
+		}
+		const sound = showMediaMount(streams, { labels: LABELS }).sound?.(SESSION, { part: PART, loop })
+
+		await vi.advanceTimersByTimeAsync(0)
+
+		expect(url).toHaveBeenCalledOnce()
+		expect(prepared).toHaveLength(1)
+
+		return {
+			sound,
+			url,
+			released,
+			unsubscribe,
+			stopped: () => prepared[0]?.stopped?.(),
+			ready: async (after: number) => {
+				await vi.advanceTimersByTimeAsync(after)
+				state.ready = true
+				prepared[0]?.progress(1)
+				prepared[0]?.progress(1)
+				await vi.advanceTimersByTimeAsync(0)
+			}
+		}
+	}
+
+	it("plays once when it is ready", async () => {
+		const { sound, url, released, unsubscribe, ready } = await preparing()
+
+		await ready(300)
+
+		expect(url).toHaveBeenCalledTimes(2)
+		expect(unsubscribe).toHaveBeenCalledOnce()
+		expect(HTMLMediaElement.prototype.play).toHaveBeenCalledOnce()
+
+		sound?.stop()
+
+		expect(released).toHaveBeenCalledOnce()
+	})
+
+	it.each(["stop", "leave"] as const)("plays nothing after a %s while it prepares", async how => {
+		const { sound, url, unsubscribe, ready } = await preparing()
+
+		sound?.[how]?.()
+
+		expect(unsubscribe).toHaveBeenCalledOnce()
+
+		await ready(300)
+
+		expect(url).toHaveBeenCalledOnce()
+		expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled()
+	})
+
+	it("asks no more when the preparation ended without it", async () => {
+		const { url, unsubscribe, stopped, ready } = await preparing()
+
+		stopped()
+		await ready(0)
+
+		expect(unsubscribe).toHaveBeenCalledOnce()
+		expect(url).toHaveBeenCalledOnce()
+		expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled()
+	})
+
+	it("drops one ready long after its transition, but not a loop, which plays on over the slides after it", async () => {
+		const once = await preparing()
+
+		await once.ready(10_000)
+
+		expect(once.url).toHaveBeenCalledOnce()
+		expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled()
+
+		const looped = await preparing(true)
+
+		looped.sound?.leave?.()
+		await looped.ready(10_000)
+
+		expect(HTMLMediaElement.prototype.play).toHaveBeenCalledOnce()
+	})
+})
+
 // Linux WebKit loses a pause made while a seek is in flight (@filen/shared/heldPause): the medium pauses once the seek
 // lands, a play or toggle in the meantime drops that pause, and a new stream is not paused for the old one's seek.
 describe("show media: a pause while a seek is in flight", () => {

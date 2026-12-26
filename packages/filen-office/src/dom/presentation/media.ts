@@ -15,7 +15,7 @@ import { chartWritesOf, commitChartWrites, heldChart, type ChartWrites } from ".
 import { commitInsertedMedia, insertedMediaAdded, insertedMediaId, registerInsertedMedia } from "../../core/presentation/edit/apply/media"
 import { commitInsertedImages, insertedImagesAdded } from "../../core/presentation/edit/apply/picture"
 import type { FileLike, InsertedMedia } from "../../core/presentation/edit/ops"
-import type { Deck, MediaRef, ShapeNode, SlideRef } from "../../core/presentation/model"
+import type { Deck, MediaRef, ShapeNode, SlideNode, SlideRef } from "../../core/presentation/model"
 import type { CallSignal, EngineSession } from "./engine"
 import { isFlatOdpDeck, odpParts } from "./engine/open/odp"
 import { pptxParts } from "./engine/open/pptx"
@@ -33,8 +33,9 @@ import type { MediaInsertSource, MediaRefusal, PortStreamMeta } from "./protocol
 //     "media" notices with the build's progress, the last at 1 when it is done;
 //   - an inserted medium: the device file or drive file it was registered from (registerMedia), read once then for
 //     its CRC-32 and again, streamed, by the save.
-// A part is served only when a parsed shape of the deck plays it, the package classes it media (pptx: its content
-// type and relationships) and its first bytes are an audio or video container.
+// A part is served only when the package classes it media (pptx: its content type and relationships, so also while the
+// slide playing it is let go of; odp: a shape or a transition of a parsed page plays it, and parsed pages are never let
+// go of) and its first bytes are an audio or video container.
 
 // What a range read of a medium answers: [start, end) of its bytes.
 export type MediaReader = (start: number, end: number, signal: CallSignal) => Promise<Uint8Array>
@@ -172,23 +173,34 @@ function eachShape(shapes: readonly ShapeNode[], visit: (shape: ShapeNode) => bo
 	return false
 }
 
-// The medium a parsed shape of the deck plays from `part`.
+// The media a slide plays: its shapes' and its transition's sound. True once `visit` answered so.
+function eachMedia(node: SlideNode, visit: (media: MediaRef) => boolean): boolean {
+	const played = eachShape(node.shapes, shape => {
+		const media = shape.media ?? (shape.frame?.kind === "media" ? shape.frame.media : undefined)
+
+		return media !== undefined && visit(media)
+	})
+
+	if (played) return true
+
+	const sound = node.transition?.sound
+
+	return sound?.kind === "embedded" && visit({ kind: "audio", part: sound.part, contentType: "audio/wav" })
+}
+
+// The medium a parsed slide of the deck plays from `part`.
 function playedFrom(deck: Deck, part: string): MediaRef | undefined {
 	const key = partKey(part)
 	let found: MediaRef | undefined
+	const visit = (media: MediaRef): boolean => {
+		if (media.part === undefined || partKey(media.part) !== key) return false
 
-	for (const node of deck.nodes.values()) {
-		if (
-			eachShape(node.shapes, shape => {
-				const media = shape.media ?? (shape.frame?.kind === "media" ? shape.frame.media : undefined)
+		found = media
 
-				if (media?.part !== undefined && partKey(media.part) === key) found = media
-
-				return found !== undefined
-			})
-		)
-			break
+		return true
 	}
+
+	for (const node of deck.nodes.values()) if (eachMedia(node, visit)) break
 
 	return found
 }
@@ -224,16 +236,16 @@ export async function mediaServing(session: EngineSession, part: string): Promis
 
 	const deck = session.deck
 	const media = playedFrom(deck, part)
+	const pptx = pptxParts(deck)
+	const key = partKey(part)
 
-	if (media === undefined) return refusal("notFound")
+	// A pptx's slide playing it may be let go of (engine/residency.ts); the package's media class holds without it.
+	if (media === undefined && pptx?.media.has(key) !== true) return refusal("notFound")
 
 	const parts = viewParts(deck)
-	const key = partKey(part)
 	const entry = parts?.opc.entry(key)
 
 	if (parts === undefined || entry === undefined) return refusal("notFound")
-
-	const pptx = pptxParts(deck)
 
 	// pptx: the package policy's media class (content type and relationship), checked from the central directory.
 	if (pptx !== undefined && !pptx.media.has(key)) return refusal("notMedia")
@@ -281,7 +293,9 @@ export async function mediaServing(session: EngineSession, part: string): Promis
 
 	if (container === null) return refusal("notMedia")
 
-	const contentType = servedType(parts.contentTypes.typeOf(key) ?? media.contentType, container, media.kind)
+	const declared = parts.contentTypes.typeOf(key) ?? media?.contentType
+	const kind = media?.kind ?? (/^audio\//iu.test(declared ?? "") ? "audio" : "video")
+	const contentType = servedType(declared, container, kind)
 
 	return { kind: "ready", meta: { size: entry.uncompressedSize, contentType, seekable: true }, read }
 }
@@ -311,18 +325,8 @@ function archiveOf(session: EngineSession, name: string): ArchiveAt {
 	}
 }
 
-function eachMedia(shapes: readonly ShapeNode[], visit: (media: MediaRef) => void): void {
-	eachShape(shapes, shape => {
-		const media = shape.media ?? (shape.frame?.kind === "media" ? shape.frame.media : undefined)
-
-		if (media !== undefined) visit(media)
-
-		return false
-	})
-}
-
-// Starts the index builds of the deflated media (up to PREPARE_AT_RENDER) a rendered slide plays, in the background
-// lane: by the time the medium is played or a show reaches it, its stream is offered at once.
+// Starts the index builds of the deflated media (up to PREPARE_AT_RENDER) a slide rendered or prepared for the show
+// plays, in the background lane: by the time the medium is played or a show reaches it, its stream is offered at once.
 export function prepareSlideMedia(session: EngineSession, ref: SlideRef): void {
 	const node = session.deck.nodes.get(ref)
 	const parts = viewParts(session.deck)
@@ -332,10 +336,10 @@ export function prepareSlideMedia(session: EngineSession, ref: SlideRef): void {
 	const pptx = pptxParts(session.deck)
 	let state: MediaState | undefined
 
-	eachMedia(node.shapes, media => {
+	eachMedia(node, media => {
 		const part = media.part
 
-		if (part === undefined || insertedMediaId(part) !== undefined) return
+		if (part === undefined || insertedMediaId(part) !== undefined) return false
 
 		const key = partKey(part)
 		const entry = parts.opc.entry(key)
@@ -346,11 +350,13 @@ export function prepareSlideMedia(session: EngineSession, ref: SlideRef): void {
 			entry.uncompressedSize > PREPARE_AT_RENDER ||
 			(pptx !== undefined && !pptx.media.has(key))
 		)
-			return
+			return false
 
 		state ??= stateOf(session)
 
 		if (!state.builds.has(key) && !state.unbuilt.has(key)) startIndex(session, state, key, part, archiveOf(session, entry.name))
+
+		return false
 	})
 }
 

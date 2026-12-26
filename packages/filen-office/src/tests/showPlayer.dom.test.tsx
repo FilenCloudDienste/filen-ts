@@ -660,6 +660,34 @@ describe("SlideShow", () => {
 		expect(sounds.map(sound => sound.stopped)).toEqual([true, true])
 	})
 
+	it("tells a slide's transition sound when its slide is left", async () => {
+		const chime: Transition = {
+			kind: "fade",
+			namespace: "p",
+			options: {},
+			durationMs: 500,
+			advance: { onClick: true },
+			sound: { kind: "embedded", part: "/ppt/media/audio1.wav", loop: false }
+		}
+		const stop = vi.fn()
+		const leave = vi.fn()
+		const media: ShowMediaMount = {
+			mount: () => ({ command: () => undefined, click: () => undefined, release: () => undefined }),
+			sound: () => ({ stop, leave })
+		}
+		const show = await mount(new Map([[slides[1]!.ref, { transition: chime }]]), { media })
+
+		show.key(" ")
+		await settle(600)
+		expect(leave).not.toHaveBeenCalled()
+
+		// The next slide has no sound of its own: the one playing goes on.
+		show.key("n")
+		await settle(600)
+		expect(leave).toHaveBeenCalledOnce()
+		expect(stop).not.toHaveBeenCalled()
+	})
+
 	it("asks for no frame while a slide waits, and wakes for an effect that begins later", async () => {
 		const b = new TimingBuilder()
 		const timing = b.root([
