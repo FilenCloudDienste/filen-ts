@@ -17,11 +17,11 @@ import {
 import type { ApplyContext, ApplyFamily, ApplyResult, Inverse, Touch } from "../apply"
 import { cloneModel, findShape, sameDigest } from "../changes"
 import { replaceInBody, type Matcher } from "../find"
-import { heldBytes, type CellRange, type DeckOp, type OpOf, type TableOp } from "../ops"
+import { heldBytes, type CellRange, type OpOf, type TableOp } from "../ops"
 import { checkTextBody } from "../xmlText"
 import { stylesChangedSinceBase } from "./design"
 import { namesLostImage } from "./picture"
-import { replacingDelete, type SourceReading } from "./shape"
+import { replaceInverse, type SourceReading } from "./shape"
 import { isRefused } from "../../refusal"
 
 // The table ops on the model (a:tbl, ECMA-376 Part 1 §21.1.3; ODF table:table in a draw:frame), in place. A table is
@@ -769,20 +769,7 @@ function frameInverse(deck: Deck, at: Found, context: ApplyContext): Inverse | R
 	if (raw !== undefined && !stylesChangedSinceBase(deck) && asSource(at, raw, context))
 		return { ops: [{ family: "shape", kind: "restore", target, raw }], bytes: raw.length }
 
-	const ops: DeckOp[] = [
-		replacingDelete(at.node.ref, [at.shape.id]),
-		{
-			family: "shape",
-			kind: "insert",
-			slide: at.node.ref,
-			shape: cloneModel(at.shape),
-			index: at.index,
-			...(at.parent === 0 ? {} : { parent: at.parent }),
-			...(raw === undefined ? {} : { raw })
-		}
-	]
-
-	return { ops, bytes: raw?.length ?? 0 }
+	return replaceInverse(at.node.ref, at, context)
 }
 
 // The table put on its frame (a new frame object: the old table stays what an inverse cloned).

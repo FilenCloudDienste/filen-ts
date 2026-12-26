@@ -91,6 +91,29 @@ export function isRawPart(name: string): boolean {
 	return name.startsWith(RAW_PART_PREFIX)
 }
 
+// The "raw:" names anywhere in `value` (nodes, a history's ops and inverses: the sources and frames they hold).
+export function heldNamesIn(value: unknown): Set<string> {
+	const out = new Set<string>()
+	const seen = new WeakSet<object>()
+	const visit = (each: unknown): void => {
+		if (typeof each === "string") {
+			if (isRawPart(each)) out.add(each)
+
+			return
+		}
+
+		if (typeof each !== "object" || each === null || ArrayBuffer.isView(each) || seen.has(each)) return
+
+		seen.add(each)
+
+		for (const item of Array.isArray(each) ? each : each instanceof Map ? each.values() : Object.values(each)) visit(item)
+	}
+
+	visit(value)
+
+	return out
+}
+
 // A source part of a removed slide (the slide, its notes, its comments, its charts…), to restore on undo.
 export interface RawPart {
 	readonly name: string
@@ -275,15 +298,24 @@ export interface CarriedRelationship {
 	// The id of the relationship whose target names this one (a diagram's data part naming its drawing by
 	// dsp:dataModelExt@relId): related with it, though no pasted markup names it.
 	readonly with?: string
+	// A link to a slide of another deck, pasted as one to the next slide.
+	readonly jump?: true
 }
 
-// A part of a carried tree and the relationships it has (`target`: another part of the tree by its name, or an
-// external URL).
+// A part of a carried tree and the relationships it has (`target`: another part of the tree by its name, an external
+// URL, or for a link to a slide that slide's part). `jump`: a link to a slide of another deck, pasted as one to the next
+// slide.
 export interface CarriedPart {
 	readonly name: string
 	readonly contentType: string
 	readonly bytes: Uint8Array
-	readonly links: readonly { readonly id: string; readonly type: string; readonly target: string; readonly external?: boolean }[]
+	readonly links: readonly {
+		readonly id: string
+		readonly type: string
+		readonly target: string
+		readonly external?: boolean
+		readonly jump?: true
+	}[]
 }
 
 // One element of a paste: markup read as a new element of the slide (pptx: the shape written out with its edits when

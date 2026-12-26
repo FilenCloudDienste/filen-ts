@@ -34,6 +34,7 @@ import { sameBytes } from "../../docx/write/bytes"
 import { SECTIONS_EXT } from "../read/sections"
 import { readXfrm } from "../read/drawing"
 import { readSlidePart, SlidePartError } from "../read/slide"
+import type { SourceActions } from "./emit/text"
 import { timingContainer } from "./emit/timing"
 import { G, P_MAIN, partReader, type PartReader } from "../read/xml"
 import { emitFamilyOf, emitPptx } from "./emit"
@@ -87,6 +88,7 @@ import {
 	modelName,
 	relationshipsPartBytes,
 	zipName,
+	type ExportTake,
 	type PendingRelationship,
 	type SaveNotice
 } from "./parts"
@@ -536,6 +538,8 @@ class Splice {
 	private readonly rawPristines = new Map<string, Pristine | undefined>()
 	// The shared parts a restored slide brought back in this save, by the key of the name they were held under.
 	private readonly restoredShared = new Map<string, { readonly name: string; readonly bytes: Uint8Array }>()
+	// The links jumpToNext rewrites, by part key and id.
+	private readonly jumped = new Set<string>()
 	// The sections as written (slides in no section joined to the one before them), when the list was rewritten.
 	private writtenSections: { name: string; id: string; slides: string[] }[] | undefined
 	// Each slide's p:sldId as presentation.xml is written.
@@ -618,7 +622,7 @@ class Splice {
 	}
 
 	// Slides as a save writes a copy of each (exportSlides).
-	async export(refs: readonly SlideRef[]): Promise<RawPart[][] | Refused> {
+	async export(refs: readonly SlideRef[], take: ExportTake): Promise<RawPart[][] | Refused> {
 		const writer = this.writer
 		const based = await this.base()
 
@@ -644,7 +648,7 @@ class Splice {
 
 			if (failed !== undefined) return failed
 
-			const parts = await exportedParts(writer, name)
+			const parts = await exportedParts(writer, name, take, leftOut)
 
 			if (isRefused(parts)) return parts
 
@@ -844,6 +848,8 @@ class Splice {
 		if (commentsResult !== undefined) return commentsResult
 
 		await this.appProperties()
+
+		await this.diagramLinks()
 
 		const { changes } = await writer.changes()
 		const copies = this.source.archive.entries.length - (changes.replace?.length ?? 0) - (changes.remove?.length ?? 0)
@@ -1154,8 +1160,65 @@ class Splice {
 		if (jump) this.jumpToNext(source, relationship.id)
 	}
 
+	// The links to slides of the diagram parts this save writes. A diagram an undo or a copy put back names a slide by an id
+	// its part may not relate: one dropped with the slide, or held for the part (restoreMedia). Related again while the slide
+	// is in the deck, a jump to the next slide else; and never related as one of the diagram's pictures.
+	private async diagramLinks(): Promise<void> {
+		const { writer } = this
+
+		for (const source of writer.linkingParts()) {
+			const text = await writer.writtenText(source)
+
+			if (!/<(?:[\w.-]+:)?hlink(?:Click|Hover|MouseOver)\b/u.test(text)) continue
+
+			const r = partReader(parseXml(encodeUtf8(text)))
+			const edit = await writer.loadRelationships(source)
+
+			for (let node = 1; node < r.document.count; node++) {
+				if (r.group(node) !== G.A || !/^hlink(Click|Hover|MouseOver)$/u.test(r.local(node))) continue
+
+				const id = r.rel(node, "id")
+
+				if (id === undefined || id === "") continue
+
+				const related = edit.byId(id)
+
+				if (related !== undefined) {
+					if (related.external || relationshipKind(related.type) === "slide") continue
+					if (writer.typeOf(related.target) !== PART_CONTENT_TYPES.slide) continue
+
+					edit.remove(id)
+					edit.restore(SLIDE_RELATIONSHIP, related.target, id)
+
+					continue
+				}
+
+				const slide = droppedJump(this.deck, source, id)
+				const held = writer.lostJumps.find(lost => partKey(lost.source) === partKey(source) && lost.relationship.id === id)
+
+				if (slide === undefined && held === undefined && r.attr(node, "action")?.startsWith("ppaction://hlinksldjump") !== true)
+					continue
+
+				const part =
+					slide !== undefined
+						? this.finalParts.get(slide)
+						: held === undefined
+							? undefined
+							: this.restoredSlide(held.relationship.target)
+
+				if (part === undefined) this.jumpToNext(source, id)
+				else edit.restore(SLIDE_RELATIONSHIP, part, id)
+			}
+		}
+	}
+
 	// The links of `source` that name relationship `id` written as jumps to the next slide.
 	private jumpToNext(source: string, id: string): void {
+		const link = `${partKey(source)}|${id}`
+
+		if (this.jumped.has(link)) return
+
+		this.jumped.add(link)
 		this.writer.patchAfter(source, (document, editor) => {
 			const r = partReader(document)
 
@@ -2866,15 +2929,98 @@ function alternateXfrms(context: EmitContext, shapes: readonly ShapeNode[]): Ove
 	return failure ?? out
 }
 
-// A member of a kept group from its family, as a group's own members are written.
-function memberElement(context: EmitContext, shape: ShapeNode): EmitResult {
-	const slide = context.pristine?.slide
+// What a copy's shapes have otherwise than their source (`context`'s document) where their markup takes it from there: the
+// boxes of those kept inside mc:AlternateContent, written in every branch, those of others kept as the file has them and of
+// their members, the links shapes no longer have, and whole any member of a kept group that differs otherwise from what its
+// source reads as (`read`: by element; a change no save wrote, or one undone since its save).
+export function copyOverlay(
+	context: EmitContext & SourceActions,
+	slide: SlideNode,
+	shapes: readonly ShapeNode[],
+	read: () => ReadonlyMap<number, ShapeNode>
+): Overlay | Refused {
+	const pristine: Pristine = { part: slide.part, epoch: 0, slide, shapes: new Map(), paragraphs: new Map() }
+	const out = alternateXfrms({ ...context, pristine }, shapes)
+	const { document, relationships, sourceAction } = context
 
+	if (isRefused(out) || document === undefined || relationships === undefined || sourceAction === undefined) return out
+
+	const r = partReader(document)
+	const visit = (shape: ShapeNode, inside: boolean): void => {
+		// (alternateXfrms has its own box, not its members'.)
+		if (shape.lock === "alternateContent") {
+			for (const child of shape.children ?? []) visit(child, true)
+
+			return
+		}
+
+		const element = sourceNode(context, shape.src)
+		const kept = inside || shape.lock !== undefined
+		const box = kept && element >= 0 && shape.xfrm !== undefined ? xfrmNode(r, element) : -1
+
+		if (box >= 0 && shape.xfrm !== undefined && !sameModel(shape.xfrm, readXfrm(r, box)))
+			out.set(box, xfrmXml(xfrmTag(r, element), shape.xfrm, r.local(element) === "grpSp"))
+
+		for (const child of shape.children ?? []) visit(child, kept)
+
+		if (shape.lock !== undefined) return
+
+		const naming = element < 0 ? -1 : namingNode(r, element)
+
+		for (const [local, action] of [
+			["hlinkClick", shape.actions?.click],
+			["hlinkHover", shape.actions?.hover]
+		] as const) {
+			const link = naming < 0 || action !== undefined ? -1 : r.child(naming, G.A, local)
+
+			if (link >= 0 && sourceAction(r, relationships, link) !== undefined) out.set(link, "")
+		}
+	}
+
+	for (const shape of shapes) visit(shape, false)
+
+	const members = [...keptMembers(shapes)].filter(({ src, lock }) => lock === undefined && sourceNode(context, src) >= 0)
+
+	if (members.length === 0) return out
+
+	const sources = read()
+
+	// The innermost first: a group is written with its members as they are.
+	for (const shape of members.reverse()) {
+		const element = sourceNode(context, shape.src)
+		const before = sources.get(element)
+
+		// (Its box is written above, its own members by themselves.)
+		if (
+			before === undefined ||
+			sameShape(
+				{ ...shape, ...(before.xfrm === undefined ? {} : { xfrm: before.xfrm }), children: before.children ?? [] },
+				{ ...before, children: before.children ?? [] }
+			)
+		)
+			continue
+
+		const markup = markupOf(memberElement(context, shape, slide))
+
+		// (One no copy can write stays as its source has it.)
+		if (isRefused(markup)) continue
+
+		const wrapper = equationWrapper(context, shape)
+
+		// (What it keeps of its source holds the changes above; assemble leaves out what lies inside another.)
+		out.set(wrapper < 0 ? element : wrapper, decodeUtf8(assemble(document, markup, out)))
+	}
+
+	return out
+}
+
+// A member of a kept group from its family, as a group's own members are written.
+function memberElement(context: EmitContext, shape: ShapeNode, slide = context.pristine?.slide): EmitResult {
 	if (slide === undefined) return shapeElement(context, shape)
 
 	const request: EmitRequest = { slide, shape, touch: { kind: "shape", slide: slide.ref, shape: shape.id, dirt: { kind: "node" } } }
 	const write = (inner: EmitContext): EmitResult => {
-		const written = emitPptx(emitFamilyOf(request), request, inner)
+		const written = (inner.dispatch ?? dispatch)(request, inner)
 
 		return written.kind === "refused" && written.reason === "notImplemented" ? shapeElement(inner, shape) : written
 	}
@@ -3103,11 +3249,13 @@ function designLeftOut(type: string): boolean {
 }
 
 // The parts of a slide a scratch writer wrote (its copy), the slide first: every part it reaches, but for those another
-// deck has its own of (LEFT_OUT, kept as relationships to rewrite there, comments dropped). Model names.
+// deck has its own of (LEFT_OUT, kept as relationships to rewrite there, comments dropped), within what `take` has left.
+// Model names.
 async function exportedParts(
 	writer: PackageWriter,
 	slide: string,
-	skip: (type: string) => boolean = leftOut
+	take: ExportTake,
+	skip: (type: string) => boolean
 ): Promise<RawPart[] | Refused> {
 	const out: RawPart[] = []
 	const queue = [slide]
@@ -3115,13 +3263,17 @@ async function exportedParts(
 
 	for (let at = 0; at < queue.length; at++) {
 		const name = queue[at] ?? ""
-		const part = await writer.exportPart(name)
+		const part = await writer.exportPart(name, take)
 
 		if (part === undefined) return refused("stale", `the copied slide's part ${name}`)
+		if (isRefused(part)) return part
 
 		const kept: PendingRelationship[] = []
 
-		for (const relationship of part.relationships) {
+		for (const each of part.relationships) {
+			// (An edited diagram's links to slides are written as its pictures are.)
+			const slide = !each.external && writer.typeOf(each.target) === PART_CONTENT_TYPES.slide
+			const relationship = slide && relationshipKind(each.type) !== "slide" ? { ...each, type: SLIDE_RELATIONSHIP } : each
 			const kind = relationshipKind(relationship.type) ?? ""
 
 			if (
@@ -3142,12 +3294,13 @@ async function exportedParts(
 			queue.push(relationship.target)
 		}
 
-		out.push({
-			name: modelName(name),
-			contentType: part.contentType,
-			bytes: part.bytes,
-			...(kept.length === 0 ? {} : { rels: relationshipsPartBytes(name, kept) })
-		})
+		const rels = kept.length === 0 ? undefined : relationshipsPartBytes(name, kept)
+
+		take.left -= rels?.length ?? 0
+
+		if (take.left < 0) return refused("tooLarge", "the copied parts")
+
+		out.push({ name: modelName(name), contentType: part.contentType, bytes: part.bytes, ...(rels === undefined ? {} : { rels }) })
 	}
 
 	return out
@@ -3156,14 +3309,14 @@ async function exportedParts(
 // Slides as a save would write a copy of each (their edits in, their charts, diagrams and notes copied), read back as
 // the parts a restore holds, for a paste into another deck. A scratch writer: nothing is saved, no name it gives is the
 // deck's.
-export async function exportSlides(input: PptxSaveInput, refs: readonly SlideRef[]): Promise<RawPart[][] | Refused> {
+export async function exportSlides(input: PptxSaveInput, refs: readonly SlideRef[], take: ExportTake): Promise<RawPart[][] | Refused> {
 	const writer = new PackageWriter(input.source.package, await input.source.package.contentTypes())
 
 	writer.exportFor(input.deck)
 	beginDiagramFacts(input.deck)
 
 	try {
-		return await new Splice(input, writer).export(refs)
+		return await new Splice(input, writer).export(refs, take)
 	} catch (error) {
 		if (error instanceof PresentationError) return refused(error.reason, error.message)
 
@@ -3177,7 +3330,7 @@ export async function exportSlides(input: PptxSaveInput, refs: readonly SlideRef
 // it set), each with every part it reaches but slides and notes masters (its layouts, its theme, their pictures), for
 // slides pasted into another deck with their source formatting. A scratch writer as for exportSlides: a deck with
 // changes is written whole first, a deck without any is read as its package has it.
-export async function exportDesigns(input: PptxSaveInput, masters: readonly SlideNode[]): Promise<RawPart[][] | Refused> {
+export async function exportDesigns(input: PptxSaveInput, masters: readonly SlideNode[], take: ExportTake): Promise<RawPart[][] | Refused> {
 	const writer = new PackageWriter(input.source.package, await input.source.package.contentTypes())
 
 	writer.exportFor(input.deck)
@@ -3193,7 +3346,7 @@ export async function exportDesigns(input: PptxSaveInput, masters: readonly Slid
 		const out: RawPart[][] = []
 
 		for (const master of masters) {
-			const parts = await exportedParts(writer, zipName(master.part), designLeftOut)
+			const parts = await exportedParts(writer, zipName(master.part), take, designLeftOut)
 
 			if (isRefused(parts)) return parts
 

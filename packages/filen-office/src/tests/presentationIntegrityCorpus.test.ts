@@ -36,7 +36,8 @@ const OWNED = new Set([
 	"tags",
 	"vmlDrawing",
 	"customXml",
-	"ink"
+	"ink",
+	"control"
 ])
 const decoder = new TextDecoder()
 

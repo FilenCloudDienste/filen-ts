@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest"
-import { applyOp, type ApplyContext } from "../core/presentation/edit/apply"
+import { applyOp, type ApplyContext, type Touch } from "../core/presentation/edit/apply"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import { DECK_HISTORY_LIMITS } from "../core/presentation/edit/history"
+import { DECK_HISTORY_LIMITS, touchKey } from "../core/presentation/edit/history"
 import { nextShapeId } from "../core/presentation/ids"
 import { refused, slideRef, type Deck } from "../core/presentation/model"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
-import { sessionEdits } from "../dom/presentation/engine/edit"
+import { coveringNodes, sessionEdits } from "../dom/presentation/engine/edit"
 import { editDeck, editHarness } from "./presentationEditFixtures"
 import { budget, cpuMs } from "./timing"
 
@@ -114,4 +114,66 @@ describe("presentation edit performance", () => {
 		expect(edits.history.dirty).toBe(true)
 		harness.close()
 	}, 120_000)
+
+	it("tells what a step made as each touch's key against every node touched does", () => {
+		const slides = [1, 2, 12].map(slideRef)
+		const shapes = [1, 2, 12]
+		const dirts = [{ kind: "node" }, { kind: "xfrm" }, { kind: "props", group: "fill" }] as const
+		const all: Touch[] = [
+			...slides.flatMap(slide =>
+				dirts.flatMap((dirt): Touch[] => [
+					{ kind: "slide", slide, dirt },
+					...shapes.map((shape): Touch => ({ kind: "shape", slide, shape, dirt }))
+				])
+			),
+			{ kind: "presentation", what: "slideList" },
+			{ kind: "part", part: "/ppt/slides/slide1.xml", change: "changed" }
+		]
+		const under = (touch: Touch, node: Touch): boolean => {
+			const key = touchKey(touch)
+
+			if ((node.kind !== "shape" && node.kind !== "slide") || node.dirt.kind !== "node") return false
+
+			return node.kind === "shape"
+				? key.startsWith(`s:${String(node.slide)}:${String(node.shape)}:`)
+				: key.startsWith(`s:${String(node.slide)}:`) || key.startsWith(`n:${String(node.slide)}:`)
+		}
+
+		for (const [at, first] of all.entries())
+			for (const second of all.slice(at)) {
+				const covered = coveringNodes([first, second])
+
+				for (const touch of all) expect(covered(touch)).toBe(under(touch, first) || under(touch, second))
+			}
+	})
+
+	it("presentationEditPerf: telling what a step made of 4,000 shapes within 100 ms CPU", ({ task }) => {
+		const slide = slideRef(1)
+		const dirts = [
+			{ kind: "node" },
+			{ kind: "xfrm" },
+			{ kind: "text" },
+			...(["geometry", "fill", "ln", "effects", "bevel", "bodyPr", "style"] as const).map(
+				group => ({ kind: "props", group }) as const
+			)
+		] as const
+		const touches = Array.from({ length: 8000 }, (_, shape) =>
+			dirts.map((dirt): Touch => ({ kind: "shape", slide, shape, dirt }))
+		).flat()
+		// Every other shape: what is not covered is looked for the longest.
+		const named = touches.filter(touch => touch.kind === "shape" && touch.dirt.kind === "node" && touch.shape % 2 === 1)
+		let best = Infinity
+
+		for (let run = 0; run < 3; run++) {
+			const start = cpuMs()
+			const covered = coveringNodes(named)
+			const made = touches.filter(covered).length
+
+			best = Math.min(best, cpuMs() - start)
+			expect(made).toBe(touches.length / 2)
+		}
+
+		Object.assign(task.meta, { bestMs: Math.round(best) })
+		expect(best).toBeLessThan(budget(100))
+	})
 })

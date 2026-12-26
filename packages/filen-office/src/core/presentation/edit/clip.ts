@@ -1,3 +1,4 @@
+import { relationshipKind } from "../../docx/index"
 import { EMU_PER_PX } from "../../drawingml/reader"
 import type { Format, ShapeNode, SlideNode, SlideRef, TextBody, Xfrm } from "../model"
 import { oneStep } from "./commands/batch"
@@ -28,7 +29,8 @@ import type {
 
 // A relationship a clip's markup names, as the clip holds it: a part of the deck by name (its bytes asked for only when
 // a paste goes into another deck, clipParts), a part the copy made (an image an edit inserted and no save stored yet:
-// its `bytes`), or an external target. `jump`: a link to a slide of the clip's deck. `tree`: a part the copied object
+// its `bytes`), or an external target. `jump`: a link to a slide of the clip's deck, `loose` where a paste into another
+// deck makes it one to the next slide (that of a frame no save wrote yet). `tree`: a part the copied object
 // owns (a chart, a diagram's parts, an embedded object, ink) with every part it reaches, as the copy found them; a
 // paste gives the slide copies of its own (ops.ts CarriedRelationship).
 export interface ClipRelationship {
@@ -40,6 +42,7 @@ export interface ClipRelationship {
 	readonly size?: number
 	readonly bytes?: Uint8Array
 	readonly jump?: true
+	readonly loose?: true
 	readonly tree?: readonly CarriedPart[]
 	readonly with?: string
 }
@@ -130,23 +133,37 @@ export function clipPartNames(clip: ShapeClip): string[] {
 	return [
 		...new Set(
 			clip.relationships
-				.filter(relationship => relationship.external !== true && relationship.bytes === undefined)
+				.filter(relationship => relationship.external !== true && relationship.bytes === undefined && relationship.loose !== true)
 				.map(relationship => relationship.target)
 		)
 	]
 }
 
-// The parts a relationship's target owns, and the relationship naming it, as the paste carries them.
-function owns(relationship: ClipRelationship): Pick<CarriedRelationship, "tree" | "with"> {
+// A carried part whose links to slides of its deck are pasted into another as links to the next slide.
+function withoutSlides(part: CarriedPart): CarriedPart {
+	if (part.links.every(link => link.external === true || relationshipKind(link.type) !== "slide")) return part
+
 	return {
-		...(relationship.tree === undefined ? {} : { tree: relationship.tree }),
+		...part,
+		links: part.links.map(link =>
+			link.external === true || relationshipKind(link.type) !== "slide" ? link : { ...link, jump: true as const }
+		)
+	}
+}
+
+// The parts a relationship's target owns, and the relationship naming it, as the paste carries them.
+function owns(relationship: ClipRelationship, sameDeck: boolean): Pick<CarriedRelationship, "tree" | "with"> {
+	const tree = sameDeck ? relationship.tree : relationship.tree?.map(withoutSlides)
+
+	return {
+		...(tree === undefined ? {} : { tree }),
 		...(relationship.with === undefined ? {} : { with: relationship.with })
 	}
 }
 
 // Paste of copied shapes: one op. A clip from another deck pastes only between PresentationML decks (an ODP clip's
-// markup names its own document's styles), never with a link to one of its own slides, and with the bytes of every
-// part it names.
+// markup names its own document's styles), never with a link to one of its own slides (one in a diagram or chart it owns,
+// or of a frame no save wrote yet, goes to the next slide), and with the bytes of every part it names.
 export function pasteShapesOp(clip: ShapeClip, target: ShapePasteTarget): OpOf<"shape"> | PasteRefusal {
 	if (clip.shapes.length === 0) return "notFound"
 
@@ -157,6 +174,12 @@ export function pasteShapesOp(clip: ShapeClip, target: ShapePasteTarget): OpOf<"
 		if (clip.shapes.some(shape => shape.raw === undefined || shape.shape !== undefined)) return "unsupported"
 
 		for (const relationship of clip.relationships) {
+			if (relationship.loose === true) {
+				relationships.push({ id: relationship.id, type: relationship.type, target: relationship.target, jump: true })
+
+				continue
+			}
+
 			if (relationship.jump === true) return "unsupported"
 
 			if (relationship.external === true) {
@@ -178,7 +201,7 @@ export function pasteShapesOp(clip: ShapeClip, target: ShapePasteTarget): OpOf<"
 				target: relationship.target,
 				bytes: part.bytes,
 				contentType: part.contentType,
-				...owns(relationship)
+				...owns(relationship, false)
 			})
 		}
 	} else {
@@ -191,7 +214,7 @@ export function pasteShapesOp(clip: ShapeClip, target: ShapePasteTarget): OpOf<"
 				...(relationship.bytes === undefined
 					? {}
 					: { bytes: relationship.bytes, contentType: relationship.contentType ?? "application/octet-stream" }),
-				...owns(relationship)
+				...owns(relationship, true)
 			})
 	}
 

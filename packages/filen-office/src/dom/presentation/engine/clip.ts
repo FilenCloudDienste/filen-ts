@@ -22,12 +22,13 @@ import {
 	type RawPart
 } from "../../../core/presentation/edit/ops"
 import { notesBody } from "../../../core/presentation/notes"
-import { exportDesigns, exportSlides } from "../../../core/pptx/write/splice"
+import { assemble, copyOverlay, exportDesigns, exportSlides } from "../../../core/pptx/write/splice"
 import { contentScaleOf, foreignDesignPart } from "../../../core/presentation/edit/apply/design"
 import { pptxSaveSource } from "./save"
 import { layoutEditedDiagrams } from "./smartart"
 import { newFrame as newChartFrame } from "../../../core/pptx/write/emit/chart"
 import { newFrame as newDiagramFrame } from "../../../core/pptx/write/emit/smartart"
+import { SlidePartError } from "../../../core/pptx/read/slide"
 import { G, partReader } from "../../../core/pptx/read/xml"
 import { DIAGRAM_CONTENT_TYPES, pendingImageIds, withDrawingReference } from "../../../core/smartart/edit"
 import { CHART_TYPE } from "../../../core/xlsx/charts/parts"
@@ -55,6 +56,7 @@ import { markupBytes } from "../../../core/presentation/edit/proof"
 import {
 	PresentationError,
 	refused,
+	type Action,
 	type PresentationRefusal,
 	type Refused,
 	type ShapeNode,
@@ -68,14 +70,22 @@ import { isRefused } from "../../../core/presentation/refusal"
 import { sameMarkup } from "../../../core/pptx/sourcePath"
 import { namedRelationshipIds } from "../../../core/pptx/write/carry"
 import { emitFamilyOf, emitPptx } from "../../../core/pptx/write/emit"
-import { URIS, equationAlternate, equationShape, equationWrapper, holdsMath, type EmitContext } from "../../../core/pptx/write/emit/shape"
+import {
+	URIS,
+	equationAlternate,
+	equationShape,
+	equationWrapper,
+	holdsMath,
+	newCNvPr,
+	type EmitContext
+} from "../../../core/pptx/write/emit/shape"
 import type { SourceActions } from "../../../core/pptx/write/emit/text"
-import { carriedPart, RELATIONSHIP_TYPES, releasedMediaBytes } from "../../../core/pptx/write/parts"
-import type { EmitRequest, EmitResult, PartsApi, PptxPartKind } from "../../../core/pptx/write/types"
+import { carriedPart, heldPartBytes, RELATIONSHIP_TYPES, type ExportTake } from "../../../core/pptx/write/parts"
+import type { EmitPiece, EmitRequest, EmitResult, PartsApi, PptxPartKind } from "../../../core/pptx/write/types"
 import { decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../../core/xml/index"
 import type { CallContext, ClipCapability } from "../engine"
 import type { ClipPart, ClipPartsResult, ClipRequest, ClipResult, ClipSlidesResult } from "../protocol"
-import { chartPartSource, sessionEdits, withClipReading } from "./edit"
+import { chartPartSource, readPart, sessionEdits, withClipReading } from "./edit"
 import { pptxParts } from "./open/pptx"
 import { odpParts } from "./open/odp"
 import { insertedImagesNamed } from "../prune"
@@ -154,6 +164,8 @@ interface Made {
 class ClipParts implements PartsApi {
 	readonly owner: string
 	readonly made = new Map<string, Made>()
+	// The slides frames no save wrote yet link to (their parts, by key).
+	readonly frameSlides = new Set<string>()
 	private readonly relationships: Relationships
 	private next = 0
 
@@ -341,7 +353,7 @@ function descendant(document: XmlDocument, node: number, group: G, local: string
 }
 
 // A part of this deck as the session holds it: the package's, one a paste carried or a save let go of, one a restored
-// slide holds (its bytes copied: what the clip holds is its own).
+// slide or one of another deck holds (its bytes copied: what the clip holds is its own).
 async function sessionPart(context: CallContext, source: ChartPartSource, name: string): Promise<CarriedPart | Refused> {
 	const deck = context.session.deck
 	const parts = pptxParts(deck)
@@ -352,7 +364,7 @@ async function sessionPart(context: CallContext, source: ChartPartSource, name: 
 	const inPackage = parts.opc.has(part)
 	const held = inPackage ? undefined : carriedPart(deck, part)
 	const contentType =
-		(inPackage ? parts.contentTypes.typeOf(part) : undefined) ?? held?.contentType ?? releasedMediaBytes(deck, part)?.contentType
+		(inPackage ? parts.contentTypes.typeOf(part) : undefined) ?? held?.contentType ?? heldPartBytes(deck, part)?.contentType
 
 	if (contentType === undefined || source.opc.entry(part) === undefined) return refused("stale", `the copied part ${part}`)
 
@@ -375,7 +387,8 @@ async function sessionPart(context: CallContext, source: ChartPartSource, name: 
 	return { name: part, contentType, bytes: inPackage ? read : read.slice(), links }
 }
 
-// The parts `root` reaches, itself first, as the session holds them (`owned` before the package), within `budget`.
+// The parts `root` reaches, itself first, as the session holds them (`owned` before the package), within `budget`. A
+// slide one links to stays its deck's.
 async function treeOf(
 	context: CallContext,
 	source: ChartPartSource,
@@ -405,7 +418,7 @@ async function treeOf(
 
 		out.push(part)
 
-		for (const link of part.links) if (link.external !== true) queue.push(link.target)
+		for (const link of part.links) if (link.external !== true && relationshipKind(link.type) !== "slide") queue.push(link.target)
 	}
 
 	return out
@@ -499,10 +512,13 @@ async function diagramParts(
 
 			if (pictures !== undefined && isRefused(pictures)) return pictures
 
+			const bytes = withDrawingReference(document, undefined)
+
 			owned.overrides.set(partKey(target.name), {
 				name: target.name,
 				contentType: DIAGRAM_CONTENT_TYPES.data,
-				bytes: withDrawingReference(document, undefined),
+				// (The held document's own bytes where nothing was removed: the answer transfers what it sends.)
+				bytes: bytes === document.bytes ? bytes.slice() : bytes,
 				links: pictures?.links ?? []
 			})
 
@@ -634,11 +650,33 @@ function copyFamily(request: EmitRequest): ReturnType<typeof emitFamilyOf> {
 	return family === "chart" || family === "smartart" ? "shape" : family
 }
 
+// The non-visual properties of a frame no save wrote yet, as a save writes them. A link to a slide no save wrote yet is
+// left out: no paste relates one.
+function newFrameProperties(emit: EmitContext, shape: ShapeNode, recorder: ClipParts): readonly EmitPiece[] | Refused {
+	const opc = pptxParts(emit.deck)?.opc
+	const written = (action: Action | undefined): action is Action => {
+		if (action?.kind !== "slide" || !emit.deck.slides.includes(action.slide)) return action !== undefined
+
+		const part = emit.slidePart?.(action.slide)
+
+		if (part === undefined || opc?.has(zip(part)) !== true) return false
+
+		recorder.frameSlides.add(partKey(part))
+
+		return true
+	}
+	const click = shape.actions?.click
+	const hover = shape.actions?.hover
+
+	return newCNvPr(emit, { ...shape, actions: { ...(written(click) ? { click } : {}), ...(written(hover) ? { hover } : {}) } })
+}
+
 // A frame no save wrote yet (an inserted chart or diagram): written whole from the model, naming its parts by ids the
 // recorder gives them, the parts as the session holds them.
 async function newFrameMarkup(
 	context: CallContext,
 	source: ChartPartSource,
+	emit: EmitContext,
 	shape: ShapeNode,
 	recorder: ClipParts,
 	relationships: Relationships,
@@ -656,7 +694,9 @@ async function newFrameMarkup(
 		if (version !== undefined) chartVersionParts(context, version, name, owned)
 		else if (isHeldChart(frame.part)) return refused("stale", "the copied chart's version")
 
-		return newChartFrame(shape, recorder.relate(name, RELATIONSHIP_TYPES.chart))
+		const properties = newFrameProperties(emit, shape, recorder)
+
+		return isRefused(properties) ? properties : newChartFrame(shape, recorder.relate(name, RELATIONSHIP_TYPES.chart), properties)
 	}
 
 	if (frame?.kind === "smartart") {
@@ -674,15 +714,74 @@ async function newFrameMarkup(
 		if (failed !== undefined) return failed
 
 		const [data, layout, style, colors] = targets
+		const ids = { data: data?.id ?? "", layout: layout?.id ?? "", style: style?.id ?? "", colors: colors?.id ?? "" }
+		const properties = newFrameProperties(emit, shape, recorder)
 
-		return newDiagramFrame(shape, { data: data?.id ?? "", layout: layout?.id ?? "", style: style?.id ?? "", colors: colors?.id ?? "" })
+		return isRefused(properties) ? properties : newDiagramFrame(shape, ids, properties)
 	}
 
 	return undefined
 }
 
+// The frames of a copied shape no save wrote yet (its own, its group's members' at any depth) written whole, by shape id.
+async function newFrames(
+	context: CallContext,
+	source: ChartPartSource,
+	emit: EmitContext,
+	shape: ShapeNode,
+	recorder: ClipParts,
+	relationships: Relationships,
+	owned: Owned,
+	out = new Map<number, EmitResult>()
+): Promise<ReadonlyMap<number, EmitResult>> {
+	const made = shape.src === undefined ? await newFrameMarkup(context, source, emit, shape, recorder, relationships, owned) : undefined
+
+	if (made !== undefined) out.set(shape.id, made)
+
+	for (const child of shape.children ?? []) await newFrames(context, source, emit, child, recorder, relationships, owned, out)
+
+	return out
+}
+
+// The shapes of the document `emit` copies from as the reader reads them, by element; none where it does not read. `read`:
+// those of the documents one copy read already, as reading a slide costs all its shapes.
+function sourceShapes(
+	parts: NonNullable<ReturnType<typeof pptxParts>>,
+	node: SlideNode,
+	relationships: Relationships,
+	emit: EmitContext,
+	read: Map<XmlDocument, ReadonlyMap<number, ShapeNode>>
+): ReadonlyMap<number, ShapeNode> {
+	const { document, documentPart } = emit
+	const known = document === undefined ? undefined : read.get(document)
+
+	if (known !== undefined) return known
+
+	const out = new Map<number, ShapeNode>()
+
+	if (document === undefined || documentPart === undefined) return out
+
+	read.set(document, out)
+
+	const visit = (shapes: readonly ShapeNode[]): void => {
+		for (const shape of shapes) {
+			if (shape.src !== undefined) out.set(shape.src.node, shape)
+
+			visit(shape.children ?? [])
+		}
+	}
+
+	try {
+		visit(readPart(parts, node.ref, documentPart, document, relationships).shapes)
+	} catch (error) {
+		if (!(error instanceof PresentationError) && !(error instanceof SlidePartError)) throw error
+	}
+
+	return out
+}
+
 // A PresentationML shape written out whole and self-contained, and the ids its markup names. Markup the file locks is
-// its source element as written.
+// its source element as written. `read`: see sourceShapes.
 async function emitShape(
 	context: CallContext,
 	source: ChartPartSource,
@@ -690,7 +789,8 @@ async function emitShape(
 	shape: ShapeNode,
 	recorder: ClipParts,
 	relationships: Relationships,
-	owned: Owned
+	owned: Owned,
+	read: Map<XmlDocument, ReadonlyMap<number, ShapeNode>>
 ): Promise<{ readonly raw: Uint8Array; readonly named: ReadonlySet<string> } | Refused> {
 	const deck = context.session.deck
 	const parts = pptxParts(deck)
@@ -707,6 +807,9 @@ async function emitShape(
 
 	if (failed !== undefined) return failed
 
+	const overlay = (inner: EmitContext & SourceActions, shapes: readonly ShapeNode[]): ReturnType<typeof copyOverlay> =>
+		copyOverlay(inner, node, shapes, () => sourceShapes(parts, node, relationships, inner, read))
+	let fresh: ReadonlyMap<number, EmitResult> = new Map()
 	const emit: EmitContext & SourceActions = {
 		deck,
 		document,
@@ -714,9 +817,11 @@ async function emitShape(
 		mode: "model",
 		slidePart: ref => parts.partOf(ref),
 		sourceAction: (reader, rels, target) => parts.action(reader, rels, target),
-		dispatch: (request, inner) => emitPptx(copyFamily(request), request, inner),
+		dispatch: (request, inner) =>
+			(request.shape === undefined ? undefined : fresh.get(request.shape.id)) ?? emitPptx(copyFamily(request), request, inner),
 		relationships,
 		rawDocument: name => edits.rawDocument(name),
+		alternates: overlay,
 		...(src === undefined ? {} : { documentPart: src.part })
 	}
 	const request: EmitRequest = { slide: node, shape, touch: { kind: "shape", slide: node.ref, shape: shape.id, dirt: { kind: "node" } } }
@@ -728,16 +833,22 @@ async function emitShape(
 
 		return written.kind === "refused" && written.reason === "notImplemented" ? emitPptx("shape", request, inner) : written
 	}
+	const changed = overlay(emit, [shape])
+
+	if (isRefused(changed)) return changed
+
+	const bytesOf = (result: Extract<EmitResult, { kind: "markup" }>): Uint8Array =>
+		changed.size === 0 ? markupBytes(result, document) : assemble(document, result.pieces, changed)
 	let bytes: Uint8Array
 
-	if (shape.lock !== undefined && src !== undefined && document !== undefined) bytes = document.raw(src.node)
+	if (shape.lock !== undefined && src !== undefined && document !== undefined)
+		bytes = bytesOf({ kind: "markup", pieces: [{ hole: src.node }] })
 	else {
 		let result: EmitResult
 
 		try {
-			const fresh = src === undefined ? await newFrameMarkup(context, source, shape, recorder, relationships, owned) : undefined
-
-			result = fresh ?? (equation ? equationAlternate(emit, write) : write(emit))
+			fresh = await newFrames(context, source, emit, shape, recorder, relationships, owned)
+			result = fresh.get(shape.id) ?? (equation ? equationAlternate(emit, write) : write(emit))
 		} catch (error) {
 			if (error instanceof PresentationError) return refused(error.reason, error.message)
 
@@ -749,8 +860,8 @@ async function emitShape(
 		if (result.kind === "unchanged") {
 			if (src === undefined || document === undefined) return refused("failed", "a new shape emitted as unchanged")
 
-			bytes = document.raw(wrapper >= 0 ? wrapper : src.node)
-		} else bytes = markupBytes(result, document)
+			bytes = bytesOf({ kind: "markup", pieces: [{ hole: wrapper >= 0 ? wrapper : src.node }] })
+		} else bytes = bytesOf(result)
 	}
 
 	const scope =
@@ -831,7 +942,7 @@ async function clipRelationships(
 			continue
 		}
 
-		const contentType = made?.contentType ?? parts?.contentTypes.typeOf(target) ?? releasedMediaBytes(deck, target)?.contentType
+		const contentType = made?.contentType ?? parts?.contentTypes.typeOf(target) ?? heldPartBytes(deck, target)?.contentType
 		const size = made?.bytes?.length ?? parts?.opc.entry(target)?.uncompressedSize
 
 		out.push({
@@ -841,7 +952,8 @@ async function clipRelationships(
 			...(contentType === undefined ? {} : { contentType }),
 			...(size === undefined ? {} : { size }),
 			...(made?.bytes === undefined ? {} : { bytes: made.bytes }),
-			...(kind === "slide" ? { jump: true as const } : {})
+			...(kind === "slide" ? { jump: true as const } : {}),
+			...(kind === "slide" && recorder.frameSlides.has(partKey(target)) ? { loose: true as const } : {})
 		})
 	}
 
@@ -1052,9 +1164,10 @@ async function shapeCopyFrom(
 		const named = new Set<string>()
 		const source = chartPartSource(context.session, parts)
 		const owned: Owned = { overrides: new Map(), accompany: new Map(), named: new Set() }
+		const read = new Map<XmlDocument, ReadonlyMap<number, ShapeNode>>()
 
 		for (const shape of chosen) {
-			const emitted = await emitShape(context, source, node, shape, recorder, rels, owned)
+			const emitted = await emitShape(context, source, node, shape, recorder, rels, owned, read)
 
 			if (isRefused(emitted)) return emitted
 
@@ -1111,15 +1224,19 @@ function slideClip(context: CallContext, refs: readonly SlideRef[], cut: boolean
 
 	const slides = [...new Set(refs)].sort((a, b) => deck.slides.indexOf(a) - deck.slides.indexOf(b))
 
-	return withClipReading(context, { family: "slide", kind: "delete", slides }, async reading => {
+	// What a cut's delete holds is read (a copy takes the slides from the deck when it is pasted).
+	const probe: DeckOp = cut ? { family: "slide", kind: "delete", slides } : { family: "slide", kind: "hide", slides, hidden: false }
+
+	return withClipReading(context, probe, async reading => {
 		// A cut's slides leave this deck: a paste into another takes them as they were cut (an ODP page holding what
-		// another deck does not take is cut all the same: only a paste into this deck takes it).
-		const exported = !cut ? undefined : deck.format === "pptx" ? await exportedSlides(context, slides) : undefined
+		// another deck does not take, or slides past what another is handed, are cut all the same: only a paste into this
+		// deck takes them).
+		const exported = cut && deck.format === "pptx" ? await exportedSlides(context, slides, exportTake()) : undefined
 
-		if (exported !== undefined && isRefused(exported)) return exported
+		if (exported !== undefined && isRefused(exported) && exported.reason !== "tooLarge") return exported
 
-		const portable = cut && deck.format === "odp" ? await portableSlides(context, slides) : undefined
-		const foreign = exported ?? (portable === undefined || isRefused(portable) ? undefined : portable)
+		const portable = exported ?? (cut && deck.format === "odp" ? await portableSlides(context, slides) : undefined)
+		const foreign = portable === undefined || isRefused(portable) ? undefined : portable
 
 		const text: string[][] = []
 		const held: NonNullable<SlideClip["held"]>[number][] = []
@@ -1279,10 +1396,11 @@ function portableNotes(node: SlideNode | undefined): TextBody | undefined {
 
 // The slides a paste into another deck takes (pptx): each as a save writes a copy of it (its edits in, its charts,
 // diagrams, embedded objects and notes copied), with its layout's type and name, its master and layout, and its notes'
-// body, within CLIP_PARTS_BYTES in all. Asked when the paste comes, as a paste within the deck duplicates the slides as
-// they are. `designs` (Keep Source Formatting): the masters to copy too, each with its layouts and theme; true for
-// those of the slides, a list for a cut's (no slide then: its slides are no longer in the deck, its masters are). An
-// ODP deck's pages go as another ODP deck takes them (portableSlides), without their masters.
+// body, within CLIP_PARTS_BYTES in all (a part several of them show counts once). Asked when the paste comes, as a paste
+// within the deck duplicates the slides as they are. `designs` (Keep Source Formatting): the masters to copy too, each
+// with its layouts and theme; true for those of the slides, a list for a cut's (no slide then: its slides are no longer in
+// the deck, its masters are). An ODP deck's pages go as another ODP deck takes them (portableSlides), without their
+// masters.
 export async function clipSlides(
 	context: CallContext,
 	refs: readonly SlideRef[],
@@ -1305,7 +1423,8 @@ export async function clipSlides(
 
 	try {
 		return await withClipReading(context, { family: "slide", kind: "hide", slides, hidden: false }, async () => {
-			const out = slides.length === 0 ? [] : await exportedSlides(context, slides)
+			const take = exportTake()
+			const out = slides.length === 0 ? [] : await exportedSlides(context, slides, take)
 
 			if (isRefused(out)) return { ok: false, refusal: out.reason }
 
@@ -1315,11 +1434,7 @@ export async function clipSlides(
 
 			if (masters.length === 0) return { ok: true, slides: out }
 
-			const used = out.reduce(
-				(sum, slide) => sum + slide.parts.reduce((total, part) => total + part.bytes.length + (part.rels?.length ?? 0), 0),
-				0
-			)
-			const made = await exportedDesigns(context, masters, used)
+			const made = await exportedDesigns(context, masters, take)
 
 			return isRefused(made) ? { ok: false, refusal: made.reason } : { ok: true, slides: out, designs: made }
 		})
@@ -1330,8 +1445,13 @@ export async function clipSlides(
 	}
 }
 
-// The slides (parsed, in deck order) as clipSlides hands them over; run with commands queued (withClipReading).
-async function exportedSlides(context: CallContext, slides: readonly SlideRef[]): Promise<ImportedSlide[] | Refused> {
+function exportTake(): ExportTake {
+	return { left: CLIP_PARTS_BYTES, read: new Map(), counted: new Set() }
+}
+
+// The slides (parsed, in deck order) as clipSlides hands them over, within what `take` has left; run with commands
+// queued (withClipReading).
+async function exportedSlides(context: CallContext, slides: readonly SlideRef[], take: ExportTake): Promise<ImportedSlide[] | Refused> {
 	const session = context.session
 	const deck = session.deck
 	const edits = sessionEdits(session)
@@ -1342,19 +1462,15 @@ async function exportedSlides(context: CallContext, slides: readonly SlideRef[])
 
 	const exported = await exportSlides(
 		{ deck, source: pptxSaveSource(session), changes, revision: edits.history.savePoint().revision },
-		slides
+		slides,
+		take
 	)
 
 	if (isRefused(exported)) return exported
 
-	let total = 0
 	const out: ImportedSlide[] = []
 
 	for (const [k, parts] of exported.entries()) {
-		for (const part of parts) total += part.bytes.length + (part.rels?.length ?? 0)
-
-		if (total > CLIP_PARTS_BYTES) return refused("tooLarge", "the copied slides' parts")
-
 		const node = deck.nodes.get(slides[k] as SlideRef)
 		const layout = node?.parent === undefined ? undefined : deck.nodes.get(node.parent)
 		const notes = node?.notes === undefined ? undefined : portableNotes(deck.nodes.get(node.notes))
@@ -1475,8 +1591,8 @@ async function portableSlides(context: CallContext, slides: readonly SlideRef[])
 const LAYOUT_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"
 
 // Masters as clipSlides hands them over (Keep Source Formatting): each as a save writes a copy of it with every part
-// it reaches but slides and notes masters, and its layouts by ref, within what CLIP_PARTS_BYTES leaves past `used`.
-async function exportedDesigns(context: CallContext, masters: readonly SlideRef[], used: number): Promise<ImportedDesign[] | Refused> {
+// it reaches but slides and notes masters, and its layouts by ref, within what `take` has left past the slides' parts.
+async function exportedDesigns(context: CallContext, masters: readonly SlideRef[], take: ExportTake): Promise<ImportedDesign[] | Refused> {
 	const session = context.session
 	const deck = session.deck
 	const parts = pptxParts(deck)
@@ -1496,19 +1612,15 @@ async function exportedDesigns(context: CallContext, masters: readonly SlideRef[
 
 	const exported = await exportDesigns(
 		{ deck, source: pptxSaveSource(session), changes, revision: edits.history.savePoint().revision },
-		nodes
+		nodes,
+		take
 	)
 
 	if (isRefused(exported)) return exported
 
-	let total = used
 	const out: ImportedDesign[] = []
 
 	for (const [k, design] of exported.entries()) {
-		for (const part of design) total += part.bytes.length + (part.rels?.length ?? 0)
-
-		if (total > CLIP_PARTS_BYTES) return refused("tooLarge", "the copied slides' masters")
-
 		const layouts = design.flatMap(part => {
 			if (part.contentType !== LAYOUT_CONTENT_TYPE) return []
 
@@ -1540,7 +1652,7 @@ export async function clipParts(context: CallContext, names: readonly string[]):
 		const design = parts.opc.has(key) ? undefined : foreignDesignPart(deck, name)
 		// A picture a pasted master shows that no save wrote yet: the bytes the deck holds for it.
 		const released =
-			releasedMediaBytes(deck, name) ?? (design === undefined ? undefined : { bytes: design.bytes, contentType: design.contentType })
+			heldPartBytes(deck, name) ?? (design === undefined ? undefined : { bytes: design.bytes, contentType: design.contentType })
 		const entry = released === undefined ? parts.opc.entry(key) : undefined
 		const size = released?.bytes.length ?? entry?.uncompressedSize
 

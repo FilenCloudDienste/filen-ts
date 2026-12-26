@@ -256,8 +256,30 @@ export function PresentationTextEditor({
 				if (cancelled) return
 
 				try {
-					made = new TextEditController(session, seed, measureCacheFor(measurerProp ?? measurer()), reason =>
-						latest.current.onRefused(reason)
+					made = new TextEditController(
+						session,
+						seed,
+						measureCacheFor(measurerProp ?? measurer()),
+						reason => latest.current.onRefused(reason),
+						nearest => {
+							const { onNavigate: navigateTo, onExit: leave } = latest.current
+
+							if (nearest !== undefined && navigateTo !== undefined) {
+								navigateTo({ kind: "open", shape: nearest })
+
+								return
+							}
+
+							const root = rootRef.current
+
+							// Focus in the body goes back to the slide's canvas (Mod+Z there goes on).
+							if (root?.contains(root.ownerDocument.activeElement) === true)
+								root.closest(".fo-slide-frame")
+									?.querySelector<HTMLElement>("[data-fo-shape-edit]")
+									?.focus({ preventScroll: true })
+
+							leave()
+						}
 					)
 				} catch (error) {
 					latest.current.onRefused(error instanceof PresentationError ? error.reason : "unsupported")
@@ -274,8 +296,9 @@ export function PresentationTextEditor({
 
 				const reason = refusalOf(error)
 
-				// The body is gone (an undo took the notes away meanwhile): the editor closes, and nothing was refused.
-				if (reason !== "notFound") latest.current.onRefused(reason)
+				// The body is gone (an undo took the notes away meanwhile; a cell deleted or merged away is unsupported): the
+				// editor closes, and nothing was refused.
+				if (reason !== "notFound" && !(reason === "unsupported" && shape.cell !== undefined)) latest.current.onRefused(reason)
 
 				latest.current.onExit()
 			}

@@ -111,6 +111,10 @@ export class TextEditController {
 	// End). Until the text or the caret's place changes.
 	beforeWrap = false
 	closed = false
+	// Closed by a step that took the body away, and the cell the last answer named to go on in.
+	private gone: { readonly nearest: ShapeRef | undefined } | undefined
+	// close() was called: whoever left the body goes on elsewhere already.
+	private leaving = false
 	// The body's spelling while the view checks it, and where the view's last context menu was asked for (a position of
 	// `mapDoc` while it was the state's document).
 	spelling: TextSpelling | undefined = undefined
@@ -141,14 +145,24 @@ export class TextEditController {
 	private typingRanges: number[] | undefined
 	private formatCache: TextEditFormat | undefined
 	private readonly onRefused: (reason: PresentationRefusal) => void
+	private readonly onGone: ((nearest: ShapeRef | undefined) => void) | undefined
 	// Where layouts are read in the frame they arrive before (a cross-origin isolated page); undefined elsewhere.
 	private readonly mailbox = TextMailbox.create()
 
-	constructor(session: PresentationSessionApi, seed: TextSeed, cache: MeasureCache, onRefused: (reason: PresentationRefusal) => void) {
+	// `onGone`: a step took the body away, this controller is closed with nothing sent (told once every step asked for is
+	// answered, never once close() was called); `nearest`: the cell to go on in.
+	constructor(
+		session: PresentationSessionApi,
+		seed: TextSeed,
+		cache: MeasureCache,
+		onRefused: (reason: PresentationRefusal) => void,
+		onGone?: (nearest: ShapeRef | undefined) => void
+	) {
 		this.session = session
 		this.cache = cache
 		this.shape = seed.shape
 		this.onRefused = onRefused
+		this.onGone = onGone
 
 		const { doc, origins } = bodyToDoc(seed.body)
 
@@ -549,7 +563,8 @@ export class TextEditController {
 			// A resync's hold is over first: the flush below would wait for it, and then for this step's own.
 			while (this.hold !== undefined) await this.hold.done
 
-			if (this.closed) return { ok: false, refusal: "closed" }
+			// (Asked for while the step before it took the body away: the session's still.)
+			if (this.closed && this.gone === undefined) return { ok: false, refusal: "closed" }
 
 			const sent = this.flush()
 			const hold = this.holdFrom(this.state.doc)
@@ -562,15 +577,18 @@ export class TextEditController {
 					refusal: error instanceof PresentationError ? error.reason : "failed"
 				}))
 
-				if (result.ok && result.seed !== undefined) this.reseed(result.seed)
+				if (result.ok && result.gone !== undefined) this.lose(result.gone.nearest)
+				else if (result.ok && result.seed !== undefined) this.reseed(result.seed)
 				else if (!result.ok && result.refusal !== expected) this.onRefused(result.refusal)
 
 				return result
 			} finally {
 				this.release(hold)
+
+				if (this.gone !== undefined && !this.leaving && this.steps === next) this.onGone?.(this.gone.nearest)
 			}
 		}
-		const next = this.steps.then(run, run)
+		const next: Promise<CommandResult> = this.steps.then(run, run)
 
 		this.steps = next
 
@@ -598,8 +616,22 @@ export class TextEditController {
 		return this.stepWith(() => this.session.command(op, this.shape, group))
 	}
 
+	// The body is gone: what was typed for it since is dropped (nothing is left to flush).
+	private lose(nearest: ShapeRef | undefined): void {
+		this.gone = { nearest }
+
+		if (this.closed) return
+
+		this.closed = true
+		this.committedDoc = this.state.doc
+		this.committedBodyPr = this.seed.bodyPr
+		this.listeners.clear()
+	}
+
 	// Leaves the body: its last setText sent.
 	async close(): Promise<void> {
+		this.leaving = true
+
 		if (this.closed) return
 
 		await this.steps.catch(() => undefined)

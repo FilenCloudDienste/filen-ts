@@ -19,8 +19,9 @@ import {
 import { DEFLATE_HELD, storedByType } from "../../opc/mediaPolicy"
 import { parseRelationships, RelationshipIds } from "../../opc/relationships"
 import { formerName, issuedNames, noteFormerName, noteIssuedNames } from "../../presentation/issuedNames"
-import { PresentationError, type SlideRef } from "../../presentation/model"
+import { PresentationError, refused, type Refused, type SlideRef } from "../../presentation/model"
 import { noteRestoredMedia } from "../../presentation/restoredMedia"
+import { DIAGRAM_CONTENT_TYPES } from "../../smartart/edit"
 import { XmlEditor, XmlError, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, utf8Named, type XmlDocument } from "../../xml/index"
 import type { PartsApi, PptxPartKind } from "./types"
 
@@ -196,6 +197,20 @@ export interface PendingRelationship {
 	readonly external: boolean
 }
 
+// What a copy of slides and their masters may still take in bytes, and what it took: a package part no edit touched, by
+// part key, is read once however many of them show it, and the same bytes count once.
+export interface ExportTake {
+	left: number
+	readonly read: Map<string, Uint8Array>
+	readonly counted: Set<Uint8Array>
+}
+
+export interface ExportedPart {
+	readonly bytes: Uint8Array
+	readonly contentType: string
+	readonly relationships: readonly PendingRelationship[]
+}
+
 // One part's relationships as edited: the base ones (removed or retargeted) and new ones.
 class RelationshipsEdit {
 	readonly source: string
@@ -205,11 +220,20 @@ class RelationshipsEdit {
 	readonly added: PendingRelationship[] = []
 	private readonly ids = new RelationshipIds()
 	private readonly dropped: ReadonlySet<string>
+	// Whether the part's own markup names an id, one that nothing has.
+	private readonly named: (id: string) => boolean
 
-	constructor(source: string, base: readonly Relationship[], retired: Iterable<string> = [], dropped: ReadonlySet<string> = new Set()) {
+	constructor(
+		source: string,
+		base: readonly Relationship[],
+		retired: Iterable<string> = [],
+		dropped: ReadonlySet<string> = new Set(),
+		named: (id: string) => boolean = () => false
+	) {
 		this.source = source
 		this.base = base
 		this.dropped = dropped
+		this.named = named
 
 		for (const relationship of base) this.ids.take(relationship.id)
 		for (const id of retired) this.ids.take(id)
@@ -243,7 +267,7 @@ class RelationshipsEdit {
 	add(type: string, target: string, external: boolean, id?: string): string {
 		let next = id === undefined || this.ids.has(id) ? this.ids.next() : id
 
-		while (next !== id && this.dropped.has(next)) next = this.ids.next()
+		while (next !== id && (this.dropped.has(next) || this.named(next))) next = this.ids.next()
 
 		this.ids.take(next)
 		this.added.push({ id: next, type, target, external })
@@ -445,6 +469,9 @@ function releasable({ type, external }: PendingRelationship): boolean {
 
 	return MEDIA_KINDS.has(kind) || (external ? kind === "hyperlink" : type === CHARTEX || FRAME_KINDS.has(kind))
 }
+
+// What addPart gives for a deleted slide: no part.
+const GONE_SLIDE = "ppt/slides/"
 
 // The kinds whose parts are only ever streamed or read by range (core/opc/mediaPolicy.ts): never held as bytes.
 const STREAMED_KINDS: ReadonlySet<string> = new Set(["video", "audio", "media"])
@@ -793,6 +820,9 @@ export class PackageWriter {
 	// Held parts an undone slide or shape brought back, added under their own names: a chart version whose home this is may
 	// replace it (its bytes are only the held state).
 	readonly restored = new Set<string>()
+	// The links of parts added from what is held for them (restoreMedia) to slides no part of the package written is, yet
+	// or any more.
+	readonly lostJumps: { readonly source: string; readonly relationship: PendingRelationship }[] = []
 	private readonly documents = new Map<string, XmlDocument>()
 	private readonly editors = new Map<string, XmlEditor>()
 	private readonly replaced = new Map<string, PartBytes>()
@@ -836,32 +866,42 @@ export class PackageWriter {
 		this.scratch = true
 	}
 
-	// A part as this writer's edits leave it: its bytes, content type and relationships; undefined for none.
-	async exportPart(
-		name: string
-	): Promise<
-		{ readonly bytes: Uint8Array; readonly contentType: string; readonly relationships: readonly PendingRelationship[] } | undefined
-	> {
+	// A part as this writer's edits leave it: its bytes, content type and relationships; undefined for none, refused past
+	// what `take` has left (before a package part is read).
+	async exportPart(name: string, take: ExportTake): Promise<ExportedPart | Refused | undefined> {
 		const key = partKey(name)
 		const added = this.added.get(key)
 		const editor = this.editors.get(key)
 		const replaced = this.replaced.get(key)
 		const entry = this.opc.entry(key)
-		const bytes =
-			editor?.changed === true
-				? editor.serialize()
-				: replaced !== undefined
-					? await joinBytes(replaced)
-					: added !== undefined
-						? added.bytes === undefined
-							? undefined
-							: await this.bytesOf(added)
-						: entry === undefined || this.removed.has(key)
-							? undefined
-							: await this.opc.read(entry.name)
 		const contentType = this.typeOf(name)
 
-		if (bytes === undefined || contentType === undefined) return undefined
+		if (contentType === undefined) return undefined
+
+		let bytes: Uint8Array | undefined
+
+		if (editor?.changed === true) bytes = editor.serialize()
+		else if (replaced !== undefined) bytes = await joinBytes(replaced)
+		else if (added !== undefined) bytes = added.bytes === undefined ? undefined : await this.bytesOf(added)
+		else if (entry !== undefined && !this.removed.has(key)) {
+			bytes = take.read.get(key)
+
+			if (bytes === undefined) {
+				if (entry.uncompressedSize > take.left) return refused("tooLarge", "the copied parts")
+
+				bytes = await this.opc.read(entry.name)
+				take.read.set(key, bytes)
+			}
+		}
+
+		if (bytes === undefined) return undefined
+
+		if (!take.counted.has(bytes)) {
+			take.counted.add(bytes)
+			take.left -= bytes.length
+		}
+
+		if (take.left < 0) return refused("tooLarge", "the copied parts")
 
 		return { bytes, contentType, relationships: (await this.loadRelationships(added?.name ?? entry?.name ?? name)).all() }
 	}
@@ -1164,11 +1204,22 @@ export class PackageWriter {
 			// "" is the package itself, which is no part.
 			const base = this.added.has(key) || (source !== "" && !this.opc.has(source)) ? [] : (await this.opc.relationships(source)).all
 
+			let markup: string | undefined
+
 			edit = new RelationshipsEdit(
 				this.opc.entry(source)?.name ?? source,
 				base,
 				this.deck === undefined ? [] : heldRelationshipIds(this.deck, key),
-				this.deck === undefined ? undefined : droppedRelationshipIds(this.deck, key)
+				this.deck === undefined ? undefined : droppedRelationshipIds(this.deck, key),
+				id => {
+					const document = this.documents.get(key)
+
+					if (document === undefined) return false
+
+					markup ??= decodeUtf8(document.bytes)
+
+					return namesId(markup, id)
+				}
 			)
 			this.relationshipEdits.set(key, edit)
 		}
@@ -1295,6 +1346,10 @@ export class PackageWriter {
 			},
 			owner,
 			addPart: (kind, content, contentType, options) => {
+				// The slide a diagram's link goes to, gone from the deck, is none of the diagram's pictures: its link is left
+				// unrelated (splice.ts diagramLinks).
+				if (kind === "image" && contentType === PART_CONTENT_TYPES.slide) return { part: `/${GONE_SLIDE}`, rId: options?.id ?? "" }
+
 				const shared = options?.shared === undefined ? undefined : this.sharedParts.get(options.shared)
 
 				if (shared !== undefined) return { part: `/${shared}`, rId: made(this.relate(ownerName, shared, RELATIONSHIP_TYPES[kind])) }
@@ -1322,6 +1377,7 @@ export class PackageWriter {
 				const external = options?.external === true
 				const to = external ? target : target.startsWith("/") ? target.slice(1) : target
 
+				if (to === GONE_SLIDE) return options?.id ?? ""
 				if (options?.id === undefined) return this.relate(source, to, type, external)
 				// One no package of the session had (a damaged source's chart without its workbook) is no damage of this save.
 				if (!external && !this.exists(to) && !this.writeHeld(to) && !this.issued.has(partKey(to)))
@@ -1759,6 +1815,20 @@ export class PackageWriter {
 		droppedJumps.set(deck, jumps.set(`${owner}|${id}`, slide))
 	}
 
+	// The diagram data and drawing parts this save writes, and the parts lostJumps names.
+	linkingParts(): string[] {
+		const out = new Map(this.lostJumps.map(({ source }) => [partKey(source), source]))
+
+		for (const key of [...this.added.keys(), ...this.replaced.keys(), ...this.editors.keys()]) {
+			const name = this.added.get(key)?.name ?? this.opc.entry(key)?.name
+			const type = name === undefined || !this.exists(name) ? undefined : this.typeOf(name)
+
+			if (name !== undefined && (type === DIAGRAM_CONTENT_TYPES.data || type === DIAGRAM_CONTENT_TYPES.drawing)) out.set(key, name)
+		}
+
+		return [...out.values()].filter(name => this.exists(name))
+	}
+
 	// Whether media `owner` once related were released while a step the history holds names them.
 	hasReleasedMedia(owner: string): boolean {
 		return this.deck !== undefined && (releasedMedia.get(this.deck)?.get(partKey(owner))?.size ?? 0) > 0
@@ -1851,6 +1921,13 @@ export class PackageWriter {
 			const data = named.get(dropped.relationship.id)
 
 			if (dropped.owner === partKey(owner) && data !== undefined) this.releasing.push({ ...dropped, with: data })
+		}
+
+		// (Or by one written as it was, without a drawing: released with the others, removeUnrelated.)
+		for (const [at, dropped] of this.undrawn.entries()) {
+			const data = named.get(dropped.relationship.id)
+
+			if (dropped.owner === partKey(owner) && data !== undefined) this.undrawn[at] = { ...dropped, with: data }
 		}
 	}
 
@@ -1956,7 +2033,12 @@ export class PackageWriter {
 			const own = (copy || media.copied === true) && copiedKind(media.type) && bytes !== undefined
 
 			if (media.absent === true) this.inheritedMissing.add(partKey(name))
-			else if (own || !this.exists(name)) {
+			else if (all && !this.exists(name) && relationshipKind(media.type) === "slide") {
+				this.lostJumps.push({ source: owner, relationship: { id, type: media.type, target: zipNameOf(name), external: false } })
+
+				// (A copy for another deck keeps it for that deck to rewrite.)
+				if (!this.scratch) continue
+			} else if (own || !this.exists(name)) {
 				if (bytes === undefined || contentType === undefined) continue
 
 				name = !own && this.claim(name) ? name : this.allocate(undefined, contentType, name)
@@ -2229,11 +2311,13 @@ export class PackageWriter {
 	// Applies the patches to each part's final bytes.
 	private async applyPatches(): Promise<void> {
 		for (const [key, list] of this.patches) {
-			if (this.removed.has(key)) continue
+			const name = list[0]?.name ?? key
+
+			// (One added by this save and taken out again too.)
+			if (!this.exists(name)) continue
 
 			const editor = this.editors.get(key)
 			const added = this.added.get(key)
-			const name = list[0]?.name ?? key
 			let bytes: Uint8Array
 
 			if (editor?.changed === true) bytes = editor.serialize()

@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { DECK_HISTORY_LIMITS } from "../core/presentation/edit/history"
+import { restoredParts } from "../core/presentation/edit/ops"
 import type { ShapeNode, SlideRef } from "../core/presentation/model"
 import { sessionEdits } from "../dom/presentation/engine/edit"
 import { odpParts } from "../dom/presentation/engine/open/odp"
@@ -10,7 +12,8 @@ import { liveHeap } from "./liveHeap"
 import { odpBytes, page } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
-import { tableDeck } from "./presentationObjectsFixtures"
+import { png, tableDeck } from "./presentationObjectsFixtures"
+import { pic } from "./presentationPartFixtures"
 import { expectCollected } from "./retained"
 
 // What a session holds across saves: the reading an ODP save's rebase replaced is let go at once (not at the next
@@ -141,5 +144,106 @@ describe("a source-backed table's ops", () => {
 		const frame = d.session.deck.nodes.get(slide)?.shapes.find(shape => shape.id === 3)?.frame
 
 		expect(frame?.kind === "table" ? frame.table.rows.length : 0).toBe(2 + ops)
+	})
+})
+
+// `count` slides, each with a text box and a picture of its own of `size` bytes.
+function pictureDeck(count: number, size: number): Uint8Array {
+	const picture = new Uint8Array(size)
+
+	picture.set(png(3, 2))
+
+	return buildPptx({
+		slides: Array.from({ length: count }, (_, at) => ({
+			shapes: sp(2, "Box", undefined, xfrm(0, 0, 900_000, 900_000), body(para(`Slide ${String(at)}`))) + pic(40, "rId60"),
+			rels: [["rId60", "image", `../media/image${String(at + 1)}.png`] as const]
+		})),
+		defaults: '<Default Extension="png" ContentType="image/png"/>',
+		parts: Object.fromEntries(Array.from({ length: count }, (_, at) => [`ppt/media/image${String(at + 1)}.png`, { data: picture }]))
+	})
+}
+
+describe("a deleted slide's parts", () => {
+	type Drive = Awaited<ReturnType<typeof driveSession>>
+
+	const ok = async (result: Promise<{ readonly ok: boolean }>): Promise<void> => {
+		expect(await result).toMatchObject({ ok: true })
+	}
+	const written = async (d: Drive): Promise<void> => {
+		expect((await d.save()).result.kind).toBe("written")
+	}
+	// The picture the delete on top of the history holds.
+	const heldPicture = (d: Drive): Uint8Array | undefined =>
+		sessionEdits(d.session)
+			.history.peekUndo()
+			?.inverse.ops.flatMap(restoredParts)
+			.find(({ name }) => name.endsWith(".png"))?.bytes
+
+	it("are let go of with the step the history trimmed", async () => {
+		// The history holds four of them.
+		const size = DECK_HISTORY_LIMITS.maxBytes / 4 - 100_000
+		const d = await driveSession(pictureDeck(7, size), "pptx")
+		const held: WeakRef<Uint8Array>[] = []
+
+		for (const slide of d.session.deck.slides.slice(0, 6)) {
+			await ok(d.command({ family: "slide", kind: "delete", slides: [slide] }))
+			held.push(new WeakRef(heldPicture(d) as Uint8Array))
+		}
+
+		await liveHeap()
+		expectCollected(held[0] as WeakRef<Uint8Array>)
+		expect(held.at(-1)?.deref()?.length).toBe(size)
+		expect(sessionEdits(d.session).history.depth.undo).toBe(4)
+
+		for (let undo = 0; undo < 4; undo++) await ok(d.undo())
+
+		expect(d.session.deck.slides).toHaveLength(5)
+	}, 60_000)
+
+	it("are let go of once a save wrote the slide an undo put back, and it still edits, undoes and saves", async () => {
+		const d = await driveSession(pictureDeck(4, 4096), "pptx")
+		const { deck } = d.session
+		const slides = [...deck.slides]
+
+		// Another slide each time: the slide put back is written to a part of another name.
+		for (let round = 0; round < 6; round++) {
+			const slide = slides[round % 3] as SlideRef
+
+			await ok(d.command({ family: "slide", kind: "delete", slides: [slide] }))
+			await written(d)
+			await ok(d.undo())
+			expect(heldRaw(d).held).toBeGreaterThan(0)
+			await written(d)
+			// (The delete to redo holds none of it by name.)
+			expect(heldRaw(d)).toEqual({ held: 0, adopted: 0 })
+			await ok(d.command({ family: "shape", kind: "setAlt", target: { slide, id: 40 }, alt: { descr: String(round) } }))
+			await ok(d.undo())
+			await ok(d.redo())
+			await written(d)
+		}
+
+		expect(deck.slides).toEqual(slides)
+	})
+
+	it("stay while a step names them: a shape deleted from the slide put back, undone after the save", async () => {
+		const d = await driveSession(pictureDeck(3, 4096), "pptx")
+		const slide = d.session.deck.slides[1] as SlideRef
+		const shapes = (): (number | undefined)[] => (d.session.deck.nodes.get(slide)?.shapes ?? []).map(({ id }) => id)
+
+		await ok(d.command({ family: "slide", kind: "delete", slides: [slide] }))
+		await written(d)
+		await ok(d.undo())
+		await ok(d.command({ family: "shape", kind: "delete", slide, shapes: [40] }))
+		await written(d)
+		expect(heldRaw(d).held).toBeGreaterThan(0)
+		await ok(d.undo())
+		expect(shapes()).toEqual([2, 40])
+		await written(d)
+		await ok(d.redo())
+		await written(d)
+		expect(shapes()).toEqual([2])
+		await ok(d.undo())
+		await written(d)
+		expect(shapes()).toEqual([2, 40])
 	})
 })

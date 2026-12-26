@@ -69,7 +69,7 @@ export function linkToNextSlide(editor: XmlEditor, document: XmlDocument, node: 
 }
 
 // The markup with its links that name one of the relationships `ids` made jumps to the next slide.
-function linksToNextSlide(raw: Uint8Array, ids: ReadonlySet<string>): Uint8Array {
+export function linksToNextSlide(raw: Uint8Array, ids: ReadonlySet<string>): Uint8Array {
 	const document = parseXml(raw)
 	const editor = new XmlEditor(document)
 
@@ -183,7 +183,8 @@ const APPLIED = new WeakSet<CarriedRelationship>()
 // The relationships given to the slide and the markup renamed to the ids they took. A relationship the slide has or
 // holds under the same id keeps it; any other takes the next free "rIdP<n>" (CARRIED_ID). A carried tree
 // (a pasted chart, diagram, embedded object or ink) is named anew in this deck, part by part, and each part is given the
-// relationships it had (held for it as their owner until a save writes it); a redo keeps the names it took.
+// relationships it had (held for it as their owner until a save writes it); a redo keeps the names it took. A slide a part
+// links to is not carried: the link names this deck's slide, or goes to the next one where this deck does not have it.
 export function carryRelationships(
 	input: CarryInput,
 	raws: readonly Uint8Array[],
@@ -206,8 +207,10 @@ export function carryRelationships(
 	const rename = new Map<string, string>()
 	const placedOut: { relationship: CarriedRelationship; id: string; target: string; tree?: CarriedPart[]; carry: boolean }[] = []
 	const seen = new Set<string>()
-	// Links to a slide deleted since the copy: jumps to the next slide in the markup, their relationships left behind.
+	// Links to a slide deleted since the copy, or of another deck: jumps to the next slide in the markup, their relationships left behind.
 	const dead = new Set<string>()
+	// The same of the carried parts' own links, by the part's name in this deck.
+	const deadIn = new Map<string, Set<string>>()
 
 	for (const relationship of relationships) {
 		const external = relationship.external === true
@@ -226,7 +229,11 @@ export function carryRelationships(
 
 		seen.add(relationship.id)
 
-		if (!external && relationshipKind(relationship.type) === "slide" && input.deleted(relationship.target)) {
+		if (
+			!external &&
+			relationshipKind(relationship.type) === "slide" &&
+			(relationship.jump === true || input.deleted(relationship.target))
+		) {
 			dead.add(relationship.id)
 
 			continue
@@ -264,6 +271,8 @@ export function carryRelationships(
 
 			for (const part of tree) {
 				const links: CarriedPart["links"][number][] = []
+				const name = names.get(partKey(part.name)) ?? part.name
+				const gone = new Set<string>()
 
 				for (const link of part.links) {
 					if (link.external === true) {
@@ -272,14 +281,24 @@ export function carryRelationships(
 						continue
 					}
 
-					const to = names.get(partKey(link.target))
+					const slide = relationshipKind(link.type) === "slide"
+
+					if (slide && ID.test(link.id) && (link.jump === true || input.deleted(link.target) || !input.has(link.target))) {
+						gone.add(link.id)
+
+						continue
+					}
+
+					const to = slide ? link.target : names.get(partKey(link.target))
 
 					if (to === undefined || !ID.test(link.id)) return refused("malformed", "a pasted part tree relates outside itself")
 
 					links.push({ id: link.id, type: link.type, target: to })
 				}
 
-				named.push({ name: names.get(partKey(part.name)) ?? part.name, contentType: part.contentType, bytes: part.bytes, links })
+				if (gone.size > 0) deadIn.set(name, gone)
+
+				named.push({ name, contentType: part.contentType, bytes: part.bytes, links })
 			}
 		}
 
@@ -311,11 +330,13 @@ export function carryRelationships(
 		for (const entry of placedOut) {
 			const { relationship, id, target } = entry
 			// A diagram's data part names its drawing by the slide's id for it.
-			const tree = entry.tree?.map(part =>
-				DIAGRAM_DATA.test(relationship.type) && part.name === target
-					? { ...part, bytes: renameDrawingReference(part.bytes, rename) }
-					: part
-			)
+			const tree = entry.tree?.map(part => {
+				const gone = deadIn.get(part.name)
+				const own = gone === undefined ? part.bytes : linksToNextSlide(part.bytes, gone)
+				const bytes = DIAGRAM_DATA.test(relationship.type) && part.name === target ? renameDrawingReference(own, rename) : own
+
+				return bytes === part.bytes ? part : { ...part, bytes }
+			})
 			const bytes = tree?.[0]?.bytes ?? relationship.bytes
 			const accompanies = relationship.with === undefined ? undefined : (rename.get(relationship.with) ?? relationship.with)
 

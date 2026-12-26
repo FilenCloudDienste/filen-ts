@@ -269,18 +269,43 @@ function openArea(open: ShapeRef | undefined, table: SelectedTable): CellRange |
 	return area === undefined ? undefined : { row: area.r, col: area.c, rows: area.rows, cols: area.cols }
 }
 
-// The cells the table commands act on: the selected range, else the cell open in the text editor, else the whole
-// table.
+// The cell nearest to row, col of a table those may no longer be in.
+function nearestCell(shape: TableShape, { row, col }: { readonly row: number; readonly col: number }): CellRange {
+	const near = {
+		row: Math.max(0, Math.min(row, shape.heights.length - 1)),
+		col: Math.max(0, Math.min(col, shape.grid.length - 1))
+	}
+
+	return areaAt(shape, near.row, near.col) ?? { ...near, rows: 1, cols: 1 }
+}
+
+// The range `held` as `table` is now: one whose rows or columns are gone (deleted) is the nearest cell left, or none
+// while a cell of the table is open, which the commands then act on.
+function heldRange(held: CellRangeSelection | undefined, open: ShapeRef | undefined, table: SelectedTable): CellRangeSelection | undefined {
+	if (held === undefined || !sameShape(held.table, table.target)) return undefined
+	if (withinTable(table.shape, held.range)) return held
+	if (open?.cell !== undefined && sameShape(open, table.target)) return undefined
+
+	const cell = nearestCell(table.shape, held.range)
+
+	return { table: held.table, anchor: cell, head: cell, range: cell }
+}
+
+// The cells the table commands act on: the selected range, else the cell open in the text editor (the nearest one left
+// when it is gone), else the whole table.
 function useCells(editor: PresentationRibbonEditor, table: SelectedTable | undefined): CellRange | undefined {
 	const open = useTextEditing(editor.text ?? NO_TEXT)?.shape
 	const store = rangeStoreOf(editor.selection)
 	const ranged = useSyncExternalStore(store.subscribe, store.get)
 
 	if (table === undefined) return undefined
-	if (ranged !== undefined && sameShape(ranged.table, table.target) && withinTable(table.shape, ranged.range))
-		return selectionRange(table.shape, ranged.range)
 
-	return openArea(open, table) ?? wholeTable(table.shape)
+	const held = heldRange(ranged, open, table)
+
+	if (held !== undefined) return selectionRange(table.shape, held.range)
+	if (open?.cell !== undefined && sameShape(open, table.target)) return openArea(open, table) ?? nearestCell(table.shape, open.cell)
+
+	return wholeTable(table.shape)
 }
 
 // A point of the slide (slide px) in the table layer's px, through the inverse of its matrix.
@@ -330,13 +355,13 @@ export function PresentationTableRange({ editor, scale }: { editor: Presentation
 		latest.current = { table, controller, render, editable, scale }
 
 		// A range belongs to the table it was made in: another selection drops it (a render in flight after a command,
-		// with the table still the one selected, keeps it).
+		// with the table still the one selected, keeps it). Deleted rows and columns leave one of the cells still there.
 		const held = store.get()
 		const selected = editor.selection.getSnapshot()
 		const stillSelected =
 			held !== undefined && selected.slide === held.table.slide && selected.ids.length === 1 && selected.ids[0] === held.table.id
 
-		if (held !== undefined && (table === undefined ? !stillSelected : !sameShape(held.table, table.target))) store.set(undefined)
+		store.set(table === undefined ? (stillSelected ? held : undefined) : heldRange(held, controller?.shape, table))
 	})
 
 	useEffect(() => {
@@ -523,10 +548,8 @@ export function PresentationTableRange({ editor, scale }: { editor: Presentation
 		}
 	}, [store])
 
-	const shown =
-		ranged !== undefined && table !== undefined && sameShape(ranged.table, table.target) && withinTable(table.shape, ranged.range)
-			? selectionRange(table.shape, ranged.range)
-			: undefined
+	const held = table === undefined ? undefined : heldRange(ranged, controller?.shape, table)
+	const shown = held === undefined || table === undefined ? undefined : selectionRange(table.shape, held.range)
 	const edges = table?.layer.table
 	const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = table?.layer.matrix ?? []
 	const columns = shown === undefined || edges === undefined ? undefined : columnsBox(edges, shown.col, shown.cols)
@@ -609,8 +632,26 @@ function RowsColumnsControls({ editor }: { editor: PresentationRibbonEditor }) {
 	const cells = useCells(editor, table)
 	const focus = useCommandMenuFocus()
 	const command = (which: TableCommand): void => {
-		if (table !== undefined && cells !== undefined)
-			run(editor, tableCommandOps(table.target, table.shape, cells, which, table.layer.table.flags.rtl === true))
+		if (table === undefined || cells === undefined) return
+
+		const [op] = oneStep(tableCommandOps(table.target, table.shape, cells, which, table.layer.table.flags.rtl === true))
+
+		if (op === undefined) return
+
+		const store = rangeStoreOf(editor.selection)
+		const held = store.get()
+
+		void editor.command(op).then(result => {
+			// The selected cells went with their rows or columns: the first of them is selected on, or the open cell, never the
+			// ones that moved into their place.
+			if (!result.ok || held === undefined || store.get() !== held || (which !== "deleteRows" && which !== "deleteColumns")) return
+
+			const cell = { row: cells.row, col: cells.col, rows: 1, cols: 1 }
+
+			store.set(
+				editor.text?.active?.shape.cell === undefined ? { table: held.table, anchor: cell, head: cell, range: cell } : undefined
+			)
+		})
 	}
 
 	return (

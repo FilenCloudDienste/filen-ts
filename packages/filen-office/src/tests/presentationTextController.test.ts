@@ -497,6 +497,86 @@ describe("presentation text controller format", () => {
 	})
 })
 
+describe("presentation text controller whose body a step takes away", () => {
+	const cell: ShapeRef = { ...SHAPE, cell: { row: 1, col: 0 } }
+
+	function opened() {
+		const s = slowSession()
+		const told: string[] = []
+		const left: (ShapeRef | undefined)[] = []
+		const controller = new TextEditController(
+			s.api,
+			{ ...seedOf(plain("Cell")), shape: { ...SHAPE, cell: { row: 2, col: 0 } } },
+			new MeasureCache(new FakeMeasurer()),
+			reason => told.push(reason),
+			nearest => left.push(nearest)
+		)
+
+		return { ...s, told, left, controller }
+	}
+
+	it("is closed with nothing sent or refused, what was typed meanwhile dropped, and says where to go on", async () => {
+		const { controller, ops, undos, told, left } = opened()
+		const undone = controller.step("undo")
+
+		await tick()
+		controller.dispatch(controller.state.tr.insertText("Z", 1), true)
+		undos[0]?.resolve({ ok: true, revision: 9, dirty: true, gone: { nearest: cell } })
+		expect(await undone).toMatchObject({ ok: true })
+		expect([controller.closed, controller.pending]).toEqual([true, false])
+		expect(left).toEqual([cell])
+
+		// The view's blur, and its close as it unmounts.
+		await controller.flush()
+		await controller.close()
+		expect(ops.map(textOf).filter(text => text !== undefined)).toEqual([])
+		expect(told).toEqual([])
+	})
+
+	it("sends on what was asked for while that step was on its way", async () => {
+		const { controller, undos, left } = opened()
+		const steps = [controller.step("undo"), controller.step("undo")]
+
+		await tick()
+		undos[0]?.resolve({ ok: true, revision: 9, dirty: true, gone: {} })
+		await steps[0]
+		await tick()
+		expect(undos).toHaveLength(2)
+		undos[1]?.resolve({ ok: true, revision: 10, dirty: false })
+		expect(await steps[1]).toMatchObject({ ok: true, revision: 10 })
+		expect(left).toEqual([undefined])
+	})
+
+	it("says where to go on once what was asked for meanwhile is answered, as the last answer names it", async () => {
+		const { controller, undos, left } = opened()
+		const last: ShapeRef = { ...SHAPE, cell: { row: 0, col: 0 } }
+		const steps = [controller.step("undo"), controller.step("undo")]
+
+		await tick()
+		undos[0]?.resolve({ ok: true, revision: 9, dirty: true, gone: { nearest: cell } })
+		await steps[0]
+		await tick()
+		expect([controller.closed, left]).toEqual([true, []])
+		undos[1]?.resolve({ ok: true, revision: 10, dirty: true, gone: { nearest: last } })
+		await steps[1]
+		expect(left).toEqual([last])
+	})
+
+	it("says nothing once it is being closed (its view gone, or left for another body)", async () => {
+		const { controller, undos, told, left } = opened()
+		const undone = controller.step("undo")
+
+		await tick()
+
+		const closing = controller.close()
+
+		undos[0]?.resolve({ ok: true, revision: 9, dirty: true, gone: { nearest: cell } })
+		await undone
+		await closing
+		expect([left, told, controller.closed]).toEqual([[], [], true])
+	})
+})
+
 describe("presentation text controller with a selection transform's replacement", () => {
 	it("sends the replacement as one setText of its own burst, after the typing before it", async () => {
 		const s = slowSession()

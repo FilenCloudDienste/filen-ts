@@ -74,14 +74,17 @@ const PLAIN = [0, 0, 1, 1, 0, 1, 1, 1, 0, 2, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 2,
 
 const schema = new Schema({ nodes: { doc: { content: "paragraph+" }, paragraph: { content: "text*" }, text: {} } })
 
-// A cell (A1 unless `col` says otherwise) open in the text editor, holding "Cell" with the caret at `caret` (a document
+// A cell (A1 unless `row` and `col` say otherwise) open in the text editor, holding "Cell" with the caret at `caret` (a document
 // position), its paragraph right to left when `rtl`.
-function openCell(caret: number, { rtl = false, col = 0 }: { rtl?: boolean; col?: number } = {}): TextEditController {
+function openCell(
+	caret: number,
+	{ rtl = false, row = 0, col = 0 }: { rtl?: boolean; row?: number; col?: number } = {}
+): TextEditController {
 	const doc = schema.node("doc", null, [schema.node("paragraph", null, [schema.text("Cell")])])
 	const state = EditorState.create({ doc, selection: TextSelection.create(doc, caret) })
 
 	return {
-		shape: { slide: ref, id: 4, cell: { row: 0, col } },
+		shape: { slide: ref, id: 4, cell: { row, col } },
 		state,
 		rtl,
 		subscribe: () => () => undefined
@@ -470,6 +473,119 @@ describe("presentation table cell ranges", () => {
 		})
 
 		expect(ops).toEqual([insert(left), insert(right)])
+	})
+
+	it("takes a cell or a range whose rows are gone for the nearest cell left, never for the whole table", async () => {
+		const target = { slide: ref, id: 4 }
+		const deleteRows = async (): Promise<void> => {
+			fireEvent.click(button("Delete"))
+			await act(async () => {
+				fireEvent.click(await screen.findByRole("menuitem", { name: "Delete rows" }))
+			})
+		}
+		const open = mount(PLAIN, openCell(1, { row: 2, col: 1 }))
+
+		await deleteRows()
+		expect(open.ops).toEqual([{ family: "table", kind: "deleteRows", target, at: 1, count: 1 }])
+		cleanup()
+
+		const ranged = mount(PLAIN)
+		const last = { row: 2, col: 0, rows: 1, cols: 3 }
+
+		act(() => {
+			rangeStoreOf(ranged.selection).set({ table: target, anchor: last, head: last, range: last })
+		})
+		await deleteRows()
+		expect(ranged.ops).toEqual([{ family: "table", kind: "deleteRows", target, at: 1, count: 1 }])
+	})
+
+	it("deletes the rows of a selected range once: the first of its cells is selected then, or the open cell", async () => {
+		const target = { slide: ref, id: 4 }
+		const FOUR_ROWS = [0, 1, 2, 3].flatMap(row => [row, 0, 1, 1, row, 1, 1, 1, row, 2, 1, 1])
+		const top = { row: 0, col: 1, rows: 2, cols: 2 }
+		const cell = { row: 0, col: 1, rows: 1, cols: 1 }
+		const rowEdges = [0, 50, 100, 150, 200]
+		const fourRows = (render: SlideRender): SlideRender => ({
+			...render,
+			layers: render.layers.map(layer => (layer.table === undefined ? layer : { ...layer, table: { ...layer.table, rowEdges } }))
+		})
+		const deleteLines = async (which: string): Promise<void> => {
+			fireEvent.click(button("Delete"))
+			await act(async () => {
+				fireEvent.click(await screen.findByRole("menuitem", { name: which }))
+			})
+		}
+		const select = (selection: ShapeSelection): void => {
+			act(() => {
+				rangeStoreOf(selection).set({ table: target, anchor: top, head: top, range: top })
+			})
+		}
+
+		for (const [which, kind, at] of [
+			["Delete rows", "deleteRows", 0],
+			["Delete columns", "deleteColumns", 1]
+		] as const) {
+			const { ops, selection } = mount(FOUR_ROWS, undefined, false, undefined, fourRows)
+
+			select(selection)
+			await deleteLines(which)
+			expect(ops).toEqual([{ family: "table", kind, target, at, count: 2 }])
+			expect(rangeStoreOf(selection).get()).toEqual({ table: target, anchor: cell, head: cell, range: cell })
+			await deleteLines(which)
+			expect(ops[1]).toEqual({ family: "table", kind, target, at, count: 1 })
+			cleanup()
+		}
+
+		const open = mount(FOUR_ROWS, openCell(1, { row: 3, col: 0 }), false, undefined, fourRows)
+
+		select(open.selection)
+		await deleteLines("Delete rows")
+		expect(rangeStoreOf(open.selection).get()).toBeUndefined()
+	})
+
+	it("shows and extends the cell that stands for a range whose rows are gone", () => {
+		const { slide, selection } = mount(PLAIN)
+		const store = rangeStoreOf(selection)
+		const table = { slide: ref, id: 4 }
+		const last = { row: 2, col: 1, rows: 1, cols: 2 }
+		const cell = { row: 1, col: 1, rows: 1, cols: 1 }
+
+		act(() => {
+			store.set({ table, anchor: last, head: last, range: last })
+		})
+
+		expect(screen.getByText("1 × 1 cells selected")).toBeDefined()
+		expect(slide.querySelector<HTMLElement>(".bg-primary\\/20")?.style.cssText).toMatch(
+			/left: 100px; top: 100px; width: 100px; height: 100px/
+		)
+		// Held as that cell: rows inserted later do not bring the old range back.
+		expect(store.get()).toEqual({ table, anchor: cell, head: cell, range: cell })
+
+		act(() => {
+			fireEvent.keyDown(slide, { key: "ArrowUp", shiftKey: true })
+		})
+
+		expect(store.get()?.range).toEqual({ row: 0, col: 1, rows: 2, cols: 1 })
+	})
+
+	it("leaves a range whose rows are gone to the open cell", async () => {
+		const { ops, selection } = mount(PLAIN, openCell(1, { row: 1, col: 2 }))
+		const table = { slide: ref, id: 4 }
+		const last = { row: 1, col: 0, rows: 2, cols: 3 }
+
+		act(() => {
+			rangeStoreOf(selection).set({ table, anchor: last, head: last, range: last })
+		})
+
+		expect(rangeStoreOf(selection).get()).toBeUndefined()
+		expect(screen.queryByText(/cells selected/)).toBeNull()
+
+		await act(async () => {
+			fireEvent.click(button("Insert right"))
+			await Promise.resolve()
+		})
+
+		expect(ops).toEqual([{ family: "table", kind: "insertColumns", target: table, at: 3, count: 1 }])
 	})
 
 	it("splits a merged cell spanning the whole table", async () => {

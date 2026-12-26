@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import { refused, type ShapeNode, type SlideNode, type SlideRef, type TextBody } from "../core/presentation/model"
+import { notesTarget } from "../core/presentation/notes"
 import { review } from "../dom/presentation/engine/review"
 import type { DeckSaver, SaveDependencies } from "../dom/presentation/save"
 import { modelVsFile } from "./modelVsFile"
@@ -194,6 +195,58 @@ describe("a save refused for one edit", () => {
 			expect((await d.save()).result).toMatchObject({ kind: "refused", reason: "proofFailed" })
 			expect(node().hidden).not.toBe(true)
 			expect(textOf(node().shapes[0])).toBe("Typed")
+		})
+
+		it(`${format}: notes started and typed since the refused edit stay, one step with their text`, async () => {
+			let detail = ""
+			const events: { type: string; notice?: unknown }[] = []
+			const d = await driveSession(deckBytes(format), format, events, { dependencies: refusingOnce(format, () => detail) })
+			const [slide, other] = d.session.deck.slides as [SlideRef, SlideRef]
+
+			await review(d.context, slide)
+			await review(d.context, other)
+
+			const node = (ref: SlideRef): SlideNode => d.session.deck.nodes.get(ref) as SlideNode
+			const notesText = (): string | undefined => {
+				const notes = node(other).notes
+
+				return notes === undefined ? undefined : node(notes).shapes.map(textOf).join("")
+			}
+			const ok = async (op: DeckOp): Promise<void> => {
+				expect(await d.command(op)).toMatchObject({ ok: true })
+			}
+			const filled = node(slide).shapes[2] as ShapeNode
+			const elsewhere = node(other).shapes[0] as ShapeNode
+
+			await ok({ family: "shape", kind: "setProps", target: { slide, id: filled.id }, props: { fill: RED } } as DeckOp)
+			await ok({ family: "notes", kind: "setNotes", slide: other, body: { bodyPr: {}, paragraphs: [] } })
+
+			const notes = node(other).notes as SlideRef
+			const target = { slide: notes, id: (notesTarget(d.session.deck, other) as { readonly id: number }).id }
+
+			await ok({ family: "text", kind: "setText", target, body: typed("Speak"), burst: 1 })
+			await ok({ family: "text", kind: "setText", target, body: typed("Speak up"), burst: 2 })
+			await ok({ family: "shape", kind: "setProps", target: { slide: other, id: elsewhere.id }, props: { fill: RED } } as DeckOp)
+
+			detail = detailOf(format, node(slide), 2, "fill")
+			expect((await d.save()).result).toMatchObject({ kind: "refused", reason: "proofFailed" })
+			expect(events.filter(event => event.type === "notice").map(event => event.notice)).toContainEqual({
+				kind: "saveReverted",
+				ops: 1
+			})
+			expect((node(slide).shapes[2] as ShapeNode).props?.fill).not.toEqual(RED)
+			expect(notesText()).toContain("Speak up")
+
+			const saved = await d.save()
+
+			expect(saved.result.kind).toBe("written")
+			expect(await modelVsFile(d, saved.bytes as Uint8Array, format)).toBe("")
+
+			for (let undo = 0; undo < 3; undo++) expect(await d.undo()).toMatchObject({ ok: true })
+
+			expect(node(other).notes).toBeUndefined()
+			expect(await d.redo()).toMatchObject({ ok: true })
+			expect(notesText()).toContain("Speak")
 		})
 
 		// The save held a copied slide's delete; undone, the copy is back. Every step held is one the save held too: none

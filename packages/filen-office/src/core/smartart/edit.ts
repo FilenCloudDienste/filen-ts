@@ -1322,8 +1322,8 @@ function setPicture(
 }
 
 // Every relationship a data part names (r:embed, r:link, r:id on its pictures), as a pending id naming the target part
-// (emit.ts PART_IMAGE_ID), so the part no longer needs relationships of its own: undefined when it names none; refused
-// when one is no part of the package (an external link).
+// (emit.ts PART_IMAGE_ID), so the part no longer needs relationships of its own (but for links to slides that are gone):
+// undefined when it names none; refused when a picture's is no part of the package (an external link).
 export function pendDataRelationships(document: XmlDocument, target: (id: string) => string | undefined): Uint8Array | Refused | undefined {
 	const part = new DataPart(document)
 	const editor = new XmlEditor(document)
@@ -1336,8 +1336,18 @@ export function pendDataRelationships(document: XmlDocument, target: (id: string
 			if (colon <= 0 || attribute.name.slice(0, colon) === "xmlns" || isPendingImageId(attribute.value)) continue
 			if (part.reader.namespaces.uri(node, attribute.name.slice(0, colon)) !== R_URI) continue
 
-			const name = target(attribute.value)
+			const name = attribute.value === "" ? undefined : target(attribute.value)
 
+			// A jump that names no relationship (r:id="") stays as it is, and one to a slide that is gone: the save makes that
+			// one a jump to the next slide.
+			if (
+				attribute.value === "" ||
+				(name === undefined && document.attribute(node, "action")?.startsWith("ppaction://hlinksldjump") === true)
+			) {
+				changed = true
+
+				continue
+			}
 			if (name === undefined) return refused("unsupported", `a diagram picture whose relationship ${attribute.value} names no part`)
 
 			editor.setAttribute(node, attribute.name, `${PART_IMAGE_ID}${name}`)

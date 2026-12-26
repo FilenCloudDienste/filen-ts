@@ -41,7 +41,8 @@ export const OWNED_KINDS: ReadonlySet<string> = new Set([
 	"tags",
 	"vmlDrawing",
 	"customXml",
-	"ink"
+	"ink",
+	"control"
 ])
 
 // Back references an owned part keeps to its owner or to shared parts (a notes slide to its slide and notes master).

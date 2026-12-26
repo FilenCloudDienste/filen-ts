@@ -7,7 +7,7 @@ import { concatBytes } from "../../xml/bytes"
 import { NodeKind, parseXml, XmlEditor } from "../../xml/index"
 import { G, partReader, type PartReader } from "../read/xml"
 import { zoomObjects } from "../read/zoom"
-import { linkToNextSlide } from "./carry"
+import { linksToNextSlide, linkToNextSlide } from "./carry"
 import { inScope } from "./emit/comment"
 import { copiedKind, PART_CONTENT_TYPES, relationshipsPartBytes, type PendingRelationship } from "./parts"
 
@@ -183,6 +183,26 @@ function named(parts: readonly RawPart[], partName: NonNullable<ImportTarget["pa
 	})
 }
 
+// A part the slide came with (a diagram's data or drawing) without the slides of its deck it links to: those links go to
+// the next slide. (A notes slide names its own.)
+function withoutSlideLinks(part: RawPart): RawPart {
+	if (part.contentType === PART_CONTENT_TYPES.notesSlide) return part
+
+	const relationships = relationshipsOf(part)
+	const links = new Set(relationships.flatMap(({ id, type, external }) => (!external && relationshipKind(type) === "slide" ? [id] : [])))
+
+	if (links.size === 0) return part
+
+	const kept = relationships.filter(({ id }) => !links.has(id))
+	const { rels: _rels, ...rest } = part
+
+	return {
+		...rest,
+		bytes: linksToNextSlide(part.bytes, links),
+		...(kept.length === 0 ? {} : { rels: relationshipsPartBytes(zip(part.name), kept) })
+	}
+}
+
 export function importedSlideParts(parts: readonly RawPart[], target: ImportTarget): RawPart[] | Refused {
 	const slide = parts[0]
 
@@ -211,9 +231,10 @@ export function importedSlideParts(parts: readonly RawPart[], target: ImportTarg
 			}
 		]
 
-		for (const part of parts.slice(1)) {
-			if (dropped.has(partKey(part.name))) continue
+		for (const each of parts.slice(1)) {
+			if (dropped.has(partKey(each.name))) continue
 
+			const part = withoutSlideLinks(each)
 			const relationships = relationshipsOf(part)
 
 			if (!relationships.some(relationship => relationshipKind(relationship.type) === "notesMaster")) {

@@ -193,13 +193,21 @@ export type PresentationEvent =
 	| { readonly type: "notice"; readonly notice: PresentationNotice }
 	| { readonly type: "error"; readonly reason: PresentationRefusal; readonly message: string }
 
+// The body open in the text editor view is no more: its shape is deleted, or its cell deleted or merged into another.
+export interface BodyGone {
+	// The cell of its table nearest to it, while the table is there.
+	readonly nearest?: ShapeRef
+}
+
 // seed: the body open in the text editor view, laid out again, when the step touched it (the view reseeds from it).
+// gone: the step took it away (the view leaves it).
 export type CommandResult =
 	| {
 			readonly ok: true
 			readonly revision: number
 			readonly dirty: boolean
 			readonly seed?: TextSeed
+			readonly gone?: BodyGone
 			// A grouped command that changed the deck: whether its step joined the group's step on top or started one.
 			readonly group?: "started" | "joined"
 	  }
