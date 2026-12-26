@@ -809,7 +809,9 @@ function geometryOf(
 	}))
 
 	return {
-		left,
+		// An unwrapped right-to-left line starts at the column's own right edge: near zero, where the layout's 32 bit
+		// floats keep fractions of a px.
+		left: rtl && !wrap ? left + width - UNWRAPPED : left,
 		width: wrap ? width : UNWRAPPED,
 		startIndent: (pPr.marL ?? 0) / EMU_PX,
 		endIndent: wrap ? (pPr.marR ?? 0) / EMU_PX : 0,
@@ -1067,8 +1069,9 @@ function layoutAt(
 		const prepared = layouter.prepare(text, {
 			rtl,
 			source: index,
-			kinsoku: kinsokuFor(lang),
-			wordWrap: paragraph.pPr.eaLnBrk !== false,
+			// Office's defaults ([MS-OE376] §5.1.5.4.13): kinsoku on, no line ending inside a word.
+			kinsoku: paragraph.pPr.eaLnBrk === false ? null : kinsokuFor(lang),
+			wordWrap: paragraph.pPr.latinLnBrk !== true,
 			hangingPunctuation: paragraph.pPr.hangingPunct === true,
 			...(keepTogether === undefined ? {} : { keepTogether }),
 			...(breakBefore === undefined ? {} : { breakBefore })
@@ -1415,10 +1418,9 @@ function largestSize(session: Session, out: TextLayout, line: number, prefix: nu
 
 // wrap="none": each line placed by its paragraph's alignment against its body column (`columnLines` holds each one's
 // first line), the box when there is one (a centred line overhangs both sides).
-// Lines come laid out at the start edge of an UNWRAPPED-wide line, which for a right-to-left paragraph is its right
-// edge: l puts such a line at the column's left edge, and the justify family (a single line is a last line) moves its
-// start edge onto the column's right edge, its start indent kept as when wrapped. Stacked lines have no right-to-left
-// order.
+// Lines come laid out at the column's start edge, the right one of a right-to-left paragraph. The side starting there
+// and the justify family (a single line is a last line) leave them, their start indent kept as when wrapped and as
+// LibreOffice draws them; the opposite side puts them at its edge. Stacked lines have no right-to-left order.
 function alignUnwrapped(
 	out: TextLayout,
 	resolved: ResolvedBody,
@@ -1438,16 +1440,15 @@ function alignUnwrapped(
 		const algn = pPr?.algn ?? "l"
 		const width = out.lineFloats[line * LINE_FLOATS + LineFloat.WIDTH] ?? 0
 		const x = out.lineFloats[line * LINE_FLOATS + LineFloat.X] ?? 0
+		const rtl = pPr?.rtl === true && !stacked
 		const dx =
 			algn === "ctr"
 				? left + (columnWidth - width) / 2 - x
-				: algn === "r"
-					? left + columnWidth - width - x
-					: stacked || pPr?.rtl !== true
-						? 0
-						: algn === "l"
-							? left - x
-							: columnWidth - UNWRAPPED
+				: algn !== (rtl ? "l" : "r")
+					? 0
+					: rtl
+						? left - x
+						: left + columnWidth - width - x
 
 		if (dx !== 0) shiftLine(out, line, dx)
 	}

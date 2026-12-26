@@ -173,6 +173,30 @@ describe("columns of stacked slide text", () => {
 		expect(tops({ algn: "r", rtl: true }, "אבגד")).toEqual([200 - 4 * EM])
 	})
 
+	it("reads runs from the top in text order whichever way the paragraph and its runs go", () => {
+		const B: RunProps = { ...SMALL, b: true }
+		const lines: readonly Runs[] = [
+			[r("אב"), r("גד", B), r("הו")],
+			[r("אב"), r("12", B), r("cd"), r("הו", B)],
+			[r("ab"), r("גד", B), r("הו")]
+		]
+
+		for (const vertical of STACKED)
+			for (const rtl of [true, false])
+				for (const wrap of [true, false])
+					for (const runs of lines) {
+						const page = lay(bodyOf(runs, { rtl, marL: 20 * PX }, { vertical, wrap })).page.page
+						const cells = Array.from({ length: page.lineCount }, (_, line) => [
+							page.lineInts[line * LINE_INTS + LineInt.TEXT_START],
+							page.lineFloats[line * LINE_FLOATS + LineFloat.TOP]
+						])
+
+						expect(cells).toEqual(
+							Array.from(runs.map(run => ("text" in run ? run.text : "")).join(""), (_, k) => [k, 20 + k * EM])
+						)
+					}
+	})
+
 	it("keeps one aligned column per line without wrapping", () => {
 		const text = "abcdefghij klmnopqrst"
 		const column = (pPr: Paragraph["pPr"], runs: Runs = [r(text)]): number[] =>

@@ -368,6 +368,83 @@ describe("presentation text layout", () => {
 		expect(ltr({ algn: "r" })).toBeCloseTo(176, 3)
 	})
 
+	it("places the runs of an unwrapped right-to-left line where a wrapped one has them", () => {
+		// Widths with fractions of a px; the box holds each line whole when wrapped too.
+		const runs = (...parts: [string, number][]): Paragraph["runs"] =>
+			parts.map(([text, sz]) => ({ kind: "r", text, rPr: { sz } }) as const)
+		const text = runs(["אבגד", 1130], ["הו ", 1070], ["ab", 1310], ["\tיכ", 1000])
+		const placed = (paragraph: Paragraph, wrap: boolean, columns = 1): { lines: number[]; fragments: number[] } => {
+			const { layout } = laidOut(body([paragraph, paragraph], { wrap, columns, columnSpacing: 20.7 }), {
+				width: columns * 400.3,
+				height: columns > 1 ? 40 : 300
+			}).result
+
+			return {
+				lines: Array.from({ length: layout.lineCount }, (_, line) => layout.lineFloats[line * LINE_FLOATS + LineFloat.X] ?? 0),
+				fragments: Array.from({ length: layout.fragmentCount }, (_, k) => layout.fragmentFloats[k * FRAGMENT_FLOATS] ?? 0)
+			}
+		}
+		const indents: Paragraph["pPr"][] = [
+			{},
+			{ marL: 36 * 9525 },
+			{ marL: 12 * 9525, indent: 10 * 9525 },
+			{ marL: 36 * 9525, indent: -18 * 9525 },
+			{ marL: 36 * 9525, indent: -18 * 9525, bullet: { kind: "char", char: "•" } },
+			{ tabs: [{ pos: 200 * 9525, algn: "l" }] }
+		]
+
+		for (const indent of indents)
+			for (const algn of ["r", "just"] as const)
+				for (const columns of [1, 2]) {
+					const paragraph: Paragraph = {
+						pPr: { rtl: true, algn, ...indent },
+						runs: [...text, { kind: "br", rPr: SMALL }, ...runs(["זחט", 1130], ["יכ", 1070])]
+					}
+					const wrapped = placed(paragraph, true, columns)
+					const unwrapped = placed(paragraph, false, columns)
+
+					expect(unwrapped.lines).toHaveLength(4)
+					expect(unwrapped.fragments).toHaveLength(wrapped.fragments.length)
+					unwrapped.lines.forEach((x, k) => expect(x).toBeCloseTo(wrapped.lines[k] ?? NaN, 3))
+					unwrapped.fragments.forEach((x, k) => expect(x).toBeCloseTo(wrapped.fragments[k] ?? NaN, 3))
+				}
+	})
+
+	it("ends lines inside Korean words where latinLnBrk allows it, whatever eaLnBrk says", () => {
+		const text = "한국어 문장은 띄어쓰기를 사용합니다"
+		const korean = (pPr: Paragraph["pPr"], context: BodyContext = CONTEXT): string[] =>
+			pageLines(laidOut(body([paragraph(text, { ...SMALL, lang: "ko-KR" }, pPr)]), { width: 100, height: 300 }, context).result).map(
+				line => line.text
+			)
+		const words = ["한국어 문장은 ", "띄어쓰기를 ", "사용합니다"]
+		const syllables = ["한국어 문장은 ", "띄어쓰기를 사", "용합니다"]
+
+		for (const pPr of [{}, { latinLnBrk: false }, { eaLnBrk: true }, { eaLnBrk: false }, { eaLnBrk: false, latinLnBrk: false }])
+			expect(korean(pPr)).toEqual(words)
+
+		for (const pPr of [{ latinLnBrk: true }, { eaLnBrk: true, latinLnBrk: true }, { eaLnBrk: false, latinLnBrk: true }])
+			expect(korean(pPr)).toEqual(syllables)
+
+		// From the presentation's default text style or the master's, and set back by the paragraph.
+		const inherited: BodyContext = { ...CONTEXT, listStyles: [{ levels: [{ eaLnBrk: true, latinLnBrk: true }] }, { levels: [] }] }
+
+		expect(korean({}, inherited)).toEqual(syllables)
+		expect(korean({ latinLnBrk: false }, inherited)).toEqual(words)
+	})
+
+	it("applies a language's line-start and line-end lists unless eaLnBrk is off", () => {
+		const japanese = (text: string, pPr: Paragraph["pPr"], lang = "ja-JP"): string[] =>
+			pageLines(laidOut(body([paragraph(text, { ...SMALL, lang }, pPr)]), { width: 60, height: 300 }).result).map(line => line.text)
+
+		// Only the lists keep "％" with the 。 before it.
+		for (const pPr of [{}, { eaLnBrk: true }]) expect(japanese("日本。％日", pPr)).toEqual(["日", "本。％", "日"])
+
+		expect(japanese("日本。％日", { eaLnBrk: false })).toEqual(["日本。", "％日"])
+		expect(japanese("日本。％日", {}, "en-US")).toEqual(["日本。", "％日"])
+		// The Unicode rules hold others either way.
+		expect(japanese("日本語。日", { eaLnBrk: false })).toEqual(["日本", "語。日"])
+	})
+
 	it("turns vert270 text and stacks WordArt vertical text upright, one character per line", () => {
 		// The renderer hands turned text its box turned (textBox): the page is that box.
 		const turned = laidOut(body([paragraph("ab cd ef", SMALL)], { vertical: "vert270" }), { width: 200, height: 50 }).result
