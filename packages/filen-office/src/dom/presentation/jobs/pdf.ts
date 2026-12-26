@@ -168,10 +168,13 @@ export const pdfJob: JobDefinition<"pdf"> = {
 		try {
 			const total = pageCount(slides.length, perPage)
 
-			pdf.declareSlides(slides, index =>
-				geometry === undefined
-					? { page: index, y: 0 }
-					: { page: Math.floor(index / perPage), y: geometry.slides[index % perPage]?.y ?? 0 }
+			pdf.declareSlides(
+				slides,
+				index =>
+					geometry === undefined
+						? { page: index, y: 0 }
+						: { page: Math.floor(index / perPage), y: geometry.slides[index % perPage]?.y ?? 0 },
+				info.slides.map(({ ref }) => ref)
 			)
 
 			for (let page = 0; page < total; page++) {

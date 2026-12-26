@@ -217,6 +217,8 @@ function abortError(signal: PdfAbortSignal): unknown {
 interface SlideTargets {
 	readonly order: readonly SlideRef[]
 	readonly index: ReadonlyMap<SlideRef, number>
+	// Every slide of the deck: a jump to another is one to a deleted slide.
+	readonly deck?: ReadonlySet<SlideRef>
 }
 
 export class PresentationPdf {
@@ -306,9 +308,18 @@ export class PresentationPdf {
 		}
 	}
 
-	// The slides of the export in order, and where each is (its page, its top in px there): link targets.
-	declareSlides(order: readonly SlideRef[], place: (index: number) => { readonly page: number; readonly y: number }): void {
-		this.targets = { order, index: new Map(order.map((ref, index) => [ref, index])) }
+	// The slides of the export in order, and where each is (its page, its top in px there): link targets. `deck`: all the
+	// deck has.
+	declareSlides(
+		order: readonly SlideRef[],
+		place: (index: number) => { readonly page: number; readonly y: number },
+		deck?: readonly SlideRef[]
+	): void {
+		this.targets = {
+			order,
+			index: new Map(order.map((ref, index) => [ref, index])),
+			...(deck === undefined ? {} : { deck: new Set(deck) })
+		}
 
 		order.forEach((ref, index) => {
 			const at = place(index)
@@ -846,8 +857,11 @@ export class PresentationPdf {
 		switch (action.kind) {
 			case "url":
 				return ALLOWED_SCHEMES.test(action.href) ? { kind: "external", href: action.href } : undefined
-			case "slide":
-				return this.targets.index.has(action.slide) ? { kind: "internal", anchor: `slide:${String(action.slide)}` } : undefined
+			case "slide": {
+				const ref = this.slideTarget(action.slide, from)
+
+				return ref === undefined ? undefined : { kind: "internal", anchor: `slide:${String(ref)}` }
+			}
 			case "internal": {
 				const ref = this.jump(action.jump, from)
 
@@ -856,6 +870,16 @@ export class PresentationPdf {
 			default:
 				return undefined
 		}
+	}
+
+	// The slide of the export a jump to `slide` leads to: the next one for a slide the deck has no more, as a save writes
+	// it (JUMP_REPLACEMENT).
+	private slideTarget(slide: SlideRef, from: SlideRef): SlideRef | undefined {
+		const { index, deck } = this.targets
+
+		if (index.has(slide)) return slide
+
+		return deck === undefined || deck.has(slide) ? undefined : this.jump("next", from)
 	}
 
 	private jump(jump: Extract<Action, { kind: "internal" }>["jump"], from: SlideRef): SlideRef | undefined {
@@ -886,9 +910,9 @@ export class PresentationPdf {
 			const anchor = link.anchor
 
 			if (anchor.startsWith("slide:")) {
-				const ref = Number(anchor.slice(6)) as SlideRef
+				const ref = this.slideTarget(Number(anchor.slice(6)) as SlideRef, from)
 
-				return { kind: "internal", anchor: this.targets.index.has(ref) ? `slide:${String(ref)}` : "" }
+				return { kind: "internal", anchor: ref === undefined ? "" : `slide:${String(ref)}` }
 			}
 
 			if (anchor.startsWith("jump:")) {

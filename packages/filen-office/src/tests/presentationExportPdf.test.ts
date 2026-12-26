@@ -1,6 +1,9 @@
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { standardSecurityKey } from "../core/pdfwrite/crypto"
+import { pasteShapesOp } from "../core/presentation/edit/clip"
+import type { DeckOp } from "../core/presentation/edit/ops"
+import type { SlideRef } from "../core/presentation/model"
 import { fitBox, handoutPage, pageCount, type HandoutsPerPage } from "../core/presentation/pages"
 import { JPEG_32x24, inflatedStreams } from "./pdfWriteFixtures"
 import { COLOR_MAP, NS, body, buildPptx, para, sp, tree, xfrm } from "./pptxFixtures"
@@ -10,6 +13,9 @@ import { openPdf, pageText, paintAlphas, pdfAssets, structRoles } from "./docxPd
 import { pdfJob } from "../dom/presentation/jobs/pdf"
 import { installJobsRealm } from "../dom/presentation/raster"
 import { METHOD_HANDLERS, PRESENTATION_LANES } from "../dom/presentation/engine"
+import { clip } from "../dom/presentation/engine/clip"
+import { editCapability } from "../dom/presentation/engine/edit"
+import { review } from "../dom/presentation/engine/review"
 
 // Slides as a tagged PDF: text drawn and extractable, the structure (H1 title, list items, Figure with alt text,
 // artifacts for layout art and footers), only http/https/mailto and slide links, picture bullets drawn, handouts in
@@ -215,6 +221,41 @@ afterAll(() => {
 })
 
 describe("presentation PDF export", () => {
+	it("writes a jump to a slide deleted since as one to the next slide, as a save does", { timeout: 60_000 }, async () => {
+		const shapes = (words: string): string => sp(5, "Box", undefined, xfrm(100 * EMU, 300 * EMU, 90 * EMU, 50 * EMU), body(para(words)))
+		const context = await openDeck(buildPptx({ slides: ["one", "two", "three"].map(words => ({ shapes: shapes(words) })) }))
+		const [first, second, third] = context.session.deck.slides as SlideRef[]
+		const run = async (op: DeckOp): Promise<void> => {
+			expect(await editCapability.command(context, op)).toMatchObject({ ok: true })
+		}
+
+		for (const slide of context.session.deck.slides) await review(context, slide)
+
+		await run({
+			family: "shape",
+			kind: "setAction",
+			target: { slide: first as SlideRef, id: 5 },
+			trigger: "click",
+			action: { kind: "slide", slide: third as SlideRef }
+		})
+
+		const copied = await clip(context, { kind: "shapes", slide: first as SlideRef, shapes: [5] })
+
+		if (!copied.ok || copied.clip.kind !== "shapes") throw new Error("not copied")
+
+		await run({ family: "slide", kind: "delete", slides: [third as SlideRef] })
+
+		const paste = pasteShapesOp(copied.clip, { slide: first as SlideRef, boxes: [], sameDeck: true, format: "pptx" })
+
+		if (typeof paste === "string") throw new Error(paste)
+
+		await run(paste)
+
+		const links = await annotations(await openPdf((await deckPdf(context)).bytes), 1)
+
+		expect(links.map(({ dest }) => dest)).toEqual([`slide:${String(second)}`, `slide:${String(second)}`])
+	})
+
 	it("writes one page per slide at the slide's size, its text extractable", { timeout: 60_000 }, async () => {
 		const context = await openDeck(deck())
 		const { bytes } = await deckPdf(context)
