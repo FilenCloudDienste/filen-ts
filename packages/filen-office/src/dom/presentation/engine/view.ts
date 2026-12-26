@@ -338,6 +338,8 @@ function smartArtHost(session: EngineSession, text: ViewText | undefined): Param
 		get services() {
 			return stateOf(session).services
 		},
+		prepare: (ref, slicing) =>
+			prepare({ session, signal: { aborted: false, onAbort: () => undefined }, lane: "priority", slicing }, stateOf(session), ref),
 		...(text === undefined
 			? {}
 			: {

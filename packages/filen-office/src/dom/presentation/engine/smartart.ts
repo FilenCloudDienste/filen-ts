@@ -16,7 +16,8 @@ import {
 	type FrameRef,
 	type ShapeNode,
 	type ShapeRef,
-	type SlideNode
+	type SlideNode,
+	type SlideRef
 } from "../../../core/presentation/model"
 import type { SlideRender } from "../../../core/presentation/output"
 import type { RenderServices, SmartArtRenderer } from "../../../core/presentation/render/services"
@@ -45,6 +46,7 @@ import { presentationRealm } from "../services"
 import { rasterizeSlide } from "../thumbs"
 import { sessionEdits } from "./edit"
 import { pptxParts } from "./open/pptx"
+import { holdSlide } from "./residency"
 import { partExtension, releasedMediaBytes } from "../../../core/pptx/write/parts"
 
 // The SmartArt engine in the presentation worker: a diagram without a usable drawing cache is laid out from its
@@ -61,6 +63,9 @@ export interface SmartArtHost {
 	measurer?(slide: SlideNode, texts: readonly (string | DataPoint)[]): TextMeasurer
 	// Changes when faces the measurer reads have been loaded since (a relayout measured without them is redone).
 	fontGeneration?(): number
+	// Parses `ref` where it was let go of (residency.ts) and reads what a render of it reads ahead: the relationships
+	// `services` resolves its diagrams' pictures through. Absent, slides are read as the deck holds them.
+	prepare?(ref: SlideRef, slicing: Slicing): Promise<void>
 }
 
 const MAX_CACHED = 64
@@ -99,6 +104,21 @@ function frameOf(deck: Deck, target: ShapeRef): { shape: ShapeNode; frame: Extra
 	if (shape === undefined || frame?.kind !== "smartart") throw new PresentationError("notFound", "smartart frame")
 
 	return { shape, frame }
+}
+
+// `run` over a slide kept parsed until it is done, prepared first even where it is parsed: an outline or a find parses
+// a slide let go of again without what was read ahead for it. One the deck no longer has is not read back from its part.
+async function withSlide<T>(session: EngineSession, ref: SlideRef, slicing: Slicing, run: () => Promise<T>): Promise<T> {
+	const { deck } = session
+	const release = holdSlide(session, ref)
+
+	try {
+		if (deck.nodes.has(ref) || deck.slides.includes(ref)) await hosts.get(session)?.prepare?.(ref, slicing)
+
+		return await run()
+	} finally {
+		release()
+	}
 }
 
 // The prompt boxes of each diagram as last laid out (slide:id → the data part it was laid out from and its boxes).
@@ -271,12 +291,12 @@ function* frames(shapes: readonly ShapeNode[], depth: number): Generator<Extract
 
 // A definition by uniqueId: our gallery's, or one a diagram of the deck embeds (the file's own definitions serve
 // that file only).
-function definition(
+async function definition(
 	session: EngineSession,
 	host: SmartArtHost,
 	kind: DefinitionKind,
 	ref: SmartArtDefRef | undefined
-): XmlDocument | undefined {
+): Promise<XmlDocument | undefined> {
 	if (ref === undefined) return undefined
 
 	if (ref.source === "gallery") {
@@ -290,25 +310,17 @@ function definition(
 		return text === undefined ? undefined : parseXml(new TextEncoder().encode(text))
 	}
 
-	const seen = new Set<string>()
+	for (const [part, partKind] of definitionParts(session)) {
+		if (partKind !== kind) continue
 
-	for (const node of session.deck.nodes.values()) {
-		for (const frame of frames(node.shapes, 0)) {
-			const part = partOf(frame, kind)
+		const document = host.services.xml(part) ?? (await diagramPart(session, part))
 
-			if (seen.has(part)) continue
+		if (document === undefined) continue
 
-			seen.add(part)
+		const reader = drawingReader(document)
+		const element = document.documentElement()
 
-			const document = host.services.xml(part)
-
-			if (document === undefined) continue
-
-			const reader = drawingReader(document)
-			const element = document.documentElement()
-
-			if (reader.is(element, D.Dgm, ROOTS[kind]) && reader.attr(element, "uniqueId") === ref.uniqueId) return document
-		}
+		if (reader.is(element, D.Dgm, ROOTS[kind]) && reader.attr(element, "uniqueId") === ref.uniqueId) return document
 	}
 
 	return undefined
@@ -350,6 +362,27 @@ const KIND_OF_TYPE: ReadonlyMap<string, DefinitionKind> = new Map([
 	["application/vnd.openxmlformats-officedocument.drawingml.diagramStyle+xml", "style"],
 	["application/vnd.openxmlformats-officedocument.drawingml.diagramColors+xml", "colors"]
 ])
+
+// The deck's own definitions by part name: those the parsed slides' diagrams name (an op's held ones with them), then
+// every layout, style and colours part of the package, whether the slide naming it is parsed or not.
+function definitionParts(session: EngineSession): Map<string, DefinitionKind> {
+	const parts = pptxParts(session.deck)
+	const named = new Map<string, DefinitionKind>()
+
+	for (const node of session.deck.nodes.values())
+		for (const each of frames(node.shapes, 0))
+			for (const kind of ["layout", "style", "colors"] as const) named.set(partOf(each, kind), kind)
+
+	for (const entry of parts?.opc.entries() ?? []) {
+		const kind = KIND_OF_TYPE.get(parts?.contentTypes.typeOf(entry.name) ?? "")
+
+		if (kind !== undefined) named.set(`/${entry.name}`, kind)
+	}
+
+	named.delete("")
+
+	return named
+}
 
 // A diagram part read once into the package's documents (an op's prepare reads the same way), or one an op held.
 export async function diagramPart(session: EngineSession, part: string): Promise<XmlDocument | undefined> {
@@ -441,37 +474,23 @@ export async function layoutEditedDiagrams(session: EngineSession, changes: Deck
 	}
 }
 
-// The text pane's outline of a diagram and the definitions the deck's parsed diagrams embed.
+// The text pane's outline of a diagram and the deck's own definitions.
 // Without a slice clock (a caller outside a call) the layout runs to its end.
 const UNSLICED: Slicing = { pause: () => Promise.resolve(), sliceMs: Number.POSITIVE_INFINITY, now: () => 0 }
 
-async function diagramInfoOf(session: EngineSession, target: ShapeRef, slicing: Slicing = UNSLICED): Promise<SmartArtInfo> {
+function diagramInfoOf(session: EngineSession, target: ShapeRef, slicing: Slicing = UNSLICED): Promise<SmartArtInfo> {
+	return withSlide(session, target.slide, slicing, () => diagramInfoHeld(session, target, slicing))
+}
+
+async function diagramInfoHeld(session: EngineSession, target: ShapeRef, slicing: Slicing): Promise<SmartArtInfo> {
 	const { shape, frame } = frameOf(session.deck, target)
 	const data = await diagramPart(session, frame.data)
 
 	if (data === undefined) throw new PresentationError("notFound", "smartart data")
 
-	// The deck's own definitions: every layout, style and colours part of the package, and those an op holds.
 	const definitions: { kind: DefinitionKind; document: XmlDocument }[] = []
-	const parts = pptxParts(session.deck)
-	const seen = new Set<string>()
-	const named = new Map<string, DefinitionKind>()
 
-	for (const node of session.deck.nodes.values())
-		for (const each of frames(node.shapes, 0))
-			for (const kind of ["layout", "style", "colors"] as const) named.set(partOf(each, kind), kind)
-
-	for (const entry of parts?.opc.entries() ?? []) {
-		const kind = KIND_OF_TYPE.get(parts?.contentTypes.typeOf(entry.name) ?? "")
-
-		if (kind !== undefined) named.set(`/${entry.name}`, kind)
-	}
-
-	for (const [part, kind] of named) {
-		if (part === "" || seen.has(part)) continue
-
-		seen.add(part)
-
+	for (const [part, kind] of definitionParts(session)) {
 		const document = await diagramPart(session, part)
 
 		if (document !== undefined) definitions.push({ kind, document })
@@ -537,11 +556,20 @@ const IMAGE_RELATIONSHIP = "http://schemas.openxmlformats.org/officeDocument/200
 // Convert to Shapes: the drawing the diagram is drawn from (the cache beside it, else its layout, as the renderer
 // draws it) as one group of shapes in the frame's place; its pictures go with it (a package part by name, an inserted
 // image no save stored by its bytes). Only a diagram on the slide itself (a drawing inside a group is not placed).
-async function diagramShapesOf(
+function diagramShapesOf(
 	session: EngineSession,
 	target: ShapeRef,
 	names: { readonly group: string; readonly shape: string },
 	slicing: Slicing = UNSLICED
+): Promise<SmartArtShapes> {
+	return withSlide(session, target.slide, slicing, () => diagramShapesHeld(session, target, names, slicing))
+}
+
+async function diagramShapesHeld(
+	session: EngineSession,
+	target: ShapeRef,
+	names: { readonly group: string; readonly shape: string },
+	slicing: Slicing
 ): Promise<SmartArtShapes> {
 	const host = hostOf(session)
 	const deck = session.deck
@@ -630,6 +658,16 @@ async function diagramShapesOf(
 	return { shape: { raw: encodeUtf8(markup) }, relationships }
 }
 
+// The slide a preview takes its theme from: the first, whichever slides are parsed (another may have another theme); a
+// deck without slides, its first master.
+async function themedNode(session: EngineSession, slicing: Slicing): Promise<SlideNode | undefined> {
+	const ref = session.deck.slides[0] ?? session.deck.masters[0]
+
+	if (ref === undefined) return undefined
+
+	return session.deck.nodes.get(ref) ?? (await withSlide(session, ref, slicing, () => Promise.resolve(session.deck.nodes.get(ref))))
+}
+
 export const smartartCapability: SmartArtCapability = {
 	async preview(session, layoutRef, options, slicing) {
 		const realm = presentationRealm()
@@ -641,28 +679,30 @@ export const smartartCapability: SmartArtCapability = {
 		if (!(width >= PREVIEW_MIN_WIDTH && width <= PREVIEW_MAX_WIDTH)) throw new PresentationError("tooLarge", "smartart preview width")
 
 		const host = hostOf(session)
-		const layout = definition(session, host, "layout", layoutRef)
+		const layout = await definition(session, host, "layout", layoutRef)
 
 		if (layout === undefined) throw new PresentationError("notFound", "smartart layout")
 
 		const entry = layoutRef.source === "gallery" ? smartArtLayout(layoutRef.uniqueId) : undefined
 		const sample = options.sample !== undefined ? options.sample.map(text => ({ level: 1, text })) : (entry?.sample ?? EMPTY_SAMPLE)
-		const deck = session.deck
-		const ref = deck.slides[0] ?? deck.masters[0]
-		const themed = ref === undefined ? undefined : deck.nodes.get(ref)
-
-		if (themed === undefined) throw new PresentationError("notFound", "a slide to take the theme from")
-
+		const style = await definition(session, host, "style", options.style)
+		const colors = await definition(session, host, "colors", options.colors)
 		const clock = sliceClock(slicing)
 
 		if (clock.due) await clock.pause()
+
+		// Read last: no await between it and the layout and theme read through it.
+		const themed = await themedNode(session, slicing)
+		const deck = session.deck
+
+		if (themed === undefined) throw new PresentationError("notFound", "a slide to take the theme from")
 
 		const emitted = relayoutDiagram(
 			{
 				data: sampleData(sample),
 				layout,
-				style: definition(session, host, "style", options.style),
-				colors: definition(session, host, "colors", options.colors)
+				style,
+				colors
 			},
 			PREVIEW_BOX,
 			model => (host.measurer === undefined ? AVERAGE_MEASURER : host.measurer(themed, texts(model)))

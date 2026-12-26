@@ -1,14 +1,19 @@
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { emitPptx } from "../core/pptx/write/emit"
 import type { Deck, SlideRef } from "../core/presentation/model"
 import { findInDeck, outlineOfSlides } from "../dom/presentation/engine/find"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
 import { holdSlide, RESIDENT_SLIDES } from "../dom/presentation/engine/residency"
+import { smartartCapability } from "../dom/presentation/engine/smartart"
 import { renderSlideFor } from "../dom/presentation/engine/view"
-import { installPresentationRealm } from "../dom/presentation/services"
+import type { CallContext } from "../dom/presentation/engine"
+import { installPresentationRealm, presentationRealm, type RasterCanvas } from "../dom/presentation/services"
 import { PRESENTATION_FIND_INTS } from "../dom/presentation/protocol"
 import { body, buildPptx, DEFAULT_LAYOUTS, para, sp, xfrm } from "./pptxFixtures"
 import { editHarness, shapeById } from "./presentationEditFixtures"
+import { RecordingCanvas } from "./presentationCanvasRecorder"
 import { installTestRealm, openDeck } from "./presentationExportFixtures"
 
 // A session keeps at most RESIDENT_SLIDES parsed slides that its edits never named: a find over the whole deck or a
@@ -278,4 +283,199 @@ describe("presentation slide residency", () => {
 			expect(layoutPictures(await render)).toBe(1)
 		}
 	)
+})
+
+const smartArtAsset = (file: string): string => readFileSync(join(import.meta.dirname, "fixtures", "smartart", file), "utf8")
+const DGM = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+const DSP = "http://schemas.microsoft.com/office/drawing/2008/diagram"
+const A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+const R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const DIAGRAM_TYPE = "application/vnd.openxmlformats-officedocument.drawingml.diagram"
+const GALLERY_LAYOUT = { source: "gallery", uniqueId: "urn:filen:smartart:layout:list-basic" } as const
+const NAMES = { group: "Group", shape: "Shape" }
+
+// A deck past the budget whose first slide holds a diagram (id 9) drawn from a saved drawing with a picture.
+function diagramDeck(): Uint8Array {
+	const frame =
+		'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="9" name="Diagram 8"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>' +
+		'<p:xfrm><a:off x="0" y="0"/><a:ext cx="4572000" cy="3429000"/></p:xfrm>' +
+		`<a:graphic><a:graphicData uri="${DGM}"><dgm:relIds xmlns:dgm="${DGM}" r:dm="rId11" r:lo="rId12" r:qs="rId13" r:cs="rId14"/></a:graphicData></a:graphic></p:graphicFrame>`
+
+	return buildPptx({
+		slides: Array.from({ length: COUNT }, (_, index) => ({
+			shapes: sp(2, "Title 1", 'type="title"', "", body(para(`Slide ${String(index + 1)} apple`))) + (index === 0 ? frame : ""),
+			...(index === 0
+				? {
+						rels: [
+							["rId11", "diagramData", "../diagrams/data1.xml"],
+							["rId12", "diagramLayout", "../diagrams/layout1.xml"],
+							["rId13", "diagramQuickStyle", "../diagrams/quickStyle1.xml"],
+							["rId14", "diagramColors", "../diagrams/colors1.xml"],
+							["rId15", "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing", "../diagrams/drawing1.xml"]
+						] as const
+					}
+				: {})
+		})),
+		parts: {
+			"ppt/diagrams/data1.xml": {
+				data:
+					`<dgm:dataModel xmlns:dgm="${DGM}" xmlns:a="${A}"><dgm:ptLst><dgm:pt modelId="0" type="doc"><dgm:prSet/><dgm:spPr/></dgm:pt>` +
+					'<dgm:pt modelId="1"><dgm:prSet/><dgm:spPr/><dgm:t><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Node</a:t></a:r></a:p></dgm:t></dgm:pt></dgm:ptLst>' +
+					'<dgm:cxnLst><dgm:cxn modelId="2" srcId="0" destId="1" srcOrd="0" destOrd="0"/></dgm:cxnLst><dgm:extLst>' +
+					`<a:ext uri="${DSP}"><dsp:dataModelExt xmlns:dsp="${DSP}" relId="rId15" minVer="${DGM}"/></a:ext></dgm:extLst></dgm:dataModel>`,
+				type: `${DIAGRAM_TYPE}Data+xml`
+			},
+			"ppt/diagrams/layout1.xml": { data: smartArtAsset("test-row.xml"), type: `${DIAGRAM_TYPE}Layout+xml` },
+			"ppt/diagrams/quickStyle1.xml": { data: smartArtAsset("test-style-flat.xml"), type: `${DIAGRAM_TYPE}Style+xml` },
+			"ppt/diagrams/colors1.xml": { data: smartArtAsset("test-colors-accent.xml"), type: `${DIAGRAM_TYPE}Colors+xml` },
+			"ppt/diagrams/drawing1.xml": {
+				data:
+					`<dsp:drawing xmlns:dsp="${DSP}" xmlns:a="${A}" xmlns:r="${R}"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/>` +
+					'<dsp:sp modelId="1"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="900000" cy="900000"/></a:xfrm>' +
+					'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></a:blipFill></dsp:spPr></dsp:sp></dsp:spTree></dsp:drawing>',
+				type: "application/vnd.ms-office.drawingml.diagramDrawing+xml"
+			},
+			"ppt/diagrams/_rels/drawing1.xml.rels": {
+				data:
+					'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+					`<Relationship Id="rId1" Type="${R}/image" Target="../media/image1.png"/></Relationships>`
+			},
+			"ppt/media/image1.png": { data: new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), type: "image/png" }
+		}
+	})
+}
+
+class PreviewCanvas extends RecordingCanvas {
+	getContext(): this {
+		return this
+	}
+
+	transferToImageBitmap(): { readonly width: number; readonly height: number; close(): void } {
+		return { width: this.width, height: this.height, close: () => undefined }
+	}
+}
+
+describe("SmartArt on a slide let go of", () => {
+	beforeAll(() => {
+		const realm = presentationRealm()
+
+		if (realm === undefined) throw new Error("no realm")
+
+		installPresentationRealm({
+			...realm,
+			canvas: { ...realm.canvas, canvas: (width, height) => new PreviewCanvas(width, height, "preview") as unknown as RasterCanvas }
+		})
+	})
+
+	afterAll(() => {
+		installTestRealm()
+	})
+
+	const scroll = async (context: CallContext): Promise<void> => {
+		for (const ref of context.session.deck.slides) await renderSlideFor(context, ref)
+	}
+	const find = async (context: CallContext): Promise<void> => {
+		await renderSlideFor(context, refAt(context.session.deck, 0))
+		await findInDeck(context, "apple")
+	}
+	// The deck with its first slide rendered, then let go of.
+	const released = async (leave: (context: CallContext) => Promise<void>): Promise<CallContext> => {
+		const context = await openDeck(diagramDeck())
+
+		await leave(context)
+
+		expect(context.session.deck.nodes.has(refAt(context.session.deck, 0))).toBe(false)
+
+		return context
+	}
+	const picture = [expect.objectContaining({ type: `${R}/image`, target: "ppt/media/image1.png" })]
+
+	it.each([
+		["a scroll through every slide", scroll],
+		["a find", find]
+	])("previews, outlines and converts after %s", { timeout: 120_000 }, async (_, leave) => {
+		const previewed = await released(leave)
+		const slide = refAt(previewed.session.deck, 0)
+
+		await expect(smartartCapability.smartArtPreview(previewed, GALLERY_LAYOUT, { widthPx: 160 })).resolves.toMatchObject({ width: 160 })
+		// Counted in the budget again.
+		expect(previewed.session.deck.nodes.has(slide)).toBe(true)
+		expect(parsedSlides(previewed.session.deck)).toBe(RESIDENT_SLIDES)
+		await findInDeck(previewed, "apple")
+		expect(previewed.session.deck.nodes.has(slide)).toBe(false)
+
+		expect((await smartartCapability.smartArtInfo(previewed, { slide, id: 9 })).nodes.map(node => node.text)).toEqual(["Node"])
+		await findInDeck(previewed, "apple")
+		expect(previewed.session.deck.nodes.has(slide)).toBe(false)
+
+		expect((await smartartCapability.smartArtShapes(previewed, { slide, id: 9 }, NAMES)).relationships).toEqual(picture)
+	})
+
+	it("converts with its pictures a diagram on a slide only parsed again", { timeout: 120_000 }, async () => {
+		const context = await released(find)
+		const slide = refAt(context.session.deck, 0)
+
+		await pptxParts(context.session.deck)?.slide(slide)
+
+		expect((await smartartCapability.smartArtShapes(context, { slide, id: 9 }, NAMES)).relationships).toEqual(picture)
+	})
+
+	it("keeps the diagram's slide and what was read for it while a find runs beside the conversion", { timeout: 120_000 }, async () => {
+		const context = await released(find)
+		const deck = context.session.deck
+		const slide = refAt(deck, 0)
+		const opc = pptxParts(deck)?.opc
+
+		if (opc === undefined) throw new Error("no parts")
+
+		const read = opc.xml.bind(opc)
+		let searched = false
+
+		// The conversion reads the drawing once its slide is prepared.
+		opc.xml = async (name, slicing) => {
+			if (deck.nodes.has(slide) && name.includes("drawing1") && !searched) {
+				searched = true
+				await findInDeck(context, "apple")
+			}
+
+			return read(name, slicing)
+		}
+
+		expect((await smartartCapability.smartArtShapes(context, { slide, id: 9 }, NAMES)).relationships).toEqual(picture)
+		expect(searched).toBe(true)
+	})
+
+	it("refuses a diagram whose slide was deleted, without reading the slide back", { timeout: 60_000 }, async () => {
+		const h = await editHarness(diagramDeck(), { emit: emitPptx } as never)
+		const deck = h.session.deck
+		const slide = refAt(deck, 0)
+
+		await renderSlideFor(h.context, slide)
+		expect(await h.command({ family: "slide", kind: "delete", slides: [slide] })).toMatchObject({ ok: true })
+
+		await expect(smartartCapability.smartArtInfo(h.context, { slide, id: 9 })).rejects.toMatchObject({ reason: "notFound" })
+		expect(deck.nodes.has(slide)).toBe(false)
+		h.close()
+	})
+
+	it("previews a layout, style and colours embedded by the diagram", { timeout: 120_000 }, async () => {
+		const context = await released(find)
+		const deckDef = (uniqueId: string) => ({ source: "deck", uniqueId }) as const
+
+		await expect(
+			smartartCapability.smartArtPreview(context, deckDef("urn:filen:smartart:layout:row"), {
+				widthPx: 160,
+				style: deckDef("urn:filen:smartart:style:flat"),
+				colors: deckDef("urn:filen:smartart:colors:accent")
+			})
+		).resolves.toMatchObject({ width: 160 })
+
+		const parts = pptxParts(context.session.deck)
+
+		expect(parts?.document("/ppt/diagrams/quickStyle1.xml")).toBeDefined()
+		expect(parts?.document("/ppt/diagrams/colors1.xml")).toBeDefined()
+		await expect(smartartCapability.smartArtPreview(context, deckDef("urn:x"), { widthPx: 160 })).rejects.toMatchObject({
+			reason: "notFound"
+		})
+	})
 })
