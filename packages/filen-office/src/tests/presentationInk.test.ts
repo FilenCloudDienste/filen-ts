@@ -345,6 +345,17 @@ describe("writing kept ink", () => {
 		expect(path).toContain('svg:x="1.277778cm"')
 	})
 
+	it("writes a mirrored ODF stroke by its draw:transform", () => {
+		const { deck, group } = applied()
+		const pen = group.children?.[0] as ShapeNode
+		const touch = { kind: "shape", slide: SLIDE, shape: pen.id, dirt: { kind: "node" } } as const
+		const shape = { ...pen, xfrm: { ...pen.xfrm!, flipV: true } }
+
+		expect(markupOf(emitOdp("ink", { slide: slideOf(deck), shape, touch }, odpContext(deck, [])))).toContain(
+			' svg:width="2.222222cm" svg:height="1.666667cm" draw:transform="scale (1 -1) rotate (0) translate ('
+		)
+	})
+
 	it("refuses, never drops, a freeform ODF would read back as another outline", () => {
 		const { deck, group } = applied()
 		const pen = group.children?.[0] as ShapeNode
@@ -372,8 +383,7 @@ describe("writing kept ink", () => {
 					}
 				}
 			},
-			{ ...pen, props: { ...pen.props, ln: { w: 100, fill: { kind: "solid", color: { kind: "scheme", slot: "accent1" } } } } },
-			{ ...pen, xfrm: { ...pen.xfrm!, flipH: true } }
+			{ ...pen, props: { ...pen.props, ln: { w: 100, fill: { kind: "solid", color: { kind: "scheme", slot: "accent1" } } } } }
 		]
 
 		for (const shape of variants)

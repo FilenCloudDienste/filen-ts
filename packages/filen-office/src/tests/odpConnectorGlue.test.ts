@@ -376,6 +376,50 @@ describe("editing glued ODP connectors", () => {
 		expect(named(back, "L").connection?.end?.id).toBe(named(back, "B").id)
 	})
 
+	// (An element the page shows of its master has none on the page to name.)
+	it("writes the end on a footer the page shows of its master unglued, naming no element the file lacks", async () => {
+		const h = await driveSession(
+			odpBytes({
+				automatic:
+					'<style:style style:name="dp1" style:family="drawing-page"><style:drawing-page-properties presentation:display-footer="true" presentation:display-page-number="true"/></style:style>',
+				body:
+					'<presentation:footer-decl presentation:name="ftr1">The footer</presentation:footer-decl>' +
+					page(
+						'<draw:rect draw:name="A" svg:x="1cm" svg:y="1cm" svg:width="2cm" svg:height="2cm"/><draw:line draw:name="L" svg:x1="1cm" svg:y1="6cm" svg:x2="10cm" svg:y2="6cm"><text:p/></draw:line>',
+						'draw:style-name="dp1" draw:master-page-name="M" presentation:use-footer-name="ftr1"'
+					)
+			})
+		)
+		const node = await slideOfSession(h)
+		const inherited = node.shapes.filter(shape => shape.synthetic === true)
+
+		expect(inherited.length).toBeGreaterThan(0)
+
+		for (const field of inherited) {
+			expect(
+				await h.command({
+					family: "shape",
+					kind: "setConnection",
+					target: { slide: node.ref, id: named(node, "L").id },
+					connection: { start: { id: named(node, "A").id, idx: 2 }, end: { id: field.id, idx: 0 } }
+				})
+			).toMatchObject({ ok: true })
+
+			const saved = await h.save()
+
+			expect(["written", "unchanged"]).toContain(saved.result.kind)
+			if (saved.bytes === undefined) continue
+
+			const xml = content(saved.bytes)
+			const ids = new Set([...xml.matchAll(/ xml:id="([^"]+)"/gu)].map(match => match[1]))
+			const tag = tagOf(xml, "L")
+
+			expect([...tag.matchAll(/draw:(?:start|end)-shape="([^"]*)"/gu)].map(match => ids.has(match[1]))).toEqual([true])
+			expect(tag).not.toContain("draw:end-")
+			expect(named(await firstPage(saved.bytes), "L").connection?.end).toBeUndefined()
+		}
+	})
+
 	it("writes a new elbow connector glued to two shapes as a routed draw:connector, read back as its route", async () => {
 		const h = await driveSession(odp())
 		const node = await slideOfSession(h)

@@ -10,6 +10,7 @@ import {
 	refused,
 	type Action,
 	type Deck,
+	type Geometry,
 	type Refused,
 	type ShapeNode,
 	type SlideNode,
@@ -25,6 +26,7 @@ import { withDeclarations } from "../../presentation/edit/canonical"
 import { isIssuedName } from "../../presentation/issuedNames"
 import { markupScaleOf, noteMarkupScale } from "../../presentation/edit/markupScale"
 import { RAW_PART_PREFIX } from "../../presentation/edit/ops"
+import { digestOf, sameDigest } from "../../presentation/edit/changes"
 import { cellsOf, forEachShape } from "../../presentation/shapes"
 import { addSessionResources, missingSessionResources, odpMasterName } from "./emit/design"
 
@@ -63,11 +65,12 @@ export interface TextOutline {
 	readonly paragraphs: readonly (SourceRef | undefined)[]
 }
 
-// A shape as a snapshot had it: where it was read from, its text, its frame, the image it showed (imageOf), its click
-// action, its table's cells row by row, and its members.
+// A shape as a snapshot had it: where it was read from, its text, its outline, its frame, the image it showed (imageOf), its
+// click action, its table's cells row by row, and its members.
 export interface ShapeOutline extends TextOutline {
 	readonly id: number
 	readonly src: SourceRef | undefined
+	readonly outline: Geometry | undefined
 	readonly frame: ShapeNode["frame"]
 	readonly image: string | undefined
 	readonly click: Action | undefined
@@ -92,6 +95,7 @@ export function ownOutlineOf(shape: ShapeNode): ShapeOutline {
 		id: shape.id,
 		src: shape.src,
 		...textOutline(shape.text),
+		outline: shape.kind === "sp" ? shape.props?.geometry : undefined,
 		frame: shape.frame,
 		image: imageOf(shape),
 		click: shape.actions?.click,
@@ -158,6 +162,11 @@ export class OdpWriteSource {
 	// The mirror attributes a save first changed (draw:mirror-*, a picture's style:mirror), by page, shape and name, with
 	// the value the file had (undefined: none): turned back to it (an undo), the source's own spelling is written again.
 	readonly mirrorValues = new Map<string, string | undefined>()
+	// Of an outline a save kept the markup of, by its digest, what that reads as on the box it was written with: ODF's
+	// formulas give the text area and points of that box, the session keeps those of the box it was read with.
+	private readonly outlines = new Map<string, Set<string>>()
+	// The custom outlines saves of this source wrote new, by digest: never noted there, each is written again for its box.
+	readonly newOutlines = new Set<string>()
 	// Of each page, the nodes the save that made this file saved it from (rebase.ts sets them from the snapshot that
 	// landed): a page edited since is one whose nodes moved past them. A first reading has none.
 	readonly baselines = new Map<SlideRef, PageBaseline>()
@@ -366,6 +375,32 @@ export class OdpWriteSource {
 			this.held.set(name, fragment)
 			this.heldScales.set(fragment, from.scaleOf(fragment))
 		}
+	}
+
+	// The notes of the source saved before.
+	adoptOutlines(from: OdpWriteSource): void {
+		for (const [wrote, read] of from.outlines) this.outlines.set(wrote, read)
+	}
+
+	// The outline a save of `from` wrote a shape with, and what its file reads there.
+	noteOutline(wrote: Geometry | undefined, read: Geometry | undefined, from: OdpWriteSource): void {
+		if (wrote?.kind !== "custom" || read?.kind !== "custom" || sameDigest(wrote, read)) return
+
+		const key = digestOf(wrote)
+
+		if (from.newOutlines.has(key)) return
+
+		const known = this.outlines.get(key)
+
+		if (known === undefined) this.outlines.set(key, new Set([digestOf(read)]))
+		else known.add(digestOf(read))
+	}
+
+	// Whether markup reading as `read` is what a save kept for `outline`.
+	holdsOutline(outline: Geometry | undefined, read: Geometry | undefined): boolean {
+		if (this.outlines.size === 0 || outline?.kind !== "custom" || read?.kind !== "custom") return false
+
+		return this.outlines.get(digestOf(outline))?.has(digestOf(read)) === true
 	}
 
 	// The fragment a source ref indexes into (a page of content.xml, styles.xml whole, or held markup), or undefined.

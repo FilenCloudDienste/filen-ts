@@ -1,10 +1,13 @@
 import { notesBody } from "../../../presentation/notes"
-import { refused, type Refused, type SlideNode, type Xfrm } from "../../../presentation/model"
+import { refused, type Refused, type ShapeNode, type SlideNode, type Xfrm } from "../../../presentation/model"
 import { escapeAttribute, type XmlEditor } from "../../../xml/index"
 import { isAnnotation } from "../../read/annotations"
 import type { Fragment } from "../../read/context"
 import type { OdpEmitContext, OdpEmitFamily } from "../emit"
-import { OdpStyles, styleChanges } from "../styles"
+import { notesTextArea } from "../../read/shapes"
+import { textAreaDiffers } from "../meaning"
+import { OdpStyles, bodyChanges, styleChanges } from "../styles"
+import { odpSlideMasterName } from "./design"
 import { boxMarkup, markupOf } from "./shape"
 
 // A page's presentation:notes (ODF 1.3 Part 3 §10.3.4 page thumbnail, §16.9 presentation:notes) when the session made
@@ -32,8 +35,9 @@ function nameAndBox(shape: { readonly name: string; readonly xfrm?: Xfrm }): str
 }
 
 // The presentation style a notes frame takes: its master's "<master>-notes" (§16.16 presentation styles name their
-// master), else one of its own. LibreOffice imports a frame as a presentation object (its notes) only with one.
-function notesStyle(slide: SlideNode, context: OdpEmitContext): string | Refused {
+// master), else one of its own; one that also holds a text area of the notes' own (those of a slide of another deck).
+// LibreOffice imports a frame as a presentation object (its notes) only with one.
+function notesStyle(slide: SlideNode, body: ShapeNode, context: OdpEmitContext): string | Refused {
 	const styles = context.styles
 
 	if (!(styles instanceof OdpStyles)) return refused("failed", "the save's styles")
@@ -42,10 +46,19 @@ function notesStyle(slide: SlideNode, context: OdpEmitContext): string | Refused
 	const layout = slide.parent === undefined ? undefined : deck.nodes.get(slide.parent)
 	const master = layout?.parent === undefined ? undefined : deck.nodes.get(layout.parent)
 	const base = master?.name === undefined ? undefined : `${master.name}-notes`
+	const known = base !== undefined && styles.sheet.style("presentation", base, "styles") !== undefined ? base : undefined
+	// The one the page's reader takes the styles of.
+	const page = odpSlideMasterName(deck, slide, styles.env.stylesFragment) ?? master?.name
+	const area = body.text?.bodyPr
+	const changes = styleChanges()
 
-	if (base !== undefined && styles.sheet.style("presentation", base, "styles") !== undefined) return base
+	if (area !== undefined && textAreaDiffers(area, notesTextArea(styles.env.context, known, page))) {
+		const failed = bodyChanges(changes, area, true)
 
-	return styles.derived("presentation", undefined, styleChanges())
+		if (failed !== undefined) return failed
+	} else if (known !== undefined) return known
+
+	return styles.derived("presentation", known, changes)
 }
 
 // A notes node the session made as presentation:notes markup; `pageNumber`: the slide's (1-based) the thumbnail shows.
@@ -73,7 +86,7 @@ export function odpNotesMarkup(slide: SlideNode, notes: SlideNode, pageNumber: n
 		text = written
 	}
 
-	const style = body === undefined ? "" : notesStyle(slide, context)
+	const style = body === undefined ? "" : notesStyle(slide, body, context)
 
 	if (typeof style !== "string") return style
 

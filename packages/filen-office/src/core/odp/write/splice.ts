@@ -17,7 +17,8 @@ import {
 	type ShapeNode,
 	type SlideNode,
 	type SlideRef,
-	type SourceRef
+	type SourceRef,
+	type Xfrm
 } from "../../presentation/model"
 import { forEachShape, shapeById } from "../../presentation/shapes"
 import { inScope, timeNodes } from "../../anim/prune"
@@ -36,12 +37,12 @@ import { concatBytes, isXmlNameEnd } from "../../xml/bytes"
 import type { Fragment } from "../read/context"
 import { placeName, type OdpParts } from "../read/document"
 import type { PageSpan } from "../read/scan"
-import type { ShapeScope } from "../read/shapes"
+import { tableGrid, type ShapeScope } from "../read/shapes"
 import type { EmitPiece } from "../../pptx/write/types"
 import { emitOdp, type GivenIds, type OdpEmitContext } from "./emit"
 import { copyObject, isChartObject } from "./emit/chart"
 import { odpDesignStyles, odpNotesTextMarkup } from "./emit/design"
-import { IDENTITY, OdpShapeWriter, hasAspects, lineOf, sourceSpan, type Aspects } from "./emit/shape"
+import { IDENTITY, OdpShapeWriter, groupMapping, hasAspects, lineOf, placed, sourceSpan, type Aspects } from "./emit/shape"
 import { newPage, pageAspects, pageChanges, startTag, timingPieces } from "./emit/slide"
 import { odpTransitionPar, odpTransitionSound, pageIdOf, placeTransitionPar, transitionParOf, withTransitionPar } from "./emit/transition"
 import { odpParagraphKey, odpParagraphSource, odpParagraphTargets, odpShapeTargets, odpTimingRoot } from "../../anim/odf"
@@ -311,10 +312,45 @@ function sourceKey(shape: ShapeNode): string | undefined {
 	return src?.format === "odp" ? `${src.part}\u0000${String(src.fragment)}\u0000${String(src.epoch)}\u0000${String(src.node)}` : undefined
 }
 
+// The box each table of `shapes` has on its page, its groups' mappings applied.
+function tableBoxes(shapes: readonly ShapeNode[], m = IDENTITY, out = new Map<ShapeNode, Xfrm>()): Map<ShapeNode, Xfrm> {
+	for (const shape of shapes) {
+		if (shape.frame?.kind === "table" && shape.xfrm !== undefined) out.set(shape, placed(shape.xfrm, m))
+		if (shape.children === undefined) continue
+
+		const inner = groupMapping(m, shape.xfrm)
+
+		if (!isRefused(inner)) tableBoxes(shape.children, inner, out)
+	}
+
+	return out
+}
+
+// Whether a table's element (`was`, as that reads), its frame written with `box`, reads other column widths than the shape
+// has: those that state none follow the frame. A frame that keeps its box is not written: what it states may be another
+// (its master's shows, or a scaled one). A locked table's cells are not written from the model.
+function refitsColumns(shape: ShapeNode, was: ShapeNode, box: Xfrm | undefined, source: OdpWriteSource): boolean {
+	if (shape.lock !== undefined || shape.frame?.kind !== "table" || was.frame?.kind !== "table") return false
+	if (box === undefined || sameDigest(box, was.xfrm)) return false
+
+	const { grid } = shape.frame.table
+	const { src } = was.frame.table
+	const fragment = src === undefined ? undefined : source.fragmentOf(src)
+
+	if (fragment === undefined || src?.format !== "odp") return false
+
+	return tableGrid(source.heldContext(), fragment, src.node, box.cx).some((read, k) => Math.abs(read - (grid[k] ?? 0)) > 1)
+}
+
 // What of each shape differs from the pristine reading of its page (matched by source element).
-export function shapeAspects(target: readonly ShapeNode[], pristine: readonly ShapeNode[]): Map<ShapeNode, Aspects> {
+export function shapeAspects(
+	target: readonly ShapeNode[],
+	pristine: readonly ShapeNode[],
+	source: OdpWriteSource
+): Map<ShapeNode, Aspects> {
 	const before = new Map<string, ShapeNode>()
 	const out = new Map<ShapeNode, Aspects>()
+	const boxes = tableBoxes(target)
 
 	forEachShape(pristine, shape => {
 		const key = sourceKey(shape)
@@ -335,7 +371,10 @@ export function shapeAspects(target: readonly ShapeNode[], pristine: readonly Sh
 			...(sameDigest(lineOf(shape), lineOf(was)) ? {} : { ln: true }),
 			...(sameDigest(shape.props?.effects, was.props?.effects) ? {} : { effects: true }),
 			...(sameDigest(shape.props?.bodyPr, was.props?.bodyPr) ? {} : { bodyPr: true }),
-			...(sameDigest(outline(shape), outline(was)) ? {} : { geometry: true }),
+			...(sameDigest(outline(shape), outline(was)) ||
+			(shape.kind === "sp" && source.holdsOutline(shape.props?.geometry, was.props?.geometry))
+				? {}
+				: { geometry: true }),
 			...(sameDigest(fieldless(shape.text), fieldless(was.text))
 				? {}
 				: sameDigest(textWithoutArea(shape), textWithoutArea(was))
@@ -346,7 +385,8 @@ export function shapeAspects(target: readonly ShapeNode[], pristine: readonly Sh
 			...(shape.hidden === was.hidden ? {} : { hidden: true }),
 			...(sameDigest(shape.actions, was.actions) ? {} : { actions: true }),
 			...(sameDigest(shape.connection, was.connection) ? {} : { connection: true }),
-			...((shape.frame?.kind === "table" || shape.frame?.kind === "chart") && !sameDigest(shape.frame, was.frame)
+			...(((shape.frame?.kind === "table" || shape.frame?.kind === "chart") && !sameDigest(shape.frame, was.frame)) ||
+			refitsColumns(shape, was, boxes.get(shape), source)
 				? { frame: true }
 				: {})
 		}
@@ -668,6 +708,7 @@ class Splicer {
 			inFile: path => parts.opc.entry(path) !== undefined,
 			placeholderBoxes: source.placeholderBoxes,
 			mirrorValues: source.mirrorValues,
+			newOutlines: source.newOutlines,
 			dispatch: emitOdp,
 			familyOf: emitFamilyOf
 		}
@@ -1652,7 +1693,7 @@ class Splicer {
 
 		if (familyRefusal !== undefined) return familyRefusal
 
-		const aspects = shapeAspects(node.shapes, compared)
+		const aspects = shapeAspects(node.shapes, compared, this.source)
 		const givenIds = new Map<XmlDocument, Map<number, GivenIdList>>()
 		const own = this.ownIds(node, undefined, replaced, this.giver(givenIds))
 
@@ -1751,7 +1792,7 @@ class Splicer {
 
 		if (familyRefusal !== undefined) return familyRefusal
 
-		const aspects = shapeAspects(target, compared)
+		const aspects = shapeAspects(target, compared, this.source)
 		const writer = new OdpShapeWriter(context, fragment, node, shape => aspects.get(shape))
 		const document = fragment.document
 		const sourceOuter = pristine

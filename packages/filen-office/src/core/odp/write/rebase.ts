@@ -106,6 +106,7 @@ export async function rebaseOdpDeck(
 	for (const [key, box] of before.placeholderBoxes) after.placeholderBoxes.set(key, box)
 	for (const [key, value] of before.mirrorValues) after.mirrorValues.set(key, value)
 	after.adoptHeld(before)
+	after.adoptOutlines(before)
 
 	// The nodes the landed save wrote each page from, at the revisions it read: an edit made since (while the file
 	// uploaded) moved them past these, so the next save writes it.
@@ -206,6 +207,9 @@ export async function rebaseOdpDeck(
 		if (wasWritten(from, src.fragment, span)) {
 			const written = after.readHeld(to)
 			const snapshot = snapshotOf(ref)
+
+			if (snapshot !== undefined) noteOutlines(snapshot.shapes, written.slide.shapes)
+
 			const moved = adopt(node.shapes, snapshot?.shapes ?? outlineOf(node.shapes), written.slide.shapes, from, to)
 
 			moveLater(ref, page => ({ ...page, shapes: moved(page.shapes) }))
@@ -615,6 +619,18 @@ export async function rebaseOdpDeck(
 							paragraphs: cell.paragraphs.map((each, at) => paragraphNow(cell, at, outline, written.text) ?? each)
 						}
 			})
+		}
+	}
+
+	// What the outlines whose markup a save kept read as in its file.
+	function noteOutlines(snapshot: readonly ShapeOutline[], written: readonly ShapeNode[]): void {
+		const read = written.filter(shape => shape.synthetic !== true)
+
+		if (snapshot.length !== read.length) return
+
+		for (const [k, was] of snapshot.entries()) {
+			after.noteOutline(was.outline, read[k]?.props?.geometry, before)
+			noteOutlines(was.children, read[k]?.children ?? [])
 		}
 	}
 

@@ -18,6 +18,7 @@ import {
 	type LineProps,
 	type Refused,
 	type ShapeNode,
+	type SlideNode,
 	type SlideRef,
 	type Xfrm
 } from "../../../presentation/model"
@@ -1276,6 +1277,14 @@ export function odpMasterName(deck: Deck, ref: SlideRef, fragment: Fragment | un
 	if (gallery !== undefined || src?.format !== "odp" || fragment === undefined || src.part !== fragment.part) return gallery
 
 	return fragment.attributes(src.node).get("style:name")
+}
+
+// The style:name of the master page a slide of the deck is on (odpMasterName), which its page names; its master's name
+// is the display name, when the file has one.
+export function odpSlideMasterName(deck: Deck, slide: SlideNode, fragment: Fragment | undefined): string | undefined {
+	const layout = slide.parent === undefined ? undefined : deck.nodes.get(slide.parent)
+
+	return layout?.parent === undefined ? undefined : odpMasterName(deck, layout.parent, fragment)
 }
 
 function pageProperty(fragment: Fragment, layout: number, name: string): string | undefined {

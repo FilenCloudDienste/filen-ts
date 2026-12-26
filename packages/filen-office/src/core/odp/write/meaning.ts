@@ -355,10 +355,10 @@ function roundedLengths(got: Record<string, unknown>, want: Record<string, unkno
 	}
 }
 
-function bodyDiffers(expected: TextBody, read: TextBody | undefined): string | undefined {
-	if (read === undefined) return expected.paragraphs.every(paragraph => paragraph.runs.length === 0) ? undefined : "text"
-
-	const body = (props: TextBody["bodyPr"]): Record<string, unknown> => {
+// Whether what `expected` says of a text area is not what `read` says (what it leaves out it inherits; the autofit scale
+// DrawingML caches is no part of it).
+export function textAreaDiffers(expected: TextBody["bodyPr"], read: TextBody["bodyPr"]): boolean {
+	const area = (props: TextBody["bodyPr"]): Record<string, unknown> => {
 		const out: Record<string, unknown> = { ...props }
 
 		delete out["fontScale"]
@@ -366,12 +366,17 @@ function bodyDiffers(expected: TextBody, read: TextBody | undefined): string | u
 
 		return out
 	}
-	const want = body(expected.bodyPr)
-	const got = roundedLengths(body(read.bodyPr), want)
+	const want = area(expected)
+	const got = roundedLengths(area(read), want)
 
 	for (const key of Object.keys(got)) if (want[key] === undefined) delete got[key]
 
-	if (!same(want, got)) return "bodyPr"
+	return !same(want, got)
+}
+
+function bodyDiffers(expected: TextBody, read: TextBody | undefined): string | undefined {
+	if (read === undefined) return expected.paragraphs.every(paragraph => paragraph.runs.length === 0) ? undefined : "text"
+	if (textAreaDiffers(expected.bodyPr, read.bodyPr)) return "bodyPr"
 
 	const expectedParagraphs = expected.paragraphs
 	const readParagraphs = read.paragraphs

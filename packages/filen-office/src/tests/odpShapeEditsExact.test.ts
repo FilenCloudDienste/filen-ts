@@ -32,8 +32,8 @@ function element(markup: string, name: string): string {
 	return new RegExp(`<draw:custom-shape draw:name="${name}"[\\s\\S]*?</draw:custom-shape>`, "u").exec(markup)?.[0] ?? ""
 }
 
-async function session() {
-	const d = await driveSession(SOURCE)
+async function session(bytes = SOURCE) {
+	const d = await driveSession(bytes)
 	const slide = d.session.deck.slides[0] as SlideRef
 	const shapes = async (): Promise<readonly ShapeNode[]> => (await odpParts(d.session.deck)?.slide(slide))?.shapes ?? []
 	const set = async (name: string, change: (xfrm: Xfrm) => Partial<Xfrm>) => {
@@ -147,6 +147,143 @@ describe("a custom outline in an ODP grouped, resized with its group and ungroup
 		for (let k = 0; k < 2; k++) expect((await d.undo()).ok).toBe(true)
 
 		expect(await content((await d.save()).bytes)).toBe(await content(SOURCE))
+	})
+})
+
+describe("an ODP outline of formulas on a shape resized, saved and edited on", () => {
+	const shape = (name: string, x: number, geometry: string): string =>
+		`<draw:custom-shape draw:name="${name}" draw:style-name="gr1" svg:x="${String(x)}cm" svg:y="1cm" svg:width="4cm" svg:height="3cm"><text:p>${name}</text:p>${geometry}</draw:custom-shape>`
+	const TRIANGLE =
+		'<draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:glue-points="?f0 0 ?f1 10800 0 21600" draw:text-areas="?f1 10800 ?f2 18000" draw:type="isosceles-triangle" draw:modifiers="10800" draw:enhanced-path="M ?f0 0 L 21600 21600 0 21600 Z N"><draw:equation draw:name="f0" draw:formula="$0 "/><draw:equation draw:name="f1" draw:formula="$0 /2"/><draw:equation draw:name="f2" draw:formula="?f1 +10800"/><draw:handle draw:handle-position="$0 top" draw:handle-range-x-minimum="0" draw:handle-range-x-maximum="21600"/></draw:enhanced-geometry>'
+	// Its corner is as long on any box.
+	const CORNER =
+		'<draw:enhanced-geometry svg:viewBox="0 0 0 0" draw:text-areas="0 0 ?f1 ?f2" draw:type="ooxml-non-primitive" draw:enhanced-path="M ?f0 0 L ?f1 0 ?f1 ?f2 0 ?f2 0 ?f0 Z N"><draw:equation draw:name="f0" draw:formula="logheight/4"/><draw:equation draw:name="f1" draw:formula="logwidth"/><draw:equation draw:name="f2" draw:formula="logheight"/></draw:enhanced-geometry>'
+	const source = odpBytes({
+		automatic: STYLE,
+		body: `<draw:page draw:name="One" draw:master-page-name="M">${shape("triangle", 1, TRIANGLE)}${shape("corner", 7, CORNER)}</draw:page><draw:page draw:name="Two" draw:master-page-name="M"/>`
+	})
+	const outlines = (markup: string): string[] => markup.match(/<draw:enhanced-geometry[\s\S]*?<\/draw:enhanced-geometry>/gu) ?? []
+	const wider = (xfrm: Xfrm): Partial<Xfrm> => ({ cx: xfrm.cx + 360_000 })
+	const aside = (xfrm: Xfrm): Partial<Xfrm> => ({ x: xfrm.x + 360_000 })
+
+	it("keeps its formulas, handles and glue points when it is moved, copied or its page edited", async () => {
+		const { d, slide, shapes, set } = await session(source)
+		const saved = async (): Promise<string> => {
+			const save = await d.save()
+
+			expect(save.result.kind).toBe("written")
+
+			return content(save.bytes)
+		}
+
+		for (const name of ["triangle", "corner"]) expect((await set(name, wider)).ok).toBe(true)
+
+		expect(outlines(await saved())).toEqual([TRIANGLE, CORNER])
+		expect((await set("triangle", aside)).ok).toBe(true)
+		expect(outlines(await saved())).toEqual([TRIANGLE, CORNER])
+		for (const name of ["triangle", "corner"]) expect((await set(name, wider)).ok).toBe(true)
+		expect(outlines(await saved())).toEqual([TRIANGLE, CORNER])
+
+		const ids = (await shapes()).map(({ id }) => id)
+
+		expect((await d.command({ family: "shape", kind: "duplicate", slide, shapes: ids, dx: 0, dy: 1_800_000 })).ok).toBe(true)
+		expect(outlines(await saved())).toEqual([TRIANGLE, CORNER, TRIANGLE, CORNER])
+	})
+
+	it("moved while the resize uploads, keeps them too", async () => {
+		const { d, set } = await session(source)
+
+		for (const name of ["triangle", "corner"]) expect((await set(name, wider)).ok).toBe(true)
+
+		const release = d.drive.hold()
+		const begun = d.begin()
+
+		await expect.poll(() => d.drive.received).toBeGreaterThan(0)
+		expect((await set("triangle", aside)).ok).toBe(true)
+		release()
+		await (await begun).commit()
+		expect(outlines(await content((await d.save()).bytes))).toEqual([TRIANGLE, CORNER])
+	})
+
+	it("each undo and redo writes the bytes it had, a delete and its undo in between too", async () => {
+		const { d, slide, shapes, set } = await session(source)
+		const states = [await content(source)]
+		const step = async (run: () => Promise<{ readonly ok: boolean }>): Promise<string> => {
+			expect((await run()).ok).toBe(true)
+
+			return content((await d.save()).bytes)
+		}
+
+		for (const change of [wider, aside, wider]) states.push(await step(() => set("triangle", change)))
+
+		const { id } = (await shapes()).find(({ name }) => name === "triangle") as ShapeNode
+
+		await step(() => d.command({ family: "shape", kind: "delete", slide, shapes: [id] }))
+		expect(await step(() => d.undo())).toBe(states[3])
+
+		for (const at of [2, 1, 0]) expect(await step(() => d.undo())).toBe(states[at])
+		for (const at of [1, 2, 3]) expect(await step(() => d.redo())).toBe(states[at])
+	})
+
+	it("an outline changed and put back is written as the outline it has", async () => {
+		const { d, slide, shapes, set } = await session(source)
+		const target = { slide, id: (await shapes()).find(({ name }) => name === "triangle")?.id as number }
+
+		expect((await set("triangle", wider)).ok).toBe(true)
+		await d.save()
+		expect(
+			(
+				await d.command({
+					family: "shape",
+					kind: "setProps",
+					target,
+					props: { geometry: { kind: "preset", preset: "hexagon", guides: [] } }
+				})
+			).ok
+		).toBe(true)
+		expect(outlines(await content((await d.save()).bytes))[0]).not.toContain("isosceles-triangle")
+		expect((await d.undo()).ok).toBe(true)
+
+		const { bytes } = await d.save()
+		const back = await driveSession(bytes as Uint8Array)
+		const node = await odpParts(back.session.deck)?.slide(back.session.deck.slides[0] as SlideRef)
+		const paths = (each: ShapeNode | undefined) =>
+			each?.props?.geometry?.kind === "custom" ? each.props.geometry.paths.map(({ commands }) => Array.from(commands)) : undefined
+
+		expect(paths(node?.shapes[0])).toEqual(paths((await shapes())[0]))
+	})
+
+	it("one written new for its box is written for the next box too", async () => {
+		const hexagon = { geometry: { kind: "preset", preset: "hexagon", guides: [] } } as const
+
+		// The outline's text area, as the saved file reads and as the session has it.
+		for (const [steps, twice] of [
+			["resize save change save undo save undo save", false],
+			["change save undo save resize save", true],
+			["change save undo save resize save undo save", false]
+		] as const) {
+			const { d, slide, shapes, set } = await session(source)
+			const triangle = async (): Promise<ShapeNode> => (await shapes()).find(({ name }) => name === "triangle") as ShapeNode
+			const areaOf = (each: ShapeNode | undefined) =>
+				each?.props?.geometry?.kind === "custom" ? each.props.geometry.textRect : undefined
+			const { id, xfrm } = await triangle()
+			const area = areaOf(await triangle())
+			let last = source
+
+			expect(area).toBeDefined()
+
+			for (const step of steps.split(" "))
+				if (step === "save") last = (await d.save()).bytes as Uint8Array
+				else if (step === "undo") expect((await d.undo()).ok).toBe(true)
+				else if (step === "resize") expect((await set("triangle", ({ cx }) => ({ cx: cx * 2 }))).ok).toBe(true)
+				else expect((await d.command({ family: "shape", kind: "setProps", target: { slide, id }, props: hexagon })).ok).toBe(true)
+
+			const back = await driveSession(last)
+			const node = await odpParts(back.session.deck)?.slide(back.session.deck.slides[0] as SlideRef)
+
+			expect(node?.shapes[0]?.xfrm?.cx).toBe((xfrm?.cx ?? 0) * (twice ? 2 : 1))
+			expect(areaOf(node?.shapes[0])).toEqual(area)
+		}
 	})
 })
 

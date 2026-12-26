@@ -155,6 +155,21 @@ const LINE_PROPERTIES = [
 	"draw:marker-end-width"
 ] as const
 
+// Every attribute a shape's fill, line and shadow are written in.
+export const DRAWN_PROPERTIES: readonly string[] = [
+	...FILL_PROPERTIES,
+	"draw:transparency",
+	...LINE_PROPERTIES,
+	"draw:marker-start-center",
+	"draw:marker-end-center",
+	"draw:shadow",
+	"draw:shadow-offset-x",
+	"draw:shadow-offset-y",
+	"draw:shadow-color",
+	"draw:shadow-opacity",
+	"loext:shadow-blur"
+]
+
 // A fill (§20.137 draw:fill …): solid and none are written; a fill that needs a drawing resource (gradient, hatch,
 // bitmap) is refused when it is new, so nothing is dropped. The inherited one (no fill of the shape's own): its own
 // fill attributes taken out, so its style chain gives it (a notes body a session made, written without one, then
@@ -788,6 +803,8 @@ export interface OdpWriteEnv {
 	readonly placeholderBoxes?: Map<string, Xfrm>
 	// The mirror values a save first changed (OdpWriteSource.mirrorValues).
 	readonly mirrorValues?: Map<string, string | undefined>
+	// The custom outlines a save writes new (OdpWriteSource.newOutlines).
+	readonly newOutlines?: Set<string>
 }
 
 // The namespaces new markup uses, by the prefixes it writes.

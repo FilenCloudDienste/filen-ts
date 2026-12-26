@@ -15,11 +15,11 @@ import type { OdpEmitContext, OdpEmitFamily } from "../emit"
 import { attributeMarkup, effectChanges, fillChanges, lineChanges, styleChanges, type StyleChanges } from "../styles"
 import {
 	IDENTITY,
-	boxMarkup,
 	emitOdpShape,
 	fillsOpenStroke,
 	groupMapping,
 	hasOpenFigure,
+	mirroredBoxMarkup,
 	newElementCommon,
 	placed,
 	setDecorative,
@@ -29,8 +29,9 @@ import { isRefused } from "../../../presentation/refusal"
 
 // The ink family's ODF markup (ODF 1.3 Part 3 §10.3.7 draw:path): a freeform a session made, kept ink's strokes
 // among them, written whole as a draw:path whose svg:d runs through the outline's points in a view box of the
-// shape's own extent (EMU), placed where its groups' mapping puts it (a draw:g has no box of its own), with an
-// automatic graphic style for its fill and line (§20.137 draw:fill, §20.164 draw:stroke, svg:stroke-*).
+// shape's own extent (EMU), placed where its groups' mapping puts it (a draw:g has no box of its own; a mirrored box by
+// a mirroring draw:transform), with an automatic graphic style for its fill and line (§20.137 draw:fill, §20.164
+// draw:stroke, svg:stroke-*).
 // What the reader would read back otherwise (it reads svg:d as one stroked path of moves, lines, cubics and closes,
 // filled when every figure closes) is refused with its reason, never written as something else. A freeform the source
 // holds is the shape family's, which patches its element.
@@ -168,9 +169,6 @@ function pathElement(
 
 	const box = placed(shape.xfrm, m)
 
-	// The reader reads a draw:path back unmirrored (the shape family refuses a mirrored new shape the same way).
-	if (box.flipH || box.flipV) return refused("unsupported", "a mirrored new freeform")
-
 	const w = Math.max(1, Math.round(shape.xfrm.cx))
 	const h = Math.max(1, Math.round(shape.xfrm.cy))
 	const d = pathData(path, w, h)
@@ -190,7 +188,7 @@ function pathElement(
 	return {
 		kind: "markup",
 		pieces: [
-			`<draw:path${common.attributes}${style}${boxMarkup(box)} svg:viewBox="0 0 ${String(w)} ${String(h)}" svg:d="${d}">${common.alt}${common.listeners}</draw:path>`
+			`<draw:path${common.attributes}${style}${mirroredBoxMarkup(box)} svg:viewBox="0 0 ${String(w)} ${String(h)}" svg:d="${d}">${common.alt}${common.listeners}</draw:path>`
 		]
 	}
 }

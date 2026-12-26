@@ -22,7 +22,7 @@ import { inScope, rootScope } from "../../../anim/prune"
 import type { Fragment } from "../../read/context"
 import type { GivenIds, OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
 import { odpTargetId } from "../../../anim/odf"
-import { sameDigest } from "../../../presentation/edit/changes"
+import { digestOf, sameDigest } from "../../../presentation/edit/changes"
 import { isRawPart } from "../../../presentation/edit/ops"
 import { connectorRoute, connectorType, isStraightConnector, odpNamedShapes, type ConnectorRoute } from "./connector"
 import { memberFactors } from "../../../drawingml/unturnedBox"
@@ -37,6 +37,7 @@ import {
 	declared,
 	cm,
 	effectChanges,
+	DRAWN_PROPERTIES,
 	FILL_PROPERTIES,
 	fillChanges,
 	lineChanges,
@@ -53,7 +54,7 @@ import {
 	resizedTypeModifiers
 } from "../../../odf/presetShapes"
 import { canonicalName, parseLength } from "../../../odf/index"
-import { DECORATIVE, transformMatrix, xfrmOf } from "../../read/shapes"
+import { DECORATIVE, heldUndrawn, transformMatrix, xfrmOf } from "../../read/shapes"
 import { resourceFillChanges, resourceLineChanges } from "../resources"
 import { BOXED, LENGTHS, LINES, changedLengths, cornerRadiusOn, emuOf } from "./box"
 import {
@@ -63,6 +64,7 @@ import {
 	odpResourceFill,
 	odpResourceLine,
 	odpScaledTextChanges,
+	odpSlideMasterName,
 	unmarkWrittenText,
 	type KeptTextNames
 } from "./design"
@@ -717,12 +719,28 @@ export class OdpShapeWriter {
 
 			if (flagged && !prompt) {
 				changes.push({ name: "presentation:placeholder", value: null })
-				// A drawing given to it: its style's others (none of which the prompt showed) written as the model has them.
-				// Text alone leaves its style's drawing to show, as LibreOffice draws a presentation object holding text.
-				if (aspects.fill === true || aspects.ln === true || aspects.effects === true)
+				this.undrawnStyle(shape, node, true)
+
+				const undrawn = this.undrawn(node)
+
+				// What its style draws (none of which the prompt showed) is written as the model has it: with text alone only
+				// where that style holds a fill or a line, a shadow by itself stays the style's.
+				if (aspects.fill === true || aspects.ln === true || aspects.effects === true || undrawn.fill || undrawn.ln)
 					styleAspects = { ...aspects, fill: true, ln: true, effects: true }
-			} else if (!flagged && own.has("presentation:class") && prompt)
+			} else if (!flagged && own.has("presentation:class") && prompt) {
 				changes.push({ name: "presentation:placeholder", value: "true" })
+
+				// What its style held undrawn when a save first drew it is the style's again.
+				const undrawn = this.undrawnStyle(shape, node, false)
+
+				if (undrawn !== undefined) {
+					styleAspects = { ...aspects, fill: false, ln: false, effects: false }
+					appendAll(
+						flags,
+						undrawn.filter(({ name: property, value }) => (this.ownGraphic(node, property) ?? null) !== value)
+					)
+				}
+			}
 		}
 
 		const style = this.styleChange(shape, node, styleAspects, flags, extraStyle)
@@ -1306,9 +1324,33 @@ export class OdpShapeWriter {
 		})
 	}
 
+	// What a prompt's style holds that shows once it is one no more.
+	private undrawn(node: number): ReturnType<typeof heldUndrawn> {
+		const fragment = this.fragment as Fragment
+		const { context, stylesFragment } = this.styles.env
+		const master = odpSlideMasterName(this.context.deck, this.slide, stylesFragment) ?? this.pageMaster(node)
+
+		return heldUndrawn(context, fragment, fragment.attributes(node), master)
+	}
+
+	// The fill, line and shadow attributes a prompt's style held (nothing draws them) when a save first drew the prompt,
+	// kept for the session (`hold`: kept now unless they are already).
+	private undrawnStyle(shape: ShapeNode, node: number, hold: boolean): AttributeChange[] | undefined {
+		const values = this.styles.env.mirrorValues
+		const key = `${String(this.slide.ref)}\u0000${String(shape.id)}\u0000undrawn`
+
+		if (hold && values?.has(key) === false)
+			values.set(key, JSON.stringify(DRAWN_PROPERTIES.map(name => ({ name, value: this.ownGraphic(node, name) ?? null }))))
+
+		const held = values?.get(key)
+
+		return held === undefined ? undefined : (JSON.parse(held) as AttributeChange[])
+	}
+
 	// A shape's fill. One back to the fill its source style held when a save first changed it (an undo across that save)
 	// is that style's own fill attributes again, kept for the session: the file's spelling, and a gradient, hatch or
-	// bitmap the style writer cannot make (each names a drawing resource) written at all. Any other fill is written new.
+	// bitmap the style writer cannot make (each names a drawing resource) written at all. Any other fill is written new, and
+	// so is that of a drawn prompt whose style held one undrawn.
 	private fillAgain(shape: ShapeNode, node: number, aspects: Aspects, changes: StyleChanges): Refused | undefined {
 		const fill = shape.props?.fill
 		const values = this.styles.env.mirrorValues
@@ -1325,15 +1367,20 @@ export class OdpShapeWriter {
 				key,
 				JSON.stringify({
 					fill: aspects.pristine.props?.fill ?? null,
+					undrawn: attributes.get("presentation:placeholder") === "true" && this.undrawn(node).fill,
 					attributes: FILL_ATTRIBUTES.map(each => [each, graphic?.get(each) ?? null])
 				})
 			)
 		}
 
 		const held = values?.get(key)
-		const kept = held === undefined ? undefined : (JSON.parse(held) as { fill: unknown; attributes: [string, string | null][] })
+		const kept =
+			held === undefined
+				? undefined
+				: (JSON.parse(held) as { fill: unknown; undrawn: boolean; attributes: [string, string | null][] })
 
-		if (kept === undefined || JSON.stringify(kept.fill) !== JSON.stringify(fill ?? null)) return this.fillChanges(changes, fill)
+		if (kept === undefined || (kept.undrawn && !isPrompt(shape)) || JSON.stringify(kept.fill) !== JSON.stringify(fill ?? null))
+			return this.fillChanges(changes, fill)
 
 		for (const [name, value] of kept.attributes) setProperty(changes, "graphic", name, value)
 
@@ -1581,6 +1628,13 @@ export class OdpShapeWriter {
 		return changes
 	}
 
+	// An outline written new. A custom one is plain numbers on its box: noted, as another box takes others.
+	private outlineMarkup(geometry: Geometry, box: Xfrm | undefined): string | Refused {
+		if (geometry.kind === "custom") this.styles.env.newOutlines?.add(digestOf(geometry))
+
+		return presetMarkup(geometry, box)
+	}
+
 	private geometryChange(
 		shape: ShapeNode,
 		name: string,
@@ -1592,7 +1646,7 @@ export class OdpShapeWriter {
 
 		if (name === "draw:custom-shape") {
 			// The new outline is the preset's: the old path, formulas and handles go.
-			const enhanced = presetMarkup(geometry, box ?? this.inheritedBox(shape))
+			const enhanced = this.outlineMarkup(geometry, box ?? this.inheritedBox(shape))
 
 			return isRefused(enhanced) ? enhanced : { attributes: [], enhanced }
 		}
@@ -1836,7 +1890,7 @@ export class OdpShapeWriter {
 			? presetMarkup({ kind: "preset", preset: "rect", guides: [] }, box)
 			: geometry === undefined
 				? refused("unsupported", "a new shape without an outline")
-				: presetMarkup(geometry, box)
+				: this.outlineMarkup(geometry, box)
 
 		if (isRefused(enhanced)) return enhanced
 
@@ -2051,6 +2105,16 @@ export class OdpShapeWriter {
 		return master?.name
 	}
 
+	// The master the page an element is on names in the file (a notes page's shapes: the slide's).
+	private pageMaster(node: number): string | undefined {
+		const fragment = this.fragment as Fragment
+		let at = node
+
+		while (at > 0 && fragment.name(at) !== "draw:page") at = fragment.document.parent(at)
+
+		return at > 0 ? fragment.attributes(at).get("draw:master-page-name") : undefined
+	}
+
 	// `frame`: the style is a text frame's (draw:frame), which writes its wrap as draw:auto-grow-width (bodyChanges).
 	propsChanges(shape: ShapeNode, frame = false): StyleChanges | Refused {
 		const changes = styleChanges()
@@ -2245,13 +2309,22 @@ export function frameBox(shape: ShapeNode, xfrm: Xfrm, context: OdpEmitContext):
 	return boxMarkup(canonicalBox(shape, placed(xfrm, context.mapping ?? IDENTITY)))
 }
 
-// A new element's box attributes (boxAttributes, those it writes).
-export function boxMarkup(box: Xfrm): string {
+function writtenMarkup(attributes: readonly AttributeChange[]): string {
 	let out = ""
 
-	for (const { name, value } of boxAttributes(box)) if (value !== null) out += ` ${name}="${escapeAttribute(value)}"`
+	for (const { name, value } of attributes) if (value !== null) out += ` ${name}="${escapeAttribute(value)}"`
 
 	return out
+}
+
+// A new element's box attributes (boxAttributes, those it writes).
+export function boxMarkup(box: Xfrm): string {
+	return writtenMarkup(boxAttributes(box))
+}
+
+// Those of an element whose draw:transform holds the box's mirrors (MIRRORED_BY_TRANSFORM).
+export function mirroredBoxMarkup(box: Xfrm): string {
+	return writtenMarkup(mirroredBoxAttributes(box))
 }
 
 // A preset's draw:enhanced-geometry for its box (an outline evaluated for a box depends on its size).

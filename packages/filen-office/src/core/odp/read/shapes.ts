@@ -366,6 +366,40 @@ function styleOf(context: OdpContext, fragment: Fragment, attributes: ReadonlyMa
 	}
 }
 
+// Whether the style of a presentation object read as a prompt holds a fill and a line (graphicProps), which show once the
+// object is one no more.
+export function heldUndrawn(
+	context: OdpContext,
+	fragment: Fragment,
+	attributes: ReadonlyMap<string, string>,
+	page: string | undefined
+): { readonly fill: boolean; readonly ln: boolean } {
+	const presentationClass = attributes.get("presentation:class")
+	const master = objectMaster(context, attributes.get("presentation:style-name"), fragment.scope, presentationClass, page)
+	const style = styleOf(context, fragment, attributes, masterStyleOf(context, master, presentationClass))
+	const { fill, ln } = graphicProps(context, style, false, undefined, false)
+
+	return { fill: fill !== "none", ln: ln !== "none" }
+}
+
+// The text area of a notes frame styled by `presentation` (a style of styles.xml; none: a style that says nothing) on a
+// page of the master `page`.
+export function notesTextArea(
+	context: OdpContext,
+	presentation: string | undefined,
+	page: string | undefined
+): ReturnType<typeof bodyPrOf> {
+	const master = objectMaster(context, presentation, "styles", "notes", page)
+	const base = masterStyleOf(context, master, "notes")
+	const graphic = context.shapeProperties(undefined, presentation, "styles", "graphic", base, "notes")
+
+	return bodyPrOf(
+		graphic,
+		context.shapeProperties(undefined, presentation, "styles", "paragraph", base),
+		graphic.attributes.get("draw:auto-grow-width") !== "true"
+	)
+}
+
 // Whether a shape's text wraps, as LibreOffice 7.5 lays it out (measured, each case as a page its PDF export counts
 // lines of): a text frame (draw:frame, a presentation object or not) wraps whatever fo:wrap-option (§20.395) says,
 // unless it grows with its text (draw:auto-grow-width, §20.118); a custom shape takes the option from its own styles,
@@ -603,6 +637,44 @@ function tableLines(fragment: Fragment, table: number): { readonly columns: numb
 	return { columns, rows }
 }
 
+// The width a table's column states (EMU), 0 for none.
+function columnWidth(context: OdpContext, fragment: Fragment, attributes: ReadonlyMap<string, string>): number {
+	const style = attributes.get("table:style-name")
+	const width =
+		style === undefined
+			? undefined
+			: parseLength(context.ownProperties("table-column", style, fragment.scope, "table-column").attributes.get("style:column-width"))
+
+	return Math.round((width ?? 0) * EMU_PER_PT)
+}
+
+// Columns without a width share what the frame (its width in EMU) leaves.
+function fitColumns(grid: number[], frameWidth: number): void {
+	const known = grid.reduce((sum, width) => sum + width, 0)
+	const unknown = grid.filter(width => width === 0).length
+
+	if (unknown > 0) {
+		const share = Math.max(0, frameWidth - known) / unknown
+
+		for (let k = 0; k < grid.length; k++) if (grid[k] === 0) grid[k] = Math.round(share)
+	}
+
+	if (grid.length === 0) grid.push(frameWidth)
+}
+
+// The column widths the table element `table` reads with in a frame `frameWidth` EMU wide.
+export function tableGrid(context: OdpContext, fragment: Fragment, table: number, frameWidth: number): readonly number[] {
+	const grid = tableLines(fragment, table).columns.flatMap(column => {
+		const attributes = fragment.attributes(column)
+
+		return Array.from({ length: columnsRepeated(context, attributes) }, () => columnWidth(context, fragment, attributes))
+	})
+
+	fitColumns(grid, frameWidth)
+
+	return grid
+}
+
 // The cell style each cell element of a table takes: its own, else its row's default, else its column's
 // (table:default-cell-style-name, §19.615), one for each column a repeated cell stands in.
 export function tableCellStyles(
@@ -689,19 +761,12 @@ function tableOf(context: OdpContext, scope: ShapeScope, node: number, box: Box)
 	const column = (child: number): void => {
 		const columnAttributes = fragment.attributes(child)
 		const repeat = columnsRepeated(context, columnAttributes)
-		const style = columnAttributes.get("table:style-name")
-		const width =
-			style === undefined
-				? undefined
-				: parseLength(
-						context.ownProperties("table-column", style, fragment.scope, "table-column").attributes.get("style:column-width")
-					)
-
+		const width = columnWidth(context, fragment, columnAttributes)
 		const cellStyle = columnAttributes.get("table:default-cell-style-name")
 
 		for (let k = 0; k < repeat; k++) {
 			if (grid.length >= budgets.gridColumns) tooLarge("table grid columns", budgets.gridColumns)
-			grid.push(Math.round((width ?? 0) * EMU_PER_PT))
+			grid.push(width)
 			columnStyles.push(cellStyle)
 		}
 	}
@@ -803,18 +868,7 @@ function tableOf(context: OdpContext, scope: ShapeScope, node: number, box: Box)
 		}
 	}
 
-	// Columns without a width share what the frame leaves.
-	const known = grid.reduce((sum, width) => sum + width, 0)
-	const unknown = grid.filter(width => width === 0).length
-	const frameWidth = Math.round(box.w * EMU_PER_PT)
-
-	if (unknown > 0) {
-		const share = Math.max(0, frameWidth - known) / unknown
-
-		for (let k = 0; k < grid.length; k++) if (grid[k] === 0) grid[k] = Math.round(share)
-	}
-
-	if (grid.length === 0) grid.push(frameWidth)
+	fitColumns(grid, Math.round(box.w * EMU_PER_PT))
 
 	return { grid, rows, flags, src: fragment.src(node) }
 }
