@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest"
-import { pasteSlidesOps } from "../core/presentation/edit/clip"
+import { pasteShapesOp, pasteSlidesOps } from "../core/presentation/edit/clip"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import type { Paragraph, ShapeNode, SlideRef, TableModel } from "../core/presentation/model"
 import { clip } from "../dom/presentation/engine/clip"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
 import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp, xfrm, type FixtureOptions } from "./pptxFixtures"
-import { partsOf } from "./pptxWriteFixtures"
+import { modelVsFile } from "./modelVsFile"
+import { danglingReferences, partsOf } from "./pptxWriteFixtures"
 
 // A deleted slide put back after the save that removed it: its cells, paragraphs and content kept as source name the
 // parts the restore holds, so later edits and saves keep what the model does not hold. A cut slide pasted back
@@ -275,6 +276,60 @@ describe("a deleted slide with content an undo put back from the markup it held"
 		expect(xml.match(/anchorCtr="1"/gu)).toHaveLength(4)
 		expect(xml.match(/<z:rowId/gu)).toHaveLength(2)
 	})
+})
+
+describe("a shape copied that links to a slide put back", () => {
+	const at = (n: number): string => `${xfrm(n * 1000, 100, 900, 500)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>`
+
+	for (const grouped of [false, true])
+		it(`keeps its link${grouped ? ", in a group" : ""}, before the slide's next save and after`, async () => {
+			const h = await driveSession(
+				buildPptx({
+					slides: [
+						{ shapes: sp(5, "A", undefined, at(1), body(para("a"))) + sp(6, "B", undefined, at(2), body(para("b"))) },
+						FIRST
+					]
+				}),
+				"pptx"
+			)
+			const slide = h.session.deck.slides[0] as SlideRef
+
+			await pptxParts(h.session.deck)?.slide(slide)
+			await deletedAndBack(h, slide)
+			if (grouped) await run(h, { family: "shape", kind: "group", slide, shapes: [5, 6] })
+			await run(h, {
+				family: "shape",
+				kind: "setAction",
+				target: { slide, id: 5 },
+				trigger: "click",
+				action: { kind: "slide", slide }
+			})
+
+			const copied = await clip(h.context, { kind: "shapes", slide, shapes: [grouped ? shapeOf(h, slide).id : 5] })
+
+			if (!copied.ok || copied.clip.kind !== "shapes") throw new Error("not copied")
+
+			const paste = pasteShapesOp(copied.clip, { slide, boxes: [], sameDeck: true, format: "pptx" })
+
+			if (typeof paste === "string") throw new Error(paste)
+
+			await run(h, paste)
+
+			const links = (shapes: readonly ShapeNode[]): unknown[] =>
+				shapes.flatMap(({ actions, children }) => [
+					...(actions?.click === undefined ? [] : [actions.click]),
+					...links(children ?? [])
+				])
+			const jump = { kind: "slide", slide }
+
+			expect(links(h.session.deck.nodes.get(slide)?.shapes ?? [])).toMatchObject([jump, jump])
+
+			const { result, bytes } = await h.save()
+
+			expect(result.kind).toBe("written")
+			expect(await modelVsFile(h, bytes as Uint8Array, "pptx")).toBe("")
+			expect(await danglingReferences(bytes as Uint8Array)).toEqual([])
+		})
 })
 
 describe("a cut slide pasted after its layout was deleted", () => {

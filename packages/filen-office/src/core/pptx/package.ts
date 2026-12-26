@@ -791,11 +791,17 @@ export class PptxParts {
 		}
 	}
 
-	action(reader: PartReader, relationships: Relationships, node: number): Action | undefined {
+	// `slideAt`: finds a slide the package lacks (one an undo put back, until a save writes it).
+	action(
+		reader: PartReader,
+		relationships: Relationships,
+		node: number,
+		slideAt?: (part: string) => SlideRef | undefined
+	): Action | undefined {
 		return classifyHyperlink(reader, relationships, node, part => {
 			const listed = this.byPart.get(partKey(part))
 
-			return listed?.kind === "slide" ? listed.ref : undefined
+			return listed === undefined ? slideAt?.(part) : listed.kind === "slide" ? listed.ref : undefined
 		})
 	}
 

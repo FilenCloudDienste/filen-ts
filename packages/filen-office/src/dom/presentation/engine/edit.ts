@@ -794,7 +794,14 @@ function join(...pieces: (string | Uint8Array)[]): Uint8Array {
 }
 
 // A slide part (or the wrapper around a held shape) read as the pptx reader reads slides.
-export function readPart(parts: PptxParts, ref: SlideRef, name: string, document: XmlDocument, relationships: Relationships): SlideNode {
+export function readPart(
+	parts: PptxParts,
+	ref: SlideRef,
+	name: string,
+	document: XmlDocument,
+	relationships: Relationships,
+	slideAt?: (part: string) => SlideRef | undefined
+): SlideNode {
 	return readSlidePart({
 		ref,
 		part: name,
@@ -809,7 +816,7 @@ export function readPart(parts: PptxParts, ref: SlideRef, name: string, document
 		},
 		refOf: part => parts.refOf(part),
 		themeOf: () => undefined,
-		action: (reader, rels, node) => parts.action(reader, rels, node)
+		action: (reader, rels, node) => parts.action(reader, rels, node, slideAt)
 	}).node
 }
 
@@ -1255,6 +1262,8 @@ function contextFor(
 
 	// Shape markup read as a shape of `slide`, under a "raw:" name the package answers; `keep` false: the name is let go
 	// once read (a comparison that drops the shape holds nothing for the session).
+	const slideAt = (name: string): SlideRef | undefined =>
+		deck.slides.find(ref => partKey(partOf(deck, parts)(ref) ?? "") === partKey(name))
 	const readShapeMarkup = (slide: SlideNode, raw: Uint8Array, keep: boolean): ShapeNode | Refused => {
 		const base = basePart(parts, slide) ?? slide.part
 		const held =
@@ -1279,7 +1288,7 @@ function contextFor(
 		}
 
 		const name = holdRaw(state, parts, document)
-		const shape = readPart(parts, slide.ref, name, document, relationships).shapes[0]
+		const shape = readPart(parts, slide.ref, name, document, relationships, slideAt).shapes[0]
 
 		if (!keep) {
 			state.raw.delete(name)
@@ -1466,18 +1475,19 @@ function contextFor(
 		// Read under a "raw:" name as readShape reads, then let go: the comparison drops the shape.
 		compareShape: (slide, raw) => readShapeMarkup(slide, raw, false),
 		carry: (slide, raws, carried) => {
-			const isSlide = (name: string): boolean => deck.slides.some(ref => partKey(partOf(deck, parts)(ref) ?? "") === partKey(name))
+			const isSlide = (name: string): boolean => slideAt(name) !== undefined
 			const result = carryRelationships(
 				{
 					deck,
 					part: slide.part,
 					...slideRelationships(state, parts, slide),
 					// (A part only a slide put back, or a step of the history, holds is found there by the save that writes the
-					// paste: findHeldParts.)
+					// paste: findHeldParts. That save writes a slide the package lacks too: one put back.)
 					has: name =>
 						parts.opc.has(name) ||
 						releasedMediaBytes(deck, name) !== undefined ||
-						(!isSlide(name) && (heldRestorePart(state, deck, name) ?? historyPart(state.history, name)) !== undefined),
+						isSlide(name) ||
+						(heldRestorePart(state, deck, name) ?? historyPart(state.history, name)) !== undefined,
 					// (A link to one the package has still names it: written as a jump to the next slide while it is gone.)
 					deleted: name => (parts.opc.has(name) || isIssuedName(deck, name)) && !isSlide(name) && parts.refOf(name) === undefined,
 					rewritten: (name, bytes) => {
