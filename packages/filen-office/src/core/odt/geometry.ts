@@ -738,7 +738,7 @@ export function enhancedPath(path: string, evaluator: Evaluator, scales: readonl
 // LibreOffice writes the paths of drawings in 1/100 mm.
 export const HMM_PER_PT = 2540 / 72
 
-function numbersOf(value: string | undefined): number[] {
+export function numbersOf(value: string | undefined): number[] {
 	return (value ?? "")
 		.split(/[\s,]+/u)
 		.filter(item => item !== "")

@@ -326,7 +326,8 @@ describe("LibreOffice Basic triggers in an OpenDocument text", () => {
 		// wide and 2cm tall over its unturned box's middle fifth of the group's 5cm width.
 		const turned = `<draw:custom-shape draw:name="Left" draw:style-name="gr1" svg:width="2cm" svg:height="1cm" draw:transform="rotate (1.5707963267949) translate (0.5cm 1.5cm)">${basicListeners("dom:click")}<draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/></draw:custom-shape>`
 		const grouped = `<text:p>One <draw:g text:anchor-type="as-char">${turned}${member("Right", 3, basicListeners("dom:click", "Standard.Module1.Hover"))}</draw:g> two</text:p>`
-		const opened = await editOdt(document(grouped), { prove: false })
+		// (An OpenDocument text turns no group: the save has no form for one turned.)
+		const opened = await editOdt(document(grouped), { prove: false, format: "docx" })
 		const [group] = drawings(opened)
 
 		if (group === undefined) throw new Error("not drawn")

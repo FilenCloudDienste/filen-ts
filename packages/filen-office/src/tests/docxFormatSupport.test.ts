@@ -2110,6 +2110,46 @@ describe("page setup of a document saved in another format", () => {
 				}
 	})
 
+	// The table's section can only be kept: its page is the one set up all the same.
+	it("sets an ODF page up around a text:section that ends in a table", async () => {
+		const table =
+			"<table:table><table:table-column/><table:table-row><table:table-cell><text:p>Cell</text:p></table:table-cell></table:table-row></table:table>"
+		const section = `<text:section text:name="S" text:style-name="Sect1"><text:p>In columns</text:p>${table}</text:section>`
+
+		for (const [after, others] of [
+			["<text:p>After</text:p><text:p>End</text:p>", ["After"]],
+			['<text:p text:style-name="Broken">After</text:p><text:p>End</text:p>', ["After"]],
+			["", []]
+		] as const)
+			for (const scope of ["section", "document"] as const)
+				for (const setup of [{ orientation: "landscape" }, { margins: { top: 1440, left: 1080 } }] as const) {
+					const editing = await editOdt(
+						odtBytes({
+							body: `${BODY}${section}${after}`,
+							automatic:
+								'<style:style style:name="Sect1" style:family="section"><style:section-properties><style:columns fo:column-count="2" fo:column-gap="18pt"/></style:section-properties></style:style><style:style style:name="Broken" style:family="paragraph"><style:paragraph-properties fo:break-before="page"/></style:style>',
+							stylesAutomatic: LAYOUT,
+							masters: master("Standard", "")
+						})
+					)
+
+					caret(editing, find(editing, node => node.text?.includes("First") === true) + 2)
+					expect(await execute(editing, { type: "page.setup", ...setup, scope })).toBe(true)
+
+					const written = (await saveOdt(editing)).bytes
+					const back = await editOdt(written)
+
+					// (The table keeps the width it shows.)
+					expect((await zipPartText(written)).replace(/ table:style-name="[^"]*"/u, "")).toContain(section)
+
+					for (const text of ["First", ...others])
+						for (const each of [editing, back]) {
+							caret(each, find(each, node => node.text?.includes(text) === true) + 2)
+							expect([text, currentPageSetup(each.editor)]).toMatchObject([text, setup])
+						}
+				}
+	})
+
 	it("changes the columns of a text:section alone, and leaves the page's while it shares them", async () => {
 		const run = async (from: string, count: number, scope: "section" | "document"): Promise<boolean> => {
 			const editing = await editOdt(FORMATS.odt.columned)

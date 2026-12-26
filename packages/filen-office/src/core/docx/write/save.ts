@@ -523,7 +523,8 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 	for (const session of sessions) {
 		const part = session.story.part
 
-		await relationshipsOf(part.name, pkg.has(part.name) ? undefined : part.relationships)
+		// A copied note's own part (stories/clone.ts) has the relationships of the one it came from: not those the save starts.
+		await relationshipsOf(part.name, pkg.has(part.name) ? undefined : writtenPart(part).relationships)
 	}
 
 	const replace: PartChange[] = []

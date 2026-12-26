@@ -454,6 +454,12 @@ interface MarkupGroup {
 	readonly state: DrawingState
 }
 
+// Whether a drawing can be placed and turned as its group shows it. One its document has no form of its own for otherwise
+// (DrawingState.held) can: its members are drawings of their own then.
+function comesApart(state: Pick<DrawingState, "rotatable" | "held">): boolean {
+	return state.rotatable || state.held === true
+}
+
 // The group kept as markup the selection is (a node selection of a floating source wpg:wgp, or of a wpg:grpSp taken out
 // of its group) when it can come apart: the file lets it (no a:grpSpLocks noUngrp), it shows, and every member is a
 // shape, picture or group with a transform of its own. Undefined otherwise. Where it is aligned rather than placed by
@@ -468,7 +474,7 @@ function markupGroup(context: DocumentCommandContext, node: Node): MarkupGroup |
 
 	const state = drawingState(edit, node)
 
-	if (state.wrap === "inline" || !state.placeable || !state.rotatable) return undefined
+	if (state.wrap === "inline" || !state.placeable || !comesApart(state)) return undefined
 
 	const document = part.document
 	const reader = part.reader
@@ -490,7 +496,7 @@ function markupGroup(context: DocumentCommandContext, node: Node): MarkupGroup |
 		const member = memberDrawing(edit, drawing.part, child)
 		const xfrm = member === undefined ? undefined : readMemberXfrm(document, graphicTransform(part, member))
 
-		if (member === undefined || xfrm === undefined || !sourceFactsOf(edit, member).rotatable) return undefined
+		if (member === undefined || xfrm === undefined || !comesApart(sourceFactsOf(edit, member))) return undefined
 
 		members.push({ element: child, drawing: member, own: xfrm })
 	}

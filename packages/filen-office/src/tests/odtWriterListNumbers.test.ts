@@ -95,6 +95,23 @@ const command = (type: "list.restart" | "list.indent" | "list.outdent") => async
 const typing = async ({ session }: OdtEditing) => session.dispatch(session.state.tr.insertText("Z"))
 
 describe("ODT writer list numbers", () => {
+	it("go on past lists the edit empties, a table written in place of the one after them", async () => {
+		const cells = ["ff", "gg"].map(cell => `<table:table-cell><text:p>${cell}</text:p></table:table-cell>`).join("")
+		const table = `<table:table table:name="T"><table:table-column table:number-columns-repeated="2"/><table:table-row>${cells}</table:table-row></table:table>`
+		const body = `${list(item("aa", sub(item("bb"))) + item("cc"))}<text:p>x</text:p>${list(item("dd") + item("ee"))}${table}<text:p>hh</text:p>`
+		const { content, shown, saved } = await edited(body, 0, async ({ session, editor }) => {
+			const { doc, selection } = session.state
+			const end = doc.content.size - doc.child(doc.childCount - 1).nodeSize + 1
+
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(doc, selection.from, end)))
+			expect(await editor.execute({ type: "table.insert", rows: 1, cols: 2 })).toBe(true)
+		})
+
+		expect(shown).toEqual(["1. a", "", "", "2. hh"])
+		expect(saved).toEqual(shown)
+		expect(content).not.toMatch(/<text:list(?: [^>]*)?><\/text:list>/u)
+	})
+
 	it.each([
 		["Restart numbering on a nested item of the second list", SECOND, 6, command("list.restart")],
 		["Restart numbering on a nested item of the first list", NESTED, 2, command("list.restart")],

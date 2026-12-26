@@ -52,7 +52,7 @@ export function masterStartType(sheet: OdfStyleSheet, name: string): "nextPage" 
 }
 
 // The master page the first page's next-style-name leads to, when it is another.
-function followerOf(sheet: OdfStyleSheet, master: OdfMasterPage | undefined): OdfMasterPage | undefined {
+export function followerOf(sheet: OdfStyleSheet, master: OdfMasterPage | undefined): OdfMasterPage | undefined {
 	const next = master?.next
 
 	if (master === undefined || next === undefined || next === "" || next === master.name) return undefined
@@ -76,6 +76,10 @@ export class BodyFlow implements Flow {
 	readonly body = true
 	readonly writer = new PartWriter()
 	count = 0
+	// The blocks added to end a section, no element's (closeSection).
+	readonly carriers = new Set<number>()
+	// The blocks before the one of office:text being translated.
+	private began = 0
 	// Markup before the first block, made once that block is translated (it may depend on the block's page style).
 	opening: (() => string) | undefined
 	private held: Block | undefined
@@ -96,6 +100,16 @@ export class BodyFlow implements Flow {
 		else this.add(paragraph("", "", content))
 	}
 
+	// A block of office:text begins.
+	begin(): void {
+		this.began = this.count
+	}
+
+	// Whether a section ending here takes a paragraph of its own (closeSection) amid an element's blocks.
+	get carriesWithin(): boolean {
+		return this.held?.kind !== "p" && this.count > this.began
+	}
+
 	// Ends a section: its sectPr goes into the last paragraph, or a paragraph of its own after a table.
 	closeSection(sectPr: string): void {
 		if (this.held?.kind === "p" && this.held.sectPr === "") {
@@ -107,6 +121,7 @@ export class BodyFlow implements Flow {
 		const carrier = paragraph("", "", "")
 
 		carrier.sectPr = sectPr
+		this.carriers.add(this.count)
 		this.add(carrier)
 	}
 
@@ -410,11 +425,13 @@ export class Pages {
 			return true
 		}
 
-		// On the pages of a master with a follower the page style is the follower's by now: naming it starts a new first page.
+		// On the pages of a master with a follower the page style is the follower's by now: naming it starts a new first page. But
+		// after a table in an ODF text:section or a list, where the paragraph the section would end in is no element's and nothing
+		// of it could be edited then: a new page alone.
 		if (
 			master === this.state.master &&
 			restart === undefined &&
-			this.follower(this.translator.sheet.masterPages.get(master)) === undefined
+			(this.body?.carriesWithin === true || this.follower(this.translator.sheet.masterPages.get(master)) === undefined)
 		)
 			return false
 

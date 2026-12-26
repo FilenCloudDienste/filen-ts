@@ -356,11 +356,17 @@ describe("ODT writer: tab stops a style inherits from one with another left marg
 		'<text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="1"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" fo:margin-left="14.4pt" fo:text-indent="-10pt"/></style:list-level-properties></text:list-level-style-number></text:list-style>'
 	const paragraph = (name: string): string => `<text:p text:style-name="${name}">a<text:tab/>b</text:p>`
 	const apply = (styleId: string): DocxEditorCommand => ({ type: "style.apply", styleId })
-	// What the first paragraph's style states of its own in the save, and the stops of its w:p as the save reads back.
-	const save = async (
+	// What the first paragraph's style states of its own in the save, what a common one does (`given`), and the stops of its
+	// w:p as the save reads back.
+	const saving = async (
 		parts: OdtParts,
 		...commands: DocxEditorCommand[]
-	): Promise<{ readonly name: string; readonly stated: string | undefined; readonly shown: string }> => {
+	): Promise<{
+		readonly name: string
+		readonly stated: string | undefined
+		readonly given: (name: string) => string | undefined
+		readonly shown: string
+	}> => {
 		const editing = await editOdt(odtBytes({ styles: STYLES + COMMON, settings: RELATIVE, ...parts }))
 		const { session, editor } = editing
 
@@ -371,15 +377,26 @@ describe("ODT writer: tab stops a style inherits from one with another left marg
 		const { bytes } = await saveOdt(editing)
 		const content = await zipPartText(bytes)
 		const name = /<text:p text:style-name="([^"]+)">a/u.exec(content)?.[1] ?? ""
-		const element = new RegExp(`<style:style [^>]*style:name="${name}"(?:[^>]*/>|.*?</style:style>)`, "u").exec(content)?.[0] ?? ""
-		const tabs = /<style:tab-stops\/>|<style:tab-stops>.*?<\/style:tab-stops>/u.exec(element)?.[0]
+		const styles = await zipPartText(bytes, "styles.xml")
+		const stops = (xml: string, of: string): string | undefined => {
+			const element = new RegExp(`<style:style [^>]*style:name="${of}"(?:[^>]*/>|.*?</style:style>)`, "u").exec(xml)?.[0] ?? ""
+			const tabs = /<style:tab-stops\/>|<style:tab-stops>.*?<\/style:tab-stops>/u.exec(element)?.[0]
+
+			return tabs === undefined ? undefined : [...tabs.matchAll(/style:position="([^"]+)"/gu)].map(match => match[1] ?? "").join(" ")
+		}
 
 		return {
 			name,
-			stated:
-				tabs === undefined ? undefined : [...tabs.matchAll(/style:position="([^"]+)"/gu)].map(match => match[1] ?? "").join(" "),
+			stated: stops(content, name),
+			given: of => stops(styles, of),
 			shown: tabsOf(partText((await odtSource(bytes)).translation, "word/document.xml"))[0] ?? ""
 		}
+	}
+
+	const save = async (parts: OdtParts, ...commands: DocxEditorCommand[]) => {
+		const { name, stated, shown } = await saving(parts, ...commands)
+
+		return { name, stated, shown }
 	}
 
 	it.each([
@@ -450,7 +467,8 @@ describe("ODT writer: tab stops a style inherits from one with another left marg
 		const automatic = style("T1", "Inset", '<style:paragraph-properties fo:background-color="#ffff00"/>')
 		const saved = await save({ automatic, body: paragraph("T1") }, { type: "align.center" })
 
-		expect(saved.stated).toBe("108pt")
+		// Not said by the source either.
+		expect(saved.stated).toBeUndefined()
 		expect(saved.shown).toBe('<w:tab w:val="clear" w:pos="2160"/><w:tab w:val="left" w:pos="2448"/>')
 	})
 
@@ -465,12 +483,14 @@ describe("ODT writer: tab stops a style inherits from one with another left marg
 	})
 
 	it.each(["Inset", "Deep"])("stay where they show once the style stating them has others: %s", async name => {
-		const saved = await save(
+		const saved = await saving(
 			{ styles: `${STYLES}${COMMON}${style("Other", "Standard", own(stop("150pt")))}`, body: paragraph(name) },
 			{ type: "style.modify", styleId: "Stops", definition: { basedOn: "Other" } }
 		)
 
-		expect(saved.stated).toBe("108pt 135.6pt")
+		// Its common style states them: the paragraph stays as it is.
+		expect(saved.name).toBe(name)
+		expect(saved.given(name)).toBe("108pt 135.6pt")
 	})
 
 	it("stay where they show under a style based on another with them", async () => {

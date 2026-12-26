@@ -111,6 +111,9 @@ interface ListInstance {
 	num: number
 	// A bit per level (ilvl) whose restart at its start value no paragraph of this instance has numbered yet.
 	pending: number
+	// The level `num` restarts at a number an item was given, and once an item above it came since (a bit of its ilvl).
+	set: number
+	left: number
 	// NumberingStyle.shared.
 	shared: boolean
 }
@@ -213,6 +216,8 @@ export class Lists {
 	// restarts of the levels not numbered yet.
 	restart(instance: ListInstance, ilvl: number, start: number): void {
 		instance.pending &= ~(1 << ilvl)
+		instance.set = start === (this.starts[instance.abstract]?.[ilvl] ?? 1) ? 0 : 1 << ilvl
+		instance.left = 0
 		instance.num = this.addNum(
 			instance.abstract,
 			`${this.overrides(instance.abstract, instance.pending & ((1 << ilvl) - 1))}<w:lvlOverride w:ilvl="${ilvl}"><w:startOverride w:val="${start}"/></w:lvlOverride>${this.overrides(instance.abstract, instance.pending & ~((2 << ilvl) - 1))}`
@@ -223,6 +228,17 @@ export class Lists {
 	// A numbered paragraph's w:numPr at `ilvl` of the instance.
 	numPr(instance: ListInstance, ilvl: number): string {
 		instance.pending &= ~(1 << ilvl)
+
+		// A list begun on a level after an item above it counts from the level's start, not from the number an item of an
+		// earlier one was given, at which the w:num that has it would start: it goes on under one without.
+		if ((instance.left & (1 << ilvl)) !== 0) {
+			instance.set = 0
+			instance.left = 0
+			instance.num = this.addNum(instance.abstract, this.overrides(instance.abstract, instance.pending))
+			this.numStyles.set(instance.num, { style: instance.style, scope: instance.scope, shared: instance.shared })
+		}
+
+		instance.left |= instance.set & ~((2 << ilvl) - 1)
 
 		return `<w:numPr><w:ilvl w:val="${ilvl}"/><w:numId w:val="${instance.num}"/></w:numPr>`
 	}
@@ -258,7 +274,7 @@ export class Lists {
 
 		this.numStyles.set(num, { style, scope, shared: false })
 
-		return { style, scope, abstract, num, pending, shared: false }
+		return { style, scope, abstract, num, pending, set: 0, left: 0, shared: false }
 	}
 
 	// Start overrides of the levels in `mask` at their start values.

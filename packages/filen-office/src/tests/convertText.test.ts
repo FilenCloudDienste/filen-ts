@@ -288,6 +288,8 @@ describe("convertText", () => {
 		const code = (instruction: string, rPr = ""): string =>
 			`${char("begin", rPr)}<w:r>${rPr}<w:delInstrText xml:space="preserve"> ${instruction} </w:delInstrText></w:r>${char("separate", rPr)}`
 		const bold = "<w:rPr><w:b/></w:rPr>"
+		// A link that names no style looks as LibreOffice's do.
+		const link = '<w:rPr><w:color w:val="000080"/><w:u w:val="single"/></w:rPr>'
 
 		expect(deletions).toHaveLength(2)
 		expect(deletions[0]).toContain(`${code("PAGE", bold)}<w:r>${bold}<w:delText>3</w:delText></w:r>${char("end", bold)}`)
@@ -295,7 +297,7 @@ describe("convertText", () => {
 		expect(deletions[0]).toContain(
 			`${code("REF has_space \\h")}<w:r><w:delText xml:space="preserve">h &amp; i</w:delText></w:r>${char("end")}`
 		)
-		expect(deletions[1]).toContain(`${code("PAGE")}<w:r><w:delText>4</w:delText></w:r>${char("end")}`)
+		expect(deletions[1]).toContain(`${code("PAGE", link)}<w:r>${link}<w:delText>4</w:delText></w:r>${char("end", link)}`)
 		expect(body).toMatch(/<w:hyperlink [^>]*><w:del /u)
 		// Only the page number the document still holds.
 		expect(body.match(/<w:fldSimple/gu)).toHaveLength(1)
@@ -367,12 +369,14 @@ describe("convertText", () => {
 				`<w:r>${rPr}<w:fldChar w:fldCharType="begin"/></w:r><w:r>${rPr}<w:instrText xml:space="preserve"> ${instruction} </w:instrText></w:r>` +
 					`<w:r>${rPr}<w:fldChar w:fldCharType="separate"/></w:r><w:r>${rPr}${result}</w:r><w:r>${rPr}<w:fldChar w:fldCharType="end"/></w:r>`
 			)
+		// A link that names no style looks as LibreOffice's do.
+		const link = '<w:rPr><w:color w:val="000080"/><w:u w:val="single"/></w:rPr>'
 		const ids = [...body.matchAll(/<w:ins w:id="(\d+)"/gu)].map(match => match[1])
 		const plain = body.replace(/<w:ins w:id="\d+"/gu, '<w:ins w:id="#"')
 
 		expect(plain).toContain(field("PAGE", "<w:t>3</w:t>", "<w:rPr><w:b/></w:rPr>"))
 		expect(plain).toMatch(/<w:hyperlink [^>]*><w:ins /u)
-		expect(plain).toContain(`${field("DATE", '<w:t xml:space="preserve">1 May</w:t>')}</w:hyperlink>`)
+		expect(plain).toContain(`${field("DATE", '<w:t xml:space="preserve">1 May</w:t>', link)}</w:hyperlink>`)
 		expect(new Set(ids).size).toBe(ids.length)
 		// Only the page number after the insertion.
 		expect(body.match(/<w:fldSimple/gu)).toHaveLength(1)

@@ -190,8 +190,8 @@ describe("ODT tables of contents", () => {
 
 					for (const index of [1, 2]) {
 						expect(stops(back, index), label).toEqual(stops(editing, index))
-						// (The page number's, from the indent on.)
-						expect(stops(back, index), label).toContain(`end:${String(indent === "" ? 9638 : 10091)}`)
+						// (The page number's, from the indent on, in whole twips as w:ind has it.)
+						expect(stops(back, index), label).toContain(`end:${String(indent === "" ? 9638 : 10092)}`)
 					}
 
 					// The list of an entry's own style is all there is to another reader.

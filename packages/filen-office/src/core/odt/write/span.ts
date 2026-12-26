@@ -107,6 +107,7 @@ export function translateRun(
 	if (translator.blockState() !== state) translator.pages.resume(state)
 
 	for (let node = document.firstChildElement(text); node >= 0; node = document.nextSiblingElement(node)) {
+		body.begin()
 		translator.block(node, body)
 		translator.takeLossy()
 	}

@@ -1,5 +1,5 @@
 import { unzipSync } from "fflate"
-import { TextSelection } from "prosemirror-state"
+import { NodeSelection, TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { joinBytes } from "@filen/office/core/opc"
 import { encodeUtf8 } from "@filen/office/core/xml"
@@ -186,6 +186,35 @@ describe("docx: a converted note's missing picture", () => {
 
 		expect(id).toBeDefined()
 		expect(decoder.decode(files["word/endnotes.xml"])).toContain(`r:embed="${id ?? ""}"`)
+		editor.dispose()
+	})
+
+	// The new part starts without the relationships of the one the note came from, whose ids its own need not pass.
+	it.each(["note.convert", "note.convertAll"] as const)("saves a note with a link made an endnote of a new part (%s)", async type => {
+		const link = '<w:hyperlink r:id="rId100"><w:r><w:t>link</w:t></w:r></w:hyperlink>'
+		const { editor, pkg, context } = await pagedEditor(
+			buildDocx({
+				body: '<w:p><w:r><w:t>One</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:sectPr/>',
+				footnotes: `<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r>${link}</w:p></w:footnote>`,
+				parts: [
+					{
+						name: "word/_rels/footnotes.xml.rels",
+						data: relationship("rId100", "hyperlink", "https://example.com/").replace("/></", ' TargetMode="External"/></')
+					}
+				]
+			})
+		)
+
+		editor.dispatch(editor.state.tr.setSelection(NodeSelection.create(editor.state.doc, 4)))
+		expect(await editor.execute(type === "note.convert" ? { type } : { type, to: "endnote" })).toBe(true)
+		await settleAll(editor)
+
+		const { bytes } = await saveDocx({ pkg, context, sessions: editor.sessions })
+		const files = unzipSync(bytes ?? new Uint8Array())
+		const id = /Id="([^"]+)"[^>]*Target="https:\/\/example\.com\/"/u.exec(decoder.decode(files["word/_rels/endnotes.xml.rels"]))?.[1]
+
+		expect(id).toBeDefined()
+		expect(decoder.decode(files["word/endnotes.xml"])).toContain(`<w:hyperlink r:id="${id ?? ""}"`)
 		editor.dispose()
 	})
 

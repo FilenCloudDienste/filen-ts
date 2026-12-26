@@ -65,6 +65,9 @@ export interface ListFlow {
 	// Where a w:num takes over the count of another of its definition: its first paragraph, that other w:num, and the
 	// levels, down to the paragraph's, that go on.
 	readonly over: ReadonlyMap<number, { readonly from: string; readonly levels: readonly number[] }>
+	// Paragraphs that begin their level again below one of a higher level, under a w:num that restarts the level and numbered
+	// it before: they count from that value again (ECMA-376 Part 1 §17.9.27).
+	readonly again: ReadonlySet<number>
 }
 
 // `outline`: whether a w:num is the outline's, which no list continues.
@@ -77,6 +80,11 @@ export function listFlow(
 	const before = new Map<number, string | undefined>()
 	const first = new Map<string, number>()
 	const over = new Map<number, { from: string; levels: number[] }>()
+	const again = new Set<number>()
+	// Per definition, the levels numbered since the last paragraph of a higher one (a bit each); and per w:num those it
+	// numbered.
+	const open = new Map<string, number>()
+	const numbered = new Map<string, number>()
 	// The w:num each definition last counted with.
 	const counted = new Map<string, string>()
 	let last: string | undefined
@@ -89,6 +97,17 @@ export function listFlow(
 			if (numId === undefined) return
 
 			const list = restarts.get(numId)
+
+			if (list !== undefined) {
+				const ilvl = levelOf(document, node)
+				const bit = 1 << ilvl
+				const [levels, by] = [open.get(list.abstract) ?? 0, numbered.get(numId) ?? 0]
+
+				if ((levels & bit) === 0 && (by & bit) !== 0 && list.starts.has(ilvl)) again.add(node)
+
+				open.set(list.abstract, (levels & (bit - 1)) | bit)
+				numbered.set(numId, by | bit)
+			}
 
 			if (!first.has(numId)) {
 				first.set(numId, node)
@@ -113,7 +132,7 @@ export function listFlow(
 
 	for (const block of blocks) visit(block)
 
-	return { before, first, over }
+	return { before, first, over, again }
 }
 
 // Whether a list goes on from the lists before its first paragraph alike in two bodies.

@@ -1505,14 +1505,15 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 	// Whether section `k` shares its page with another.
 	const shares = (k: number): boolean => pages !== undefined && pages.filter(page => page === pages[k]).length > 1
 
-	// A page is set up whole: not where a section on it ends in a locked block.
+	// The section a page opens with sets up the page for all on it, one that ends in a locked block among them: not where it
+	// ends in one itself.
 	if (
 		pages !== undefined &&
 		(setup.size !== undefined || setup.orientation !== undefined || setup.margins !== undefined) &&
 		indices.some(k => {
 			const state = states[k]
 
-			return state !== undefined && !editableSection(state) && shares(k)
+			return pages[k] === k && state !== undefined && !editableSection(state) && shares(k)
 		})
 	)
 		return false
