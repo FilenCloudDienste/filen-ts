@@ -13,10 +13,16 @@ export type PptxSeal = (zip: Uint8Array) => Promise<Uint8Array>
 
 const CHUNK = 1024 * 1024
 
-// `zip` sealed, then written to `sink` a chunk at a time and the sink closed; the sealed file. `sealed` sees it before
-// the first write (the save's progress total). A seal that rejects rejects this, nothing written and the sink open.
-export async function sealInto(zip: Uint8Array, seal: PptxSeal, sink: ByteSink, sealed?: (file: Uint8Array) => void): Promise<Uint8Array> {
-	const file = await seal(zip)
+// What `zip` answers sealed, then written to `sink` a chunk at a time and the sink closed; the sealed file. `sealed` sees
+// it before the first write (the save's progress total). A seal that rejects rejects this, nothing written and the sink
+// open. The zip is asked for, not given, so nothing here holds it while the sink takes the file (an upload's minutes).
+export async function sealInto(
+	zip: () => Uint8Array,
+	seal: PptxSeal,
+	sink: ByteSink,
+	sealed?: (file: Uint8Array) => void
+): Promise<Uint8Array> {
+	const file = await seal(zip())
 
 	sealed?.(file)
 

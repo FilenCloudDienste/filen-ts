@@ -921,7 +921,7 @@ export async function saveSession(
 
 		return [
 			await sealInto(
-				joined(zip),
+				() => joined(zip),
 				bytes => seal.seal(bytes, context.slicing),
 				writer,
 				file => progressOf(session, writer, file.length)

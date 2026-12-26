@@ -11,6 +11,7 @@ import { CORPUS_DIR } from "./corpusDir"
 import { msoffcryptoPython } from "./encryption/oracles/msoffcrypto"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { openDeck, shapeOf, slideNode } from "./pptxWriteFixtures"
+import { liveHeapNow } from "./liveHeap"
 import { openSealedSession } from "./sealedSaveHarness"
 import { budget } from "./timing"
 
@@ -167,6 +168,46 @@ describe("pptx sealed save", () => {
 		)
 	}
 
+	// While the upload takes the sealed file, that file is all the save holds beside the opened deck: the zip it sealed is
+	// done with.
+	it("lets the zip go before the upload", { timeout: budget(60_000) }, async () => {
+		const medium = new Uint8Array(12 * 1024 * 1024)
+		let seed = 7
+
+		for (let at = 0; at < medium.length; at++) {
+			seed = (Math.imul(seed, 1103515245) + 12345) >>> 0
+			medium[at] = seed >>> 24
+		}
+
+		const plain = buildPptx({
+			slides: [{ shapes: sp(5, "Box", undefined, `${xfrm(100, 200, 300, 400)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>`) }],
+			parts: { "ppt/media/filler.bin": { data: medium, type: "application/octet-stream" } }
+		})
+		const session = await openSealedSession(await encryptedOfficeFile(agileStreams(plain, PASSWORD, { spinCount: 1000 })), PASSWORD)
+
+		try {
+			const node = await session.slide(0)
+			const shape = shapeOf(node, 5)
+
+			shape.xfrm = { ...(shape.xfrm ?? { x: 0, y: 0, cx: 914400, cy: 914400, rot: 0, flipH: false, flipV: false }), x: 25400 }
+			session.moved(node, shape.id)
+
+			const before = liveHeapNow()
+			let held = 0
+			const saved = await session.save({
+				chunk: () => {
+					held = Math.max(held, liveHeapNow() - before)
+				}
+			})
+
+			expect(saved.result).toMatchObject({ kind: "written" })
+			expect(held).toBeGreaterThan(0)
+			expect(held / session.packageBytes).toBeLessThan(1.9)
+		} finally {
+			session.close()
+		}
+	})
+
 	it.skipIf(!existsSync(TIKA))(
 		"seals the edited save of the corpus's Standard-encrypted deck as Agile",
 		{ timeout: budget(60_000) },
@@ -218,7 +259,7 @@ describe("sealed writes", () => {
 		let shown: number[] | undefined
 
 		const sealed = await sealInto(
-			zip,
+			() => zip,
 			bytes => {
 				given = bytes
 
@@ -236,14 +277,24 @@ describe("sealed writes", () => {
 		expect(sink.chunks).toEqual([1024 * 1024, 1024 * 1024, 0.5 * 1024 * 1024])
 		expect(sink.closed).toBe(true)
 
-		await sealInto(zip, () => Promise.resolve(file), kept)
+		await sealInto(
+			() => zip,
+			() => Promise.resolve(file),
+			kept
+		)
 		expect(kept.bytes()).toEqual(file)
 	})
 
 	it("writes nothing and leaves the sink open when the seal rejects (a released key)", async () => {
 		const sink = recording()
 
-		await expect(sealInto(new Uint8Array(4), () => Promise.reject(new Error("released")), sink)).rejects.toThrow("released")
+		await expect(
+			sealInto(
+				() => new Uint8Array(4),
+				() => Promise.reject(new Error("released")),
+				sink
+			)
+		).rejects.toThrow("released")
 		expect(sink.chunks).toEqual([])
 		expect(sink.closed).toBe(false)
 	})

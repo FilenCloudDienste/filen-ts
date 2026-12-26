@@ -332,12 +332,21 @@ export function heldTimingMarkup(tree: TimingTree): Uint8Array[] {
 	)
 }
 
-// The relationship ids of the sounds a tree's effects play (p:sndTgt@r:embed), kept in the model.
+// What a tree's effects name the sounds they play by, kept in the model: the relationship ids (p:sndTgt@r:embed), and in
+// ODP the hrefs (anim:audio).
 export function timingSoundIds(tree: TimingTree): string[] {
+	return soundTargets(tree).flatMap(({ embed }) => embed ?? [])
+}
+
+export function timingSoundHrefs(tree: TimingTree): string[] {
+	return soundTargets(tree).flatMap(({ name }) => name ?? [])
+}
+
+function soundTargets(tree: TimingTree): Extract<AnimTarget, { readonly kind: "sound" }>[] {
 	return [...nodesOf(tree)].flatMap(node => {
 		const target = node.kind === "behavior" && "target" in node.behavior ? node.behavior.target : undefined
 
-		return target?.kind === "sound" && target.embed !== undefined ? [target.embed] : []
+		return target?.kind === "sound" ? [target] : []
 	})
 }
 

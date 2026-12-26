@@ -290,7 +290,7 @@ async function convert(
 			const held = heldSink()
 
 			await writePptConversion(input.pptx, held, slicing)
-			bytes = (await sealInto(held.bytes(), options.seal, sink)).length
+			bytes = (await sealInto(() => held.bytes(), options.seal, sink)).length
 		} else bytes = (await writePptConversion(input.pptx, sink, slicing)).size
 
 		report.addPpt(input.losses())
@@ -351,7 +351,8 @@ async function convert(
 	if (written.kind === "refused") return written
 	if (written.kind !== "written") return refused("failed", "The fresh package was not written")
 
-	const bytes = held === undefined || options.seal === undefined ? out.size : (await sealInto(held.bytes(), options.seal, sink)).length
+	const bytes =
+		held === undefined || options.seal === undefined ? out.size : (await sealInto(() => held.bytes(), options.seal, sink)).length
 
 	return { target, bytes, losses: report.losses() }
 }

@@ -18,14 +18,14 @@ import {
 } from "../../core/presentation/edit/apply/picture"
 import { backgroundRaw } from "../../core/presentation/background"
 import { heldPageMarkup } from "../../core/presentation/edit/apply/design"
-import { heldTimingMarkup, timingSoundIds } from "../../core/presentation/edit/apply/timing"
+import { heldTimingMarkup, timingSoundHrefs, timingSoundIds } from "../../core/presentation/edit/apply/timing"
 import { transitionRaw } from "../../core/presentation/edit/apply/transition"
 import { holdsChartVersions, isHeldChart, pruneChartVersions } from "../../core/presentation/edit/apply/chart"
-import { isRawPart, restoredParts, type DeckOp, type InsertedImage, type RawPart } from "../../core/presentation/edit/ops"
+import { isRawPart, restoredParts, type DeckOp, type InsertedImage, type PastedShape, type RawPart } from "../../core/presentation/edit/ops"
 import type { PartChange } from "../../core/opc/index"
 import { hasHeldOdpMedia, keepHeldOdpMedia } from "../../core/odp/write/save"
 import { odpWriteSource } from "../../core/odp/write/source"
-import { isRestoredMedia } from "../../core/presentation/restoredMedia"
+import { isRestoredMedia, noteRestoredMedia } from "../../core/presentation/restoredMedia"
 import { forEachShape } from "../../core/presentation/shapes"
 import {
 	carryRelationship,
@@ -62,6 +62,7 @@ import { pptxParts } from "./engine/open/pptx"
 //     core/odp/write/save.ts, on the bytes it writes: its copied pages are the package's).
 
 const AUTHORED_PPTX = /^ppt\/(?:diagrams|media)\/[^/]+$/u
+const MEDIA_PPTX = /^ppt\/media\/[^/]+$/u
 const AUTHORED_ODP = /^(?:Pictures|Media)\/[^/]+$/u
 // Pending ids in held bytes (a diagram's r:embed, a copied shape's markup).
 const INSERTED_NAMES = new RegExp(`${INSERTED_PREFIX}(\\d+)`, "gu")
@@ -130,7 +131,10 @@ export function commitAuthoredEntries(
 		authored.set(deck, set)
 	}
 
-	for (const name of pruned ?? []) set.delete(key(name))
+	for (const name of pruned ?? [])
+		// The source's own medium: added again by a slide an undo puts back, it is the source's still (its name is given to
+		// no other bytes).
+		if (!set.delete(key(name)) && MEDIA_PPTX.test(name)) noteRestoredMedia(deck, name)
 	for (const name of added ?? []) set.add(key(name))
 }
 
@@ -631,36 +635,74 @@ function namedIn(bytes: Uint8Array, pattern: RegExp, normal: (name: string) => s
 	return names
 }
 
-// The entries the markup the history holds names by href (ODP: a deleted shape's, a page's; an object by its folder's
-// name, with or without a slash after it), and the held markup the deck's own pages and shapes are read from: an edit
-// after the undo that put one back drops the step holding it.
+// The entry an href names (an object's by its folder's name, with or without a slash after it).
+function hrefEntry(href: string): string {
+	return href.replace(/^\.\//u, "").replace(/\/$/u, "")
+}
+
+// The entries the markup the history holds names by href (ODP: a deleted shape's, a page's, a pasted one's), and the held
+// markup the deck's own pages and shapes, and those the history holds, are read from: an edit after the undo that put one
+// back drops the step holding it, and a later delete holds its slide or group without it. That markup, and a body an undo
+// puts back, names some through an automatic style (a bullet's picture, a page's sound). A slide's effects name their
+// sounds in its timing.
 function heldMarkupNames(deck: Deck, history: DeckHistory): Set<string> {
 	const out = new Set<string>()
 	const add = (bytes: Uint8Array | undefined): void => {
-		if (bytes !== undefined)
-			for (const name of namedIn(bytes, HREF, name => name.replace(/^\.\//u, "").replace(/\/$/u, ""))) out.add(name)
+		if (bytes !== undefined) for (const name of namedIn(bytes, HREF, hrefEntry)) out.add(name)
 	}
-
-	for (const step of history.steps())
-		for (const op of [step.op, ...step.inverse.ops]) {
-			if (op.family === "shape" && (op.kind === "insert" || op.kind === "restore")) add(op.raw)
-			else if (op.family === "slide" && op.kind === "restore")
-				for (const slide of op.slides) for (const part of slide.parts) add(part.bytes)
-			else if (op.family === "design") for (const page of heldPageMarkup(op)) add(page)
-			else if (op.family === "transition" && op.kind === "set") for (const page of op.raws ?? []) add(page)
-		}
-
 	const parts = odpParts(deck)
 	const source = parts === undefined ? undefined : odpWriteSource(parts)
 	const addSource = (src: SourceRef | undefined): void => {
 		if (src?.format === "odp" && isRawPart(src.part)) add(source?.fragmentOf(src)?.document.bytes)
 	}
-
-	for (const node of deck.nodes.values()) {
-		addSource(node.src)
-		forEachShape(node.shapes, shape => {
+	const addShapes = (shapes: readonly ShapeNode[]): void => {
+		forEachShape(shapes, shape => {
 			addSource(shape.src)
 		})
+	}
+	const addTiming = (timing: TimingTree | undefined): void => {
+		if (timing === undefined) return
+
+		for (const raw of heldTimingMarkup(timing)) add(raw)
+		for (const href of timingSoundHrefs(timing)) out.add(hrefEntry(href))
+	}
+	const addNode = (node: SlideNode): void => {
+		addSource(node.src)
+		addShapes(node.shapes)
+		addTiming(node.timing)
+	}
+	const addPasted = ({ raw, shape, members }: PastedShape): void => {
+		add(raw)
+		if (shape !== undefined) addShapes([shape])
+		for (const member of members ?? []) addPasted(member)
+	}
+	const visit = (op: DeckOp): void => {
+		if (op.family === "batch") for (const each of op.ops) visit(each)
+		else if (op.family === "shape") {
+			if (op.kind === "insert" || op.kind === "restore") add(op.raw)
+			if (op.kind === "insert") addShapes([op.shape])
+			else if (op.kind === "paste") for (const pasted of op.shapes) addPasted(pasted)
+			else if (op.kind === "duplicate") for (const pasted of op.carried?.shapes ?? []) addPasted(pasted)
+		} else if (op.family === "slide" && op.kind === "restore")
+			for (const slide of op.slides) {
+				for (const part of slide.parts) add(part.bytes)
+				for (const node of slide.nodes ?? []) addNode(node)
+			}
+		else if (op.family === "design") for (const page of heldPageMarkup(op)) add(page)
+		else if (op.family === "transition" && op.kind === "set") for (const page of op.raws ?? []) add(page)
+		else if (op.family === "timing" && op.kind === "setTiming") addTiming(op.timing)
+	}
+
+	for (const step of history.steps()) for (const op of [step.op, ...step.inverse.ops]) visit(op)
+	for (const node of deck.nodes.values()) addNode(node)
+
+	// Which style a held body needs is not told apart: every one of the content (what is before its first page) and every
+	// one a save retired counts. Only what a save lets go of is ever held.
+	if (source !== undefined && history.steps().length > 0) {
+		const { bytes, pages } = source.parts.content
+
+		for (const styles of [decodeUtf8(bytes, 0, pages[0]?.start ?? bytes.length), ...source.retired.values()])
+			for (const [, href = ""] of styles.matchAll(HREF)) out.add(hrefEntry(href))
 	}
 
 	return out
