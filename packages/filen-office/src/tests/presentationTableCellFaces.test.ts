@@ -102,3 +102,89 @@ describe("table cells and slide numbers", () => {
 		h.close()
 	})
 })
+
+describe("table cells and what they inherit from", () => {
+	const styles = (render: SlideRender): readonly { readonly family: string; readonly color: string }[] =>
+		render.layers.flatMap(({ role, text }) =>
+			role !== "table" || text === undefined
+				? []
+				: text.styles.map(({ font, color }) => ({ family: font.replace(/^\S+ \S+ /, ""), color }))
+		)
+
+	it("a cell is laid out in the fonts and colours of the master its slide moves to", async () => {
+		const accent =
+			'<a:p><a:r><a:rPr lang="en-GB"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:rPr><a:t>HEAD</a:t></a:r></a:p>'
+		const h = await editHarness(
+			buildPptx({
+				slides: [
+					{ shapes: tableFrame(3, [["HEAD", "B1"]]).replace(para("HEAD"), accent) },
+					{ shapes: sp(2, "Title 1", 'type="title"', "", body(para("Other"))) }
+				]
+			}),
+			undefined,
+			{ text: presentationTextServices }
+		)
+		const [ref, other] = h.session.deck.slides
+
+		if (ref === undefined || other === undefined) throw new Error("no slide")
+
+		await h.slide(1)
+		// The deck's second master, before the slide is drawn: another design bumps the deck's own revision.
+		expect(
+			await h.command({ family: "design", kind: "setTheme", theme: { kind: "gallery", id: "slate", variant: 0 }, slides: [other] })
+		).toMatchObject({ ok: true })
+
+		const before = styles(await renderSlideFor(h.context, ref))
+		const layout = h.session.deck.nodes.get(other)?.parent
+
+		if (layout === undefined) throw new Error("no layout")
+
+		expect(await h.command({ family: "slide", kind: "setLayout", slide: ref, layout })).toMatchObject({ ok: true })
+
+		const after = styles(await renderSlideFor(h.context, ref))
+
+		h.session.deck.revision++
+
+		const fresh = styles(await renderSlideFor(h.context, ref))
+
+		expect(before.length).toBeGreaterThanOrEqual(2)
+		expect(after).toEqual(fresh)
+		expect(after[0]?.family).not.toBe(before[0]?.family)
+		expect(after.map(({ color }) => color)).not.toEqual(before.map(({ color }) => color))
+		h.close()
+	})
+
+	it("a cell turned from stacked East Asian text to rotated text is laid out again", async () => {
+		const h = await editHarness(
+			buildPptx({ slides: [{ shapes: tableFrame(3, [["\u6f22\u5b57ab", "B1"]]).replace("<a:tcPr", '<a:tcPr vert="eaVert"') }] }),
+			undefined,
+			{ text: presentationTextServices }
+		)
+		const ref = h.session.deck.slides[0]
+
+		if (ref === undefined) throw new Error("no slide")
+
+		const page = async (): Promise<string> =>
+			JSON.stringify(
+				(await renderSlideFor(h.context, ref)).layers.map(({ text }) => (text === undefined ? null : [...text.page.fragmentInts]))
+			)
+		const stacked = await page()
+
+		expect(
+			await h.command({
+				family: "table",
+				kind: "setCellProps",
+				target: { slide: ref, id: 3 },
+				range: { row: 0, col: 0, rows: 1, cols: 1 },
+				props: { vert: "vert" }
+			})
+		).toMatchObject({ ok: true })
+
+		const turned = await page()
+
+		h.session.deck.revision++
+		expect(turned).toBe(await page())
+		expect(turned).not.toBe(stacked)
+		h.close()
+	})
+})

@@ -63,6 +63,8 @@ export interface SmartArtHost {
 	measurer?(slide: SlideNode, texts: readonly (string | DataPoint)[]): TextMeasurer
 	// Changes when faces the measurer reads have been loaded since (a relayout measured without them is redone).
 	fontGeneration?(): number
+	// Grows with every face a measurer asked for that is not loaded yet.
+	unprepared?(): number
 	// Parses `ref` where it was let go of (residency.ts) and reads what a render of it reads ahead: the relationships
 	// `services` resolves its diagrams' pictures through. Absent, slides are read as the deck holds them.
 	prepare?(ref: SlideRef, slicing: Slicing): Promise<void>
@@ -229,11 +231,14 @@ async function relayoutTarget(
 
 	if (data === undefined || layout === undefined) throw new PresentationError("notFound", "smartart parts")
 
+	const unprepared = host.unprepared?.()
 	const emitted = relayoutDiagram({ data, layout, style: services.xml(frame.style), colors: services.xml(frame.colors) }, box, model =>
 		host.measurer === undefined ? AVERAGE_MEASURER : host.measurer(slide, texts(model))
 	)
 
-	cache.set(key, emitted)
+	// One measured without a face it needs is laid out again by whoever asks next, which then asks for the face too.
+	if (host.unprepared?.() === unprepared) cache.set(key, emitted)
+
 	remember(emitted)
 
 	if (cache.size > MAX_CACHED) cache.delete(cache.keys().next().value as string)
@@ -572,6 +577,8 @@ async function diagramShapesHeld(
 	slicing: Slicing
 ): Promise<SmartArtShapes> {
 	const host = hostOf(session)
+	// What was read ahead for the slide, also once a save has moved the session onto its file.
+	const services = host.services
 	const deck = session.deck
 	const slide = deck.nodes.get(target.slide)
 	const { shape, frame } = frameOf(deck, target)
@@ -580,7 +587,7 @@ async function diagramShapesHeld(
 	if (slide === undefined || !slide.shapes.includes(shape)) throw new PresentationError("unsupported", "a diagram inside a group")
 	if (xfrm === undefined || !(xfrm.cx > 0 && xfrm.cy > 0)) throw new PresentationError("unsupported", "a diagram without a box")
 
-	const cached = frame.drawing ?? cachedDrawing(host.services, frame.data, slide.part)
+	const cached = frame.drawing ?? cachedDrawing(services, frame.data, slide.part)
 	let drawing = cached === undefined ? undefined : await diagramPart(session, cached)
 	let source = cached
 
@@ -618,7 +625,7 @@ async function diagramShapesHeld(
 			return written === undefined ? undefined : { type: IMAGE_RELATIONSHIP, target: written.part.replace(/^\//u, "") }
 		}
 
-		const relationship = part === undefined ? undefined : host.services.relationship(part, id)
+		const relationship = part === undefined ? undefined : services.relationship(part, id)
 
 		if (relationship === undefined) return undefined
 		if (relationship.external) return { type: relationship.type ?? IMAGE_RELATIONSHIP, target: relationship.target, external: true }

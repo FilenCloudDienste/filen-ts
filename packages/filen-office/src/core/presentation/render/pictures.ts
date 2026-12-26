@@ -17,7 +17,8 @@ import type { RenderServices } from "./services"
 // fail, which every shape showing the picture and every render of an edit would otherwise wait for again.
 
 const caches = new WeakMap<RenderServices, MetafileCache>()
-const sizes = new WeakMap<RenderServices, Map<string, Promise<{ readonly width: number; readonly height: number } | undefined>>>()
+type PictureSize = Promise<{ readonly width: number; readonly height: number } | undefined>
+const sizes = new WeakMap<RenderServices, Map<string, PictureSize>>()
 // The names of cached conversions' embedded bitmaps (weak: a conversion the cache drops takes its names along).
 const bitmapNames = new WeakMap<Uint8Array, string>()
 let bitmapCount = 0
@@ -68,6 +69,20 @@ function cacheOf(services: RenderServices, read: NonNullable<RenderServices["byt
 	}
 
 	return cache
+}
+
+// The conversions and tile sizes made for `from` of the parts `unchanged` names, held for `to` too: a host over the same
+// pictures neither reads nor converts them again.
+export function carryPictures(from: RenderServices, to: RenderServices, unchanged: (part: string) => boolean): void {
+	const read = to.bytes
+
+	if (read === undefined) return
+
+	const converted = caches.get(from)
+
+	if (converted !== undefined) cacheOf(to, read.bind(to)).adopt(converted, unchanged)
+
+	for (const [part, size] of sizes.get(from) ?? []) if (unchanged(part)) keepSize(to, part, size)
 }
 
 export interface FinishedLayer {
@@ -150,17 +165,27 @@ function ownArrays(value: unknown, depth: number): unknown {
 	return out
 }
 
-// A picture's size as drawn at 100%, in px (the slide's 96 per inch). Rejects when its read failed.
-function pictureSize(
-	services: RenderServices,
-	read: NonNullable<RenderServices["bytes"]>,
-	part: string
-): Promise<{ readonly width: number; readonly height: number } | undefined> {
-	const held = sizes.get(services) ?? new Map<string, Promise<{ readonly width: number; readonly height: number } | undefined>>()
+// Keeps a picture's size for the host, unless its read fails.
+function keepSize(services: RenderServices, part: string, size: PictureSize): void {
+	const held = sizes.get(services) ?? new Map<string, PictureSize>()
 
 	sizes.set(services, held)
 
-	const cached = held.get(part)
+	if (held.size >= MAX_SIZES)
+		for (const oldest of held.keys()) {
+			held.delete(oldest)
+			break
+		}
+
+	held.set(part, size)
+	size.catch(() => {
+		if (held.get(part) === size) held.delete(part)
+	})
+}
+
+// A picture's size as drawn at 100%, in px (the slide's 96 per inch). Rejects when its read failed.
+function pictureSize(services: RenderServices, read: NonNullable<RenderServices["bytes"]>, part: string): PictureSize {
+	const cached = sizes.get(services)?.get(part)
 
 	if (cached !== undefined) return cached
 
@@ -173,16 +198,7 @@ function pictureSize(
 			: { width: (info.width * PX_PER_INCH) / info.dpiX, height: (info.height * PX_PER_INCH) / info.dpiY }
 	})()
 
-	if (held.size >= MAX_SIZES)
-		for (const oldest of held.keys()) {
-			held.delete(oldest)
-			break
-		}
-
-	held.set(part, size)
-	size.catch(() => {
-		if (held.get(part) === size) held.delete(part)
-	})
+	keepSize(services, part, size)
 
 	return size
 }

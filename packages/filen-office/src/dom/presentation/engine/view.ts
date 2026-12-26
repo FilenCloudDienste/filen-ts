@@ -3,16 +3,25 @@ import { heldOdpMedia } from "../../../core/odp/write/save"
 import { heldRelationships, releasedMediaBytes, releasedMediaRelationship } from "../../../core/pptx/write/parts"
 import { scriptForLanguage } from "../../../core/docx/theme/index"
 import { FontManager, logEmbeddedFontFailures, type FontRequest } from "../../../core/fonts/index"
-import { partKey, ZipError, type Relationship, type Relationships, type Slicing, type ZipEntry } from "../../../core/opc/index"
+import {
+	parseRelationships,
+	partKey,
+	Relationships,
+	relationshipsPartName,
+	ZipError,
+	type Relationship,
+	type Slicing,
+	type ZipEntry
+} from "../../../core/opc/index"
 import { imageWithinBudget } from "../../../core/opc/mediaPolicy"
 import type { PresentationBudgets } from "../../../core/presentation/budget"
 import { insertedImage, insertedImageWritten } from "../../../core/presentation/edit/apply/picture"
 import { chartDocument, chartRelationshipOwner } from "../../../core/presentation/edit/apply/chart"
-import { diagramRelationshipOwner } from "../../../core/presentation/edit/apply/smartart"
+import { diagramRelationshipOwner, diagramRelationshipTargets } from "../../../core/presentation/edit/apply/smartart"
 import { foreignDesignPart } from "../../../core/presentation/edit/apply/design"
 import { prepareSlideMedia } from "../media"
 import { cloneModel } from "../../../core/presentation/edit/changes"
-import { isRawPart } from "../../../core/presentation/edit/ops"
+import { isRawPart, type RawPart } from "../../../core/presentation/edit/ops"
 import { bodyShowsNumber } from "../../../core/presentation/slideNumbers"
 import {
 	bodyHasText,
@@ -29,6 +38,7 @@ import {
 import type { SlideRender } from "../../../core/presentation/output"
 import type { RenderServices, TextLayoutRequest, TextLayoutResult } from "../../../core/presentation/render/services"
 import type { PlaceholderPrompts } from "../../../core/presentation/render/prompts"
+import { carryPictures } from "../../../core/presentation/render/pictures"
 import { renderSlide, type RenderOptions } from "../../../core/presentation/render/slide"
 import { fontRequests, layoutBody, type LayoutOptions, type TextEnvironment } from "../../../core/presentation/text/body"
 import { resolveBody, shapeBodyContext, type BodyContext, type TextFonts } from "../../../core/presentation/text/resolve"
@@ -75,6 +85,8 @@ const MAX_IMAGE_BYTES = 64 * 1024 * 1024
 // parsed documents, the lazy node parse, themes, content types and the package's streams.
 export interface ViewParts {
 	readonly budgets: PresentationBudgets
+	// The package's generation: a pptx save's rebase moves the same parts onto the file it wrote.
+	readonly epoch: number
 	readonly contentTypes: { typeOf(name: string): string | undefined }
 	readonly opc: {
 		entry(name: string): ZipEntry | undefined
@@ -98,9 +110,14 @@ interface ViewText {
 	readonly fonts: FontManager
 	readonly environment: TextEnvironment
 	readonly prepared: Set<string>
+	// The faces text laid out outside any render asked for: loaded with the next render.
 	readonly missing: Map<string, FontRequest>
-	// The face preparation in flight (a render that found nothing missing waits for it when it ran meanwhile).
-	pending: Promise<boolean> | undefined
+	// Each render under way, and the faces its text was laid out without.
+	readonly renders: Set<RenderFaces>
+	// How often text was laid out without a face it needs.
+	unprepared: number
+	// The face loads in flight, whoever began them, each until its faces have been sent to the page.
+	readonly loads: Set<Promise<void>>
 	// Registrations of `fonts` already sent to the page.
 	replayed: number
 	// Embedded-font failures of `fonts` already logged.
@@ -112,6 +129,11 @@ interface ViewText {
 	readonly shapes: Map<string, HeldShapeText>
 }
 
+interface RenderFaces {
+	readonly slide: SlideRef
+	readonly faces: Map<string, FontRequest>
+}
+
 interface TextCapture {
 	readonly shape: ShapeRef
 	request: TextLayoutRequest | undefined
@@ -119,9 +141,14 @@ interface TextCapture {
 
 interface ViewState {
 	readonly parts: ViewParts
+	// The generation of the package `documents` and `relationships` were read from.
+	readonly epoch: number
 	readonly text: ViewText | undefined
 	// XML of parts outside the deck's own nodes (charts, diagram parts, chart styles), by part key.
 	readonly documents: Map<string, XmlDocument | null>
+	// The package entries what this state read came from (those documents, the relationships, pictures converted or
+	// measured), by part key.
+	readonly entries: Map<string, ZipEntry>
 	readonly relationships: Map<string, Relationships>
 	// The parts each prepared slide (or other node) read ahead or read the relationships of, and the nodes each such
 	// part was read for: a part no node holds any more is let go of with the last slide that held it.
@@ -135,7 +162,8 @@ interface ViewState {
 }
 
 // Per session, the state of each reading of its deck (an ODP rebase reads the saved file anew): a reading the deck no
-// longer holds is let go with its state, never kept until the next render.
+// longer holds is let go with its state, never kept until the next render. A pptx rebase keeps the reading, whose state
+// is made again: a render under way keeps the one it prepared.
 const states = new WeakMap<EngineSession, WeakMap<ViewParts, ViewState>>()
 // The session's measuring, carried from one reading to the next: faces come from the realm, not the file, so a save
 // neither prepares them again nor sends them to the page again.
@@ -149,50 +177,23 @@ function stateOf(session: EngineSession): ViewState {
 	let readings = states.get(session)
 	const held = readings?.get(parts)
 
-	if (held !== undefined) return held
+	if (held !== undefined && held.epoch === parts.epoch) return held
 
 	const documents = new Map<string, XmlDocument | null>()
+	const entries = new Map<string, ZipEntry>()
 	const relationships = new Map<string, Relationships>()
 	const realm = presentationRealm()
 	const kept = texts.get(session)
 
 	if (kept !== undefined) {
-		// Its answers were read from the previous reading.
-		kept.shapes.clear()
-		kept.captures.clear()
+		// Its answers were read from the previous reading (a pptx rebase keeps the nodes they hold).
+		if (held === undefined) kept.shapes.clear()
 
 		if (kept.realm !== realm) kept.fonts.dispose()
 	}
 
 	const text: ViewText | undefined =
-		kept !== undefined && kept.realm === realm
-			? kept
-			: realm === undefined
-				? undefined
-				: (() => {
-						const fonts = new FontManager(realm.text.fontHost, realm.text.fontAssets)
-
-						// The deck's embedded fonts, each decoded when text first needs it.
-						declareEmbeddedFonts(session, fonts, async (part, limit) => {
-							const key = partKey(part)
-							const entry = parts.opc.entry(key)
-
-							return entry === undefined || entry.uncompressedSize > limit ? undefined : await parts.opc.read(key)
-						})
-
-						return {
-							realm,
-							fonts,
-							environment: { fonts, cache: new MeasureCache(realm.text.measurer) },
-							prepared: new Set<string>(),
-							missing: new Map<string, FontRequest>(),
-							pending: undefined,
-							replayed: 0,
-							logged: 0,
-							captures: new Set(),
-							shapes: new Map()
-						}
-					})()
+		kept !== undefined && kept.realm === realm ? kept : realm === undefined ? undefined : measuring(session, realm)
 	const services: RenderServices = {
 		xml: part => chartDocument(session.deck, part) ?? parts.document(part) ?? documents.get(partKey(part)) ?? undefined,
 		relationship(part, id) {
@@ -208,6 +209,11 @@ function stateOf(session: EngineSession): ViewState {
 				(slide === undefined ? undefined : (related(slide.part) ?? (slide.src === undefined ? undefined : related(slide.src.part))))
 
 			if (relationship === undefined) {
+				// A copied diagram's own drawing: the pictures read for it with the copy.
+				const picture = diagramRelationshipTargets(session.deck, part)?.get(id)
+
+				if (picture !== undefined) return { target: picture, external: false }
+
 				// Media a save let go of that an undo put back: related as before until the next save writes them again.
 				const released = releasedMediaRelationship(session.deck, slide?.part ?? owner, id)
 
@@ -223,26 +229,30 @@ function stateOf(session: EngineSession): ViewState {
 				: { target: `/${relationship.partName}`, external: false, type: relationship.type }
 		},
 		contentType: part =>
-			insertedContentType(session.deck, part) ?? parts.contentTypes.typeOf(partKey(part)) ?? heldPart(session, part)?.contentType,
+			insertedContentType(session.deck, part) ?? parts.contentTypes.typeOf(partKey(part)) ?? heldImage(session, part)?.type,
 		budgets: parts.budgets,
 		...(session.options.chartText === undefined ? {} : { chartText: session.options.chartText }),
 		// EMF/WMF pictures and OLE previews, converted into the drawing by the renderer.
 		async bytes(part, limit) {
-			const key = partKey(part)
-			const entry = parts.opc.entry(key)
+			const found = pictureSource(session, parts, part)
 
-			if (entry !== undefined) return entry.uncompressedSize > limit ? undefined : await parts.opc.read(key)
+			if (found === undefined || found.size > limit) return undefined
+			if (found.held !== undefined) return found.held
 
-			const held = heldPart(session, part)?.bytes
+			const entry = parts.opc.entry(found.key)
 
-			return held === undefined || held.length > limit ? undefined : held
+			if (entry !== undefined) entries.set(found.key, entry)
+
+			return await parts.opc.read(found.key)
 		},
 		...(text === undefined ? {} : { layoutText: request => layoutRequest(parts, text, request) })
 	}
 	const state: ViewState = {
 		parts,
+		epoch: parts.epoch,
 		text,
 		documents,
+		entries,
 		relationships,
 		aheadOf: new Map(),
 		aheadUsers: new Map(),
@@ -265,12 +275,101 @@ function stateOf(session: EngineSession): ViewState {
 		dropAheadOnRelease(session)
 	}
 
+	if (held !== undefined) carryReads(held, state)
+
 	readings.set(parts, state)
 
 	if (text === undefined) texts.delete(session)
 	else texts.set(session, text)
 
 	return state
+}
+
+// The session's measuring, made once. Built apart from stateOf: its font manager keeps the embedded fonts' reader for the
+// session, which must hold no reading a save replaced.
+function measuring(session: EngineSession, realm: PresentationRealm): ViewText {
+	const fonts = new FontManager(realm.text.fontHost, realm.text.fontAssets)
+
+	// The deck's embedded fonts, each decoded when text first needs it.
+	declareEmbeddedFonts(session, fonts, async (part, limit) => {
+		const opc = viewParts(session.deck)?.opc
+		const key = partKey(part)
+		const entry = opc?.entry(key)
+
+		return opc === undefined || entry === undefined || entry.uncompressedSize > limit ? undefined : await opc.read(key)
+	})
+
+	return {
+		realm,
+		fonts,
+		environment: { fonts, cache: new MeasureCache(realm.text.measurer) },
+		prepared: new Set<string>(),
+		missing: new Map<string, FontRequest>(),
+		renders: new Set(),
+		unprepared: 0,
+		loads: new Set(),
+		replayed: 0,
+		logged: 0,
+		captures: new Set(),
+		shapes: new Map()
+	}
+}
+
+// What `from`, the state of the package a rebase replaced, read of the parts the saved package holds unchanged (by CRC-32
+// and size): a slide drawn after a save reads (from the drive, in a large deck), parses and converts only what it wrote.
+function carryReads(from: ViewState, to: ViewState): void {
+	const unchanged = (key: string): boolean => {
+		const read = from.entries.get(key)
+		const entry = read === undefined ? undefined : to.parts.opc.entry(key)
+
+		if (read === undefined || entry?.crc32 !== read.crc32 || entry.uncompressedSize !== read.uncompressedSize) return false
+
+		to.entries.set(key, entry)
+
+		return true
+	}
+	const used = (key: string): void => {
+		for (const ref of from.aheadUsers.get(key) ?? []) readAheadFor(to, ref, key)
+	}
+
+	for (const [key, document] of from.documents)
+		if (document !== null && unchanged(key)) {
+			to.documents.set(key, document)
+			used(key)
+		}
+
+	for (const [key, relationships] of from.relationships)
+		if (unchanged(relationshipsKey(key))) {
+			to.relationships.set(key, relationships)
+			used(key)
+		}
+
+	// An inserted picture's bytes never change under its name.
+	carryPictures(from.services, to.services, part => insertedPartId(part) !== undefined || unchanged(partKey(part)))
+}
+
+// The key of the part holding the relationships of the part `key`.
+function relationshipsKey(key: string): string {
+	return partKey(relationshipsPartName(key))
+}
+
+// `key` noted as read for `ref`: let go of with the last node it was read for.
+function readAheadFor(state: ViewState, ref: SlideRef, key: string): void {
+	let own = state.aheadOf.get(ref)
+	let users = state.aheadUsers.get(key)
+
+	if (own === undefined) {
+		own = new Set()
+		state.aheadOf.set(ref, own)
+	}
+
+	if (users === undefined) {
+		users = new Set()
+		state.aheadUsers.set(key, users)
+	}
+
+	own.add(key)
+	users.add(ref)
 }
 
 // Once per session, apart from stateOf (whose closures hold a reading): whatever the session holds when it closes.
@@ -280,6 +379,7 @@ function releaseOnClose(session: EngineSession): void {
 		const last = current === undefined ? undefined : states.get(session)?.get(current)
 
 		last?.documents.clear()
+		last?.entries.clear()
 		last?.relationships.clear()
 		texts.get(session)?.shapes.clear()
 		// A worker's faces only served measuring: the page has its own copies.
@@ -322,7 +422,9 @@ function dropAhead(state: ViewState, ref: SlideRef): void {
 		if (state.deckKeys.has(key)) continue
 
 		state.documents.delete(key)
+		state.entries.delete(key)
 		state.relationships.delete(key)
+		state.entries.delete(relationshipsKey(key))
 	}
 
 	const shapes = state.text?.shapes
@@ -340,14 +442,16 @@ function smartArtHost(session: EngineSession, text: ViewText | undefined): Param
 		get services() {
 			return stateOf(session).services
 		},
-		prepare: (ref, slicing) =>
-			prepare({ session, signal: { aborted: false, onAbort: () => undefined }, lane: "priority", slicing }, stateOf(session), ref),
+		prepare: async (ref, slicing) => {
+			await preparedState({ session, signal: { aborted: false, onAbort: () => undefined }, lane: "priority", slicing }, ref)
+		},
 		...(text === undefined
 			? {}
 			: {
 					measurer: (slide: SlideNode, texts: readonly (string | DataPoint)[]) =>
 						smartArtMeasurer(stateOf(session).parts, text, session, slide, texts),
-					fontGeneration: () => text.prepared.size
+					fontGeneration: () => text.prepared.size,
+					unprepared: () => text.unprepared
 				})
 	}
 }
@@ -362,15 +466,14 @@ function nodeReading(deck: Deck, raw: string): SlideNode | undefined {
 	return undefined
 }
 
-// A part a save let go of that an undo put back (another slide's shape showed it), or one a restored slide holds until a
-// save adds it back.
+// A part a save let go of that an undo put back (another slide's shape showed it), or one a restored slide holds.
 function heldPart(session: EngineSession, part: string): { readonly bytes: Uint8Array; readonly contentType: string } | undefined {
-	const { deck } = session
+	return releasedMediaBytes(session.deck, part) ?? restoredSlidePart(session, part)
+}
 
-	return (
-		releasedMediaBytes(deck, part) ??
-		(deck.format === "odp" || saveHistoryOf(deck) === undefined ? undefined : sessionEdits(session).restoredPart(part))
-	)
+// A part a restored slide holds until a save adds it back, with what it relates.
+function restoredSlidePart(session: EngineSession, part: string): RawPart | undefined {
+	return session.deck.format === "odp" || saveHistoryOf(session.deck) === undefined ? undefined : sessionEdits(session).restoredPart(part)
 }
 
 // A part the renderer reads as XML: an XML content type, pictures aside (an SVG picture is drawn from its bytes, and
@@ -393,9 +496,10 @@ async function readableXml(parts: ViewParts, key: string, slicing: Slicing): Pro
 
 const SLIDE_PART = /\/(?:slide|notesSlide)$/u
 
-// The parts a restored slide's held part relates that no node of the deck stands for, pictures of the package aside.
-function heldTargets(session: EngineSession, parts: ViewParts, raw: string): string[] {
-	return (sessionEdits(session).rawRelationships(raw)?.all ?? []).flatMap(({ partName, type }) =>
+// The parts a restored slide's held part, or one held with it, relates that no node of the deck stands for, pictures of
+// the package aside.
+function heldTargets(parts: ViewParts, relationships: Relationships | undefined): string[] {
+	return (relationships?.all ?? []).flatMap(({ partName, type }) =>
 		partName === undefined ||
 		SLIDE_PART.test(type) ||
 		parts.refOf(`/${partName}`) !== undefined ||
@@ -424,9 +528,14 @@ async function relationshipsOf(state: ViewState, part: string): Promise<Relation
 
 	if (held !== undefined) return held
 
-	const read = await state.parts.opc.relationships(key)
+	const { opc } = state.parts
+	const from = relationshipsKey(key)
+	const entry = opc.entry(from)
+	const read = await opc.relationships(key)
 
 	state.relationships.set(key, read)
+
+	if (entry !== undefined) state.entries.set(from, entry)
 
 	return read
 }
@@ -470,14 +579,20 @@ async function readTableStyles(context: CallContext, state: ViewState): Promise<
 
 	if (entry === undefined || entry.uncompressedSize > state.parts.budgets.xmlPartBytes) return
 
-	const document = await readableXml(state.parts, styles.partName, context.slicing)
+	const key = partKey(styles.partName)
+	const document = state.documents.get(key) ?? (await readableXml(state.parts, styles.partName, context.slicing))
 
 	// A table style part that does not read is no table style part.
 	if (document === null) return
 
-	state.deckKeys.add(partKey(styles.partName))
-	state.documents.set(partKey(styles.partName), document)
-	state.services = { ...state.services, tableStylesPart: `/${styles.partName}` }
+	state.deckKeys.add(key)
+	state.documents.set(key, document)
+	state.entries.set(key, entry)
+
+	const services = { ...state.services, tableStylesPart: `/${styles.partName}` }
+
+	carryPictures(state.services, services, () => true)
+	state.services = services
 }
 
 // The slide, its layout, master and notes parsed, their relationships and the XML their frames draw from read.
@@ -498,18 +613,12 @@ async function prepare(context: CallContext, state: ViewState, ref: SlideRef): P
 	if (node.notes !== undefined) levels.push(deck.nodes.get(node.notes) ?? (await parts.slide(node.notes, context.slicing)))
 
 	const seen = new Set<string>()
-	let own = state.aheadOf.get(ref)
-
-	if (own === undefined) {
-		own = new Set()
-		state.aheadOf.set(ref, own)
-	}
 
 	// A slide no save wrote yet names the relationships of the part it copies (a duplicate), or of the one its delete held.
 	let frontier = levels.flatMap(({ part, src }) =>
 		src?.format !== "pptx" || src.part === part
 			? [part]
-			: [part, ...(isRawPart(src.part) ? heldTargets(context.session, parts, src.part) : [src.part])]
+			: [part, ...(isRawPart(src.part) ? heldTargets(parts, sessionEdits(context.session).rawRelationships(src.part)) : [src.part])]
 	)
 
 	for (let depth = 0; depth <= AHEAD_DEPTH && frontier.length > 0; depth++) {
@@ -523,16 +632,7 @@ async function prepare(context: CallContext, state: ViewState, ref: SlideRef): P
 			seen.add(key)
 			// Registered before any read: a part another slide shares (a layout's relationships, say) is never let go
 			// of by that slide's release while this one awaits.
-			own.add(key)
-
-			let users = state.aheadUsers.get(key)
-
-			if (users === undefined) {
-				users = new Set()
-				state.aheadUsers.set(key, users)
-			}
-
-			users.add(ref)
+			readAheadFor(state, ref, key)
 
 			// What a save let go of for the part, or of it, while an undo may name it: read from what is held of it.
 			for (const relationship of heldRelationships(deck, part).values())
@@ -543,6 +643,18 @@ async function prepare(context: CallContext, state: ViewState, ref: SlideRef): P
 
 				if (held !== undefined) state.documents.set(key, heldXml(parts, held))
 
+				const restored = state.relationships.has(key) ? undefined : restoredSlidePart(context.session, part)
+
+				if (restored !== undefined)
+					state.relationships.set(
+						key,
+						restored.rels === undefined
+							? new Relationships([])
+							: parseRelationships(restored.rels, restored.name.replace(/^\//u, ""))
+					)
+
+				next.push(...heldTargets(parts, state.relationships.get(key)))
+
 				continue
 			}
 
@@ -552,6 +664,8 @@ async function prepare(context: CallContext, state: ViewState, ref: SlideRef): P
 					entry !== undefined && isXml(parts.contentTypes.typeOf(key)) && entry.uncompressedSize <= parts.budgets.xmlPartBytes
 
 				state.documents.set(key, fits ? await readableXml(parts, key, context.slicing) : null)
+
+				if (entry !== undefined) state.entries.set(key, entry)
 			}
 
 			for (const relationship of (await relationshipsOf(state, part)).all) {
@@ -584,7 +698,7 @@ function requestKey(request: FontRequest): string {
 
 // What a body inherits: the one resolver's chain (core/presentation/text/resolve.ts shapeBodyContext) with the
 // slide's theme fonts and colours.
-export function bodyContextOf(parts: ViewParts, request: TextLayoutRequest): BodyContext {
+export function bodyContextOf(parts: ViewParts, request: Omit<TextLayoutRequest, "theme">): BodyContext {
 	const { deck } = request
 	const themeRef = themeOf(deck.nodes, request.owner)
 	const theme = themeRef === undefined ? undefined : parts.theme(themeRef.part)
@@ -617,6 +731,23 @@ function slideFonts(parts: ViewParts, deck: Deck, slide: SlideNode): TextFonts {
 	}
 }
 
+// A face text was laid out without, for the renders of `slide` to load before they answer; absent, for every render
+// under way (a diagram is laid out for whichever asks first).
+function askFace(text: ViewText, key: string, font: FontRequest, slide?: SlideRef): void {
+	let asked = false
+
+	text.unprepared++
+
+	for (const render of text.renders) {
+		if (slide !== undefined && render.slide !== slide) continue
+
+		render.faces.set(key, font)
+		asked = true
+	}
+
+	if (!asked) text.missing.set(key, font)
+}
+
 // A SmartArt measurer over the slide text adapter; the faces it needs are requested like a body's (the render that
 // asked is redone once they are loaded, and the engine's cache keys on fontGeneration).
 function smartArtMeasurer(
@@ -631,7 +762,7 @@ function smartArtMeasurer(
 	for (const font of smartArtFontRequests(texts, fonts)) {
 		const key = requestKey(font)
 
-		if (!text.prepared.has(key)) text.missing.set(key, font)
+		if (!text.prepared.has(key)) askFace(text, key, font)
 	}
 
 	return textAdapterMeasurer(text.environment, fonts)
@@ -669,15 +800,14 @@ function layoutRequest(parts: ViewParts, text: ViewText, request: TextLayoutRequ
 	if (held !== undefined && !detached(held)) return measure ? held : copyCellLayout(held)
 
 	const resolved = resolveBody(request.body, bodyContextOf(parts, request))
-	// Whether a face this body names is not prepared yet (an earlier cell of the same render may already have asked
-	// for it, so the missing set alone does not tell).
+	// Whether a face this body names is not prepared yet.
 	let unprepared = false
 
 	for (const font of fontRequests(resolved)) {
 		const key = requestKey(font)
 
 		if (!text.prepared.has(key)) {
-			text.missing.set(key, font)
+			askFace(text, key, font, request.slide.ref)
 			unprepared = true
 		}
 	}
@@ -743,8 +873,8 @@ function copyCellLayout(layout: TextLayoutResult): TextLayoutResult {
 	}
 }
 
-// What a cell's layout depends on beside its body: its box, its table style's text, the deck's text defaults, its
-// slide's layout and master (their text styles and theme).
+// What a cell's layout depends on beside its body: its box and text direction, its table style's text, the deck's text
+// defaults, its slide's layout and master (which they are, their text styles and theme).
 function cellLayoutKey(request: TextLayoutRequest): string {
 	const layout = request.slide.parent === undefined ? undefined : request.deck.nodes.get(request.slide.parent)
 	const master = layout?.parent === undefined ? undefined : request.deck.nodes.get(layout.parent)
@@ -753,8 +883,11 @@ function cellLayoutKey(request: TextLayoutRequest): string {
 	return [
 		request.width,
 		request.height,
+		request.bodyPr.vertical,
 		request.deck.revision,
+		request.slide.parent,
 		layout?.revision,
+		layout?.parent,
 		master?.revision,
 		master?.theme?.revision,
 		// A slide-number field shows the slide's place, which a list change moves without touching the body.
@@ -792,12 +925,24 @@ function layoutOptionsOf(deck: Deck, slide: SlideNode, cell: boolean, pageNumber
 	}
 }
 
-// Loads the faces text asked for and sends the page the ones newly registered; whether any was missing.
-async function prepareFaces(session: EngineSession, text: ViewText, requests: Iterable<FontRequest>): Promise<boolean> {
+// Loads the faces text asked for, those not loaded yet, and sends the page the ones newly registered.
+function prepareFaces(session: EngineSession, text: ViewText, requests: Iterable<FontRequest>): Promise<void> {
 	const wanted = [...requests].filter(request => !text.prepared.has(requestKey(request)))
 
-	if (wanted.length === 0) return false
+	if (wanted.length === 0) return Promise.resolve()
 
+	const load = loadFaces(session, text, wanted)
+	const done = (): void => {
+		text.loads.delete(load)
+	}
+
+	text.loads.add(load)
+	load.then(done, done)
+
+	return load
+}
+
+async function loadFaces(session: EngineSession, text: ViewText, wanted: readonly FontRequest[]): Promise<void> {
 	await text.fonts.prepare(wanted)
 
 	for (const request of wanted) text.prepared.add(requestKey(request))
@@ -834,8 +979,6 @@ async function prepareFaces(session: EngineSession, text: ViewText, requests: It
 	}
 
 	if (faces.length > 0) session.emit({ type: "fonts", faces })
-
-	return true
 }
 
 // One slide rendered (the thumbnails and the jobs worker render through it too, without options); or a layout or
@@ -912,37 +1055,75 @@ export async function renderNodeFor(context: CallContext, ref: SlideRef, options
 	}
 }
 
+// How often a slide is laid out for one answer at most: again for each face its text asked for that was not loaded, or
+// for a save that landed meanwhile.
+const MAX_LAYOUTS = 4
+
 async function renderHeld(context: CallContext, ref: SlideRef, options: RenderOptions | undefined): Promise<SlideRender> {
-	const state = stateOf(context.session)
+	const { session } = context
+	let state = await preparedState(context, ref)
 
-	await prepare(context, state, ref)
+	for (let layouts = 1; ; layouts++) {
+		const { text } = state
+		const asked: RenderFaces = { slide: ref, faces: new Map() }
+		const again = (): boolean => layouts < MAX_LAYOUTS && replaced(context, state, ref)
+		let render: SlideRender | undefined
 
-	const again = (): Promise<SlideRender> => renderSlide(context.session.deck, ref, state.services, context.slicing, undefined, options)
-	const render = await again()
-	const text = state.text
+		text?.renders.add(asked)
 
-	if (text === undefined) return render
+		try {
+			render = await renderSlide(session.deck, ref, state.services, context.slicing, undefined, options)
+		} catch (error) {
+			if (!again()) throw error
+		} finally {
+			text?.renders.delete(asked)
+		}
 
-	if (text.missing.size === 0) {
-		// Another render took the missing faces this one also asked for: wait for them as it does.
-		const pending = text.pending
+		if (text !== undefined && render !== undefined) {
+			// Those other calls are loading are waited for too: this render's text may be laid out in one the page has not
+			// been sent yet.
+			const loads = [...text.loads]
+			const missing = [...text.missing.values(), ...asked.faces.values()]
 
-		return pending !== undefined && (await pending) ? again() : render
+			text.missing.clear()
+			await prepareFaces(session, text, missing)
+			await Promise.allSettled(loads)
+		}
+
+		if (again()) state = await preparedState(context, ref)
+		else if (render !== undefined && (asked.faces.size === 0 || layouts === MAX_LAYOUTS)) return render
 	}
+}
 
-	const missing = [...text.missing.values()]
+// The session's state with `ref` prepared in it: again when a save landed meanwhile, whose file the reads of the one it
+// replaced may be refused for.
+async function preparedState(context: CallContext, ref: SlideRef): Promise<ViewState> {
+	for (let reads = 1; ; reads++) {
+		const state = stateOf(context.session)
+		const again = (): boolean => reads < MAX_LAYOUTS && replaced(context, state, ref)
 
-	text.missing.clear()
+		try {
+			await prepare(context, state, ref)
 
-	const pending = prepareFaces(context.session, text, missing)
-
-	text.pending = pending
-
-	try {
-		return (await pending) ? again() : render
-	} finally {
-		if (text.pending === pending) text.pending = undefined
+			if (!again()) return state
+		} catch (error) {
+			if (!again()) throw error
+		}
 	}
+}
+
+// Whether a save moved the session off the package `state` was read from, while the deck still has `ref` and the call
+// is wanted.
+function replaced({ session, signal }: CallContext, state: ViewState, ref: SlideRef): boolean {
+	const parts = viewParts(session.deck)
+
+	return (
+		!signal.aborted &&
+		states.has(session) &&
+		session.deck.nodes.has(ref) &&
+		parts !== undefined &&
+		(parts !== state.parts || parts.epoch !== state.epoch)
+	)
 }
 
 // The text context of one shape for the editor's layoutText: what the render resolved for its body (chain, theme,
@@ -964,7 +1145,8 @@ export const presentationTextServices: TextServices = {
 // its slide's node and the deck).
 export const SHAPE_TEXTS_KEPT = 16
 
-type HeldShapeText = { readonly revision: number; readonly request: TextLayoutRequest }
+// Without the theme it was drawn with, which holds the services of its render, and so the state a save replaced.
+type HeldShapeText = { readonly revision: number; readonly request: Omit<TextLayoutRequest, "theme"> }
 
 // Keeps `held` for `key` (of the slide keys start with `prefix`): the slide's answers read at another revision go (they
 // hold a node no edit can use again), then the least recently asked ones past SHAPE_TEXTS_KEPT.
@@ -1016,7 +1198,9 @@ async function shapeTextHeld(session: EngineSession, shape: ShapeRef, slicing: S
 
 		if (capture.request === undefined) return refused("notFound", "the shape has no text body")
 
-		held = { revision, request: capture.request }
+		const { theme: _theme, ...request } = capture.request
+
+		held = { revision, request }
 		holdShapeText(text.shapes, prefix, key, held)
 	} else {
 		askedShapeText(text.shapes, key, held)
@@ -1025,12 +1209,10 @@ async function shapeTextHeld(session: EngineSession, shape: ShapeRef, slicing: S
 	const request = held.request
 	const answer: ShapeTextContext = {
 		kind: "shapeText",
-		context: bodyContextOf(state.parts, request),
+		context: bodyContextOf(viewParts(session.deck) ?? state.parts, request),
 		box: { width: request.width, height: request.height },
 		environment: text.environment,
-		prepare: async requests => {
-			await prepareFaces(session, text, requests)
-		},
+		prepare: requests => prepareFaces(session, text, requests),
 		options: layoutOptionsOf(session.deck, node, request.cell !== undefined),
 		// PowerPoint refits a body's autofit as it is edited; an ODF one shrinks on every layout (shrinkOnLayout).
 		refit: session.deck.format !== "odp" && request.cell === undefined && node.kind !== "notes",
@@ -1052,6 +1234,41 @@ function insertedContentType(deck: Deck, part: string): string | undefined {
 	return insertedImage(deck, id)?.contentType ?? insertedImageWritten(deck, id)?.contentType
 }
 
+// Where a picture's bytes are: held by the session, or in the package under `key`.
+interface PictureSource {
+	readonly key: string
+	readonly size: number
+	readonly type: string | undefined
+	readonly held?: Uint8Array
+	// Held for an op that inserted it, which no save has written yet.
+	readonly inserted?: true
+}
+
+// A picture as the session has it now: one an op inserted (edit/apply/picture.ts), the part a save wrote that one to,
+// the package's part, or one a save let go of that an undo put back.
+function pictureSource(session: EngineSession, parts: ViewParts, part: string): PictureSource | undefined {
+	const id = insertedPartId(part)
+
+	if (id !== undefined) {
+		const image = insertedImage(session.deck, id)
+
+		if (image !== undefined) return { key: part, size: image.bytes.length, type: image.contentType, held: image.bytes, inserted: true }
+
+		const written = insertedImageWritten(session.deck, id)
+
+		return written === undefined ? undefined : pictureSource(session, parts, written.part)
+	}
+
+	const key = partKey(part)
+	const entry = parts.opc.entry(key)
+
+	if (entry !== undefined) return { key, size: entry.uncompressedSize, type: parts.contentTypes.typeOf(key)?.toLowerCase() }
+
+	const held = heldImage(session, part)
+
+	return held === undefined ? undefined : { key, size: held.bytes.length, type: held.type, held: held.bytes }
+}
+
 // An image part's bytes and type; null when the package has none (or the part is not an image). Decks of the other
 // formats are refused until their readers serve pictures.
 export async function readImage(
@@ -1062,39 +1279,20 @@ export async function readImage(
 
 	if (parts === undefined) throw new PresentationError("notImplemented", "image")
 
-	// An image an op inserted, not stored yet (edit/apply/picture.ts): a copy, as the answer transfers its bytes. Once
-	// a save wrote it, the part it was written to.
-	const id = insertedPartId(part)
+	const found = pictureSource(session, parts, part)
 
-	if (id !== undefined) {
-		const image = insertedImage(session.deck, id)
+	if (found?.type === undefined) return null
 
-		if (image !== undefined) return { bytes: image.bytes.slice(), type: image.contentType }
+	const { type, held } = found
 
-		const written = insertedImageWritten(session.deck, id)
+	// Held bytes are answered as a copy: the answer transfers them.
+	if (held !== undefined && found.inserted === true) return { bytes: held.slice(), type }
+	if (!IMAGE_TYPES.test(type.toLowerCase()) || found.size > MAX_IMAGE_BYTES) return null
 
-		return written === undefined ? null : readImage(session, written.part)
-	}
-
-	const key = partKey(part)
-	const type = parts.contentTypes.typeOf(key)?.toLowerCase()
-	const entry = parts.opc.entry(key)
-
-	// An image a save let go of that an undo put back: the bytes the session holds for it.
-	if (entry === undefined) {
-		const held = heldImage(session, part)
-
-		return held === undefined || !IMAGE_TYPES.test(held.type.toLowerCase()) || !imageWithinBudget(held.bytes, parts.budgets)
-			? null
-			: { bytes: held.bytes.slice(), type: held.type }
-	}
-
-	if (type === undefined || !IMAGE_TYPES.test(type) || entry === undefined || entry.uncompressedSize > MAX_IMAGE_BYTES) return null
-
-	const bytes = await parts.opc.read(key)
+	const bytes = held ?? (await parts.opc.read(found.key))
 
 	// Held to the decoded-pixel budget from its header, before the page decodes it.
-	return imageWithinBudget(bytes, parts.budgets) ? { bytes, type } : null
+	return imageWithinBudget(bytes, parts.budgets) ? { bytes: held === undefined ? bytes : held.slice(), type } : null
 }
 
 export async function readPart(session: EngineSession, part: string): Promise<Uint8Array | null> {

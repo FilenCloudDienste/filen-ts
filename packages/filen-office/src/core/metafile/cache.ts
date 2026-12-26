@@ -41,7 +41,21 @@ export class MetafileCache {
 			return cached.conversion
 		}
 
-		const entry = { conversion: this.load(partName), bytes: 0 }
+		return this.hold(partName, this.load(partName))
+	}
+
+	// The conversions `from` holds of the parts `kept` names, held here too.
+	adopt(from: MetafileCache, kept: (partName: string) => boolean): void {
+		for (const [partName, { conversion }] of from.entries) if (kept(partName)) void this.hold(partName, conversion)
+	}
+
+	clear(): void {
+		this.entries.clear()
+		this.bytes = 0
+	}
+
+	private hold(partName: string, conversion: Promise<MetafileConversion | undefined>): Promise<MetafileConversion | undefined> {
+		const entry = { conversion, bytes: 0 }
 
 		this.entries.set(partName, entry)
 		void entry.conversion.then(
@@ -67,12 +81,7 @@ export class MetafileCache {
 		)
 		this.trim()
 
-		return entry.conversion
-	}
-
-	clear(): void {
-		this.entries.clear()
-		this.bytes = 0
+		return conversion
 	}
 
 	private trim(): void {
