@@ -1,10 +1,12 @@
+import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { ZipArchive, bytesSource } from "@filen/office/core/opc"
 import { decodeUtf8, encodeUtf8 } from "@filen/office/core/xml"
+import { splitParagraph } from "../core/docx/paged/index"
 import { docxComments } from "../core/docx/review/comments"
 import { OdtWriteRefusal } from "../core/odt/write/emit"
 import { odtBytes, partText, translated } from "./odtFixtures"
-import { editOdt, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
+import { editOdt, paragraphAt, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
 import { buildZip } from "./zipBuilder"
 
 // LibreOffice threads replies with loext:parent-name (the office:name of the annotation answered) and records a
@@ -181,6 +183,139 @@ describe("ODT comment threads and resolved comments", () => {
 			{ text: "Question, reworded", parent: undefined, done: false },
 			{ text: "Answer", parent: "Question, reworded", done: false }
 		])
+	})
+
+	describe("a named comment with no end, which marks a point", () => {
+		const ODT = {
+			automatic: '<style:style style:name="Last" style:family="table"><style:table-properties fo:break-after="page"/></style:style>',
+			body:
+				`<text:p>First</text:p><text:p>b${annotation("__Annotation__7", "Point")} bbb</text:p>` +
+				'<table:table table:style-name="Last"><table:table-column/><table:table-row><table:table-cell><text:p>Cell</text:p></table:table-cell></table:table-row></table:table>'
+		}
+		const at = (e: OdtEditing, from: number, to = from): void => {
+			const start = paragraphAt(e, 1) + 1
+
+			e.session.dispatch(e.session.state.tr.setSelection(TextSelection.create(e.session.state.doc, start + from, start + to)))
+		}
+
+		it("is read as one", async () => {
+			expect(partText(await translated(ODT), "word/document.xml")).toMatch(
+				/>b<\/w:t><\/w:r><w:commentRangeStart w:id="0"\/><w:commentRangeEnd w:id="0"\/><w:r><w:commentReference w:id="0"\/>/u
+			)
+		})
+
+		it.each([
+			["typing in another paragraph", (e: OdtEditing) => e.session.dispatch(e.session.state.tr.insertText("X", 3)), 1],
+			["typing", (e: OdtEditing) => e.session.dispatch(e.session.state.tr.insertText("X", paragraphAt(e, 1) + 7)), 1],
+			[
+				"bold",
+				(e: OdtEditing) => {
+					at(e, 0, 7)
+
+					return e.editor.execute({ type: "format.bold" })
+				},
+				1
+			],
+			[
+				"an alignment",
+				(e: OdtEditing) => {
+					at(e, 0)
+
+					return e.editor.execute({ type: "align.center" })
+				},
+				1
+			],
+			[
+				"a split",
+				(e: OdtEditing) => {
+					at(e, 6)
+
+					const split = splitParagraph(e.session.state, e.session.formats)
+
+					return split !== null && e.session.dispatch(split)
+				},
+				1
+			],
+			["a join", (e: OdtEditing) => e.session.dispatch(e.session.state.tr.join(paragraphAt(e, 1))), 1],
+			[
+				"its paragraph gone",
+				(e: OdtEditing) => {
+					const pos = paragraphAt(e, 1)
+
+					return e.session.dispatch(e.session.state.tr.delete(pos, pos + (e.session.state.doc.nodeAt(pos)?.nodeSize ?? 0)))
+				},
+				0
+			]
+		])("saves %s", async (_name, edit, comments) => {
+			const editing = await editOdt(odtBytes(ODT))
+
+			expect(await edit(editing)).toBe(true)
+
+			const { bytes } = await saveOdt(editing)
+
+			expect((await reopened(bytes)).map(comment => comment.text)).toEqual(comments === 0 ? [] : ["Point"])
+		})
+
+		it("is answered by its name", async () => {
+			const editing = await editOdt(odtBytes(ODT))
+
+			expect(await editing.editor.execute({ type: "comment.reply", id: idOf(editing, "Point"), text: "Answer" })).toBe(true)
+
+			const { bytes } = await saveOdt(editing)
+
+			expect(await zipPartText(bytes)).toContain('loext:parent-name="__Annotation__7"')
+			expect(await reopened(bytes)).toEqual([
+				{ text: "Point", parent: undefined, done: false },
+				{ text: "Answer", parent: "Point", done: false }
+			])
+		})
+	})
+
+	// A reply to a reply reads as one to the thread's first, so no reply names the comment between them.
+	it("keeps the name of a comment written anew that a reply elsewhere answers", async () => {
+		const editing = await editOdt(
+			odtBytes({
+				body:
+					`<text:p>a${annotation("n1", "First")} aaa</text:p>` +
+					`<text:p>b${annotation("n2", "Second", ' loext:parent-name="n1"')} bbb</text:p>` +
+					`<text:p>c${annotation("n3", "Third", ' loext:parent-name="n2"')} ccc</text:p>`
+			})
+		)
+
+		expect(await editing.editor.execute({ type: "comment.edit", id: idOf(editing, "Second"), text: "Changed" })).toBe(true)
+
+		const { bytes } = await saveOdt(editing)
+		const content = await zipPartText(bytes)
+
+		expect(content).toContain('office:name="n3" loext:parent-name="n2"')
+		expect([...content.matchAll(/<office:annotation office:name="([^"]*)"/gu)].map(match => match[1])).toEqual(["n1", "n2", "n3"])
+		expect(await reopened(bytes)).toEqual([
+			{ text: "First", parent: undefined, done: false },
+			{ text: "Changed", parent: "First", done: false },
+			{ text: "Third", parent: "First", done: false }
+		])
+	})
+
+	it("ends ranges far from their start, past what is read at once, and none without an end", async () => {
+		const filler = `<text:p>${"words and more ".repeat(60)}</text:p>`
+		// Each end at another place among the chunks the content is read in.
+		const ends = Array.from(
+			{ length: 400 },
+			(_unused, k) => `<text:p>${"x".repeat(k)}<office:annotation-end office:name='n&amp;${String(k)}'/></text:p>`
+		)
+		const translation = await translated({
+			body:
+				Array.from({ length: 400 }, (_unused, k) => `<text:p>${annotation(`n&amp;${String(k)}`, "Range")}s</text:p>`).join("") +
+				`<text:p>${annotation("none", "Point")}p</text:p>` +
+				filler.repeat(700) +
+				ends.join(filler)
+		})
+		const xml = partText(translation, "word/document.xml")
+
+		expect(xml.length).toBeGreaterThan(1_000_000)
+		expect(xml.match(/<w:commentRangeEnd /gu)).toHaveLength(401)
+		expect([...xml.matchAll(/<w:commentRangeStart w:id="(\d+)"\/><w:commentRangeEnd /gu)].map(match => match[1])).toEqual(["400"])
+		expect(xml.indexOf('<w:commentRangeEnd w:id="0"/>')).toBeGreaterThan(xml.indexOf("words and more"))
 	})
 
 	it("refuses a reply in an ODF 1.1 document, whose annotations have no names", async () => {

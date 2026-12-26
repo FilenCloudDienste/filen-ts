@@ -314,7 +314,8 @@ export function statedLine(attributes: ReadonlyMap<string, string> | undefined, 
 const doubleLines = new WeakMap<OdfStyleSheet, ReadonlyMap<string, StatedLine | null>>()
 
 // The double lines the source's paragraphs and cells have, as it states them, by what they read as: the translation
-// holds their whole width alone, not that of each line and of the gap. Null: several read the same.
+// holds a third of their whole width, its fraction telling close widths apart, not the width of each line and of the
+// gap. Null: several read the same.
 function doubleLinesOf(sheet: OdfStyleSheet): ReadonlyMap<string, StatedLine | null> {
 	const known = doubleLines.get(sheet)
 

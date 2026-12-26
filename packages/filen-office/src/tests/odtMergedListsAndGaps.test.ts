@@ -199,3 +199,102 @@ it("an item that was given a number states it again where it is put below anothe
 		"end"
 	])
 })
+
+describe("a table put before a paragraph of a section, that paragraph deleted", () => {
+	// The body with the table standing for the paragraph `text`.
+	const replaced = async (inner: string, text: string): Promise<string> => {
+		const e = await opened(inner)
+		const at = (): number => {
+			let found = -1
+
+			e.session.state.doc.descendants((node, pos) => {
+				if (found < 0 && node.type.name === "paragraph" && node.textContent === text) found = pos
+			})
+
+			return found
+		}
+
+		select(e, at() + 1)
+		expect(await e.editor.execute({ type: "table.insert", rows: 1, cols: 1 } as DocxEditorCommand)).toBe(true)
+		e.session.dispatch(e.session.state.tr.delete(at(), at() + (e.session.state.doc.nodeAt(at())?.nodeSize ?? 0)))
+
+		return (await body(e)).replace(/<table:table .*?<\/table:table>/gsu, "[table]")
+	}
+	const three = p("one") + p("two") + p("three")
+	const goesOn = (...items: string[]): string => list(...items).replace('"L1"', '"L1" text:continue-numbering="true"')
+
+	it.each([
+		["the first of columns", section(three, "Cols"), "one", section(`[table]${p("two")}${p("three")}`, "Cols")],
+		["the middle one", section(three, "Cols"), "two", section(`${p("one")}[table]${p("three")}`, "Cols")],
+		["the first of a plain section", section(three), "one", section(`[table]${p("two")}${p("three")}`)],
+		["the last of a plain section", section(three), "three", section(`${p("one")}${p("two")}[table]`)],
+		[
+			"the first of a section in another",
+			section(p("zero") + section(three, "Plain", "In") + p("four"), "Cols"),
+			"one",
+			section(`${p("zero")}${section(`[table]${p("two")}${p("three")}`, "Plain", "In")}${p("four")}`, "Cols")
+		],
+		[
+			"the first item of a list",
+			section(list(item(p("one")), item(p("two"))) + p("three"), "Cols"),
+			"one",
+			section(`[table]${list(item(p("two")))}${p("three")}`, "Cols")
+		],
+		[
+			"the first item of a list after a paragraph",
+			section(p("zero") + list(item(p("one")), item(p("two"))), "Cols"),
+			"one",
+			section(`${p("zero")}[table]${list(item(p("two")))}`, "Cols")
+		],
+		[
+			"an item among others",
+			section(list(item(p("one")), item(p("two")), item(p("three")))),
+			"two",
+			section(`${list(item(p("one")))}[table]${goesOn(item(p("three")))}`)
+		],
+		[
+			"the last item of a list",
+			section(list(item(p("one")), item(p("two"))) + p("three"), "Cols"),
+			"two",
+			section(`${list(item(p("one")))}[table]${p("three")}`, "Cols")
+		],
+		[
+			"an item below another",
+			section(list(item(p("one") + list(item(p("two")), item(p("three")))), item(p("four"))), "Cols"),
+			"three",
+			section(`${list(item(`${p("one")}<text:list>${item(p("two"))}</text:list>`))}[table]${goesOn(item(p("four")))}`, "Cols")
+		]
+	])("saves in its section: %s", async (_name, inner, text, expected) => {
+		expect(await replaced(p("before") + inner + p("after"), text)).toBe(p("before") + expected + p("after"))
+	})
+
+	it("saves the table alone, put among a list's items", async () => {
+		const e = await opened(section(list(item(p("one")), item(p("two"))), "Cols") + p("after"))
+
+		select(e, start(e, 1))
+		expect(await e.editor.execute({ type: "table.insert", rows: 1, cols: 1 } as DocxEditorCommand)).toBe(true)
+		expect((await body(e)).replace(/<table:table .*?<\/table:table>/gsu, "[table]")).toMatch(
+			/^<text:section [^>]*><text:list [^>]*><text:list-item>.*?>one<.*?<\/text:list>\[table\]<text:list [^>]*text:continue-numbering="true"[^>]*><text:list-item>.*?>two<.*?<\/text:section>/u
+		)
+	})
+
+	it("saves a paragraph put for a table that began it", async () => {
+		const cell =
+			'<table:table table:name="Old"><table:table-column/><table:table-row><table:table-cell><text:p>cell</text:p></table:table-cell></table:table-row></table:table>'
+		const e = await opened(p("before") + section(cell + p("two") + p("three"), "Cols") + p("after"))
+		const { doc } = e.session.state
+		const at = doc.child(0).nodeSize
+
+		e.session.dispatch(
+			e.session.state.tr.replaceWith(
+				at,
+				at + doc.child(1).nodeSize,
+				doc.child(2).type.create(null, e.session.state.schema.text("new"))
+			)
+		)
+
+		expect(await body(e)).toMatch(
+			/^<text:p[^>]*>before<\/text:p><text:section [^>]*><text:p[^>]*>new<\/text:p><text:p[^>]*>two<\/text:p>/u
+		)
+	})
+})

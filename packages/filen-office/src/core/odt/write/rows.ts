@@ -1,3 +1,4 @@
+import { LIKE_LIMIT, showsText } from "./cells"
 import type { UnitTree } from "./plan"
 
 // Where a table's edited rows go among its source's (Part 3 §9.1.3 table:table-row, §9.1.6 table:table-header-rows): a
@@ -22,6 +23,209 @@ export interface TableRows {
 	readonly kept: Uint8Array
 	// Whether each edited row is a header row.
 	readonly headers: readonly boolean[]
+}
+
+// Between the cells of what a row shows (RowKeys).
+export const CELL_END = "\u0001"
+
+// What tells a table's rows: all a row is (`row`), and what its cells show (`text`, "" for nothing).
+export interface RowKeys {
+	readonly count: number
+	readonly row: (index: number) => string
+	readonly text: (index: number) => string
+}
+
+export interface MovedRows {
+	readonly partners: Int32Array
+	readonly moved: Int32Array
+	// Each source row's edited one by either (-1: none).
+	readonly to: Int32Array
+	// The edited rows of neither, those that show nothing left out.
+	readonly added: readonly number[]
+}
+
+// The source rows of the rows an edit moved past others, as sorting does (-1: not one it moved), and `partners` (each
+// edited row's source row, in order; -1: none) without those it was paired with instead. One paired with a row that shows
+// something else is the row it is the same as, unless that leaves another without its partner; one with no partner is
+// one without either that shows the same. A row that shows nothing is never one that moved. Where the table has more rows
+// than before, it counts as a new row and gives up its partner to a row that is the same as that partner.
+export function movedRows(partners: Int32Array, was: RowKeys, now: RowKeys): MovedRows {
+	const moved = new Int32Array(partners.length).fill(-1)
+	// The edited row each source row is paired with, and those that show something else than their partner.
+	const holders = new Int32Array(was.count).fill(-1)
+	const loose: number[] = []
+
+	partners.forEach((source, index) => {
+		if (source >= 0) holders[source] = index
+		if (source >= 0 && (now.row(index) === was.row(source) || now.text(index) === was.text(source))) return
+		if (now.text(index) !== "") loose.push(index)
+	})
+
+	if (loose.length === 0) return { partners, moved, to: holders, added: [] }
+
+	const strays = new Set(loose)
+	const isNew = (index: number): boolean => now.count > was.count && now.text(index) === ""
+	const takers = new Int32Array(was.count).fill(-1)
+	const take = (index: number, source: number): void => {
+		moved[index] = source
+		takers[source] = index
+	}
+	const open = (index: number): boolean => (moved[index] ?? -1) < 0
+	const pair = (rows: readonly number[], sources: readonly number[], key: "row" | "text"): void => {
+		const alike = new Map<string, number[]>()
+
+		for (const source of sources) {
+			const known = alike.get(was[key](source))
+
+			if (known === undefined) alike.set(was[key](source), [source])
+			else known.push(source)
+		}
+
+		for (const known of alike.values()) known.reverse()
+
+		for (const index of rows) {
+			const source = alike.get(now[key](index))?.pop()
+
+			if (source !== undefined) take(index, source)
+		}
+	}
+	// Changed as well: the same in half its cells, and in more than in those of its partner (`even`: or in as many).
+	const pairChanged = (rows: readonly number[], sources: readonly number[], even = false): void => {
+		if (rows.length * sources.length > LIKE_LIMIT) return
+
+		for (const index of rows) {
+			const partner = partners[index] ?? -1
+			let best = -1
+			let most = partner < 0 ? 0 : sharedCells(was.text(partner), now.text(index))
+
+			for (const source of sources) {
+				const share = (takers[source] ?? -1) >= 0 ? 0 : sharedCells(was.text(source), now.text(index))
+
+				if (share >= 0.5 && (share > most || (even && best < 0 && share === most))) [best, most] = [source, share]
+			}
+
+			if (best >= 0) take(index, best)
+		}
+	}
+	const free = Array.from({ length: was.count }, (_unused, source) => source).filter(source => {
+		const holder = holders[source] ?? -1
+
+		return (holder < 0 || strays.has(holder) || isNew(holder)) && was.text(source) !== ""
+	})
+
+	pair(loose, free, "row")
+
+	if (!loose.every(open)) pairChanged(loose.filter(open), free)
+
+	// Another row is the partner of one of these: the source no row has that is as much like it, before that other gives
+	// it up.
+	const robbed = loose.filter(index => open(index) && (takers[partners[index] ?? -1] ?? -1) >= 0)
+
+	if (robbed.length > 0) {
+		const unused = free.filter(source => (holders[source] ?? -1) < 0 || !open(holders[source] ?? -1))
+
+		pairChanged(robbed, unused, true)
+	}
+
+	// The row that gives up its partner has a source of its own, else it keeps it, and so on.
+	for (const first of loose) {
+		for (let index = first; index >= 0 && !open(index);) {
+			const holder = holders[moved[index] ?? -1] ?? -1
+
+			if (holder < 0 || !open(holder) || isNew(holder)) break
+
+			takers[moved[index] ?? -1] = -1
+			moved[index] = -1
+			index = takers[partners[index] ?? -1] ?? -1
+		}
+	}
+
+	const kept = partners.map((source, index) => (open(index) && (takers[source] ?? -1) < 0 ? source : -1))
+	const used = new Set([...kept, ...moved])
+	const left = free.filter(source => !used.has(source))
+	const alone = (index: number): boolean => open(index) && (kept[index] ?? -1) < 0
+
+	pair(loose.filter(alone), left, "text")
+	pairChanged(loose.filter(alone), left)
+
+	const to = new Int32Array(was.count).fill(-1)
+
+	kept.forEach((source, index) => {
+		const from = source < 0 ? (moved[index] ?? -1) : source
+
+		if (from >= 0) to[from] = index
+	})
+
+	return { partners: kept, moved, to, added: loose.filter(alone) }
+}
+
+// Where a table's rows went, for the formulas naming them.
+export interface RowPlaces {
+	// Each source row's edited one (-1: none).
+	readonly to: readonly number[]
+	// Those of one row and of the rows from one to another (undefined: gone, or no longer together); none where all rows
+	// are where they were.
+	readonly row?: (index: number) => number | undefined
+	readonly span?: (first: number, last: number) => readonly [number, number] | undefined
+}
+
+// A row without a partner is the one after the row before it, where that has none either.
+export function rowPlaces(rows: MovedRows): RowPlaces {
+	const to = [...rows.to]
+	const from = new Int32Array(rows.partners.length).fill(-1)
+
+	to.forEach((at, source) => {
+		if (at >= 0) from[at] = source
+	})
+	to.forEach((at, source) => {
+		const before = source === 0 ? -1 : (to[source - 1] ?? -1)
+
+		if (at >= 0 || (source > 0 && before < 0) || from[before + 1] !== -1) return
+
+		to[source] = before + 1
+		from[before + 1] = source
+	})
+
+	if (to.every((at, source) => at === source)) return { to }
+
+	const added = rows.added.filter(at => from[at] === -1)
+
+	return {
+		to,
+		row: index => to[index],
+		span: (first, last) => {
+			const kept = to.slice(first, last + 1).filter(at => at >= 0)
+
+			if (last >= to.length || kept.length === 0) return undefined
+
+			const low = kept.reduce((least, at) => Math.min(least, at))
+			const high = kept.reduce((most, at) => Math.max(most, at))
+
+			// One missing may be a new row, which matters where it may have been past the others.
+			if (kept.length <= last - first && (low !== to[first] || high !== to[last]) && added.some(at => at < low || at > high))
+				return undefined
+
+			// No other row of the source among them.
+			for (let at = low; at <= high; at++) {
+				const source = from[at] ?? -1
+
+				if (source >= 0 && (source < first || source > last)) return undefined
+			}
+
+			return [low, high]
+		}
+	}
+}
+
+// How many of two rows' cells show the same in the same place, of those that show anything.
+function sharedCells(was: string, now: string): number {
+	const cells = was.split(CELL_END)
+	const others = now.split(CELL_END)
+	const shown = cells.filter((cell, k) => showsText(cell) || showsText(others[k] ?? ""))
+
+	return cells.length === others.length && shown.length > 0
+		? cells.filter((cell, k) => cell === others[k] && showsText(cell)).length / shown.length
+		: 0
 }
 
 const ROW_ELEMENTS: ReadonlySet<string> = new Set(["table-header-rows", "table-rows", "table-row-group"])

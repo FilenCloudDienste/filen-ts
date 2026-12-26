@@ -133,10 +133,15 @@ export function parseColor(r: PropsReader, node: number): ColorProps | undefined
 export function parseBorder(r: PropsReader, node: number): BorderProps {
 	const out: Mutable<BorderProps> = { style: r.string(node, "val") ?? "none" }
 	const color = parseColorOf(r, node)
-	const size = r.measure(node, "sz", EIGHTHS)
-	// A fraction is kept: an ODT translation carries its padding to the twip (whole points are all ST_PointMeasure holds).
-	const fraction = r.number(node, "space")
-	const space = fraction !== undefined && !Number.isInteger(fraction) ? fraction : r.measure(node, "space", 1)
+	// A fraction is kept: an ODT translation carries its padding to the twip and a third of a double line's width (whole
+	// points and eighths are all ST_PointMeasure and ST_EighthPointMeasure hold).
+	const measured = (local: string, perPoint: number): number | undefined => {
+		const plain = r.number(node, local)
+
+		return plain !== undefined && !Number.isInteger(plain) ? plain : r.measure(node, local, perPoint)
+	}
+	const size = measured("sz", EIGHTHS)
+	const space = measured("space", 1)
 	const shadow = r.optionalOnOff(node, "shadow")
 	const frame = r.optionalOnOff(node, "frame")
 

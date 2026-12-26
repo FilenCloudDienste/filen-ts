@@ -360,7 +360,7 @@ function untranslated(attributes: Attributes, position: string | undefined): boo
 
 interface BorderLine {
 	readonly style: string
-	// Eighths of a point, as w:sz holds it.
+	// Eighths of a point, as w:sz holds it: a double line's is each of its lines' and the gap's.
 	readonly size: number
 	readonly color: string
 }
@@ -433,7 +433,10 @@ function borderLine(value: string, lineWidths: string | undefined): BorderLine |
 		total = Math.max(total, 2.25)
 	}
 
-	return { style: value_, size: Math.max(2, Math.min(96, eighths(total))), color: hex }
+	const size = Math.max(2, Math.min(96, eighths(total)))
+
+	// The fraction tells lines of nearly one width apart (write/inverse.ts); a converted .docx rounds it, as it does w:space.
+	return { style: value_, size: value_ === "double" ? Math.round((size / 3) * 10_000) / 10_000 : size, color: hex }
 }
 
 // What a border reads as: its line's style, size and colour (undefined: none).

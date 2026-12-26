@@ -37,6 +37,7 @@ import {
 	XmlError,
 	assertWellFormed,
 	assertWellFormedSliced,
+	decodeCharacterData,
 	decodeUtf8,
 	encodeUtf8,
 	escapeText,
@@ -44,6 +45,7 @@ import {
 	transcodeUtf16,
 	type XmlDocument
 } from "../xml/index"
+import { concatBytes, indexOfBytes } from "../xml/bytes"
 import { paragraph } from "./flow"
 import { hyphenationSettings } from "./hyphenation"
 import { NOTE_RESTARTS, NUMBER_FORMATS } from "./numberFormats"
@@ -466,6 +468,7 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 	let scanner: BodyScanner | undefined
 	// Body batches taken so far.
 	let taken = 0
+	let streamedEnds: ReadonlySet<string> | undefined
 	const body = new BodyFlow()
 	const origins: OdtOrigin[] = []
 	let originsExact = true
@@ -522,6 +525,16 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 
 				if (names.marks) translator.tocMarks = true
 				else if (names.index) translator.tocMarks = whole ? false : await streamHoldsTocMarks(odf.archive, content, clock)
+			}
+
+			// Whether a named annotation marks a range depends on its end, which may be in a later batch.
+			if (streamedEnds === undefined) {
+				const { named, ended } = translator.annotationsHeld()
+
+				if (!whole && [...named].some(name => !ended.has(name)))
+					streamedEnds = await streamAnnotationEnds(odf.archive, content, clock)
+
+				translator.annotationEnds = streamedEnds ?? ended
 			}
 
 			const last = batch.blocks.at(-1)
@@ -694,6 +707,7 @@ async function translate(odf: OdfPackage, options: OdtTranslateOptions): Promise
 const BODY = encodeUtf8("body")
 
 const TOC_MARK = "toc-mark"
+const ANNOTATION_END = encodeUtf8("annotation-end")
 const LT = 0x3c
 const COLON = 0x3a
 
@@ -733,6 +747,43 @@ async function streamHoldsTocMarks(archive: ZipArchive, entry: ZipEntry, clock: 
 	}
 
 	return false
+}
+
+// The office:names of the office:annotation-ends anywhere in a stream, found by their bytes. A find in a comment keeps
+// an annotation of that name a range, which loses nothing.
+async function streamAnnotationEnds(archive: ZipArchive, entry: ZipEntry, clock: SliceClock | undefined): Promise<Set<string>> {
+	const names = new Set<string>()
+	let held: Uint8Array = new Uint8Array(0)
+
+	for await (const chunk of archive.stream(entry, clock)) {
+		const bytes = held.length === 0 ? chunk : concatBytes([held, chunk])
+		let from = Math.max(0, bytes.length - ANNOTATION_END.length + 1)
+
+		for (let at = indexOfBytes(bytes, ANNOTATION_END, 0); at >= 0;) {
+			// The tag ends before the next "<", which no attribute value holds.
+			const next = bytes.indexOf(LT, at)
+
+			if (next < 0) {
+				from = at
+
+				break
+			}
+
+			const name = /\s(?:[^\s=:]+:)?name\s*=\s*(["'])([\s\S]*?)\1/u.exec(decodeUtf8(bytes.subarray(at, next)))?.[2]
+
+			if (name !== undefined) {
+				const value = encodeUtf8(name)
+
+				names.add(decodeCharacterData(value, 0, value.length, true))
+			}
+
+			at = indexOfBytes(bytes, ANNOTATION_END, next)
+		}
+
+		held = bytes.slice(from)
+	}
+
+	return names
 }
 
 function indexOfBody(bytes: Uint8Array, from: number): number {
@@ -976,9 +1027,15 @@ function assemble(
 	)
 
 	const annotationNames = new Map<string, string>()
+	const annotationsAnswered = new Set<string>()
+	const parents = new Set(translator.annotations.map(annotation => annotation.parent))
 
-	translator.annotations.forEach((annotation, id) => {
-		if (annotation.name !== undefined) annotationNames.set(String(id), annotation.name)
+	translator.annotations.forEach(({ name }, id) => {
+		if (name === undefined) return
+
+		annotationNames.set(String(id), name)
+
+		if (parents.has(name)) annotationsAnswered.add(String(id))
 	})
 
 	if (odf.facts.macros) translator.lossyCounts.set("macros", 1)
@@ -988,6 +1045,7 @@ function assemble(
 		origins,
 		originsExact,
 		...(annotationNames.size === 0 ? {} : { annotationNames }),
+		...(annotationsAnswered.size === 0 ? {} : { annotationsAnswered }),
 		...(translator.noteIds.size === 0 ? {} : { noteIds: translator.noteIds }),
 		facts: odf.facts,
 		lossy: translator.lossyCounts,

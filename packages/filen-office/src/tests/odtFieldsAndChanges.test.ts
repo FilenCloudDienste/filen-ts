@@ -122,15 +122,25 @@ describe("ODT comment ranges", () => {
 		expect(second).toMatch(/two<\/w:t><\/w:r><w:commentRangeEnd w:id="0"\/><w:r><w:commentReference w:id="0"\/><\/w:r>.*after/u)
 	})
 
-	it("ends a range left open at the end of its story, and one of the body at the body's end", async () => {
+	it("ends a range at the end of its story where its end is in another", async () => {
+		const xml = await documentXml({
+			body:
+				'<table:table><table:table-column/><table:table-row><table:table-cell><text:p>a<office:annotation office:name="cell"><text:p>c</text:p></office:annotation>b</text:p><text:p>c2</text:p></table:table-cell></table:table-row></table:table>' +
+				'<text:p>x<office:annotation-end office:name="cell"/>y</text:p>'
+		})
+
+		expect(xml).toMatch(/c2<\/w:t><\/w:r><w:commentRangeEnd w:id="0"\/>.*<\/w:tc>/u)
+	})
+
+	it("reads a named comment with no end as a point, as LibreOffice writes one", async () => {
 		const xml = await documentXml({
 			body:
 				'<table:table><table:table-column/><table:table-row><table:table-cell><text:p>a<office:annotation office:name="cell"><text:p>c</text:p></office:annotation>b</text:p><text:p>c2</text:p></table:table-cell></table:table-row></table:table>' +
 				'<text:p>x<office:annotation office:name="body"><text:p>d</text:p></office:annotation>y</text:p><text:p>last</text:p>'
 		})
 
-		expect(xml).toMatch(/c2<\/w:t><\/w:r><w:commentRangeEnd w:id="0"\/>.*<\/w:tc>/u)
-		expect(xml).toMatch(/last<\/w:t><\/w:r><w:commentRangeEnd w:id="1"\/><w:r><w:commentReference w:id="1"\/><\/w:r><\/w:p>/u)
+		expect(xml).toMatch(/>a<\/w:t><\/w:r><w:commentRangeStart w:id="0"\/><w:commentRangeEnd w:id="0"\/>/u)
+		expect(xml).toMatch(/>x<\/w:t><\/w:r><w:commentRangeStart w:id="1"\/><w:commentRangeEnd w:id="1"\/>/u)
 	})
 })
 

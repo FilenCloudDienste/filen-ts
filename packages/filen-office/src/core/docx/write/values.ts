@@ -95,7 +95,7 @@ export function indent(value: IndentAttrs | null): void {
 const BORDER_SIDES = ["top", "start", "bottom", "end", "between", "bar"] as const
 
 // CT_PBdr: each side a CT_Border (ST_Border style, eighths of a point, points of space, a colour). Size and space
-// are unsigned and the space 0-31 whole points, though a source may hold any number and an ODT translation fractions.
+// are unsigned whole numbers, the space 0-31, though a source may hold any number and an ODT translation fractions.
 export function paragraphBorders(value: ParagraphBordersProps | null): void {
 	if (value === null) return
 
@@ -105,7 +105,7 @@ export function paragraphBorders(value: ParagraphBordersProps | null): void {
 		if (border === undefined) continue
 
 		name(`w:pBdr ${side}`, border.style)
-		optionalInteger(`w:pBdr ${side} sz`, border.size)
+		if (border.size !== undefined && !Number.isFinite(border.size)) invalid(`w:pBdr ${side} sz`, border.size)
 		if (border.space !== undefined && !Number.isFinite(border.space)) invalid(`w:pBdr ${side} space`, border.space)
 
 		color(

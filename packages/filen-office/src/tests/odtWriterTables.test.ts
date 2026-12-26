@@ -6,6 +6,7 @@ import { decodeUtf8 } from "@filen/office/core/xml"
 import { splitParagraph } from "../core/docx/paged/index"
 import { translateOdt } from "../core/odt/index"
 import { likeness, pairLike, shiftedFormula } from "../core/odt/write/cells"
+import { movedRows, rowPlaces } from "../core/odt/write/rows"
 import { odtBytes } from "./odtFixtures"
 import { editOdt, enterStory, paragraphAt, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
 
@@ -1103,5 +1104,218 @@ describe("pairing rows and moving references", () => {
 		expect(shiftedFormula("ooow:<A1.1.2>", "T", right)).toBeUndefined()
 		expect(shiftedFormula("ooow:<A1:AB3>", "T", undefined, row => row + 1)).toBe("ooow:<A2:AB4>")
 		expect(shiftedFormula("ooow:<A1:B3>", "T", undefined, row => (row === 2 ? -1 : row))).toBeUndefined()
+	})
+})
+
+describe("rows an edit moves past others", () => {
+	// Cells the editor shows alike: a picture behind one, a line across another.
+	const LOOKS =
+		'<style:style style:name="Image" style:family="table-cell"><style:table-cell-properties><style:background-image xlink:href="Pictures/a.png" xlink:type="simple"/></style:table-cell-properties></style:style>' +
+		'<style:style style:name="Plain" style:family="table-cell"><style:table-cell-properties/></style:style>' +
+		'<style:style style:name="Across" style:family="table-cell"><style:table-cell-properties style:diagonal-bl-tr="0.5pt solid #000000"/></style:style>'
+	const looks = (style: string, ...texts: string[]): string =>
+		`<table:table-row>${texts.map(text => `<table:table-cell table:style-name="${style}" office:value-type="string"><text:p>${text}</text:p></table:table-cell>`).join("")}</table:table-row>`
+	const rows = (inner: string): string =>
+		`<table:table table:name="T"><table:table-column table:number-columns-repeated="2"/>${inner}</table:table><text:p>end</text:p>`
+	const SORT = { type: "table.sort", column: 0, kind: "text", descending: true, header: false }
+	// Each cell's style and text, in order.
+	const cells = (xml: string): string[] =>
+		[...xml.matchAll(/<table:table-cell table:style-name="([^"]*)"[^>]*>(?:<text:p[^>]*>)?([^<]*)/gu)].map(
+			match => `${match[1] ?? ""} ${match[2] ?? ""}`
+		)
+
+	it("keep what their cells look like that the editor does not show", async () => {
+		const { xml } = await save(
+			rows(looks("Image", "a", "1") + looks("Plain", "b", "2") + looks("Across", "c", "3")),
+			LOOKS,
+			command(0, SORT)
+		)
+
+		expect(cells(xml)).toEqual(["Across c", "Across 3", "Plain b", "Plain 2", "Image a", "Image 1"])
+	})
+	it("keep it where one stands in the place of another", async () => {
+		const { xml } = await save(
+			rows(looks("Image", "b", "1") + looks("Plain", "a", "2") + looks("Across", "d", "3") + looks("Plain", "c", "4")),
+			LOOKS,
+			command(0, { ...SORT, descending: false })
+		)
+
+		expect(cells(xml)).toEqual(["Plain a", "Plain 2", "Image b", "Image 1", "Plain c", "Plain 4", "Across d", "Across 3"])
+	})
+	it("keep it below a header row, one of them typed into", async () => {
+		const { xml } = await save(
+			rows(
+				`<table:table-header-rows>${looks("Across", "z", "Nr")}</table:table-header-rows>` +
+					looks("Image", "a", "1") +
+					looks("Plain", "b", "2") +
+					looks("Across", "c", "3")
+			),
+			LOOKS,
+			type(3, 1, "9"),
+			command(0, { ...SORT, header: true })
+		)
+
+		expect(cells(xml)).toEqual(["Across z", "Across Nr", "Across c", "Across 3", "Plain b", "Plain 2", "Image a", "Image 19"])
+	})
+	it("keep it moved by hand, and the values of their cells", async () => {
+		const { xml } = await save(
+			rows(looks("Image", "a", "1") + looks("Plain", "b", "2") + row("c", number("3"))),
+			LOOKS + NUMBERS,
+			e => {
+				const { doc } = e.session.state
+				const table = doc.child(0)
+
+				e.session.dispatch(e.session.state.tr.replaceWith(1, table.nodeSize - 1, [table.child(2), table.child(1), table.child(0)]))
+			}
+		)
+
+		expect(cells(xml).slice(-4)).toEqual(["Plain b", "Plain 2", "Image a", "Image 1"])
+		expect(tagOf(xml, "3")).toContain('office:value-type="float" office:value="3"')
+	})
+
+	const keys = (...texts: string[]) => ({ count: texts.length, row: (k: number) => texts[k] ?? "", text: (k: number) => texts[k] ?? "" })
+	const told = (partners: number[], was: string[], now: string[]): [number[], number[]] => {
+		const found = movedRows(Int32Array.from(partners), keys(...was), keys(...now))
+
+		return [[...found.partners], [...found.moved]]
+	}
+
+	it("are told by what they show, those retyped where they stand left there", () => {
+		// In order only `b` and `d` keep a partner of their own, and `a` has that of `c`.
+		expect(told([1, 2, 3, -1], ["a", "b", "c", "d"], ["b", "a", "d", "c"])).toEqual([
+			[1, -1, 3, -1],
+			[-1, 0, -1, 2]
+		])
+		expect(told([-1, 1], ["a", "b"], ["a", "x"])).toEqual([
+			[-1, 1],
+			[0, -1]
+		])
+		// Changed as well: the same in half its cells.
+		expect(told([1, -1], ["a\u00011", "b\u00012"], ["b\u00012", "a\u00019"])).toEqual([
+			[1, -1],
+			[-1, 0]
+		])
+		// `x` was `a`: `a` below it is a copy.
+		expect(told([0, 1, 2], ["a", "b", "c"], ["x", "b", "a"])).toEqual([
+			[0, 1, 2],
+			[-1, -1, -1]
+		])
+		// One typed into is as much like either: it leaves the row the other is to that one.
+		expect(told([-1, 0, 1], ["b\u00011", "b\u00012"], ["a\u00010", "b\u00012x", "b\u00011"])).toEqual([
+			[-1, -1, -1],
+			[-1, 1, 0]
+		])
+		expect(told([-1, 1], ["b\u00012", "b\u00011"], ["b\u00011", "b\u00012x"])).toEqual([
+			[-1, -1],
+			[1, 0]
+		])
+		// A new row that shows nothing is none of them.
+		expect(told([0, 1, 2], ["a", "b"], ["b", "", "a"])).toEqual([
+			[-1, -1, -1],
+			[1, -1, 0]
+		])
+		// One that shows nothing is any.
+		expect(told([-1, 0], ["", "b"], ["", "b"])).toEqual([
+			[-1, -1],
+			[-1, 1]
+		])
+	})
+
+	// Each row's texts, a cell's formula after its text.
+	const formulas = (xml: string): string[] =>
+		[...xml.matchAll(/<table:table-row.*?<\/table:table-row>/gsu)].map(([found]) =>
+			[...found.matchAll(/<table:table-cell((?:[^>"]|"[^"]*")*?)(?:\/>|>(.*?)<\/table:table-cell>)/gsu)]
+				.map(([, attributes = "", inner = ""]) => {
+					const formula = /table:formula="ooow:([^"]*)"/u.exec(attributes)?.[1]
+
+					return `${inner.replace(/<[^>]*>/gu, "")}${formula === undefined ? "" : ` ${formula.replaceAll("&lt;", "<").replaceAll("&gt;", ">")}`}`
+				})
+				.join(" | ")
+		)
+	const computed = (value: string, formula: string): string =>
+		`<table:table-cell table:formula="ooow:${formula.replaceAll("<", "&lt;").replaceAll(">", "&gt;")}" office:value-type="float" office:value="${value}"><text:p>${value}</text:p></table:table-cell>`
+	const plain = (value: string): string =>
+		`<table:table-cell office:value-type="float" office:value="${value}"><text:p>${value}</text:p></table:table-cell>`
+	const name = (text: string): string => `<table:table-cell office:value-type="string"><text:p>${text}</text:p></table:table-cell>`
+	const hours = (...names: [string, number][]): string =>
+		names
+			.map(
+				([text, count], k) =>
+					`<table:table-row>${name(text)}${plain(`${count}`)}${computed(`${count * 20}`, `<B${k + 1}>*20`)}</table:table-row>`
+			)
+			.join("")
+	const three = (inner: string): string =>
+		`<table:table table:name="T"><table:table-column table:number-columns-repeated="3"/>${inner}</table:table><text:p>end</text:p>`
+	const order =
+		(...at: number[]) =>
+		(e: Parameters<Parameters<typeof save>[2]>[0]): void => {
+			const table = e.session.state.doc.child(0)
+
+			e.session.dispatch(
+				e.session.state.tr.replaceWith(
+					1,
+					table.nodeSize - 1,
+					at.map(k => table.child(k))
+				)
+			)
+		}
+
+	it("take their formulas along, equal numbers among them", async () => {
+		const { xml } = await save(
+			three(hours(["Hugo", 7], ["Ben", 8], ["Anna", 6], ["Emil", 8], ["Cleo", 6])),
+			"",
+			command(0, { ...SORT, descending: false })
+		)
+
+		expect(formulas(xml)).toEqual([
+			"Anna | 6 | 120 <B1>*20",
+			"Ben | 8 | 160 <B2>*20",
+			"Cleo | 6 | 120 <B3>*20",
+			"Emil | 8 | 160 <B4>*20",
+			"Hugo | 7 | 140 <B5>*20"
+		])
+	})
+	it("take them along where a column came too", async () => {
+		const { xml } = await save(
+			three(hours(["Ben", 8], ["Anna", 6], ["Cleo", 6])),
+			"",
+			command(0, { type: "table.column.insertRight" }),
+			command(0, { ...SORT, descending: false })
+		)
+
+		expect(formulas(xml)).toEqual(["Anna |  | 6 | 120 <C1>*20", "Ben |  | 8 | 160 <C2>*20", "Cleo |  | 6 | 120 <C3>*20"])
+	})
+	it("leave a sum the rows it adds, or its value where they no longer stand together", async () => {
+		const body = three(
+			`${hours(["Hugo", 6], ["Finn", 7], ["Cleo", 8], ["Dora", 6])}<table:table-row>${name("Total")}${computed("27", "sum <B1:B4>")}${computed("13", "sum <B2:B1>")}</table:table-row>`
+		)
+		const total = async (...at: number[]): Promise<string | undefined> =>
+			formulas((await save(body, "", order(...at))).xml).find(text => text.startsWith("Total"))
+
+		expect(await total(2, 3, 1, 0, 4)).toBe("Total | 27 sum <B1:B4> | 13 sum <B4:B3>")
+		expect(await total(4, 2, 0, 3, 1)).toBe("Total | 27 sum <B2:B5> | 13")
+		// The last one gone.
+		expect(await total(2, 0, 1, 4)).toBe("Total | 27 sum <B1:B3> | 13 sum <B3:B2>")
+		expect(await total(2, 3, 1, 4, 0)).toBe("Total | 27 | 13")
+	})
+	it("are found by the formulas naming them", () => {
+		const places = (to: number[], count: number, added: number[] = []) =>
+			rowPlaces({ partners: new Int32Array(count), moved: new Int32Array(count), to: Int32Array.from(to), added })
+		const span = (to: number[], count: number, added?: number[]) => places(to, count, added).span?.(0, 2)
+
+		expect(places([0, 1, 2], 4)).toEqual({ to: [0, 1, 2] })
+		// Rows between others: more, fewer.
+		expect(span([0, 2, 3], 4, [1])).toEqual([0, 3])
+		expect(span([0, -1, 1], 2)).toEqual([0, 1])
+		// One without a partner after the one before it.
+		expect(places([1, -1, 3], 4, [2]).to).toEqual([1, 2, 3])
+		// Moved among themselves, then apart from each other.
+		expect(span([3, 1, 2, 0], 4)).toEqual([1, 3])
+		expect(span([2, 0, 3, 1], 4)).toBeUndefined()
+		// The missing one may be the new one outside, not one between.
+		expect(span([3, -1, 2], 4, [0])).toBeUndefined()
+		expect(span([3, -1, 1], 4, [2])).toEqual([1, 3])
+		expect(span([-1, -1, -1], 0)).toBeUndefined()
+		expect(places([1, 0], 2).span?.(0, 2)).toBeUndefined()
 	})
 })

@@ -312,9 +312,14 @@ function rewrite(walk: Walk, node: number, around: Change): string | undefined {
 		if (REVISIONS.has(local) && document.attribute(node, "w:id") !== undefined) changes.set("w:id", String(state.nextRevision++))
 
 		if (BORDER_SIDES.has(local)) {
-			const space = document.attribute(node, "w:space")
+			for (const [name, least] of [
+				["w:space", 0],
+				["w:sz", 2]
+			] as const) {
+				const value = document.attribute(node, name)
 
-			if (space !== undefined && /^\d+\.\d+$/u.test(space)) changes.set("w:space", String(Math.round(Number(space))))
+				if (value !== undefined && /^\d+\.\d+$/u.test(value)) changes.set(name, String(Math.max(least, Math.round(Number(value)))))
+			}
 
 			const line = document.attribute(node, "w:val")
 			const parent = document.parent(node)

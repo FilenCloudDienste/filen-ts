@@ -94,12 +94,14 @@ export function cellText(document: XmlDocument, cell: number): string {
 
 // A cell reference in a Writer formula (<A1>, <A1:B2>, <Table1.A1>), its columns and rows moved to where `column` and
 // `row` say (undefined: they stay); the formula undefined where one is gone (none, or -1) or cannot be read. References
-// into another table than `table` are its own.
+// into another table than `table` are its own. `span`: where the rows from one to another are now (undefined: between where
+// those two are).
 export function shiftedFormula(
 	formula: string,
 	table: string | undefined,
 	column: ((index: number) => number | undefined) | undefined,
-	row?: (index: number) => number | undefined
+	row?: (index: number) => number | undefined,
+	span?: (first: number, last: number) => readonly [number, number] | undefined
 ): string | undefined {
 	let lost = false
 	const letter = (name: string): string => {
@@ -119,6 +121,17 @@ export function shiftedFormula(
 
 		return row === undefined ? name : String((moved ?? 0) + 1)
 	}
+	const numbers = (from: string, to: string): readonly string[] => {
+		if (span === undefined) return [number(from), number(to)]
+
+		const first = Number(from) - 1
+		const last = Number(to) - 1
+		const rows = span(Math.min(first, last), Math.max(first, last)) ?? []
+
+		if (rows.length === 0) lost = true
+
+		return (first <= last ? rows : rows.toReversed()).map(at => String(at + 1))
+	}
 	const out = formula.replace(/<([^<>]*)>/gu, (whole, inner: string) => {
 		const match = /^(?:(.*)\.)?([A-Za-z]+)(\d+)(?::([A-Za-z]+)(\d+))?$/u.exec(inner)
 
@@ -132,7 +145,9 @@ export function shiftedFormula(
 
 		if (name !== undefined && name !== table) return whole
 
-		return `<${name === undefined ? "" : `${name}.`}${letter(from)}${number(fromRow)}${to === undefined ? "" : `:${letter(to)}${number(toRow)}`}>`
+		const [first, last] = to === undefined ? [number(fromRow)] : numbers(fromRow, toRow)
+
+		return `<${name === undefined ? "" : `${name}.`}${letter(from)}${first}${to === undefined ? "" : `:${letter(to)}${last}`}>`
 	})
 
 	return lost ? undefined : out

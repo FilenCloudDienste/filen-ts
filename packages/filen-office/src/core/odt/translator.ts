@@ -336,6 +336,12 @@ class Runs {
 		else if (markup === "</w:hyperlink>" || markup === "</w:fldSimple>") this.wrappers--
 	}
 
+	// The runs a frame or shape in a paragraph is read as: in a tracked insertion, inserted with its text (as LibreOffice
+	// records a picture put in).
+	addFrame(markup: string): void {
+		this.addRaw(markup === "" ? "" : this.wrap(markup))
+	}
+
 	// Wrappers open where the walk is (a hyperlink, a simple field around text): no paragraph ends inside one.
 	private wrappers = 0
 
@@ -678,6 +684,10 @@ export class Translator implements PropsSink {
 	// whole of content.xml before an index of it is translated (translate.ts), as batches each hold only part of it.
 	// Unsettled, an index is kept as the entries it shows, which loses none.
 	tocMarks: boolean | undefined = undefined
+	// The names of the office:annotation-ends of content.xml, settled as tocMarks is before a batch with a named
+	// annotation is translated; those of styles.xml.
+	annotationEnds: ReadonlySet<string> | undefined = undefined
+	private regionEnds: ReadonlySet<string> | undefined = undefined
 
 	// An index as a TOC field: its entries paragraphs only, at least one; undefined for one kept as the entries it shows.
 	private indexField(node: number): { readonly first: number; readonly last: number; readonly instruction: string } | undefined {
@@ -754,6 +764,37 @@ export class Translator implements PropsSink {
 		}
 
 		return { index, marks }
+	}
+
+	// The names annotations and office:annotation-ends have in the document held now.
+	annotationsHeld(): { readonly named: ReadonlySet<string>; readonly ended: ReadonlySet<string> } {
+		const document = this.document
+		const named = new Set<string>()
+		const ended = new Set<string>()
+
+		for (let node = 0; node < document.count; node++) {
+			if (document.kind(node) !== NodeKind.Element) continue
+
+			const local = document.localName(node)
+
+			if (local !== "annotation" && local !== "annotation-end") continue
+
+			const name = this.name(node)
+			const own = this.attributes(node).get("office:name")
+
+			if (own !== undefined && name === "office:annotation") named.add(own)
+			else if (own !== undefined && name === "office:annotation-end") ended.add(own)
+		}
+
+		return { named, ended }
+	}
+
+	// Whether a named annotation marks a range: with no office:annotation-end of its name it marks a point, as LibreOffice
+	// writes and reads one.
+	private marksRange(name: string): boolean {
+		if (this.scope !== "styles") return this.annotationEnds?.has(name) ?? true
+
+		return (this.regionEnds ??= this.annotationsHeld().ended).has(name)
 	}
 
 	// One block element, its translation added to `flow`.
@@ -1511,7 +1552,10 @@ export class Translator implements PropsSink {
 					const instruction = `${name === "text:page-number" ? "PAGE" : "NUMPAGES"}${format === undefined ? "" : ` \\* ${format}`}${other ? ` ${otherPageSwitch(select, adjust)}` : ""}`
 
 					runs.addRaw(`<w:fldSimple w:instr=" ${instruction} ">`)
-					runs.addRun(`<w:t>${escText(saved || "1")}</w:t>`, rPr())
+					runs.addRun(
+						this.deleting ? `<w:delText>${escText(saved || "1")}</w:delText>` : `<w:t>${escText(saved || "1")}</w:t>`,
+						rPr()
+					)
 					runs.addRaw("</w:fldSimple>")
 					break
 				}
@@ -1581,7 +1625,7 @@ export class Translator implements PropsSink {
 				case "draw:caption":
 				case "draw:measure":
 				case "dr3d:scene":
-					runs.addRaw(this.frames.translate(child, "paragraph"))
+					runs.addFrame(this.frames.translate(child, "paragraph"))
 
 					// A frame anchored as a character is one: a space after it shows (Part 3 §6.1.2).
 					if (this.attributes(child).get("text:anchor-type") === "as-char") state.trimLeading = false
@@ -1594,7 +1638,7 @@ export class Translator implements PropsSink {
 						break
 					}
 
-					runs.addRaw(this.frames.translate(child, "paragraph"))
+					runs.addFrame(this.frames.translate(child, "paragraph"))
 
 					if (this.attributes(child).get("text:anchor-type") === "as-char") state.trimLeading = false
 
@@ -1803,7 +1847,7 @@ export class Translator implements PropsSink {
 		// A point comment, or the start of a range office:annotation-end closes (or the end of the story).
 		runs.addMarker(`<w:commentRangeStart w:id="${id}"/>`)
 
-		if (name !== undefined) this.openAnnotations.set(name, id)
+		if (name !== undefined && this.marksRange(name)) this.openAnnotations.set(name, id)
 		else this.closeAnnotation(id, runs)
 	}
 

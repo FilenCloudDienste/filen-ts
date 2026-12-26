@@ -130,6 +130,9 @@ export interface OdtTranslation {
 	readonly carriers?: ReadonlySet<number>
 	// The office:name of each named annotation, by the w:id of the comment it became.
 	readonly annotationNames?: ReadonlyMap<string, string>
+	// The w:ids of the comments whose name another gives as the one it answers (loext:parent-name), in the midst of a
+	// thread too: the translation has every reply answer the thread's first.
+	readonly annotationsAnswered?: ReadonlySet<string>
 	// The text:id of each note that has one, by its kind and the w:id it became ("footnote:1", "endnote:1").
 	readonly noteIds?: ReadonlyMap<string, string>
 }
