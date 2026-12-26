@@ -408,6 +408,7 @@ export {
 	effectPreset,
 	effectTimingOp,
 	moveEffectOp,
+	playedDuration,
 	presetsOf,
 	removeEffectsOp,
 	replaceEffectOp,

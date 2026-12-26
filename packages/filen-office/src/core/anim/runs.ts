@@ -80,6 +80,110 @@ export function paragraphElements(text: string): ParagraphElements {
 	return { letters: Int32Array.from(offsets), wordStart: Uint8Array.from(starts) }
 }
 
+// How many letters or words of its text a target plays a build on, one after another (0: it has none).
+export type ElementCount = (target: AnimTarget, unit: IterateUnit) => number
+
+// Whether a target's paragraph and charRg ranges cover a piece of its text.
+function covers(target: AnimTarget & { readonly kind: "text" | "shape" }, paragraph: number, start: number, end: number): boolean {
+	if (target.kind === "shape") return true
+
+	return target.unit === "para" ? paragraph >= target.start && paragraph <= target.end : start >= target.start && end <= target.end
+}
+
+// A body's paragraphs as the counts need them, each split the first time a target reaches it.
+interface SplitBody {
+	readonly body: TextBody
+	readonly paragraphs: (ParagraphElements & { readonly words: number })[]
+	starts?: Int32Array
+}
+
+function splitParagraph(split: SplitBody, p: number): SplitBody["paragraphs"][number] | undefined {
+	const known = split.paragraphs[p]
+	const paragraph = split.body.paragraphs[p]
+
+	if (known !== undefined || paragraph === undefined) return known
+
+	const elements = paragraphElements(paragraphText(paragraph))
+	let words = 0
+
+	for (const start of elements.wordStart) words += start
+
+	return (split.paragraphs[p] = { ...elements, words })
+}
+
+// The elements of the bodies `bodyOf` answers.
+export function textElements(bodyOf: (shape: number) => TextBody | undefined): ElementCount {
+	const bodies = new Map<number, SplitBody>()
+
+	return (target, unit) => {
+		if (target.kind !== "shape" && target.kind !== "text") return 0
+
+		let split = bodies.get(target.shape)
+
+		if (split === undefined) {
+			const body = bodyOf(target.shape)
+
+			if (body === undefined) return 0
+
+			split = { body, paragraphs: [] }
+			bodies.set(target.shape, split)
+		}
+
+		const paragraphs = split.body.paragraphs
+		let count = 0
+
+		if (target.kind === "text" && target.unit === "char") {
+			const starts = (split.starts ??= paragraphStarts(split.body))
+
+			for (let p = 0; p < paragraphs.length; p++) {
+				const start = starts[p] ?? 0
+
+				if (start > target.end) break
+				if ((starts[p + 1] ?? 0) <= target.start) continue
+
+				const { letters, wordStart } = splitParagraph(split, p) ?? { letters: [], wordStart: [] }
+
+				for (let k = 0; k < wordStart.length; k++) {
+					if (unit === "wd" && wordStart[k] !== 1) continue
+					if (covers(target, p, start + (letters[k] ?? 0), start + (letters[k + 1] ?? 0) - 1)) count++
+				}
+			}
+
+			return count
+		}
+
+		const last = target.kind === "shape" ? paragraphs.length - 1 : Math.min(paragraphs.length - 1, target.end)
+
+		for (let p = target.kind === "shape" ? 0 : Math.max(0, target.start); p <= last; p++) {
+			const elements = splitParagraph(split, p)
+
+			count += (unit === "wd" ? elements?.words : elements?.wordStart.length) ?? 0
+		}
+
+		return count
+	}
+}
+
+// The elements a show's run layers hold.
+export function layerElements(layers: LayerIndex | undefined): ElementCount {
+	return (target, unit) => {
+		if (layers === undefined || (target.kind !== "shape" && target.kind !== "text")) return 0
+
+		const field = unit === "wd" ? RunInt.WORDS : RunInt.LETTERS
+		let count = 0
+
+		layers.shapes.forEach((shape, layer) => {
+			const paragraph = layers.runs?.[layer * RUN_INTS + RunInt.PARAGRAPH] ?? -1
+			const range = layers.ranges?.[layer]
+
+			if (shape === target.shape && paragraph >= 0 && range !== undefined && covers(target, paragraph, range.start, range.end))
+				count += layers.runs?.[layer * RUN_INTS + field] ?? 0
+		})
+
+		return count
+	}
+}
+
 // The effective iterate of each behaviour (its own or its nearest container's), "el" and none skipped.
 export function forEachIterated(
 	timing: TimingTree | undefined,

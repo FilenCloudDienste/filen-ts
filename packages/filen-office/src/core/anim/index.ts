@@ -46,6 +46,7 @@ export {
 	type TransitionFrame
 } from "./transitions"
 export { parseMotionPath, pointAt, type MotionPath } from "./motion"
+export { layerElements, type ElementCount } from "./runs"
 export {
 	durationOf,
 	ecmaFallback,

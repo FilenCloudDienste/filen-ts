@@ -1,6 +1,8 @@
 import { appendAll } from "../../../arrays"
 import { bookmarkCondition, isBookmarkCondition } from "../../media"
+import { isMediaBehavior } from "../../attributes"
 import type { CommonTimeNode, TimeCondition, TimeNode, TimeNodeType, TimingTree } from "../../model"
+import type { ElementCount, IterateUnit } from "../../runs"
 
 // A slide's effects as authoring sees them: the main sequence and each trigger's interactive sequence as flat lists of
 // effects, each with how it starts (on click, with the previous, after the previous), read from and written back to
@@ -199,9 +201,50 @@ function scalar(value: number | "indefinite" | undefined): number {
 	return typeof value === "number" && Number.isFinite(value) ? value : 0
 }
 
+// A by-letter or by-word build (§19.5.49 iterate) and the time between its elements (ms).
+interface Iterated {
+	readonly unit: IterateUnit
+	readonly interval: number
+}
+
+function iteratedOf(node: TimeNode): Iterated | undefined {
+	const { iterate, dur, stCondLst, children } = node.ctn
+
+	if (iterate === undefined || iterate.type === "el") return undefined
+
+	const interval = iterate.interval
+
+	if ("ms" in interval) return { unit: iterate.type, interval: Math.max(0, interval.ms) }
+
+	// tmPct: a share (1/100,000) of what the node's children play once (its own reverse and repeats left out), or of its
+	// own duration.
+	const once = typeof dur === "number" ? extentOf(node) - scalar(stCondLst[0]?.delay) : Math.max(0, ...children.map(extentOf))
+
+	return { unit: iterate.type, interval: Math.max(0, interval.pct / 100_000) * once }
+}
+
+// Longer than any show holds a build.
+const MAX_BUILD_MS = 24 * 60 * 60 * 1000
+
+// How long a behaviour of a build lasts past its first element's end (whole ms).
+function trailing(node: TimeNode, iterated: Iterated | undefined, elements: ElementCount | undefined): number {
+	if (node.kind !== "behavior" || iterated === undefined || elements === undefined) return 0
+
+	const target = isMediaBehavior(node.behavior) ? node.behavior.target : node.behavior.common.target
+
+	return Math.min(MAX_BUILD_MS, Math.round(Math.max(0, elements(target, iterated.unit) - 1) * iterated.interval))
+}
+
 // How long a node plays once begun, its own begin delay included (ms; an indefinite part counts as 0).
 export function extentOf(node: TimeNode): number {
+	return playedExtent(node, undefined)
+}
+
+// extentOf with a build's later letters or words, as the timegraph plays them: each behaviour goes on until its last
+// element ends, and what holds it repeats all of it. `outer`: the build the node plays in.
+function playedExtent(node: TimeNode, elements: ElementCount | undefined, outer?: Iterated): number {
 	const ctn = node.ctn
+	const iterated = elements === undefined ? undefined : (iteratedOf(node) ?? outer)
 	const begin = scalar(ctn.stCondLst[0]?.delay)
 	let span: number
 
@@ -209,7 +252,7 @@ export function extentOf(node: TimeNode): number {
 	else {
 		span = 0
 
-		for (const child of ctn.children) span = Math.max(span, extentOf(child))
+		for (const child of ctn.children) span = Math.max(span, playedExtent(child, elements, iterated))
 	}
 
 	if (ctn.autoRev === true) span *= 2
@@ -218,7 +261,15 @@ export function extentOf(node: TimeNode): number {
 
 	if (typeof repeat === "number" && repeat > 0) span = (span * repeat) / 1000
 
-	return begin + span
+	return begin + span + trailing(node, iterated, elements)
+}
+
+// How much longer than its duration one play of an effect lasts for the letters or words it plays on in turn.
+export function buildDuration(effect: TimeNode, elements: ElementCount): number {
+	const { autoRev: _reversed, repeatCount: _repeated, ...ctn } = effect.ctn
+	const once = { ...effect, ctn } as TimeNode
+
+	return playedExtent(once, elements) - extentOf(once)
 }
 
 function sameConditions(a: readonly TimeCondition[], b: readonly TimeCondition[]): boolean {
@@ -264,7 +315,13 @@ export type AutoStart = "node" | "delay"
 
 // The click pars of a sequence from its effect list. `mainSeq`: the main sequence's id (a slide whose first effect
 // does not wait for a click begins it with the sequence).
-function writeClicks(sequence: EffectSequence, ids: IdAllocator, mainSeq: number | undefined, autoStart: AutoStart): TimeNode[] {
+function writeClicks(
+	sequence: EffectSequence,
+	ids: IdAllocator,
+	mainSeq: number | undefined,
+	autoStart: AutoStart,
+	elements: ElementCount | undefined
+): TimeNode[] {
 	const plan: SequenceEffect[][][] = []
 
 	const interactive = sequence.trigger !== undefined
@@ -298,7 +355,8 @@ function writeClicks(sequence: EffectSequence, ids: IdAllocator, mainSeq: number
 		// A new click par is numbered before its groups, as PowerPoint numbers a tree (document order).
 		const clickId = old === undefined ? ids.take() : undefined
 		const groupNodes: TimeNode[] = []
-		let offset = 0
+		// When the group before ends, worked out only for a group that does not keep its begin.
+		let ended = (): number => 0
 		let previousSame = true
 
 		for (const [g, effects] of groups.entries()) {
@@ -307,13 +365,13 @@ function writeClicks(sequence: EffectSequence, ids: IdAllocator, mainSeq: number
 			const same = oldGroup !== undefined && sameChildren(oldGroup.ctn.children, children)
 			// A group keeps its begin while it and every group before it in its click are as they were.
 			const oldDelay = oldGroup?.ctn.stCondLst[0]?.delay
-			const delay = g === 0 ? 0 : previousSame && same && typeof oldDelay === "number" ? oldDelay : offset
+			const delay = g === 0 ? 0 : previousSame && same && typeof oldDelay === "number" ? oldDelay : ended()
 			const node =
 				same && oldGroup !== undefined && oldDelay === delay ? oldGroup : container(oldGroup?.ctn, ids, [{ delay }], children)
 
 			groupNodes.push(node)
 			previousSame = previousSame && same
-			offset = delay + Math.max(0, ...children.map(extentOf))
+			ended = () => delay + Math.max(0, ...children.map(child => playedExtent(child, elements)))
 		}
 
 		out.push(
@@ -380,11 +438,18 @@ function withChildren(node: TimeNode, children: TimeNode[]): TimeNode {
 	return sameChildren(node.ctn.children, children) ? node : ({ ...node, ctn: { ...node.ctn, children } } as TimeNode)
 }
 
-// The slide's timing with `sequences` written back: undefined when nothing is left to play.
-export function writeSequences(sequences: SlideSequences, ids: IdAllocator, autoStart: AutoStart = "node"): TimingTree | undefined {
+// The slide's timing with `sequences` written back: undefined when nothing is left to play. `elements`: the slide's
+// text, so what plays after a by-letter or by-word build waits for its last element.
+export function writeSequences(
+	sequences: SlideSequences,
+	ids: IdAllocator,
+	autoStart: AutoStart = "node",
+	elements?: ElementCount
+): TimingTree | undefined {
 	const old = sequences.root
 	const mainNode = sequences.main.effects.length === 0 ? undefined : mainSeqNode(sequences.main.seq, ids)
-	const main = mainNode === undefined ? undefined : withChildren(mainNode, writeClicks(sequences.main, ids, mainNode.ctn.id, autoStart))
+	const main =
+		mainNode === undefined ? undefined : withChildren(mainNode, writeClicks(sequences.main, ids, mainNode.ctn.id, autoStart, elements))
 	const interactive = new Map<TimeNode, TimeNode>()
 	const added: TimeNode[] = []
 
@@ -392,7 +457,7 @@ export function writeSequences(sequences: SlideSequences, ids: IdAllocator, auto
 		if (sequence.effects.length === 0 || sequence.trigger === undefined) continue
 
 		const seq = interactiveNode(sequence.seq, sequence.trigger, ids)
-		const written = withChildren(seq, writeClicks(sequence, ids, undefined, autoStart))
+		const written = withChildren(seq, writeClicks(sequence, ids, undefined, autoStart, elements))
 
 		if (sequence.seq === undefined) added.push(written)
 		else interactive.set(sequence.seq, written)

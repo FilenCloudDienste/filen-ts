@@ -1,6 +1,8 @@
 import type { AnimTarget, PresetClass, TimeNode, TimingTree } from "../../../anim/model"
+import type { ElementCount } from "../../../anim/runs"
 import {
 	automatic,
+	buildDuration,
 	effectDuration,
 	effectPreset,
 	extentOf,
@@ -61,6 +63,8 @@ export interface EffectRow {
 	readonly grpId: number
 	readonly delayMs: number
 	readonly durationMs: number
+	// How much longer a play lasts for the letters or words it animates in turn (absent: none, or not counted).
+	readonly buildMs?: number
 	// When it begins within its click (its group's offset plus its delay), for the timeline bars.
 	readonly beginMs: number
 	readonly repeat: EffectRepeat
@@ -145,7 +149,8 @@ function delayOf(effect: TimeNode): number {
 	return typeof delay === "number" ? delay : 0
 }
 
-export function slideEffects(timing: TimingTree | undefined): SlideEffects {
+// `elements` counts the letters and words of the slide's text (EffectRow.buildMs).
+export function slideEffects(timing: TimingTree | undefined, elements?: ElementCount): SlideEffects {
 	const sequences = readSequences(timing)
 
 	if ("kind" in sequences) return { kind: "unsupported", detail: sequences.detail }
@@ -172,6 +177,7 @@ export function slideEffects(timing: TimingTree | undefined): SlideEffects {
 					const preset = effectPreset(ctn.presetClass, ctn.presetID)
 					const subtype = subtypeOf(effect)
 					const color = preset?.colored === true ? colorOf(effect) : undefined
+					const buildMs = elements === undefined ? 0 : buildDuration(effect, elements)
 
 					rows.push({
 						id: ctn.id,
@@ -192,6 +198,7 @@ export function slideEffects(timing: TimingTree | undefined): SlideEffects {
 						grpId: ctn.grpId ?? 0,
 						delayMs: delayOf(effect),
 						durationMs: effectDuration(effect),
+						...(buildMs > 0 ? { buildMs } : {}),
 						beginMs: groupBegin + delayOf(effect),
 						repeat: repeatOf(effect),
 						rewind: ctn.fill === "remove",
@@ -208,20 +215,23 @@ export function slideEffects(timing: TimingTree | undefined): SlideEffects {
 	return { kind: "effects", rows }
 }
 
+// How long an effect plays from its begin: its last letter or word, reverse and repeats included (an indefinite repeat
+// counts once).
+export function playedDuration(row: EffectRow): number {
+	return (row.durationMs + (row.buildMs ?? 0)) * (row.autoReverse ? 2 : 1) * (typeof row.repeat === "number" ? row.repeat : 1)
+}
+
 // How long each main-sequence click plays (index 0: what plays with the slide, before the first click), for a
-// preview that clicks by itself. An indefinite repeat counts once.
+// preview that clicks by itself.
 export function stepDurations(rows: readonly EffectRow[]): number[] {
 	const out: number[] = []
 
 	for (const row of rows) {
 		if (row.sequence !== 0) continue
 
-		const once = row.durationMs * (row.autoReverse ? 2 : 1)
-		const times = typeof row.repeat === "number" ? row.repeat : 1
-
 		while (out.length <= row.step) out.push(0)
 
-		out[row.step] = Math.max(out[row.step] ?? 0, row.beginMs + once * times)
+		out[row.step] = Math.max(out[row.step] ?? 0, row.beginMs + playedDuration(row))
 	}
 
 	return out

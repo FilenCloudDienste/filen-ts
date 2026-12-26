@@ -1,7 +1,8 @@
 import { appendAll } from "../../../arrays"
 import type { AnimTarget, Behavior, Build, TimeCondition, TimeNode, TimingTree } from "../../../anim/model"
 import { isMediaBehavior } from "../../../anim/attributes"
-import { changedSource, withoutTargets } from "../../../anim/prune"
+import { changedSource, heldMarkup, holdsEffects, withoutTargets } from "../../../anim/prune"
+import { textElements, type ElementCount } from "../../../anim/runs"
 import {
 	IdAllocator,
 	readSequences,
@@ -348,7 +349,8 @@ const CHILD_ROLE: Readonly<Record<Role, Role | undefined>> = { root: "seq", seq:
 // left in the live tree is that node (a save's rebase rebinds it with the live tree); a sequence container (the root,
 // a sequence, a click or group par) the step replaced is a copy of it, written from the model once its source is gone;
 // every other node it replaced or took out (an effect, a media node) carries its source element's bytes, written as
-// they were once a save took that element out; of one an edit had changed, the parts still as read carry theirs. The
+// they were once a save took that element out; of one an edit had changed, the parts still as read carry theirs (an
+// ODF one the step took out its own too, for what the model does not hold: core/anim/odf.ts). The
 // root carries the (empty) mark of a tree put back whole.
 function heldWhole(
 	prior: TimingTree,
@@ -356,16 +358,27 @@ function heldWhole(
 	context: ApplyContext
 ): { readonly timing: TimingTree; readonly bytes: number } {
 	const kept = nodesOf(live)
+	const stay = nodesById(live)
 	let bytes = 0
 	const hold = (node: TimeNode): TimeNode => {
 		if (kept.has(node)) return node
 
 		if (node.ctn.src?.changed === true) {
 			const subs = node.ctn.subTnLst?.map(hold)
+			const { src } = node.ctn
+			const source = src.format === "odp" && !stay.has(node.ctn.id) ? heldBytes(context, src) : undefined
+			const raw = source instanceof Uint8Array ? source : undefined
+
+			bytes += raw?.length ?? 0
 
 			return {
 				...node,
-				ctn: { ...node.ctn, children: node.ctn.children.map(hold), ...(subs === undefined ? {} : { subTnLst: subs }) }
+				ctn: {
+					...node.ctn,
+					children: node.ctn.children.map(hold),
+					...(subs === undefined ? {} : { subTnLst: subs }),
+					...(raw === undefined ? {} : { raw })
+				}
 			} as TimeNode
 		}
 
@@ -546,19 +559,22 @@ function buildsAfter(slide: SlideNode, before: ReadonlySet<string>, sequences: S
 }
 
 // `next` with the markup held by its changed nodes let go: a node an edit made anew (a copy with other children, targets
-// or start) is written from the model, never from bytes of what it was, and its source marked as changed. Nodes the
-// edit kept are `prior`'s own.
-function withoutStaleHeld(prior: TimingTree | undefined, next: TimingTree): TimingTree {
+// or start) is written from the model, never from bytes of what it was, and its source marked as changed. An ODF
+// effect and what is under it keep them: their writer uses them only for what the model does not hold (core/anim/odf.ts).
+// What only holds effects does not: another effect may be where one of its markup was. Nodes the edit kept are `prior`'s
+// own.
+function withoutStaleHeld(prior: TimingTree | undefined, next: TimingTree, format: Deck["format"] | undefined): TimingTree {
 	const kept = nodesOf(prior)
-	const visit = (node: TimeNode): TimeNode => {
+	const visit = (node: TimeNode, depth: number): TimeNode => {
 		if (kept.has(node)) return node
 
 		const ctn = node.ctn
-		const children = ctn.children.map(visit)
-		const subs = ctn.subTnLst?.map(visit)
+		const children = ctn.children.map(child => visit(child, depth + 1))
+		const subs = ctn.subTnLst?.map(child => visit(child, depth + 1))
 		const source = changedSource(ctn)
+		const held = format === "odp" && !holdsEffects(node, depth) ? heldMarkup(ctn) : undefined
 		const same =
-			ctn.raw === undefined &&
+			ctn.raw === held &&
 			source.src === undefined &&
 			children.every((child, k) => child === ctn.children[k]) &&
 			(subs === undefined || subs.every((child, k) => child === ctn.subTnLst?.[k]))
@@ -567,16 +583,25 @@ function withoutStaleHeld(prior: TimingTree | undefined, next: TimingTree): Timi
 
 		const { raw: _held, ...rest } = ctn
 
-		return { ...node, ctn: { ...rest, ...source, children, ...(subs === undefined ? {} : { subTnLst: subs }) } } as TimeNode
+		return {
+			...node,
+			ctn: {
+				...rest,
+				...(held === undefined ? {} : { raw: held }),
+				...source,
+				children,
+				...(subs === undefined ? {} : { subTnLst: subs })
+			}
+		} as TimeNode
 	}
-	const root = visit(next.root)
+	const root = visit(next.root, 0)
 
 	return root === next.root ? next : { ...next, root }
 }
 
-function setTree(slide: SlideNode, tree: TimingTree | undefined): void {
+function setTree(slide: SlideNode, tree: TimingTree | undefined, format?: Deck["format"]): void {
 	if (tree === undefined) delete slide.timing
-	else slide.timing = withoutStaleHeld(slide.timing, tree)
+	else slide.timing = withoutStaleHeld(slide.timing, tree, format)
 
 	slide.revision++
 }
@@ -607,10 +632,19 @@ function authoring(deck: Deck, op: { readonly slide: OpOf<"timing">["slide"] }):
 	}
 }
 
+// The letters and words of a slide's text as it is now.
+function elementsOn(slide: SlideNode): ElementCount {
+	return textElements(id => shapeById(slide.shapes, id)?.text)
+}
+
 function commit(state: Authoring, added?: TimeNode): void {
 	const sequences: SlideSequences = { ...state.sequences, builds: buildsAfter(state.slide, state.keys, state.sequences, added) }
 
-	setTree(state.slide, writeSequences(sequences, state.ids, state.format === "odp" ? "delay" : "node"))
+	setTree(
+		state.slide,
+		writeSequences(sequences, state.ids, state.format === "odp" ? "delay" : "node", elementsOn(state.slide)),
+		state.format
+	)
 }
 
 // An effect going into the tree: its ids made unique on the slide (the op as applied names them), and a held effect
@@ -832,7 +866,7 @@ function setBehavior(deck: Deck, op: OpOf<"timing"> & { kind: "setBehavior" }, c
 
 	if (root === undefined) return refused("notFound", `behaviour ${String(op.node)}`)
 
-	setTree(slide, { ...tree, root })
+	setTree(slide, { ...tree, root }, deck.format)
 
 	return { kind: "applied", inverse: wholeInverse(slide, tree, context), op }
 }
@@ -1053,6 +1087,7 @@ function animatesParagraphs(tree: TimingTree | undefined, shape: number): boolea
 	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
 		if (node.kind === "behavior" && !isMediaBehavior(node.behavior) && paragraphTargetOn(node.behavior.common.target, shape))
 			return true
+		if (node.ctn.plays?.some(target => target !== null && paragraphTargetOn(target, shape)) === true) return true
 
 		appendAll(stack, node.ctn.children)
 		appendAll(stack, node.ctn.subTnLst ?? [])
@@ -1106,6 +1141,9 @@ function moveTargets(node: TimeNode, shape: number, map: Int32Array): TimeNode {
 	const subs = ctn.subTnLst?.map(child => moveTargets(child, shape, map))
 	const stCondLst = movedConditions(ctn.stCondLst, shape, map)
 	const endCondLst = movedConditions(ctn.endCondLst, shape, map)
+	const plays = ctn.plays?.map(target =>
+		target !== null && paragraphTargetOn(target, shape) ? (movedRange(target, map) ?? null) : target
+	)
 	let behavior: Behavior | undefined
 
 	if (node.kind === "behavior" && !isMediaBehavior(node.behavior)) {
@@ -1118,6 +1156,7 @@ function moveTargets(node: TimeNode, shape: number, map: Int32Array): TimeNode {
 
 	const same =
 		behavior === undefined &&
+		(plays === undefined || plays.every((target, k) => target === ctn.plays?.[k])) &&
 		stCondLst === ctn.stCondLst &&
 		endCondLst === ctn.endCondLst &&
 		children.every((child, k) => child === ctn.children[k]) &&
@@ -1125,7 +1164,14 @@ function moveTargets(node: TimeNode, shape: number, map: Int32Array): TimeNode {
 
 	if (same) return node
 
-	const moved = { ...ctn, stCondLst, endCondLst, children, ...(subs === undefined ? {} : { subTnLst: subs }) }
+	const moved = {
+		...ctn,
+		stCondLst,
+		endCondLst,
+		children,
+		...(subs === undefined ? {} : { subTnLst: subs }),
+		...(plays === undefined ? {} : { plays })
+	}
 
 	return (behavior === undefined ? { ...node, ctn: moved } : { kind: "behavior", behavior, ctn: moved }) as TimeNode
 }
@@ -1237,7 +1283,14 @@ interface ParagraphRun {
 
 // `moved` (`before`, with the paragraph targets on `shape` where a text edit moved them) with what played in paragraph
 // order playing in it again. A paragraph's effects stay in the order they had.
-function inParagraphOrder(before: TimingTree, moved: TimingTree, shape: number, map: Int32Array, format: Deck["format"]): TimingTree {
+function inParagraphOrder(
+	before: TimingTree,
+	moved: TimingTree,
+	shape: number,
+	map: Int32Array,
+	format: Deck["format"],
+	elements: ElementCount
+): TimingTree {
 	if (map.filter(j => j >= 0).every((j, k, kept) => k === 0 || j > (kept[k - 1] ?? -1))) return moved
 
 	const old = readSequences(before)
@@ -1268,7 +1321,9 @@ function inParagraphOrder(before: TimingTree, moved: TimingTree, shape: number, 
 		changed = true
 	}
 
-	return changed ? (writeSequences(sequences, new IdAllocator(usedIds(moved.root)), format === "odp" ? "delay" : "node") ?? moved) : moved
+	return changed
+		? (writeSequences(sequences, new IdAllocator(usedIds(moved.root)), format === "odp" ? "delay" : "node", elements) ?? moved)
+		: moved
 }
 
 function reordered(effects: readonly SequenceEffect[], ranges: readonly RangeEffect[]): SequenceEffect[] {
@@ -1387,7 +1442,14 @@ interface RunEffect {
 }
 
 // The inserted paragraphs' copies of their runs' effects, put in `tree` (authorable trees only).
-function withInserted(tree: TimingTree, shape: number, map: Int32Array, count: number, format: Deck["format"]): TimingTree | undefined {
+function withInserted(
+	tree: TimingTree,
+	shape: number,
+	map: Int32Array,
+	count: number,
+	format: Deck["format"],
+	elements: ElementCount
+): TimingTree | undefined {
 	const kept = new Int32Array(count).fill(-1)
 
 	map.forEach((j, i) => {
@@ -1464,7 +1526,7 @@ function withInserted(tree: TimingTree, shape: number, map: Int32Array, count: n
 		}
 	}
 
-	return changed ? writeSequences(sequences, ids, format === "odp" ? "delay" : "node") : tree
+	return changed ? writeSequences(sequences, ids, format === "odp" ? "delay" : "node", elements) : tree
 }
 
 // The slide's timing after a text edit of `shape` from `before` to `after`: its paragraph targets on that shape moved
@@ -1498,7 +1560,9 @@ export function remapParagraphs(
 	else {
 		const moved: TimingTree = { ...pruned, root: moveTargets(pruned.root, shape, map) }
 
-		next = withInserted(inParagraphOrder(pruned, moved, shape, map, format), shape, map, to.length, format)
+		const elements = elementsOn(slide)
+
+		next = withInserted(inParagraphOrder(pruned, moved, shape, map, format, elements), shape, map, to.length, format, elements)
 	}
 
 	if (next !== undefined) {
@@ -1520,7 +1584,7 @@ export function remapParagraphs(
 
 	if (next === prior) return undefined
 	if (next === undefined) delete slide.timing
-	else slide.timing = withoutStaleHeld(prior, next)
+	else slide.timing = withoutStaleHeld(prior, next, format)
 
 	slide.revision++
 

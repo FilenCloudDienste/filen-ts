@@ -15,6 +15,7 @@ import type { EffectClass, EffectPreset } from "./types"
 export type { EffectClass, EffectPreset, PresetBuild, PresetGroup } from "./types"
 export {
 	automatic,
+	buildDuration,
 	extentOf,
 	IdAllocator,
 	readSequences,

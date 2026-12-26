@@ -19,6 +19,7 @@ import {
 	type LucideIcon
 } from "lucide-react"
 import { cn } from "@filen/shared"
+import { layerElements } from "@filen/office/core/anim"
 import {
 	addEffectsOp,
 	EFFECT_PRESETS,
@@ -28,6 +29,7 @@ import {
 	removeEffectsOp,
 	replaceEffectOp,
 	slideEffects,
+	stepDurations,
 	type DeckOp,
 	type EffectChoice,
 	type EffectClass,
@@ -262,7 +264,7 @@ function createAnimationPane() {
 				graph => {
 					if (mine !== token) return
 
-					const effects = stableEffects(state.effects, slideEffects(graph.source?.timing))
+					const effects = stableEffects(state.effects, slideEffects(graph.source?.timing, layerElements(graph.source?.layers)))
 
 					set({ revision, effects, source: graph.source, failed: false, selected: wholeIn(effects) })
 				},
@@ -718,21 +720,7 @@ async function changeOptions(
 
 // Plays the slide's animations in the canvas from the click `from` (0: all of them).
 export function previewFrom(state: SlideAnimations, from: number): void {
-	if (state.slide === undefined) return
-
-	const steps: number[] = []
-
-	for (const row of state.rows) {
-		if (row.sequence !== 0) continue
-
-		while (steps.length <= row.step) steps.push(0)
-
-		const once = row.durationMs * (row.autoReverse ? 2 : 1) * (typeof row.repeat === "number" ? row.repeat : 1)
-
-		steps[row.step] = Math.max(steps[row.step] ?? 0, row.beginMs + once)
-	}
-
-	animationPane.play(state.slide, from, steps)
+	if (state.slide !== undefined) animationPane.play(state.slide, from, stepDurations(state.rows))
 }
 
 // ---- the tab's controls ------------------------------------------------------------------------------------------

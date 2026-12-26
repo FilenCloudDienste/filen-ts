@@ -16,6 +16,7 @@ import {
 	animationsGroups,
 	parseSeconds,
 	presetLabel,
+	previewFrom,
 	stableEffects,
 	subtypeLabel
 } from "@/features/presentation/components/ribbon/animations"
@@ -883,6 +884,48 @@ describe("the animation preview", () => {
 
 		render(<AnimationPreview editor={editor} />)
 		expect(screen.queryByTestId("preview-stage")).toBeNull()
+	})
+})
+
+describe("a by-letter effect's length", () => {
+	it("holds the preview's next click and its pane bar until the last letter", async () => {
+		mount(false, [])
+
+		const timing = clicksTiming([...madeEffects("entr", 10, [10], { iterate: { type: "lt", pct: 10_000 } }), effectOf("entr", 10, 20)])
+		// The shape's 40 letters, a run layer each: paragraph, letter, letters, word, words.
+		const layers = {
+			shapes: Int32Array.from({ length: 41 }, () => 2),
+			ranges: Array.from({ length: 41 }, (_, k) => (k === 0 ? undefined : { unit: "char", start: k - 1, end: k - 1 })),
+			runs: Int32Array.from(
+				Array.from({ length: 41 }, (_, k) => (k === 0 ? [-1, -1, -1, -1, -1] : [0, k - 1, 1, 0, k === 1 ? 1 : 0])).flat()
+			)
+		}
+		const session = { timegraph: () => Promise.resolve({ source: { timing, layers } }) } as unknown as PresentationSessionApi
+
+		act(() => {
+			animationPane.setOpen(true)
+			animationPane.request(session, ref, revision++, true)
+		})
+
+		const rows = await screen.findAllByRole("option")
+		const bars = rows.map(row => row.querySelector<HTMLElement>("[style*='width']")?.style.width)
+
+		expect(bars).toEqual(["100%", `${String((500 / 2450) * 100)}%`])
+
+		const effects = animationPane.getSnapshot().effects
+
+		previewFrom(
+			{
+				slide: ref,
+				pane: animationPane.getSnapshot(),
+				rows: effects?.kind === "effects" ? effects.rows : [],
+				unsupported: false,
+				shapes: [],
+				active: []
+			},
+			0
+		)
+		expect(animationPane.getSnapshot().preview?.steps).toEqual([0, 2450, 500])
 	})
 })
 

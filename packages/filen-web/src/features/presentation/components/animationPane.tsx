@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next"
 import { PlayIcon, Trash2Icon, XIcon } from "lucide-react"
 import { cn } from "@filen/shared"
 import { useElementSize } from "@/lib/useElementSize"
-import type { EffectRow } from "@filen/office/core/presentation"
+import { playedDuration, type EffectRow } from "@filen/office/core/presentation"
 import { paintSlide, SlideShow, type ShowController } from "@filen/office/react/presentation"
 import { Button } from "@/components/ui/button"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
@@ -42,7 +42,7 @@ const MIN_TIMELINE_MS = 1000
 function timelineOf(rows: readonly EffectRow[]): number {
 	let end = MIN_TIMELINE_MS
 
-	for (const row of rows) end = Math.max(end, row.beginMs + row.durationMs * (typeof row.repeat === "number" ? row.repeat : 1))
+	for (const row of rows) end = Math.max(end, row.beginMs + playedDuration(row))
 
 	return end
 }
@@ -66,9 +66,8 @@ interface RowProps {
 // One effect of the list: only data (the list handles pointer, keys and drops for every row), so a row whose effect did
 // not change is not drawn again when another moves.
 function EffectItem({ row, top, count, text, label, selected, timeline, focusable, draggable }: RowProps) {
-	const times = typeof row.repeat === "number" ? row.repeat : 1
 	const left = Math.min(100, (row.beginMs / timeline) * 100)
-	const width = Math.max(1.5, Math.min(100 - left, ((row.durationMs * times) / timeline) * 100))
+	const width = Math.max(1.5, Math.min(100 - left, (playedDuration(row) / timeline) * 100))
 
 	return (
 		<li
