@@ -11,7 +11,7 @@ import {
 	type XmlDocument
 } from "../xml/index"
 import { MATH_URIS, WORD_URIS } from "./namespaces"
-import { ACCENT_NAMES, RANGE_MARKERS, alphabet, isOn, understoodMath } from "./toLatex"
+import { ACCENT_NAMES, OBJECTS, RANGE_MARKERS, alphabet, isOn, understoodMath } from "./toLatex"
 
 // Tracked changes inside equations, as Word records them (ISO/IEC 29500-1 §17.13.5, §22.1.2.23): math runs and
 // other math objects wrapped in w:ins / w:del (CT_RunTrackChange holds m:EG_OMathMathElements), and the insertion
@@ -24,28 +24,6 @@ import { ACCENT_NAMES, RANGE_MARKERS, alphabet, isOn, understoodMath } from "./t
 const MATH = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 const WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
-// Math objects (m:EG_OMathMathElements besides m:r).
-const OBJECTS: ReadonlySet<string> = new Set([
-	"m:acc",
-	"m:bar",
-	"m:box",
-	"m:borderBox",
-	"m:d",
-	"m:eqArr",
-	"m:f",
-	"m:func",
-	"m:groupChr",
-	"m:limLow",
-	"m:limUpp",
-	"m:m",
-	"m:nary",
-	"m:phant",
-	"m:rad",
-	"m:sPre",
-	"m:sSub",
-	"m:sSubSup",
-	"m:sSup"
-])
 // Revision wrappers: what they record.
 const WRAPPERS: Readonly<Record<string, "ins" | "del">> = { "w:ins": "ins", "w:moveTo": "ins", "w:del": "del", "w:moveFrom": "del" }
 // Elements whose text is content (everything else between elements is layout whitespace).
@@ -1151,6 +1129,75 @@ function argumentUnits(
 	return { old, live: old.filter(unit => unit.live), fresh: next.filter(unit => unit.kind !== "fixed") }
 }
 
+// Whether content of an equation breaks it into lines, as toLatex.ts reads it (a break inside an object breaks none),
+// but for a run's m:brk: an edit makes its run plain.
+function brokenLines(children: readonly XChild[]): boolean {
+	return children.some(child => {
+		if (!isElement(child) || OBJECTS.has(child.name)) return false
+
+		const wrapper = revisionOf(child)
+
+		if (wrapper !== undefined) return wrapper.kind === "ins" && brokenLines(child.children)
+		if (child.name !== "m:r" && child.name !== "w:r") return brokenLines(containerContent(child))
+
+		return child.children.some(part => isElement(part) && (part.name === "w:br" || part.name === "w:cr"))
+	})
+}
+
+// Whether a unit is an alignment point (a bare & of a run that is neither text nor literal).
+function isAlignment(unit: Unit): boolean {
+	if (unit.kind !== "char" || unit.text !== "&") return false
+
+	const looks = unit.node.children.find((child): child is XElement => isElement(child) && child.name === "m:rPr")?.children ?? []
+
+	return !looks.some(look => isElement(look) && (look.name === "m:nor" || look.name === "m:lit") && isOn(valueOf(look)))
+}
+
+const PLAIN_RUN: XElement = element("m:r", [], [])
+
+// The new content of an equation broken into lines with the alignment points of the old, which its LaTeX leaves out:
+// each beside what it stood beside, else as far into what replaces that; gone with the text after it.
+function withAlignments(live: readonly Unit[], fresh: readonly Unit[]): readonly Unit[] {
+	// Alignment points, with the count of other units before each.
+	const points: [Unit, number][] = []
+	const others: Unit[] = []
+
+	for (const unit of live) {
+		if (isAlignment(unit)) points.push([unit, others.length])
+		else others.push(unit)
+	}
+
+	if (points.length === 0) return fresh
+
+	// Characters compared whatever their look: a run LaTeX has no look for is made anew.
+	const bare = (unit: Unit): Unit => (unit.kind === "char" ? { ...unit, key: "" } : unit)
+	const pairs = common(others.map(bare), fresh.map(bare))
+	const out: Unit[] = []
+	let pair = 0
+	let from = 0
+
+	for (const [unit, at] of points) {
+		while ((pairs[pair]?.[0] ?? others.length) < at) pair++
+
+		const [next, end] = pairs[pair] ?? [others.length, fresh.length]
+		const [previous, start] = pairs[pair - 1] ?? [-1, -1]
+		const kept = next === at && (at < others.length || previous === at - 1)
+
+		if (!kept && end === start + 1) continue
+
+		const to = Math.max(from, next === at && at < others.length ? end : Math.min(start + at - previous, end))
+
+		appendAll(out, fresh.slice(from, to))
+		from = to
+		// One of a look LaTeX has no command for is made anew too.
+		out.push(/[ ,]/.test(unit.key) ? { ...unit, key: "", node: PLAIN_RUN, chain: [], own: false } : { ...unit, chain: [], own: false })
+	}
+
+	appendAll(out, fresh.slice(from))
+
+	return out
+}
+
 // The runs of new characters whose kept neighbour (the one before, else the one after) looks the same, their look
 // (m:rPr) spelled as that one's: they stay one run.
 function spelledRuns(
@@ -1199,13 +1246,22 @@ function spelledRuns(
 	return out
 }
 
-// The new content of an argument: `before`'s, changed into `after`'s with what changed recorded.
-function diffArgument(before: readonly XChild[], after: readonly XChild[], recording: Recording, name: boolean): XChild[] {
+// The new content of an argument: `before`'s, changed into `after`'s with what changed recorded. `name`: it is a
+// function's name; `aligned`: it is a line of an equation that keeps its alignment points.
+function diffArgument(
+	before: readonly XChild[],
+	after: readonly XChild[],
+	recording: Recording,
+	name: boolean,
+	aligned: boolean
+): XChild[] {
 	let { old, live, fresh } = argumentUnits(before, after, recording.author, name)
 
 	// A changed name keeps no letter of another look: it would read as several.
 	if (name && (live.length !== fresh.length || live.some((unit, k) => unit.text !== fresh[k]?.text)))
 		({ old, live, fresh } = argumentUnits(before, after, recording.author, false))
+
+	if (aligned) fresh = withAlignments(live, fresh)
 
 	const pairs = common(live, fresh)
 	const spelled = spelledRuns(live, fresh, pairs)
@@ -1529,7 +1585,7 @@ function diffObject(before: XElement, after: XElement, recording: Recording, nam
 	)
 }
 
-function diffArg(before: XElement, after: XElement | undefined, recording: Recording, name = false): XElement {
+function diffArg(before: XElement, after: XElement | undefined, recording: Recording, name = false, aligned = false): XElement {
 	if (after === undefined) return before
 
 	const head = before.children.filter(child => isElement(child) && child.name === "m:argPr")
@@ -1537,7 +1593,7 @@ function diffArg(before: XElement, after: XElement | undefined, recording: Recor
 	const body = before.children.filter(child => !isElement(child) || (child.name !== "m:argPr" && child.name !== "m:ctrlPr"))
 	const fresh = after.children.filter(child => !isElement(child) || (child.name !== "m:argPr" && child.name !== "m:ctrlPr"))
 
-	return element(before.name, before.attrs, [...head, ...diffArgument(body, fresh, recording, name), ...tail])
+	return element(before.name, before.attrs, [...head, ...diffArgument(body, fresh, recording, name, aligned), ...tail])
 }
 
 // Whether an edited line holds nothing but range markers and breaks, inserted ones too.
@@ -1608,6 +1664,22 @@ export function diffTrees(
 	const recording: Recording = { track, author: stamp.author, stamp, insertion, deletion }
 	const old = lines(before)
 	const fresh = lines(after)
+	const isBroken = (equation: readonly XElement[]): boolean => equation.some(line => brokenLines(line.children))
+	const aligned = isBroken(old)
+	const edited = diffLines(old, fresh, recording, aligned)
+	// Without a line break left it has no alignment points either.
+	const changed = aligned && !isBroken(edited) ? diffLines(old, fresh, recording, false) : edited
+
+	if (before.name !== "m:oMathPara") return changed[0] ?? before
+
+	const kept = before.children.filter(child => !isElement(child) || child.name !== "m:oMath")
+
+	return element(before.name, before.attrs, [...kept, ...changed])
+}
+
+// The lines `old` of an equation changed into `fresh`. `aligned`: they keep the alignment points the LaTeX leaves out.
+function diffLines(old: readonly XElement[], fresh: readonly XElement[], recording: Recording, aligned: boolean): XElement[] {
+	const { track, stamp } = recording
 	const changed: XElement[] = []
 	let gone = false
 
@@ -1616,12 +1688,12 @@ export function diffTrees(
 		const other = fresh[k]
 
 		if (line === undefined) {
-			if (other !== undefined) changed.push(track ? insertedTree(other, insertion, stamp) : other)
+			if (other !== undefined) changed.push(track ? insertedTree(other, recording.insertion, stamp) : other)
 
 			continue
 		}
 
-		const edited = diffArg(line, other ?? element("m:oMath", [], []), recording)
+		const edited = diffArg(line, other ?? element("m:oMath", [], []), recording, false, aligned && other !== undefined)
 		const last = changed[changed.length - 1]
 
 		gone = other === undefined && last !== undefined && lineEmpty(edited)
@@ -1637,11 +1709,7 @@ export function diffTrees(
 	// The break before the last line goes with it.
 	if (gone && end !== undefined) changed[changed.length - 1] = withoutLastBreak(end, !track, stamp.author)
 
-	if (before.name !== "m:oMathPara") return changed[0] ?? before
-
-	const kept = before.children.filter(child => !isElement(child) || child.name !== "m:oMath")
-
-	return element(before.name, before.attrs, [...kept, ...changed])
+	return changed
 }
 
 // ---- run properties ----------------------------------------------------------------------------------------

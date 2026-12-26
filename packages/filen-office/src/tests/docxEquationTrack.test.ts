@@ -6,7 +6,7 @@ import { ObjectKind, RevisionView } from "@filen/office/core/docx"
 import { docxSchema, equationTree, selectEquation, storyReviewIndex, type DocxEditorCommand } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
-import { encodeUtf8, decodeUtf8, parseXml } from "@filen/office/core/xml"
+import { encodeUtf8, decodeUtf8, escapeText, parseXml } from "@filen/office/core/xml"
 import { ReviewKind } from "../core/docx/review/index"
 import { latexToOmml } from "../core/math/latex"
 import { ommlToLatex } from "../core/math/toLatex"
@@ -1116,6 +1116,90 @@ describe("an edit beside a line break or the end of a line", () => {
 				"y",
 				"c=d"
 			])
+		}
+	})
+
+	it("keeps the alignment points of its lines, which the LaTeX leaves out", () => {
+		const text = (value: string): string => plainRun(escapeText(value))
+		const added = (latex: string): string => `<w:ins w:id="91" w:author="Cy">${text(latex)}</w:ins>`
+		const removed = (value: string): string => `<w:del w:id="92" w:author="Cy">${value}</w:del>`
+		const bold = (value: string): string => styled('<m:sty m:val="bi"/>', escapeText(value))
+
+		for (const lineBreak of [BREAK, "<w:r><w:br/></w:r>", '<w:hyperlink w:anchor="a"><w:r><w:cr/></w:r></w:hyperlink>']) {
+			const before = equation(text("x&=1") + lineBreak + text("y&=2"))
+
+			expect(latexOf(before)).toEqual({ latex: "x=1y=2", lossy: true })
+			expect(edit(before, "x=1y=2", true)).toBe(before)
+
+			for (const wrap of [equation, display]) {
+				const lines = wrap(text("x&=1") + lineBreak + text("y&=2"))
+
+				expect(edit(lines, "x=1y=2+1", false)).toBe(wrap(text("x&=1") + lineBreak + text("y&=2+1")))
+				expect(edit(lines, "x=1y=2+1", true)).toBe(wrap(text("x&=1") + lineBreak + text("y&=2") + added("+1")))
+			}
+
+			// Beside what is typed anew it stays where it was, and goes with the text around it.
+			expect(edit(before, "x=1z=2", false)).toBe(equation(text("x&=1") + lineBreak + text("z&=2")))
+			expect(edit(before, "x=1y<2", false)).toBe(equation(text("x&=1") + lineBreak + text("y&<2")))
+			expect(edit(before, "x=1z>3", false)).toBe(equation(text("x&=1") + lineBreak + text("z&>3")))
+			expect(edit(before, "x=1", false)).toBe(equation(text("x&=1") + lineBreak))
+			expect(edit(before, "x=1", true)).toBe(equation(text("x&=1") + lineBreak + removed(text("y&=2"))))
+		}
+
+		// In a run LaTeX has no look for, which an edit makes plain.
+		const mixed = equation(text("x&=1") + BREAK + bold("y&=2"))
+
+		expect(edit(mixed, "x=1y=2+1", false)).toBe(equation(text("x&=1") + BREAK + text("y&=2+1")))
+
+		const tracked = ommlStringTree(edit(mixed, "x=1y=2+1", true)) as XElement
+
+		expect(treeXml(resolveTree(tracked, () => true, false) as XElement)).toBe(mixed)
+		expect(treeXml(resolveTree(tracked, () => true, true) as XElement)).toBe(equation(text("x&=1") + BREAK + text("y&=2+1")))
+
+		// A break inside an object breaks no lines: the ampersand is one of the LaTeX.
+		const inside = `<m:f><m:num>${text("1") + BREAK}</m:num><m:den>${text("2")}</m:den></m:f>`
+
+		expect(latexOf(equation(text("A&B") + inside)).latex).toBe("A\\&B\\frac{1}{2}")
+	})
+
+	it("keeps those of a display's lines, its last one's too, which holds no break", () => {
+		const text = (value: string): string => plainRun(escapeText(value))
+		const added = (latex: string): string => `<w:ins w:id="91" w:author="Cy">${text(latex)}</w:ins>`
+		const before = display(text("x&=1") + BREAK, text("y&=2"))
+
+		expect(latexOf(before)).toEqual({ latex: "x=1 \\\\ y=2", lossy: true })
+		expect(edit(before, "x=1 \\\\ y=2", true)).toBe(before)
+		expect(edit(before, "x=1+3 \\\\ y=2", false)).toBe(display(text("x&=1+3") + BREAK, text("y&=2")))
+		expect(edit(before, "x=1+3 \\\\ y=2", true)).toBe(display(text("x&=1") + added("+3") + BREAK, text("y&=2")))
+		expect(edit(before, "x=1 \\\\ y=2+3", false)).toBe(display(text("x&=1") + BREAK, text("y&=2+3")))
+		expect(edit(before, "x=1 \\\\ y=2+3", true)).toBe(display(text("x&=1") + BREAK, text("y&=2") + added("+3")))
+
+		// Lines without a break: the ampersands are ones of the LaTeX.
+		expect(latexOf(display(text("A&B"), text("C&D"))).latex).toBe("A\\&B \\\\ C\\&D")
+	})
+
+	it("takes the alignment points out with the last break", () => {
+		const text = (value: string): string => plainRun(escapeText(value))
+		const shown = (omml: string): string =>
+			latexOf(treeXml(resolveTree(ommlStringTree(omml) as XElement, () => true, true) as XElement)).latex
+
+		// Taken out with the line after it.
+		for (const last of ["y&=2", "&"]) expect(edit(display(text("x&=1") + BREAK, text(last)), "x=1", false)).toBe(display(text("x=1")))
+
+		expect(edit(display(text("x&=1") + BREAK, text("y&=2") + BREAK, text("&=3")), "x=1 \\\\ y=2", false)).toBe(
+			display(text("x&=1") + BREAK, text("y&=2"))
+		)
+
+		// One before an operator, which an edit makes plain.
+		const before = equation(text("x&=1") + styled("<m:brk/>", "+") + text("&y"))
+
+		expect(latexOf(before)).toEqual({ latex: "x=1+y", lossy: true })
+
+		for (const track of [false, true]) {
+			const once = edit(before, "x=1+y+1", track)
+
+			expect(shown(once)).toBe("x=1+y+1")
+			expect(shown(edit(once, "x=1+y+2", track))).toBe("x=1+y+2")
 		}
 	})
 

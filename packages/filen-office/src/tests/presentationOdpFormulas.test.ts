@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { MATH_FRAME_NOTATIONS } from "../core/math/index"
+import { LATEX_ACCENTS } from "../core/math/latex"
 import { mathmlFormula } from "../core/math/mathml"
 import { formulaMathml } from "../core/odp/write/emit/formula"
 import { freshOdp, type FreshOdp } from "../core/odp/write/fresh"
@@ -132,13 +133,24 @@ describe("MathML formulas as equations", () => {
 			)
 		).toMatch(/<m:d><m:dPr><m:sepChr m:val=","\/><\/m:dPr><m:e>.*<\/m:e><m:e>.*<\/m:e><\/m:d>/u)
 		expect(read("<msubsup><mi>x</mi><mi>i</mi><mn>2</mn></msubsup>")).toContain("<m:sSubSup>")
-		expect(read('<mover accent="true"><mi>v</mi><mo>→</mo></mover>')).toMatch(/<m:acc><m:accPr><m:chr m:val="→"\/>/u)
+		expect(read('<mover accent="true"><mi>v</mi><mo>→</mo></mover>')).toMatch(/<m:acc><m:accPr><m:chr m:val="\u20d7"\/>/u)
 		expect(
 			read(
 				"<mtable><mtr><mtd><mn>1</mn></mtd><mtd><mn>0</mn></mtd></mtr><mtr><mtd><mn>0</mn></mtd><mtd><mn>1</mn></mtd></mtr></mtable>"
 			)
 		).toMatch(/<m:m>(?:<m:mPr>.*<\/m:mPr>)?<m:mr><m:e>/u)
 		expect(read('<mi mathvariant="bold">v</mi>')).toContain('<m:sty m:val="b"/>')
+	})
+
+	it("reads an ampersand as text, which a math run would hold as an alignment point", () => {
+		const read = (inner: string): string => mathml(`<math xmlns="${MATHML}"><mrow>${inner}</mrow></math>`) ?? ""
+
+		for (const inner of ["<mi>A</mi><mo>&amp;</mo><mi>B</mi>", "<mi>A&amp;B</mi>"]) {
+			expect(read(inner)).toContain("<m:r><m:rPr><m:nor/></m:rPr><m:t>&amp;</m:t></m:r>")
+			expect(equationText(read(inner)).replace(/\s/gu, "")).toBe("A&B")
+		}
+
+		expect(latexOf(read("<mi>A</mi><mi>&amp;</mi><mi>B</mi>"))).toBe("A\\&B")
 	})
 
 	it("reads fences and operators of several characters as runs, an Office Math character being one", () => {
@@ -780,6 +792,52 @@ describe("odp formula objects", () => {
 			await review(back.context, slide)
 			expect(equationOf(formulaShape(back.session.deck.nodes.get(slide)?.shapes ?? [])).text).toBe(characters)
 		}
+	})
+
+	it("gives every accent back as its command, drawn as before", () => {
+		for (const name of LATEX_ACCENTS.keys()) {
+			// A macron over a base reads as a bar.
+			if (name === "bar") continue
+
+			const run = equation(`\\${name}{x}`)
+			const read = mathml(formulaMathml(run) as string) as string
+
+			expect(ommlLatex(read), name).toEqual(ommlLatex(run.omml))
+			expect(ommlLatex(read).lossy, name).toBe(false)
+			expect(ommlLatex(read).latex, name).toBe(`\\${name.replace(/^wide/u, "")}{x}`)
+			expect(ommlMathTree(read), name).toEqual(ommlMathTree(run.omml))
+		}
+	})
+
+	it("saves beside a formula of spacing accents, and an equation holding them as its accent characters", async () => {
+		const accents = [..."~→˙¨ˇ˘´`˚^˝←↔˜ˆ"]
+		const formula = `<math xmlns="${MATHML}"><semantics><mrow>${accents
+			.map(accent => `<mover accent="true"><mi>x</mi><mo stretchy="false">${accent}</mo></mover>`)
+			.join("")}<mo>&amp;</mo><mi>y</mi></mrow></semantics></math>`
+		const bytes = odpBytes({
+			body: page(FRAME),
+			extra: [{ name: "Object 1/content.xml", data: encodeUtf8(formula), mediaType: "text/xml" }],
+			manifestEntries: `<manifest:file-entry manifest:full-path="Object 1/" manifest:media-type="${FORMULA_TYPE}"/>`
+		})
+		const d = await driveSession(bytes, "odp")
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		await review(d.context, slide)
+		expect(formulaShape(d.session.deck.nodes.get(slide)?.shapes ?? []).lock).toBeUndefined()
+
+		// As an earlier version carried them out of an ODP deck.
+		const omml = `<m:oMathPara><m:oMath>${accents
+			.map(accent => `<m:acc><m:accPr><m:chr m:val="${accent}"/></m:accPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:acc>`)
+			.join("")}</m:oMath></m:oMathPara>`
+
+		expect(
+			await d.command(insertEquationOp(d.session.deck, slide, 0, { kind: "math", omml, text: equationText(omml), rPr: {} }))
+		).toMatchObject({ ok: true })
+
+		const { result, bytes: saved } = await d.save()
+
+		expect(result).toMatchObject({ kind: "written" })
+		expect((await savedContent(saved)).content).toContain(FRAME)
 	})
 
 	it("converts a PowerPoint equation text box into a formula object", async () => {

@@ -95,6 +95,9 @@ const SPACING_ACCENTS: ReadonlyMap<string, string> = new Map([
 	["\u20e1", "↔"]
 ])
 
+// The combining mark of each spacing form.
+export const ACCENT_MARKS: ReadonlyMap<string, string> = new Map([...SPACING_ACCENTS].map(([mark, spacing]) => [spacing, mark]))
+
 const namespaceCache = new WeakMap<XmlDocument, Namespaces>()
 
 function namespacesOf(document: XmlDocument, given: Namespaces | undefined): Namespaces {

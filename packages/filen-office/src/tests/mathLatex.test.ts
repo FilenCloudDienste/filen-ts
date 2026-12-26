@@ -80,7 +80,9 @@ describe("LaTeX subset to OMML", () => {
 			'<m:oMath><m:r><m:rPr><m:sty m:val="b"/></m:rPr><m:t>v</m:t></m:r><m:r><m:rPr><m:scr m:val="double-struck"/><m:sty m:val="p"/></m:rPr><m:t>R</m:t></m:r>' +
 				`<m:r><m:rPr><m:nor/></m:rPr><m:t xml:space="preserve"> if </m:t></m:r>${R("α")}</m:oMath>`
 		)
-		expect(omml("a\\,b\\quad c<d\\&")).toBe(`<m:oMath>${R("a\u2009b\u2003c&lt;d&amp;")}</m:oMath>`)
+		expect(omml("a\\,b\\quad c<d")).toBe(`<m:oMath>${R("a\u2009b\u2003c&lt;d")}</m:oMath>`)
+		// An ampersand is text: in a math run it is an alignment point.
+		expect(omml("d\\&\\%")).toBe(`<m:oMath>${R("d")}<m:r><m:rPr><m:nor/></m:rPr><m:t>&amp;</m:t></m:r>${R("%")}</m:oMath>`)
 	})
 
 	it("reads LaTeX's own conventions: one token per argument, math delimiters, comments, sizes", () => {
@@ -97,6 +99,34 @@ describe("LaTeX subset to OMML", () => {
 	it("puts the lines of a display equation in equations of their own", () => {
 		expect(omml("a \\\\ b", true)).toBe(`<m:oMathPara><m:oMath>${R("a")}</m:oMath><m:oMath>${R("b")}</m:oMath></m:oMathPara>`)
 		expect(latexToOmml("a \\\\ b", false)).toEqual({ ok: false, error: { code: "unexpected", offset: 2, token: "\\\\" } })
+	})
+
+	it("leaves out a row's spacing (\\\\*, \\\\[4pt]) right after its end", () => {
+		const same = (spaced: string, plain: string, display = false): void =>
+			expect(omml(spaced, display), spaced).toBe(omml(plain, display))
+
+		same("\\begin{matrix}a\\\\[4pt]b\\end{matrix}", "\\begin{matrix}a\\\\b\\end{matrix}")
+		same("\\matrix{a\\\\[4pt]b}", "\\matrix{a\\\\b}")
+		same("\\begin{cases}1 & x>0 \\\\[4pt] 0 & x\\le 0\\end{cases}", "\\begin{cases}1 & x>0 \\\\ 0 & x\\le 0\\end{cases}")
+		same("a\\\\[4pt]b\\\\*c", "a\\\\b\\\\c", true)
+
+		for (const length of ["*", "*[4pt]", "[-.5em]", "[+1.5 ex]", "[ 2.mm ]", "[0.1in]", "[3mu]", "[ - 1pc ]"])
+			same(`\\begin{matrix}a\\\\${length}b\\end{matrix}`, "\\begin{matrix}a\\\\b\\end{matrix}")
+
+		// Nor does it make a row of its own.
+		same("\\begin{matrix}a\\\\b\\\\[4pt]\\end{matrix}", "\\begin{matrix}a\\\\b\\end{matrix}")
+
+		// Content: what is no length, or stands apart from the row's end (as an equation's LaTeX is written).
+		for (const start of ["[x]", "[4]", "[..pt]", "[4pt", " [4pt]", " *"])
+			expect(omml(`\\begin{matrix}a\\\\${start}b\\end{matrix}`), start).toContain(`<m:e>${R(`${start.trim()}b`)}</m:e></m:mr></m:m>`)
+
+		expect(omml("\\matrix{a\\cr[4pt]b}")).toContain(R("[4pt]b"))
+
+		const { document, node } = parsed(
+			`<m:oMath><m:m><m:mr><m:e>${R("a")}</m:e></m:mr><m:mr><m:e>${R("[4pt]")}</m:e></m:mr></m:m></m:oMath>`
+		)
+
+		expect(omml(ommlToLatex(document, node).latex)).toContain(R("[4pt]"))
 	})
 
 	it("says where and why it cannot read", () => {
@@ -159,7 +189,13 @@ describe("OMML to the LaTeX subset", () => {
 			"\\binom{n}{k}",
 			"\\log_2 x",
 			"\\operatorname{argmax}_x f",
-			"\\{1,2\\}\\cup\\emptyset"
+			"\\{1,2\\}\\cup\\emptyset",
+			"A\\&B",
+			"\\begin{cases}a\\&b & c \\\\ d & e\\end{cases}",
+			"\\mathrm{R\\&D}",
+			"\\operatorname{R\\&D}x",
+			"\\operatorname{\\&}x",
+			"\\text{a}\\&_1^2"
 		]) {
 			const first = back(latex)
 
@@ -168,12 +204,66 @@ describe("OMML to the LaTeX subset", () => {
 			expect(back(first.latex), latex).toEqual(first)
 		}
 
+		expect(back("A\\&B").latex).toBe("A\\&B")
 		expect(back("a \\\\ b", true)).toEqual({ latex: "a \\\\ b", lossy: false })
 		// A control space at the end is content.
 		expect(omml("a\\ ")).toBe('<m:oMath><m:r><m:t xml:space="preserve">a </m:t></m:r></m:oMath>')
 		expect(back("a\\ ")).toEqual({ latex: "a\\ ", lossy: false })
 		// An even run of backslashes before it escapes no space (\\ is a line break).
 		expect(latexToOmml("a\\\\ ", false)).toEqual(latexToOmml("a\\\\", false))
+	})
+
+	it("leaves out the alignment points of lines it has no lines for, and shows any other bare ampersand", () => {
+		const read = (inner: string): { latex: string; lossy: boolean } => {
+			const { document, node } = parsedTracked(`<m:oMath>${inner}</m:oMath>`)
+
+			return ommlToLatex(document, node)
+		}
+
+		expect(read(`<m:eqArr><m:e>${R("x&amp;=1")}</m:e><m:e>${R("y&amp;=2")}</m:e></m:eqArr>`)).toEqual({
+			latex: "\\begin{matrix}x=1 \\\\ y=2\\end{matrix}",
+			lossy: true
+		})
+		expect(read(`${R("x&amp;=1")}<m:r><w:br/></m:r>${R("&amp;=2")}`)).toEqual({ latex: "x=1=2", lossy: true })
+		expect(read(`${R("x&amp;=1")}<w:r><w:br/></w:r>${R("&amp;=2")}`)).toEqual({ latex: "x=1=2", lossy: true })
+		// A literal run shows its ampersand, in lines too.
+		expect(read("<m:eqArr><m:e><m:r><m:rPr><m:lit/></m:rPr><m:t>x&amp;y</m:t></m:r></m:e></m:eqArr>").latex).toBe(
+			"\\begin{matrix}x\\&y\\end{matrix}"
+		)
+		// Written back it is drawn, which it was not.
+		expect(read(R("A&amp;B"))).toEqual({ latex: "A\\&B", lossy: true })
+	})
+
+	it("names an accent by its combining and its spacing character", () => {
+		for (const [character, latex] of [
+			["\u0303", "\\tilde{x}"],
+			["~", "\\tilde{x}"],
+			["\u02dc", "\\tilde{x}"],
+			["\u02c6", "\\hat{x}"],
+			["¯", "\\bar{x}"],
+			["→", "\\vec{x}"]
+		] as const) {
+			const markup = `<m:oMath><m:acc><m:accPr><m:chr m:val="${character}"/></m:accPr><m:e>${R("x")}</m:e></m:acc></m:oMath>`
+			const { document, node } = parsed(markup)
+
+			expect(ommlToLatex(document, node)).toEqual({ latex, lossy: false })
+
+			// An edit beside it leaves it as it is.
+			const edited = diffTrees(
+				ommlStringTree(markup) as NonNullable<ReturnType<typeof ommlStringTree>>,
+				ommlStringTree(omml(`${latex}+1`)) as NonNullable<ReturnType<typeof ommlStringTree>>,
+				{ author: "A", date: "" },
+				"1",
+				"2"
+			)
+
+			expect(treeXml(edited)).toContain(`m:val="${character}"`)
+			expect(treeXml(edited)).not.toContain("<w:del ")
+		}
+
+		const { document, node } = parsed(`<m:oMath><m:acc><m:accPr><m:chr m:val="˝"/></m:accPr><m:e>${R("x")}</m:e></m:acc></m:oMath>`)
+
+		expect(ommlToLatex(document, node)).toEqual({ latex: "\\hat{x}", lossy: true })
 	})
 
 	it("flags what the subset cannot say", () => {
@@ -367,6 +457,13 @@ describe("latexPreview", () => {
 
 		expect(latexPreview("\\frac{1}{x}", true)).toEqual({ tree: ommlToMathTree(document, node), error: null })
 		expect(latexPreview("", false)).toEqual({ tree: null, error: null })
+		expect(JSON.stringify(latexPreview("A\\&B", false).tree)).toContain('{"tag":"mtext","children":["&"]}')
+
+		// Two columns, the escaped ampersand shown in the first.
+		const cases = JSON.stringify(latexPreview("\\begin{cases}a\\&b & c\\\\ d & e\\end{cases}", false).tree)
+
+		expect(cases.match(/"mtd"/g)).toHaveLength(4)
+		expect(cases.match(/"&"/g)).toHaveLength(1)
 		expect(latexPreview("\\frac{1", false)).toEqual({ tree: null, error: { code: "unbalanced", offset: 5, token: "{" } })
 	})
 })

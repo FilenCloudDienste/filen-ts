@@ -210,7 +210,6 @@ const ESCAPED: ReadonlyMap<string, string> = new Map([
 	["}", "}"],
 	["#", "#"],
 	["%", "%"],
-	["&", "&"],
 	["_", "_"],
 	["$", "$"],
 	["|", "‖"],
@@ -418,6 +417,9 @@ const INFIX: ReadonlySet<string> = new Set(["below", "above"])
 // What \text{} escapes besides \textbackslash.
 export const LATEX_TEXT_ESCAPES: ReadonlySet<string> = new Set(["{", "}", "$", "%", "&", "#", "_"])
 
+// What \\ takes right after it, its star and the space it adds (\\*, \\[4pt]): neither has a form in Office Math.
+const ROW_SPACING = /\*?(?:\[[ \t\r\n]*(?:[+-][ \t\r\n]*)?(?:\d+(?:\.\d*)?|\.\d+)[ \t\r\n]*(?:pt|em|ex|mm|cm|in|bp|pc|mu)[ \t\r\n]*\])?/y
+
 // ---- reading -----------------------------------------------------------------------------------------------
 
 // What a script attaches to: a token's node, or a group's nodes.
@@ -514,6 +516,7 @@ class Reader {
 			if (!this.display) fail("unexpected", this.pos, "\\\\")
 
 			this.pos += 2
+			this.rowSpacing()
 			out.push({ kind: "break" })
 		}
 
@@ -541,6 +544,13 @@ class Reader {
 				return
 			}
 		}
+	}
+
+	// Past the star and length of the \\ just read; only right after it: a row may begin with either after a space.
+	private rowSpacing(): void {
+		ROW_SPACING.lastIndex = this.pos
+
+		if (ROW_SPACING.test(this.src) && ROW_SPACING.lastIndex <= this.end) this.pos = ROW_SPACING.lastIndex
 	}
 
 	// The command at `at` (its backslash), without moving: a name of letters, else the one character after
@@ -772,6 +782,8 @@ class Reader {
 		const token = `\\${name}`
 		const symbol = LATEX_SYMBOLS.get(name) ?? ESCAPED.get(name) ?? SPACE_COMMANDS.get(name)
 
+		// Text: in a math run it is an alignment point.
+		if (name === "&") return { nodes: [run("&", {}, true)] }
 		if (symbol !== undefined) return { nodes: [run(symbol, look)] }
 		if (IGNORED.has(name)) return undefined
 
@@ -1185,6 +1197,8 @@ class Reader {
 
 				break
 			}
+
+			if (command === "\\") this.rowSpacing()
 		}
 
 		this.leave()

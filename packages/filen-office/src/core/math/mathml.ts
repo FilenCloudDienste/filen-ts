@@ -1,4 +1,5 @@
 import { writeOmml, type OmmlContent, type OmmlNode, type OmmlScript, type OmmlStyle } from "./ommlWriter"
+import { ACCENT_MARKS } from "./omml"
 import { Namespaces, NodeKind, type XmlDocument } from "../xml/index"
 import { MATH_FRAME_BOX, MATH_FRAME_NOTATIONS, type MathColumnAlign } from "./tree"
 
@@ -289,14 +290,19 @@ class Reader {
 		const upright = look === undefined && letters && (kind === "mo" || (kind === "mi" && [...text].length > 1))
 		const style = look?.style ?? (upright ? "p" : undefined)
 
-		return [
-			{
-				kind: "run",
-				text,
-				...(style === undefined ? {} : { style }),
-				...(look?.script === undefined ? {} : { script: look.script })
-			}
-		]
+		const run = (part: string): OmmlNode => ({
+			kind: "run",
+			text: part,
+			...(style === undefined ? {} : { style }),
+			...(look?.script === undefined ? {} : { script: look.script })
+		})
+
+		if (!text.includes("&")) return [run(text)]
+
+		// An ampersand is text: in a math run it is an alignment point.
+		return text
+			.split(/(&)/u)
+			.flatMap(part => (part === "" ? [] : part === "&" ? [{ kind: "run", text: part, normal: true }] : [run(part)]))
 	}
 
 	// An empty operator that states a fence's form is the side of a pair that has none (\right.).
@@ -509,7 +515,7 @@ class Reader {
 			const accent = this.attribute(node, over ? "accent" : "accentunder") === "true"
 
 			if (accent && (over ? OVER_BARS : UNDER_BARS).has(character)) return { kind: "bar", position: over ? "top" : "bot", base }
-			if (accent && over) return { kind: "accent", character, base }
+			if (accent && over) return { kind: "accent", character: ACCENT_MARKS.get(character) ?? character, base }
 			if (this.attribute(mark as number, "stretchy") === "true")
 				return { kind: "groupChar", character, position: over ? "top" : "bot", base }
 		}

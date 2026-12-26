@@ -11,7 +11,7 @@ import {
 	LATEX_SYMBOLS,
 	LATEX_TEXT_ESCAPES
 } from "./latex"
-import type { OmmlOptions } from "./omml"
+import { ACCENT_MARKS, type OmmlOptions } from "./omml"
 import { MAX_OMML_DEPTH } from "./ommlWriter"
 
 // Office Math back to the LaTeX subset latex.ts reads, for editing an equation as text: the final equation (its
@@ -33,10 +33,23 @@ function reverse(map: ReadonlyMap<string, string>, keep: (value: string) => bool
 	return out
 }
 
+function accentNames(): Map<string, string> {
+	const names = reverse(LATEX_ACCENTS).set("\u0304", "bar").set("\u02c6", "hat").set("\u02dc", "tilde")
+
+	for (const [spacing, mark] of ACCENT_MARKS) {
+		const name = names.get(mark)
+
+		if (name !== undefined) names.set(spacing, name)
+	}
+
+	return names
+}
+
 const SYMBOL_NAMES = reverse(LATEX_SYMBOLS, value => value.charCodeAt(0) >= 0x80)
 const NARY_NAMES = reverse(LATEX_NARY)
-// Accent characters, with those MathML draws as one of the subset's (SPACING_ACCENTS in omml.ts).
-export const ACCENT_NAMES: ReadonlyMap<string, string> = new Map([...reverse(LATEX_ACCENTS), ["\u0304", "bar"]])
+// Accent characters, with those that stand for one of the subset's: the other macron, the modifier letters of a hat and
+// a tilde, the spacing form of each.
+export const ACCENT_NAMES: ReadonlyMap<string, string> = accentNames()
 const FUNCTION_NAMES = new Map([...LATEX_FUNCTIONS].map(([command, fn]) => [fn.name, { command, limits: fn.limits }]))
 const MATRIX_NAMES = new Map([...LATEX_MATRICES].map(([name, [open, close]]) => [`${open}\u0000${close}`, name]))
 const FENCE_NAMES = reverse(LATEX_FENCES)
@@ -55,6 +68,31 @@ const ESCAPES: ReadonlyMap<string, string> = new Map([
 ])
 // Characters the subset has no way to write in math: written as text, which changes their look.
 const TEXT_ONLY = new Set(["^", "~", "'", '"', "`"])
+// What becomes of a bare & in a math run, an alignment point of the lines it is in: kept in the rows of cases, dropped
+// with the lines the subset has no form for, escaped anywhere else (an ampersand that was meant to show).
+type Ampersand = "kept" | "dropped" | "escaped"
+// Math objects (m:EG_OMathMathElements besides m:r).
+export const OBJECTS: ReadonlySet<string> = new Set([
+	"m:acc",
+	"m:bar",
+	"m:box",
+	"m:borderBox",
+	"m:d",
+	"m:eqArr",
+	"m:f",
+	"m:func",
+	"m:groupChr",
+	"m:limLow",
+	"m:limUpp",
+	"m:m",
+	"m:nary",
+	"m:phant",
+	"m:rad",
+	"m:sPre",
+	"m:sSub",
+	"m:sSubSup",
+	"m:sSup"
+])
 // Range markers inside an equation (w:): no content of it.
 export const RANGE_MARKERS: ReadonlySet<string> = new Set([
 	"bookmarkStart",
@@ -168,6 +206,8 @@ class Writer {
 	lossy = false
 	// Inside \operatorname{...}: its runs read back upright.
 	private upright = false
+	// Whether a line break of the equation was read (one inside an object breaks no line), which the subset leaves out.
+	private broken = false
 	// Each math run's w:rPr content as written, but for its tracked change (one string per formatting).
 	readonly runFormats = new Set<string>()
 	private depth = 0
@@ -285,19 +325,19 @@ class Writer {
 	}
 
 	// An argument (m:e, m:num...); a size change of it (m:argPr) is lossy.
-	private argument(node: number): string {
+	private argument(node: number, ampersand: Ampersand = "escaped"): string {
 		if (node < 0) return ""
 
 		this.otherProperties(this.child(node, "argPr"), [])
 
-		return this.content(node, false)
+		return this.content(node, ampersand)
 	}
 
 	private slot(node: number, local: string): string {
 		return this.argument(this.child(node, local))
 	}
 
-	content(node: number, align: boolean): string {
+	content(node: number, ampersand: Ampersand): string {
 		// Deeper than an equation is read (MAX_OMML_DEPTH elements): left out, lossy.
 		if (++this.depth > MAX_OMML_DEPTH) {
 			this.depth--
@@ -306,17 +346,24 @@ class Writer {
 			return ""
 		}
 
-		const latex = join(this.elements(node).map(child => this.node(child, align)))
+		const latex = join(this.elements(node).map(child => this.node(child, ampersand)))
 
 		this.depth--
 
 		return latex
 	}
 
-	private node(node: number, align: boolean): string {
+	private node(node: number, ampersand: Ampersand): string {
 		const local = this.document.localName(node)
 
-		if (this.isMath(node)) return this.object(node, local, align)
+		if (this.isMath(node)) {
+			const broken = this.broken
+			const latex = this.object(node, local, ampersand)
+
+			if (OBJECTS.has(`m:${local}`)) this.broken = broken
+
+			return latex
+		}
 
 		const uri = this.uri(node)
 
@@ -328,7 +375,7 @@ class Writer {
 			switch (local) {
 				case "ins":
 				case "moveTo":
-					return this.content(node, align)
+					return this.content(node, ampersand)
 				case "del":
 				case "moveFrom":
 					return ""
@@ -343,18 +390,18 @@ class Writer {
 		if (uri === MC_NAMESPACE && local === "AlternateContent") {
 			const branch = selectAlternateContent(this.namespaces, node, understoodMath)
 
-			return branch < 0 ? "" : this.content(branch, align)
+			return branch < 0 ? "" : this.content(branch, ampersand)
 		}
 
-		return this.content(node, align)
+		return this.content(node, ampersand)
 	}
 
-	private object(node: number, local: string, align: boolean): string {
+	private object(node: number, local: string, ampersand: Ampersand): string {
 		if (local !== "r" && !local.endsWith("Pr") && this.deletedObject(node, local)) return ""
 
 		switch (local) {
 			case "r":
-				return this.run(node, align)
+				return this.run(node, ampersand)
 			case "f":
 				return this.fraction(node)
 			case "rad":
@@ -380,7 +427,7 @@ class Writer {
 				this.lossy = true
 				this.otherProperties(this.child(node, "eqArrPr"), [])
 
-				return `\\begin{matrix}${rowsLatex(this.children(node, "e").map(row => this.argument(row)))}\\end{matrix}`
+				return `\\begin{matrix}${rowsLatex(this.children(node, "e").map(row => this.argument(row, "dropped")))}\\end{matrix}`
 			case "func":
 				return this.func(node)
 			case "acc": {
@@ -419,28 +466,31 @@ class Writer {
 
 				return `{${this.slot(node, "e")}}`
 			case "oMath":
-				return this.content(node, align)
+				return this.content(node, ampersand)
 		}
 
 		this.lossy = true
 
-		return local.endsWith("Pr") ? "" : this.content(node, align)
+		return local.endsWith("Pr") ? "" : this.content(node, ampersand)
 	}
 
-	private run(node: number, align: boolean): string {
+	private run(node: number, ampersand: Ampersand): string {
 		const properties = this.child(node, "rPr")
 		const text = this.runText(node)
 
 		this.otherProperties(properties, ["nor", "sty", "scr"])
 
-		if (this.flag(properties, "nor")) return text === "" ? "" : `\\text{${textLatex(text, this)}}`
+		if (this.has(properties, "brk")) this.broken = true
+
+		if (this.flag(properties, "nor")) return text === "" ? "" : text === "&" ? "\\&" : `\\text{${textLatex(text, this)}}`
 
 		const command = alphabet(this.value(properties, "scr"), this.value(properties, "sty"))
 
 		// An italic run in an \operatorname reads back upright.
 		if (command === null || (command === "" && this.upright && text !== "")) this.lossy = true
 
-		const body = this.math(text, align)
+		// A literal run (m:lit) has no alignment points.
+		const body = this.math(text, this.flag(properties, "lit") ? "escaped" : ampersand)
 
 		return command === null || command === "" || body === "" ? body : `\\${command}{${body}}`
 	}
@@ -458,6 +508,8 @@ class Writer {
 				formatted = true
 			} else if (!this.isMath(child, "rPr") && !this.isWord(child, "lastRenderedPageBreak")) {
 				this.lossy = true
+
+				if (this.isWord(child, "br") || this.isWord(child, "cr")) this.broken = true
 			}
 		}
 
@@ -485,7 +537,7 @@ class Writer {
 	}
 
 	// Run text in math: characters with a command as it, LaTeX's own characters escaped.
-	private math(text: string, align: boolean): string {
+	private math(text: string, ampersand: Ampersand): string {
 		const parts: string[] = []
 
 		for (const character of text) {
@@ -494,13 +546,16 @@ class Writer {
 			const space = LATEX_SPACES.get(character)
 			const escaped = ESCAPES.get(character)
 
-			if (character === "&" && align) {
-				parts.push("&")
+			if (character === "&" && ampersand !== "escaped") {
+				if (ampersand === "kept") parts.push("&")
 			} else if (symbol !== undefined) {
 				parts.push(`\\${symbol}`)
 			} else if (space !== undefined) {
 				parts.push(space)
 			} else if (escaped !== undefined) {
+				// Read back it is text, which shows.
+				if (character === "&") this.lossy = true
+
 				parts.push(escaped)
 			} else if (TEXT_ONLY.has(character)) {
 				this.lossy = true
@@ -519,7 +574,10 @@ class Writer {
 	private wordRun(node: number): string {
 		let text = ""
 
-		for (const child of this.elements(node)) if (this.isWord(child, "t")) text += this.text(child)
+		for (const child of this.elements(node)) {
+			if (this.isWord(child, "t")) text += this.text(child)
+			else if (this.isWord(child, "br") || this.isWord(child, "cr")) this.broken = true
+		}
 
 		return text === "" ? "" : `\\text{${textLatex(text, this)}}`
 	}
@@ -617,7 +675,7 @@ class Writer {
 		const plain = (character: string): string => {
 			this.lossy = true
 
-			return this.math(character, false)
+			return this.math(character, "escaped")
 		}
 		const parts = readsAsFence(open) ? [this.fence(open, "left")] : [this.fence("", "left"), plain(open)]
 
@@ -667,7 +725,7 @@ class Writer {
 		const rows = this.children(node, "e").map(row => {
 			this.otherProperties(this.child(row, "argPr"), [])
 
-			return this.content(row, true)
+			return this.content(row, "kept")
 		})
 
 		return `\\begin{cases}${rowsLatex(rows)}\\end{cases}`
@@ -746,8 +804,8 @@ class Writer {
 			core = this.only(core, "e")
 		}
 
-		if (core < 0 || !this.isMath(core, "r")) {
-			// A name the subset reads as \operatorname over its content, upright, its scripts after it.
+		if (core < 0 || !this.isMath(core, "r") || this.run(core, "escaped") === "\\&") {
+			// A name the subset reads as \operatorname over its content, upright (an ampersand as text), its scripts after it.
 			const upright = this.upright
 
 			this.upright = true
@@ -771,7 +829,16 @@ class Writer {
 
 		if (known !== undefined && (limits === undefined || known.limits === limits)) return join([`\\${known.command}`, scripts, operand])
 
-		return join([`\\operatorname${limits === true ? "*" : ""}{${this.math(text, false)}}`, scripts, operand])
+		return join([`\\operatorname${limits === true ? "*" : ""}{${this.math(text, "escaped")}}`, scripts, operand])
+	}
+
+	// The m:oMath of an equation, each as one line; an equation with a line break in any has no alignment points.
+	equations(nodes: readonly number[]): string[] {
+		this.broken = false
+
+		const latex = nodes.map(node => this.content(node, "escaped"))
+
+		return this.broken ? nodes.map(node => this.content(node, "dropped")) : latex
 	}
 
 	paragraph(node: number): string {
@@ -782,9 +849,7 @@ class Writer {
 
 		if (jc !== undefined && jc !== "centerGroup") this.lossy = true
 
-		return this.children(node, "oMath")
-			.map(equation => this.content(equation, false))
-			.join(" \\\\ ")
+		return this.equations(this.children(node, "oMath")).join(" \\\\ ")
 	}
 }
 
@@ -830,7 +895,7 @@ export function ommlToLatex(document: XmlDocument, node: number, options: OmmlOp
 	let latex: string
 
 	if (writer.isMath(node, "oMathPara")) latex = writer.paragraph(node)
-	else if (writer.isMath(node, "oMath")) latex = writer.content(node, false)
+	else if (writer.isMath(node, "oMath")) latex = writer.equations([node]).join("")
 	else return { latex: "", lossy: true }
 
 	// Runs formatted otherwise than each other: what an edit makes new is formatted as the first.
