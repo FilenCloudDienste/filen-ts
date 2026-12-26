@@ -99,6 +99,34 @@ function wordAround($pos: ResolvedPos): { readonly from: number; readonly to: nu
 	return { from: $pos.start() + from, to: $pos.start() + to }
 }
 
+// The word at a position, as a double click selects it: at a word's edge the word it touches, between two words the
+// segmenter separates the one after it, or with `before` the one before it. Empty outside a word.
+export function wordAt($pos: ResolvedPos, before = false): { readonly from: number; readonly to: number } {
+	const parent = $pos.parent
+
+	if (!parent.isTextblock) return { from: $pos.pos, to: $pos.pos }
+
+	const text = parent.textBetween(0, parent.content.size, undefined, "￼")
+	let offset = $pos.parentOffset
+	let base = offset
+
+	// Inside a word character (between a base and its mark): from its start.
+	while (base > 0 && (isMark(text, base) || isLowSurrogate(text.charCodeAt(base)))) base = codePointBefore(text, base)
+
+	if (base < offset && wordCharEnd(text, base) > offset) {
+		offset = base
+		before = false
+	}
+
+	const start = wordRunStart(text, offset)
+	const end = wordRunEnd(text, offset)
+	const splits = wordSplits(text, start, end)
+	const from = splits.findLast(split => (before ? split < offset : split <= offset)) ?? start
+	const to = splits.find(split => (before ? split >= offset : split > offset)) ?? end
+
+	return { from: $pos.start() + from, to: $pos.start() + to }
+}
+
 // The paragraph the selection starts in: a whole body's (selectAllIn) first.
 function startParagraph(state: EditorState): Node {
 	const { $from } = state.selection

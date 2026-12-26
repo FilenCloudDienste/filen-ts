@@ -349,4 +349,231 @@ describe("presentation text editor view", () => {
 			root.unmount()
 		})
 	})
+
+	it("a double click selects a word with its marks and letters outside the basic plane whole", async () => {
+		const wordAt = async (text: string, pos: number): Promise<string | undefined> => {
+			const frame = frameWithLayers()
+			const session = { ...fakeSession([], []), textSeed: () => Promise.resolve(seedOf(text)) } as PresentationSessionApi
+			const { root, editing } = await mountEditor(frame, { session })
+
+			frame
+				.querySelector(".fo-text-edit-box")
+				?.dispatchEvent(
+					new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, detail: 2, ...clientAt(editing, pos) })
+				)
+
+			const [from, to] = selected(editing) ?? [0, 0]
+			const word = editing.active?.state.doc.textBetween(from, to)
+
+			await act(async () => {
+				root.unmount()
+			})
+
+			return word
+		}
+
+		expect(await wordAt("हिन्दी में", 1)).toBe("हिन्दी")
+		expect(await wordAt("हिन्दी में", 3)).toBe("हिन्दी")
+		// At the word's end too.
+		expect(await wordAt("हिन्दी में", 7)).toBe("हिन्दी")
+		expect(await wordAt("cafe\u0301s ok", 2)).toBe("cafe\u0301s")
+		expect(await wordAt("cafe\u0301s ok", 6)).toBe("cafe\u0301s")
+		// A letter of two UTF-16 units.
+		expect(await wordAt("\u{10428}\u{10429} ok", 1)).toBe("\u{10428}\u{10429}")
+	})
+
+	it("a double click selects the word under the pointer on both halves of its letters, words side by side without spaces too", async () => {
+		// One line, lines wrapped between two words, a word running right to left before one running left to right.
+		for (const text of [
+			"\u6211\u4eec\u4eca\u5929\u53bb\u5317\u4eac",
+			"\u6211\u4eec\u4eca\u5929\u53bb\u5317\u4eac".repeat(6),
+			"\u05e9\u05dc\u05d5\u05dd\u6211\u4eec"
+		]) {
+			const frame = frameWithLayers()
+			const session = { ...fakeSession([], []), textSeed: () => Promise.resolve(seedOf(text)) } as PresentationSessionApi
+			const { root, editing } = await mountEditor(frame, { session })
+			const map = editing.active?.map
+			const press = (x: number, y: number): [number, number] => {
+				frame.querySelector(".fo-text-edit-box")?.dispatchEvent(
+					new MouseEvent("mousedown", {
+						bubbles: true,
+						cancelable: true,
+						button: 0,
+						detail: 2,
+						clientX: x + 40,
+						clientY: y + 50
+					})
+				)
+
+				return selected(editing) ?? [0, 0]
+			}
+
+			for (let pos = 1; pos <= text.length; pos++) {
+				const [box] = map?.selection(pos, pos + 1) ?? []
+
+				if (box === undefined) throw new Error("no box at " + String(pos))
+
+				const y = box.top + box.height / 2
+				const words = [box.x + box.width / 4, box.x + (box.width * 3) / 4].map(x => press(x, y))
+
+				expect(words[1], `${text} at ${String(pos)}`).toEqual(words[0])
+				expect(words[0]?.[0]).toBeLessThanOrEqual(pos)
+				expect(words[0]?.[1]).toBeGreaterThan(pos)
+				// Past a line's end its last word, before its start its first one.
+				if (map?.lineAtPos(pos) !== map?.lineAtPos(pos + 1)) expect(press(box.x + box.width + 2, y)).toEqual(words[0])
+				if (pos > 1 && map?.lineAtPos(pos) !== map?.lineAtPos(pos - 1)) expect(press(-2, y)).toEqual(words[0])
+			}
+
+			await act(async () => {
+				root.unmount()
+			})
+		}
+	})
+
+	// Twenty lines in a view that scrolls, 120 px high: `caret` is where the caret (a selection's head) is in it.
+	const scrolled = async (session: Partial<PresentationSessionApi> = {}) => {
+		const paragraphs = Array.from({ length: 20 }, (_, at) => ({
+			pPr: {},
+			runs: [{ kind: "r" as const, text: `Line ${String(at)}`, rPr: {} }]
+		}))
+		const body: TextBody = { bodyPr: {}, paragraphs }
+		const seed = seedOf("", {
+			body,
+			resolved: paragraphs.map(() => ({ pPr: {}, runs: [{}] })),
+			...laid(body),
+			matrix: [1, 0, 0, 1, 0, 0]
+		})
+		const pane = document.createElement("div")
+		const host = document.createElement("div")
+
+		pane.style.overflowX = "auto"
+		pane.style.overflowY = "auto"
+		pane.append(host)
+		document.body.append(pane)
+		Object.defineProperties(pane, { clientHeight: { value: 120 }, clientWidth: { value: 320 } })
+
+		const { root, editing } = await mountEditor(host, {
+			session: { ...fakeSession([], []), textSeed: () => Promise.resolve(seed), ...session } as PresentationSessionApi,
+			apple: true,
+			at: { x: 1, y: 3 }
+		})
+		const editor = host.querySelector(".fo-text-editor") as HTMLElement
+
+		editor.getBoundingClientRect = () => new DOMRect(-pane.scrollLeft, -pane.scrollTop, 300, 100)
+
+		const sink = host.querySelector(".fo-text-sink.ProseMirror") as HTMLElement
+		const caret = (): { top: number; bottom: number } => {
+			const active = editing.active
+			const box = active?.map.caret(active.state.selection.head, active.beforeWrap)
+
+			if (box === undefined) throw new Error("no caret")
+
+			return { top: box.top - pane.scrollTop, bottom: box.top + box.height - pane.scrollTop }
+		}
+		const press = async (init: KeyboardEventInit): Promise<void> => {
+			key(sink, init)
+			await frames()
+		}
+
+		return { root, editing, pane, host, press, caret }
+	}
+	const frames = async (): Promise<void> => {
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 40))
+		})
+	}
+	const stop = (event: Event): void => {
+		event.stopImmediatePropagation()
+	}
+	const unmount = async (root: { unmount: () => void }): Promise<void> => {
+		await act(async () => {
+			root.unmount()
+		})
+	}
+
+	it("keeps the caret in view as Up, Down, Home, End and Cmd+arrow move it, a selection's head too", async () => {
+		// happy-dom fires selectionchange inside each DOM selection call, before a range is set whole; browsers after them.
+		document.addEventListener("selectionchange", stop, true)
+
+		const { root, editing, pane, press, caret } = await scrolled()
+		const inView = (): void => {
+			expect(caret().top).toBeGreaterThanOrEqual(-0.01)
+			expect(caret().bottom).toBeLessThanOrEqual(120.01)
+		}
+
+		for (let at = 0; at < 12; at++) {
+			await press({ key: "ArrowDown", shiftKey: at > 8 })
+			inView()
+		}
+
+		expect(pane.scrollTop).toBeGreaterThan(0)
+		expect(editing.active?.state.selection.empty).toBe(false)
+
+		// Only as far as it takes: a line up inside the view scrolls nothing.
+		const before = pane.scrollTop
+
+		await press({ key: "ArrowUp" })
+		expect(pane.scrollTop).toBe(before)
+
+		for (let at = 0; at < 12; at++) {
+			await press({ key: "ArrowUp" })
+			inView()
+		}
+
+		for (const init of [{ key: "End" }, { key: "Home" }, { key: "ArrowRight", metaKey: true }, { key: "ArrowLeft", metaKey: true }]) {
+			pane.scrollTop = 200
+			await press(init)
+			inView()
+		}
+
+		await unmount(root)
+		document.removeEventListener("selectionchange", stop, true)
+	})
+
+	it("scrolls for what is typed, again once its layout arrives, and never for a pointer or a selection set by the page", async () => {
+		const layouts: (() => void)[] = []
+		const { root, editing, pane, host, press, caret } = await scrolled({
+			layoutText: (_shape, body) =>
+				new Promise(resolve => {
+					layouts.push(() => {
+						resolve({ ...laid(body), revision: 2 })
+					})
+				})
+		})
+
+		// The caret put past the view's end by the page, then by the mouse: nothing scrolls.
+		editing.active?.setSelection(editing.active.state.doc.content.size - 1)
+		await frames()
+		expect(caret().top).toBeGreaterThan(120)
+		host.querySelector(".fo-text-edit-box")?.dispatchEvent(
+			new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, detail: 1, clientX: 20, clientY: 400 })
+		)
+		await frames()
+		expect(pane.scrollTop).toBe(0)
+
+		// A new last line: the view follows the caret drawn on the old layout, then to the line the new one has it on.
+		editing.active?.setSelection(editing.active.state.doc.content.size - 1)
+		await press({ key: "Enter" })
+
+		const early = pane.scrollTop
+
+		expect(early).toBeGreaterThan(0)
+
+		for (const answer of layouts.splice(0)) answer()
+
+		await frames()
+		expect(pane.scrollTop).toBeGreaterThan(early)
+		expect(caret().bottom).toBeCloseTo(120, 1)
+
+		// Done: a later layout the user did not ask to see leaves the view where they scrolled it.
+		pane.scrollTop = 0
+		editing.active?.setBodyPr({ wrap: false })
+
+		for (const answer of layouts.splice(0)) answer()
+
+		await frames()
+		expect(pane.scrollTop).toBe(0)
+
+		await unmount(root)
+	})
 })

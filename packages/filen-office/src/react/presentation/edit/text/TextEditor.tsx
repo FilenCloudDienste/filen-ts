@@ -18,6 +18,7 @@ import {
 	selectAllText,
 	splitParagraph,
 	tabKey,
+	wordAt,
 	type PastedElement,
 	type TextCommand
 } from "../../../../core/presentation/edit/commands/text"
@@ -32,11 +33,12 @@ import { paintPage, patchPage } from "../../../docx/paint/page"
 import { deleteBeforeComposition, deleteSelectionKey, inputTransaction } from "../../../docx/edit/input"
 import { safeClipboardHtml } from "../../../docx/edit/clipboard"
 import { isSelectAllKey } from "../../../shared/selectAllKey"
+import { nearestScroll, revealRect, type ClientBox } from "../reveal"
 import { TextEditController } from "./controller"
 import { applePlatform, type TextEditing, type TypedAhead } from "./editing"
 import { pendingInsertion, TextEcho } from "./echo"
 import { defaultTextBindings, formatKey, textKeyCommand, type TextKeyBindings, type TextKeyCommand } from "./keys"
-import { measureCacheFor } from "./layoutMap"
+import { measureCacheFor, type CaretBox } from "./layoutMap"
 import { cellNavigation, cellToCome, placeholderNavigation, type CellMove, type TextNavigation } from "./navigate"
 import { spellingPaths } from "./spelling"
 
@@ -356,6 +358,9 @@ export function PresentationTextEditor({
 		let blink: Animation | undefined
 		// The sink is aligned once per frame, where the browser lays out anyway (it reads layout).
 		let aligning = 0
+		// The selection's head as last drawn (TextPage px), and whether the view is still to scroll to it.
+		let headBox: CaretBox | undefined
+		let revealing = false
 		const frames = document.defaultView
 
 		caret.className = "fo-text-caret"
@@ -494,7 +499,7 @@ export function PresentationTextEditor({
 					const edge = (direction === 1) !== rtl ? "end" : "start"
 					const next = controller.map.lineEdge(state.selection.head, edge, controller.beforeWrap)
 
-					controller.setSelection(event.shiftKey ? state.selection.anchor : next, next, edge === "end")
+					controller.setSelection(event.shiftKey ? state.selection.anchor : next, next, edge === "end", true)
 
 					return true
 				}
@@ -553,7 +558,8 @@ export function PresentationTextEditor({
 				controller.setSelection(
 					event.shiftKey ? state.selection.anchor : next,
 					next,
-					map.endsLine(next, map.lineAtPos(head, beforeWrap) + direction)
+					map.endsLine(next, map.lineAtPos(head, beforeWrap) + direction),
+					true
 				)
 				controller.goalX = goal
 
@@ -564,7 +570,7 @@ export function PresentationTextEditor({
 				const state = controller.state
 				const next = controller.map.lineEdge(state.selection.head, key === "Home" ? "start" : "end", controller.beforeWrap)
 
-				controller.setSelection(event.shiftKey ? state.selection.anchor : next, next, key === "End")
+				controller.setSelection(event.shiftKey ? state.selection.anchor : next, next, key === "End", true)
 
 				return true
 			}
@@ -651,32 +657,64 @@ export function PresentationTextEditor({
 
 					return true
 				},
+				// The view scrolls to the painted caret; the hidden one is still where it was before this change.
+				handleScrollToSelection: () => {
+					revealing = true
+					scheduleAlign()
+
+					return true
+				},
 				// Drops are not taken (pictures and files belong to the slide).
 				handleDrop: () => true
 			}
 		)
 
-		// Moves the sink so its native caret is on the painted one (input method windows anchor there).
-		const align = (): void => {
-			const caretRect = caret.getBoundingClientRect()
+		// The selection's head as last drawn, in client px (its caret's box, or where the caret would be).
+		const headRect = (): ClientBox | undefined => {
+			if (headBox === undefined) return undefined
 
-			if (caretRect.height === 0) return
+			const from = root.getBoundingClientRect()
+			const s = latest.current.scale
+			const { x, top, height } = headBox
+			const width = Math.max(1, 1 / Math.max(0.01, s))
+			const corners = [
+				apply(controller.matrix, x, top),
+				apply(controller.matrix, x + width, top),
+				apply(controller.matrix, x, top + height),
+				apply(controller.matrix, x + width, top + height)
+			]
+			const xs = corners.map(corner => from.left + corner.x * s)
+			const ys = corners.map(corner => from.top + corner.y * s)
 
-			let coords: { left: number; top: number }
+			return { left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) }
+		}
 
-			try {
-				coords = view.coordsAtPos(view.state.selection.head)
-			} catch {
-				return
-			}
-
-			const lineHeight = Math.max(8, Math.round(caretRect.height))
+		// Moves the sink so its native caret is on the painted one (input method windows anchor there). The sink itself shows
+		// the line of its caret, so the browser, which scrolls to a caret that was typed at, finds it in view.
+		const align = (rect: ClientBox): void => {
+			const head = view.state.selection.head
+			const lineHeight = Math.max(8, Math.round(rect.bottom - rect.top))
+			let coords: { left: number; top: number; bottom: number }
 
 			sink.style.fontSize = `${String(Math.round((lineHeight / 1.2) * 10) / 10)}px`
 			sink.style.lineHeight = `${String(lineHeight)}px`
 
-			const dx = caretRect.left - coords.left
-			const dy = caretRect.top - coords.top
+			try {
+				coords = view.coordsAtPos(head)
+
+				const shown = sink.getBoundingClientRect()
+				const hidden = nearestScroll(coords.top - shown.top, coords.bottom - shown.top, shown.height)
+
+				if (hidden !== 0) {
+					sink.scrollTop += hidden
+					coords = view.coordsAtPos(head)
+				}
+			} catch {
+				return
+			}
+
+			const dx = rect.left - coords.left
+			const dy = rect.top - coords.top
 
 			if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return
 
@@ -685,17 +723,28 @@ export function PresentationTextEditor({
 			sink.style.transform = `translate(${String(Math.round(offsetX * 10) / 10)}px,${String(Math.round(offsetY * 10) / 10)}px)`
 		}
 
+		const settle = (): void => {
+			const rect = headRect()
+
+			if (rect !== undefined) align(rect)
+			if (!revealing) return
+
+			// Now to the head as drawn, and once more when the layout of the text as it is has been drawn.
+			if (controller.mapDoc === controller.state.doc) revealing = false
+			if (rect !== undefined) revealRect(root, rect)
+		}
+
 		const scheduleAlign = (): void => {
 			if (aligning !== 0) return
 			if (frames === null || typeof frames.requestAnimationFrame !== "function") {
-				align()
+				settle()
 
 				return
 			}
 
 			aligning = frames.requestAnimationFrame(() => {
 				aligning = 0
-				align()
+				settle()
 			})
 		}
 
@@ -775,6 +824,8 @@ export function PresentationTextEditor({
 				echo.apply(painted, echoed.paragraph, echoed.offset, typed?.text ?? "", controller.map.texts[echoed.paragraph] ?? "")
 					? echoed.caret
 					: controller.map.caret(head, controller.beforeWrap)
+
+			headBox = place
 
 			if (place !== undefined && selection.empty) {
 				caret.style.left = `${String(place.x)}px`
@@ -873,15 +924,9 @@ export function PresentationTextEditor({
 				if (clicks === 3) {
 					controller.setSelection($pos.start(1), $pos.end(1))
 				} else {
-					const text = $pos.parent.textBetween(0, $pos.parent.content.size, undefined, "￼")
-					const word = /[\p{L}\p{N}_'’]/u
-					let start = $pos.parentOffset
-					let end = start
+					const { from, to } = wordAt($pos, controller.map.pointsBefore(pos, point.x, point.y))
 
-					while (start > 0 && word.test(text[start - 1] ?? "")) start--
-					while (end < text.length && word.test(text[end] ?? "")) end++
-
-					controller.setSelection($pos.start() + start, $pos.start() + end)
+					controller.setSelection(from, to)
 				}
 
 				// A pen's double or triple tap, its mouse press inside the contact: the rest of the contact keeps the word or

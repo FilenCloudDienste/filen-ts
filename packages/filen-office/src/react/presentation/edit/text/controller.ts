@@ -278,15 +278,13 @@ export class TextEditController {
 		})
 	}
 
-	setSelection(anchor: number, head: number = anchor, beforeWrap = false): void {
+	// `reveal`: the view scrolls to show the head (the keys' moves; a pointer's place is in view already).
+	setSelection(anchor: number, head: number = anchor, beforeWrap = false, reveal = false): void {
 		const doc = this.state.doc
 		const clamp = (pos: number): number => Math.max(0, Math.min(doc.content.size, pos))
+		const tr = this.state.tr.setSelection(TextSelection.between(doc.resolve(clamp(anchor)), doc.resolve(clamp(head))))
 
-		this.dispatch(
-			this.state.tr.setSelection(TextSelection.between(doc.resolve(clamp(anchor)), doc.resolve(clamp(head)))),
-			false,
-			beforeWrap
-		)
+		this.dispatch(reveal ? tr.scrollIntoView() : tr, false, beforeWrap)
 	}
 
 	// a:bodyPr of the body (anchoring, columns, direction, autofit…), kept outside the document.
@@ -548,6 +546,9 @@ export class TextEditController {
 	// until its answer; a seed in the answer reseeds the view. A refusal is told, but for `expected`.
 	private stepWith(send: () => Promise<CommandResult>, expected?: PresentationRefusal): Promise<CommandResult> {
 		const run = async (): Promise<CommandResult> => {
+			// A resync's hold is over first: the flush below would wait for it, and then for this step's own.
+			while (this.hold !== undefined) await this.hold.done
+
 			if (this.closed) return { ok: false, refusal: "closed" }
 
 			const sent = this.flush()

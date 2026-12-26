@@ -6,6 +6,7 @@ import type { DeckOp } from "../core/presentation/edit/ops"
 import { slideRef, type RunProps, type ShapeRef, type TextBody } from "../core/presentation/model"
 import type { TextSeed } from "../core/presentation/output"
 import { bodyToDoc, docToBody, presentationTextSchema } from "../core/presentation/text/schema"
+import type { TextEditController } from "../react/presentation/edit/text/controller"
 import { createTextEditing } from "../react/presentation/edit/text/editing"
 import {
 	copiedRunProps,
@@ -21,6 +22,8 @@ import {
 // shape's whole text in one step, and turns itself off after one use unless kept on.
 
 const SLIDE = slideRef(256)
+const LINUX_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+const MAC_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 const RED = { kind: "solid", color: { kind: "srgb", rgb: "FF0000" } } as const
 
 const BODY: TextBody = {
@@ -203,6 +206,57 @@ describe("presentation format painter", () => {
 		canvas.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }))
 		await new Promise(resolve => setTimeout(resolve, 5))
 		expect(commands).toHaveLength(1)
+	})
+
+	it.each([
+		["a right press", { button: 2 }, LINUX_AGENT, false],
+		["a middle press", { button: 1 }, LINUX_AGENT, false],
+		["Ctrl+click on a Mac", { ctrlKey: true, pointerType: "mouse" }, MAC_AGENT, false],
+		["Ctrl+click elsewhere", { ctrlKey: true, pointerType: "mouse" }, LINUX_AGENT, true]
+	] as const)("%s on the canvas or in an open body", async (_name, init, userAgent, paints) => {
+		vi.stubGlobal("navigator", { userAgent })
+
+		const canvas = document.createElement("div")
+		const body = document.createElement("div")
+
+		canvas.setAttribute("data-fo-shape-edit", "")
+		body.setAttribute("data-fo-text-editor", "")
+		document.body.append(canvas, body)
+
+		const text = createTextEditing()
+		const commands: DeckOp[] = []
+		const host: FormatPainterHost = {
+			session: { textSeed: ref => Promise.resolve(seed(ref, [{ i: true }])) },
+			text,
+			targets: () => ({ shapes: [{ slide: SLIDE, id: 7 }], entersText: false }),
+			command: op => {
+				commands.push(op)
+
+				return Promise.resolve({ ok: true, revision: 1 } as Awaited<ReturnType<FormatPainterHost["command"]>>)
+			}
+		}
+		const painter = createFormatPainter(text)
+		const click = async (target: Element): Promise<void> => {
+			target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, ...init }))
+			target.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, ...init }))
+			await new Promise(resolve => setTimeout(resolve, 5))
+		}
+
+		await painter.copy(host)
+		await click(canvas)
+		expect(commands).toHaveLength(paints ? 1 : 0)
+		expect(painter.mode).toBe(paints ? "off" : "once")
+
+		painter.cancel()
+		await painter.copy(host)
+
+		const run = vi.fn(() => true)
+
+		text.set({ run, subscribe: () => () => undefined, defaults: DEFAULTS } as unknown as TextEditController)
+		await click(body)
+		expect(run).toHaveBeenCalledTimes(paints ? 1 : 0)
+		expect(painter.mode).toBe(paints ? "off" : "once")
+		painter.dispose()
 	})
 
 	it("holds a copied format for Paste Formatting without turning the painter on", async () => {

@@ -556,6 +556,14 @@ export class LayoutMap {
 		return this.toDoc(paragraph, Math.max(this.paragraphs[paragraph]?.prefix ?? 0, caret ? Math.min(at, this.caretEnd(line)) : at))
 	}
 
+	// Whether the character at (x, y), whose nearest position is `pos`, is the one before it: on that character's far half,
+	// or past the end of the line wrapped there.
+	pointsBefore(pos: number, x: number, y: number): boolean {
+		if (this.endsLine(pos, this.lineAt(x, y))) return true
+
+		return this.selection(this.lineEdge(pos, "start"), pos).some(box => x > box.x && x < box.x + box.width)
+	}
+
 	// The position one line up or down from `pos` at `goalX` (undefined past the first or last line); past a
 	// line's text where End puts the caret on it.
 	lineMove(pos: number, direction: 1 | -1, goalX: number, beforeWrap = false): number | undefined {

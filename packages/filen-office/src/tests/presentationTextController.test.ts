@@ -357,6 +357,81 @@ describe("presentation text controller typing steps", () => {
 		expect(textOf(s.ops.at(-1))).toBe("TitleZ")
 	})
 
+	it.each([
+		["an undo", "resolves", "undo"],
+		["an undo", "rejects", "undo"],
+		["a command", "resolves", "command"],
+		["a command", "rejects", "command"]
+	] as const)("%s asked for while a refused commit resyncs waits for the resync, which %s", async (_name, seed, kind) => {
+		let refuse = true
+		let undos = 0
+		const s = slowSession()
+		const answer = deferred<TextSeed>()
+		const late = seed === "resolves" ? answer.promise : answer.promise.then(() => Promise.reject(new Error("no seed")))
+		const api = {
+			...s.api,
+			command: (op: DeckOp): Promise<CommandResult> => {
+				s.ops.push(op)
+
+				if (refuse) {
+					refuse = false
+
+					return Promise.resolve({ ok: false, refusal: "malformed" })
+				}
+
+				return Promise.resolve({ ok: true, revision: 2, dirty: true })
+			},
+			undo: (): Promise<CommandResult> => {
+				undos++
+
+				return Promise.resolve({ ok: true, revision: 3, dirty: true })
+			},
+			textSeed: () => late
+		} as unknown as PresentationSessionApi
+		const refused: string[] = []
+		const controller = new TextEditController(api, seedOf(plain("Title")), new MeasureCache(new FakeMeasurer()), reason =>
+			refused.push(reason)
+		)
+
+		controller.dispatch(controller.state.tr.insertText("A", 1), true)
+
+		const sent = controller.flush()
+
+		await tick()
+		expect(refused).toEqual(["malformed"])
+
+		// The worker's body is on its way: a character typed, a step asked for, another character.
+		controller.dispatch(controller.state.tr.insertText("Y", controller.state.doc.content.size - 1), true)
+
+		const step = kind === "undo" ? controller.undo() : controller.command({ family: "text", kind: "setAutofitResult", target: SHAPE })
+
+		controller.dispatch(controller.state.tr.insertText("Z", controller.state.doc.content.size - 1), true)
+		await tick()
+		expect(undos).toBe(0)
+		answer.resolve(seedOf(plain("Title")))
+
+		const settled = Promise.all([sent, step, controller.flush()]).then(() => "settled")
+
+		expect(await Promise.race([settled, new Promise(resolve => setTimeout(() => resolve("pending"), 200))])).toBe("settled")
+		expect((await step).ok).toBe(true)
+		expect(undos).toBe(kind === "undo" ? 1 : 0)
+		expect(s.ops.filter(op => op.kind === "setAutofitResult")).toHaveLength(kind === "undo" ? 0 : 1)
+
+		// Both characters are in the view and with the worker (over the text it refused, where it could not say its own).
+		const kept = seed === "resolves" ? "TitleYZ" : "ATitleYZ"
+
+		expect(controller.state.doc.textContent).toBe(kept)
+		expect(
+			s.ops
+				.filter(op => op.kind === "setText")
+				.map(textOf)
+				.at(-1)
+		).toBe(kept)
+		expect(controller.pending).toBe(false)
+		await controller.close()
+		expect(controller.closed).toBe(true)
+	})
+
 	it("reads a paragraph's direction from its level along the chain when it sets none itself", () => {
 		const seed = seedOf(plain("שלום"))
 		const controller = new TextEditController(

@@ -1,3 +1,4 @@
+import { isMacPlatform } from "@filen/shared/keymap"
 import { useSyncExternalStore } from "react"
 import type { EditorState } from "prosemirror-state"
 import {
@@ -219,10 +220,12 @@ export function createFormatPainter(text: TextEditing): FormatPainter {
 
 		const onDown = (event: PointerEvent): void => {
 			const element = event.target instanceof Element ? event.target : null
+			// A press for the context menu (or the middle button's) paints nothing.
+			const secondary = event.button !== 0 || (event.ctrlKey && event.pointerType === "mouse" && isMacPlatform())
 
 			opening = undefined
 			down =
-				element === null || element.closest(CANVAS) === null
+				secondary || element === null || element.closest(CANVAS) === null
 					? undefined
 					: { inBody: element.closest(BODY) !== null, controller: text.active }
 		}

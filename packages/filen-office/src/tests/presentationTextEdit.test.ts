@@ -3,7 +3,7 @@ import { EditorState, TextSelection } from "prosemirror-state"
 import { emitPptx } from "../core/pptx/write/emit"
 import type { Paragraph, ShapeNode, TextBody } from "../core/presentation/model"
 import { bodyToDoc, docToBody, presentationTextSchema, RUN_MARK } from "../core/presentation/text/schema"
-import { splitParagraph, toggleRunFlag } from "../core/presentation/edit/commands/text"
+import { splitParagraph, toggleRunFlag, wordAt } from "../core/presentation/edit/commands/text"
 import { sessionEdits } from "../dom/presentation/engine/edit"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { editHarness, shapeById } from "./presentationEditFixtures"
@@ -302,5 +302,41 @@ describe("presentation text ops", () => {
 		const mark = RUN_MARK.create({ rPr: { b: true, u: "sng", sz: 2000 } })
 
 		expect(RUN_MARK.spec.toDOM?.(mark, true)).toEqual(["b", ["u", 0]])
+	})
+
+	it("the word at a position is the one it touches, its characters whole, and none where no word is", () => {
+		const at = (text: string, offset: number, before = false): [number, number] => {
+			const { state } = stateOf({ bodyPr: {}, paragraphs: [{ pPr: {}, runs: [{ kind: "r", text, rPr: {} }] }] })
+			const { from, to } = wordAt(state.doc.resolve(1 + offset), before)
+
+			return [from - 1, to - 1]
+		}
+
+		expect([0, 3, 5].map(offset => at("Hello world", offset))).toEqual([
+			[0, 5],
+			[0, 5],
+			[0, 5]
+		])
+		expect(at("Hello world", 11)).toEqual([6, 11])
+		expect(at("don't stop", 3)).toEqual([0, 5])
+		// Between a base and its mark, and between a letter's two units.
+		expect(at("e\u0301 x", 1)).toEqual([0, 2])
+		expect(at("\u{10428} x", 1)).toEqual([0, 2])
+		expect(at("a \u2014 b", 3)).toEqual([3, 3])
+		expect(at("", 0)).toEqual([0, 0])
+		// An emoji's variation selector is no part of a word.
+		expect(at("a\u2764\ufe0f", 2)).toEqual([2, 2])
+
+		// Words without spaces between them: the one after a split (before it when asked for), the last one at the end.
+		const text = "\u6211\u4eec\u4eca\u5929\u53bb\u5317\u4eac"
+		const [first, second] = at(text, 0)
+
+		expect(first).toBe(0)
+		if (second < text.length) expect(at(text, second)[0]).toBe(second)
+		expect(at(text, second, true)).toEqual([first, second])
+		expect(at(text, 0, true)).toEqual([first, second])
+		// Inside a character there is no split to be before.
+		expect(at(text + "e\u0301 x", text.length + 1, true)).toEqual(at(text + "e\u0301 x", text.length))
+		expect(at(text, text.length)[1]).toBe(text.length)
 	})
 })
