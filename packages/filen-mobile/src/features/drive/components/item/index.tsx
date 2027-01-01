@@ -69,8 +69,10 @@ const Item = ({
 			{/* First child so it paints BEHIND the row, which is transparent throughout — the tint
 			    reads as a row background rather than a wash over the label and thumbnail. */}
 			{highlighted && <HighlightOverlay />}
+			{/* A column: iOS's menu puts a view of its own around the row, which only a column stretches to the full
+			    width. In a row it is as wide as its content, and a flex-1 child has no width at all. */}
 			<Menu
-				className="flex-row w-full h-auto flex-1 items-center"
+				className="w-full h-auto flex-1 justify-center"
 				type="context"
 				disabled={!!drivePath.selectOptions}
 				isAnchoredToRight={true}

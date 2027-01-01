@@ -33,7 +33,16 @@ vi.mock("@/components/ui/pressables", () => ({
 		</div>
 	)
 }))
-vi.mock("@/features/drive/components/item/menu", () => ({ default: ({ children }: BoxProps) => <div>{children}</div> }))
+vi.mock("@/features/drive/components/item/menu", () => ({
+	default: ({ children, className }: BoxProps) => (
+		<div
+			data-testid="menu"
+			className={className}
+		>
+			{children}
+		</div>
+	)
+}))
 vi.mock("@/features/drive/components/item/highlightOverlay", () => ({ default: () => null }))
 vi.mock("@/features/drive/components/item/size", () => ({ default: () => null }))
 vi.mock("@/features/drive/components/item/date", () => ({ default: () => null }))
@@ -101,6 +110,16 @@ describe("drive list row width", () => {
 		expect(pressable.classList.contains("w-full")).toBe(false)
 		expect(pressable.classList.contains("flex-1")).toBe(true)
 		expect(pressable.classList.contains("min-w-0")).toBe(true)
+	})
+
+	// The menu of iOS puts an unstyled view around the row: as wide as its content in a row or when centered, which for a
+	// flex-1 child is nothing.
+	it("stretches what is in the menu to the row's width", () => {
+		const { classList } = renderRow().getByTestId("menu")
+
+		expect(classList.contains("w-full")).toBe(true)
+		expect(classList.contains("flex-row")).toBe(false)
+		expect(classList.contains("items-center")).toBe(false)
 	})
 
 	it("adds no padding for the checkbox of a picker, which the pressable already makes room for", () => {
