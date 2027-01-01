@@ -171,8 +171,12 @@ export function SheetGridMenu({
 	// A chartsheet or dialog sheet has no cells: only the features' groups (its chart's) are shown.
 	const cellless = celllessSheet(grid, sheet)
 	const freezes = actions !== undefined && (canEdit || textFile) && !cellless
+	const whole = wholeAxis(selection)
 	// Excel's Insert… and Delete… ask how cells shift; whole rows or columns have their own items below.
-	const cellDialogs = actions !== undefined && wholeAxis(selection) === null
+	const cellDialogs = actions !== undefined && whole === null
+	// Whole rows reach over every column, so only the rows' items mean anything there, as in Excel (and the other way
+	// round).
+	const ofSelection = (item: { readonly axis: SheetAxis }): boolean => (whole !== "rows" && whole !== "cols") || item.axis === whole
 
 	return (
 		<>
@@ -238,7 +242,7 @@ export function SheetGridMenu({
 									<ContextMenuSeparator />
 								</>
 							) : null}
-							{STRUCTURE_ITEMS.map(item => {
+							{STRUCTURE_ITEMS.filter(ofSelection).map(item => {
 								// Every range's rows (columns), each inserted at or deleted on its own.
 								const move = axisMove(item.type, sheet, item.axis, selection.ranges, item.after)
 								const count = "spans" in move ? move.spans.reduce((sum, span) => sum + span.count, 0) : move.count
@@ -258,7 +262,7 @@ export function SheetGridMenu({
 							})}
 							{textFile ? null : (
 								<>
-									{HIDE_ITEMS.map(item => {
+									{HIDE_ITEMS.filter(ofSelection).map(item => {
 										const spans = selectionSpans(selection.ranges, item.axis)
 										const shown = unhideSpans(spans, layout, item.axis)
 										const hideCount = spanCount(spans)
