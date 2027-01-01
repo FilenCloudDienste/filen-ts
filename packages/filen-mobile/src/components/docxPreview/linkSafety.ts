@@ -18,6 +18,7 @@
 
 import { classifyUntrustedLinkHref } from "@/lib/untrustedLinks"
 import { EXTERNAL_URL_ATTRIBUTE } from "@/lib/domExternalLink"
+import { showDocxSymbols } from "@filen/shared/dom/docxSymbols"
 
 /**
  * Rewrite every anchor the library produced so none of them can navigate this WebView.
@@ -193,4 +194,8 @@ export function hardenDocxDom(root: ParentNode): void {
 	hardenDocxAnchors(root)
 	hardenDocxStyles(root)
 	hardenDocxInlineStyles(root)
+
+	// Last, on style sheets whose text no longer changes: phones have neither Symbol nor Wingdings, the fonts most
+	// bullets are stored for.
+	showDocxSymbols(root)
 }

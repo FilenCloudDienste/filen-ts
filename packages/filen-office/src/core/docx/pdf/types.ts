@@ -31,7 +31,7 @@ export interface DocxPdfStyle {
 	// installed font the layout measured).
 	readonly fit: "spread" | "scale"
 	// A symbol font (Symbol, Wingdings...) drawn on screen from an installed copy and in the PDF by a bundled
-	// face: its codes are drawn as the Unicode characters they show (core/fonts/symbols.ts).
+	// face: its codes are drawn as the Unicode characters they show (@filen/shared/symbolFonts).
 	readonly symbolFont?: string | undefined
 	// A document run's character effect (RunEffect) and emphasis mark (Emphasis), layout/effects.ts; absent for none.
 	// `markY`: the marks' centre below the baseline, px (negative above it).

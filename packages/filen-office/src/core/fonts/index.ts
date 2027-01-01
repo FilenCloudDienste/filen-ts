@@ -66,7 +66,7 @@ export {
 	type GenericFamily,
 	type Substitution
 } from "./substitutes"
-export { symbolTable, symbolText, symbolToUnicode, type SymbolTable } from "./symbols"
+export { symbolTable, symbolText, symbolToUnicode, type SymbolTable } from "@filen/shared/symbolFonts"
 export { BUNDLED_FACES, CLONE_METRICS, LINE_METRICS } from "./tables.generated"
 export {
 	FONT_INFO_NAME_IDS,

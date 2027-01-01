@@ -16,6 +16,55 @@ import { BUNDLED_WASM } from "./generatePdfjsAssets"
 // The parts of the notices generator (generateThirdPartyNotices.ts) that take their inputs as arguments, so its tests
 // can run them without a native build.
 
+/**
+ * The symbol-font tables of @filen/shared/symbolFonts, from the record filen-office's generator keeps of their sources:
+ * `record` is filen-office's THIRD_PARTY_NOTICES.md. The Word preview shows symbol-font characters with them.
+ */
+export function symbolFontNotices(record: string): CollectedNotice<"vendored">[] {
+	// A section's first fenced block is the notice of the symbol mapping it records.
+	const describe = (heading: string, name: string, version: RegExp, license: string, copyright: string, use: string) => {
+		const body = record.split(`\n## ${heading}\n`)[1]?.split("\n## ")[0] ?? ""
+		const source = /^- Source: (.+)$/m.exec(body)?.[1] ?? ""
+		const found = version.exec(source)?.[1]
+		const notice = /^```\n([\s\S]*?)\n```$/m.exec(body)?.[1]
+
+		if (found === undefined || notice === undefined) {
+			throw new Error(`filen-office/THIRD_PARTY_NOTICES.md: no version or notice text under "${heading}"`)
+		}
+
+		return vendoredNotice(
+			{
+				name,
+				version: found,
+				license,
+				copyright: [copyright],
+				repository: /(https:\/\/\S+)$/.exec(source)?.[1] ?? null,
+				terms: [`${use}, re-encoded in packages/filen-shared/src. Source: ${source}`, notice]
+			},
+			"vendored"
+		)
+	}
+
+	return [
+		describe(
+			"Unicode symbol-font mappings",
+			"Unicode symbol-font mappings",
+			/ of (\d{4}-\d{2}-\d{2}) /,
+			"LicenseRef-Unicode-Mapping-Notice AND LicenseRef-Unicode-Terms-Of-Use",
+			"Copyright Unicode, Inc.",
+			"The characters Symbol, Wingdings, Wingdings 2, Wingdings 3 and Webdings draw (Unicode Terms of Use: https://www.unicode.org/copyright.html)"
+		),
+		describe(
+			"Metafile symbol-font supplements",
+			"Mac OS Symbol character set mapping",
+			/ version (c\d+) /,
+			"LicenseRef-Apple-Mapping-Disclaimer",
+			"Copyright (c) 1994-2002, 2005 Apple Computer, Inc.",
+			"The bracket, brace and integral pieces of Symbol, from Apple's mapping alone"
+		)
+	]
+}
+
 /** Where filen-rs keeps the decoder submodules its heif-decoder feature links. */
 export const HEIF_DECODERS_DIR = "heif-decoder/deps"
 

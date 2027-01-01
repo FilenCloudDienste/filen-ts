@@ -27,6 +27,8 @@ const VENDORED = THIRD_PARTY_NOTICES.filter(notice => (notice.ecosystem as strin
 
 const EMOJI_DATA_NOTICES = ["emojibase-data", "Unicode CLDR emoji annotations"]
 
+const SYMBOL_FONT_NOTICES = ["Unicode symbol-font mappings", "Mac OS Symbol character set mapping"]
+
 describe("third-party notices payload", () => {
 	it("covers exactly the installed npm packages that ship", () => {
 		// The drift guard, and the reason this file exists: add, remove or bump a runtime dependency
@@ -63,7 +65,7 @@ describe("third-party notices payload", () => {
 	})
 
 	it.skipIf(VENDORED.length === 0)("describes the pdf.js assets of the installed pdfjs-dist", () => {
-		const checkedApart = new Set([...HEIF_DECODERS.map(decoder => decoder.name), ...EMOJI_DATA_NOTICES])
+		const checkedApart = new Set([...HEIF_DECODERS.map(decoder => decoder.name), ...EMOJI_DATA_NOTICES, ...SYMBOL_FONT_NOTICES])
 		const assets = VENDORED.filter(notice => !checkedApart.has(notice.name)).map(({ name, version, texts }) => ({
 			name,
 			version,

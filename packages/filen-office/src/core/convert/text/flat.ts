@@ -18,7 +18,7 @@ import { PropertyResolver, type ParagraphFormat } from "../../docx/styles/resolv
 import { styleSettings } from "../../docx/styles/settings"
 import { parseStyles, type DocxStyles } from "../../docx/styles/styles"
 import { parseTheme } from "../../docx/theme/theme"
-import { symbolTable, symbolToUnicode } from "../../fonts/symbols"
+import { symbolTable, symbolToUnicode } from "@filen/shared/symbolFonts"
 import { ByteKeyMap } from "../../odt/write/byteKeys"
 import type { Relationships } from "../../opc/index"
 import { turn, type RtfJob } from "../../rtf/turns"

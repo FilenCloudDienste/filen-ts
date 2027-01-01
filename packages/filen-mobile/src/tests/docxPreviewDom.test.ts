@@ -65,6 +65,18 @@ describe("docx page — status reports", () => {
 		expect(hrefWhenReady).toBeNull()
 	})
 
+	it("reports ready only once symbol-font bullets show", async () => {
+		mockRenderAsync.mockImplementation(async (_bytes: unknown, container: HTMLElement) => {
+			container.innerHTML = `<style>p:before { content: "\uf0b7\\9"; font-family: Symbol }</style><p>Item</p>`
+		})
+
+		const { container } = renderDom()
+
+		await waitFor(() => expect(statuses()).toEqual(["booted", "ready"]))
+
+		expect(container.querySelector("style")?.sheet?.cssRules[0]?.cssText).toContain("\u2022")
+	})
+
 	it("reports a document that cannot be rendered and shows no text of its own", async () => {
 		mockRenderAsync.mockRejectedValue(new Error("Corrupted zip"))
 

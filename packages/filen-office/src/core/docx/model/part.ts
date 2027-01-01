@@ -1,6 +1,6 @@
 import type { Relationships } from "../../opc/index"
 import { NodeKind, decodeCharacterData, type XmlDocument } from "../../xml/index"
-import { symbolTable, symbolToUnicode } from "../../fonts/symbols"
+import { symbolTable, symbolToUnicode } from "@filen/shared/symbolFonts"
 import type { XmlNodeRef } from "../props/types"
 import { BreakType, FieldCharType, Item, RevisionView, TRANSPARENT, revisionHidden, type SdtLevel } from "./kinds"
 import { macroButtonText } from "./macroButton"

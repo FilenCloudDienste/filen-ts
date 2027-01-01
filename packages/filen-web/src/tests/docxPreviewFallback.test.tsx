@@ -126,6 +126,21 @@ describe("DocxPreviewFallback isolation", () => {
 	})
 })
 
+describe("DocxPreviewFallback symbol fonts", () => {
+	it("shows a symbol font's stored codes as the characters they draw", async () => {
+		const view = open(
+			barePackage({
+				"word/document.xml": documentXml(
+					'<w:p><w:r><w:rPr><w:rFonts w:ascii="Wingdings" w:hAnsi="Wingdings"/></w:rPr><w:t>\uf0fc</w:t></w:r><w:r><w:t> done</w:t></w:r></w:p>'
+				)
+			})
+		)
+
+		expect(await renderedText(view.container)).toContain("\u2713 done")
+		view.unmount()
+	})
+})
+
 describe("DocxPreviewFallback pictures", () => {
 	// What the check counted once must not be inflated again for every reference to it.
 	it("inflates a picture once however often the document shows it", async () => {

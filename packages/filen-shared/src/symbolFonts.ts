@@ -1,10 +1,10 @@
-import { SYMBOL_TABLES } from "./symbols.generated"
+import { SYMBOL_TABLES } from "./symbolFonts.gen"
 
 export type SymbolTable = readonly number[]
 
 // The pieces tall brackets, braces and integrals are built from, which Adobe's Symbol mapping leaves in the
 // private use area: factual mappings from Apple's Mac OS Symbol table, version c02 (© Apple Computer, Inc.;
-// THIRD_PARTY_NOTICES.md).
+// filen-office/THIRD_PARTY_NOTICES.md).
 const SYMBOL_PIECES: readonly (readonly [number, number])[] = [
 	[0xbd, 0x23d0],
 	[0xbe, 0x23af],

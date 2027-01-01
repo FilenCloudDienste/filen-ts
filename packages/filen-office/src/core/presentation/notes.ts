@@ -1,4 +1,4 @@
-import { symbolTable, symbolText } from "../fonts/symbols"
+import { symbolTable, symbolText } from "@filen/shared/symbolFonts"
 import { resolveParagraph, resolveRun, type ResolvedShape, resolveShape } from "./inherit"
 import type { Deck, ListStyle, Paragraph, ParaProps, ShapeNode, ShapeRef, SlideNode, SlideRef, TextBody, ThemeRef, Xfrm } from "./model"
 import type { NotesParagraph, NotesRun } from "./output"

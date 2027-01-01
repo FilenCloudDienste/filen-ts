@@ -112,9 +112,9 @@ export default defineConfig({
 	overrides: [
 		{
 			// Subpaths that read modules of src/ directly: reachability the verified kind allowlist in
-			// src/sdkRetryPolicy.ts, the assistant the file type and icon tables, videos the Chinese script rule. They
-			// may step up into src/ but never out of it, and never into the root barrel ("..", "../", "../index").
-			files: ["src/reachability/**", "src/assistant/**", "src/videos/**"],
+			// src/sdkRetryPolicy.ts, the assistant the file type and icon tables, videos the Chinese script rule, dom the symbol
+			// font tables. They may step up into src/ but never out of it, and never into the root barrel ("..", "../", "../index").
+			files: ["src/reachability/**", "src/assistant/**", "src/videos/**", "src/dom/**"],
 			rules: {
 				"eslint-js/no-restricted-imports": [
 					"error",

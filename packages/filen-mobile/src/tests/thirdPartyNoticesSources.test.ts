@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { crateNotices, heifDecoderNotices, pdfjsAssetNotices } from "../../scripts/thirdPartyNoticesSources"
+import { crateNotices, heifDecoderNotices, pdfjsAssetNotices, symbolFontNotices } from "../../scripts/thirdPartyNoticesSources"
 
 /**
  * The parts of the notices generator that can run without a native build: the committed payload needs a release
@@ -217,5 +217,24 @@ describe("pdfjsAssetNotices", () => {
 
 		expect(pdfjsAssetNotices(fixture(files))).toHaveLength(5)
 		expect(() => pdfjsAssetNotices(fixture({ ...files, "standard_fonts/NotoSans-Regular.ttf": "" }))).toThrow("NotoSans-Regular.ttf")
+	})
+})
+
+describe("symbolFontNotices", () => {
+	const record = readFileSync(path.join(__dirname, "..", "..", "..", "filen-office", "THIRD_PARTY_NOTICES.md"), "utf8")
+
+	it("describes both sources of the symbol-font tables, with the notices they require", () => {
+		const notices = symbolFontNotices(record)
+
+		expect(notices.map(({ name, version }) => [name, version])).toEqual([
+			["Unicode symbol-font mappings", "2012-11-06"],
+			["Mac OS Symbol character set mapping", "c02"]
+		])
+		expect(notices[0]?.terms[1]).toContain("as long as this notice remains\nattached.")
+		expect(notices[1]?.terms[1]).toContain("Apple Computer, Inc. (\"Apple\") makes no warranty")
+	})
+
+	it("refuses a record without them", () => {
+		expect(() => symbolFontNotices("# Notices\n")).toThrow("Unicode symbol-font mappings")
 	})
 })

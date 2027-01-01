@@ -256,3 +256,28 @@ describe("hardenDocxInlineStyles — the VML style-attribute bypass", () => {
 		expect(root.querySelector("div")?.getAttribute("style") ?? "").not.toContain("evil.example")
 	})
 })
+
+describe("hardenDocxDom — symbol fonts", () => {
+	it("shows a list's bullet after the sweep rewrote the style sheet it is in", () => {
+		// Phones have neither Symbol nor Wingdings, so the code points Word stores for them show as empty boxes.
+		const root = render(
+			`<style>p.docx-num-1-0:before { content: "\uf0b7\\9"; font-family: Symbol; background: url(https://evil.example/x) }</style>` +
+				`<p class="docx-num-1-0">Item <span style="font-family: Wingdings">\uf0fc</span></p>`
+		)
+
+		document.body.append(root)
+
+		hardenDocxDom(root)
+
+		const css = Array.from(root.querySelector("style")?.sheet?.cssRules ?? [], rule => rule.cssText).join("")
+		const text = root.querySelector("span")?.textContent
+
+		root.remove()
+
+		expect(css).toContain("\u2022")
+		expect(css).not.toContain("\uf0b7")
+		expect(css).not.toContain("Symbol")
+		expect(css).not.toContain("evil.example")
+		expect(text).toBe("\u2713")
+	})
+})

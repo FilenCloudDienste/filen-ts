@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react"
 import { useTranslation } from "react-i18next"
+import { showDocxSymbols } from "@filen/shared/dom/docxSymbols"
 import { collectBlobUrls, sanitizeDocxLinks } from "@/features/preview/lib/docxDom"
 import { assertDocxFallbackFits } from "@/features/preview/lib/docxFallbackSize"
 import { renderDocxPreview } from "@/features/preview/lib/docxPreviewRender"
@@ -66,6 +67,7 @@ export function DocxPreviewFallback({ bytes, alt }: { bytes: Uint8Array; alt: st
 				await assertDocxFallbackFits(bytes, run.signal)
 				await renderDocxPreview(bytes, host)
 				sanitizeDocxLinks(host)
+				showDocxSymbols(host)
 
 				if (!run.signal.aborted) {
 					setStatus("success")

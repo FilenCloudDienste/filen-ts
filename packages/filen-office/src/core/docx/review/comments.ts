@@ -1,7 +1,7 @@
 import { closeHistory } from "prosemirror-history"
 import { Mark, Node, type Fragment } from "prosemirror-model"
 import { Plugin, TextSelection, type EditorState, type Selection, type Transaction } from "prosemirror-state"
-import { symbolTable, symbolToUnicode } from "../../fonts/symbols"
+import { symbolTable, symbolToUnicode } from "@filen/shared/symbolFonts"
 import { WORD_KANA, WORD_LETTER, WORD_NUMBER, wordSegments } from "../../text/index"
 import type { DocxEditContext, NewStoryKind } from "../edit/context"
 import { builtInStyleId } from "../edit/formats"
