@@ -381,7 +381,8 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 							>
 								<SelectTrigger
 									aria-label={t(columns ? "previewSheetSortKey" : "previewSheetSortKeyRow")}
-									className="min-w-0 flex-1"
+									// Room for the column's name: the fields after it move to the next line before it gives way.
+									className="min-w-32 flex-1"
 								>
 									<SelectValue>{label(level.key)}</SelectValue>
 								</SelectTrigger>
