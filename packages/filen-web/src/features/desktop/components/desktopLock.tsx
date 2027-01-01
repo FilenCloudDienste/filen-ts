@@ -4,6 +4,7 @@ import {
 	type SubmitEvent,
 	useEffect,
 	useEffectEvent,
+	useLayoutEffect,
 	useRef,
 	useState
 } from "react"
@@ -23,6 +24,7 @@ import { ALL_ACTIONS } from "@/lib/keymap/actions"
 import { browserZoomKey, matchesOverride, userBinding } from "@/lib/keymap/browserZoom"
 import { bindingsOf, comboFor, currentKeymapRecord, CURRENT_PLATFORM, registeredAction } from "@/lib/keymap/registry"
 import { log } from "@/lib/log"
+import { inertSiblings } from "@/lib/inertSiblings"
 import { useWindowLayer } from "@/lib/useWindowLayer"
 import { useCoverBackgroundOnceShown } from "@/lib/coveredBackground"
 
@@ -174,6 +176,42 @@ function ForgotPin({ onCancel }: { onCancel: () => void }) {
 	)
 }
 
+// The child of the body `element` is in, itself included.
+function bodyChildOf(element: Element): Element {
+	let child = element
+
+	while (child.parentElement !== null && child.parentElement !== document.body) {
+		child = child.parentElement
+	}
+
+	return child
+}
+
+// The app behind the lock takes no focus, clicks or keys while `popup` covers it: the dialog's own focus trap lets Tab
+// out to it, and the page's shortcuts run from wherever the focus is. Once unlocked, the focus goes back to where it was
+// as the lock appeared, so typing goes on there.
+function useAppUnreachable(popup: HTMLElement | null): void {
+	const [focused] = useState(() => document.activeElement)
+
+	useLayoutEffect(() => {
+		if (popup === null) {
+			return
+		}
+
+		const release = inertSiblings(bodyChildOf(popup))
+
+		return () => {
+			release()
+			// After the commit that removes the lock, in which React holds focus events back.
+			queueMicrotask(() => {
+				if (focused instanceof HTMLElement && focused.isConnected && document.activeElement === document.body) {
+					focused.focus({ preventScroll: true })
+				}
+			})
+		}
+	}, [popup, focused])
+}
+
 function LockScreen() {
 	const { t } = useTranslation("desktop")
 
@@ -188,6 +226,9 @@ function LockScreen() {
 	const [forgot, setForgot] = useState(false)
 	const inputRef = useRef<HTMLInputElement>(null)
 	const popupRef = useRef<HTMLDivElement>(null)
+	const [popup, setPopup] = useState<HTMLDivElement | null>(null)
+
+	useAppUnreachable(popup)
 
 	// Opaque over the whole window while locked (for hours, with an auto-lock): the app behind pauses its endless loops.
 	useCoverBackgroundOnceShown(popupRef)
@@ -349,7 +390,10 @@ function LockScreen() {
 		>
 			<DialogPrimitive.Portal>
 				<DialogPrimitive.Popup
-					ref={popupRef}
+					ref={element => {
+						popupRef.current = element
+						setPopup(element)
+					}}
 					onKeyDown={keepKeys}
 					onKeyUp={keepKeys}
 					initialFocus={inputRef}

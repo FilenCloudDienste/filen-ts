@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { createElement } from "react"
 import type { DesktopLockAttempt, DesktopLockStatus } from "@filen/shared/desktop"
 
@@ -148,6 +148,40 @@ describe("desktop lock screen", () => {
 			desktop.state.listener?.(status)
 		})
 	}
+
+	it("puts the app behind it out of reach while locked, what opens there meanwhile included, and back on unlock", async () => {
+		useDesktopLock.setState({ status: UNLOCKED, revealed: true })
+		render(createElement(DesktopLockGate, null, createElement("button", null, "behind")))
+
+		const behind = screen.getByText("behind")
+
+		behind.focus()
+
+		act(() => {
+			desktop.state.listener?.(LOCKED)
+		})
+
+		const field = await screen.findByLabelText("lockPinLabel")
+		const opened = document.createElement("div")
+
+		document.body.append(opened)
+		await waitFor(() => {
+			expect(opened.closest("[inert]")).not.toBeNull()
+		})
+		expect(behind.closest("[inert]")).not.toBeNull()
+		expect(field.closest("[inert]")).toBeNull()
+
+		act(() => {
+			desktop.state.listener?.(UNLOCKED)
+		})
+
+		expect(behind.closest("[inert]")).toBeNull()
+		expect(opened.closest("[inert]")).toBeNull()
+		opened.remove()
+		await waitFor(() => {
+			expect(document.activeElement).toBe(behind)
+		})
+	})
 
 	it("keeps the shell's window chrome while it covers the app, and hands it back on unlock", async () => {
 		await mountLocked()

@@ -7,6 +7,7 @@ import { cn } from "@filen/shared"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
+import { inertSiblings } from "@/lib/inertSiblings"
 import { MacroQualifiedName, MacroText } from "@/features/office/macros/macroBanner"
 import type { MacroRunController } from "@/features/office/macros/runController"
 import { MACRO_DIALOG_CAPTION, MSGBOX_BUTTON_LABELS, macroEscapeAnswer, msgBoxButtons } from "@/features/office/macros/macroUi.logic"
@@ -294,36 +295,10 @@ export function MacroRunOverlay({
 			return
 		}
 
-		const made: Element[] = []
-		const block = (element: Element): void => {
-			if (element !== root && !element.hasAttribute("inert")) {
-				element.setAttribute("inert", "")
-				made.push(element)
-			}
-		}
-
-		for (const child of parent.children) {
-			block(child)
-		}
-
-		const observer = new MutationObserver(records => {
-			for (const record of records) {
-				for (const node of record.addedNodes) {
-					if (node instanceof Element) {
-						block(node)
-					}
-				}
-			}
-		})
-
-		observer.observe(parent, { childList: true })
+		const release = inertSiblings(root)
 
 		return () => {
-			observer.disconnect()
-
-			for (const element of made) {
-				element.removeAttribute("inert")
-			}
+			release()
 
 			// Gone when the whole editor closed.
 			if (parent.isConnected && focusLost(parent)) {
