@@ -97,6 +97,8 @@ const CUT_SAMPLES = [
 // The sandbox worker's heap after the runs may exceed what it was after the first by this much: the cuts, the run's
 // bookkeeping and collector slack.
 const CUT_HEAP_MARGIN_MB = 16
+// How long an idle engine gets to collect the runs' garbage.
+const CUT_COLLECT_TIMEOUT_MS = 60_000
 
 function banner(scope: Page | Locator): Locator {
 	return scope.getByRole("region", { name: preview.previewOfficeMacroBannerLabel, exact: true })
@@ -595,15 +597,18 @@ test("a hostile workbook's samples end as stated and change nothing outside the 
 					await runSample(page, dialog, requests, cuts)
 				}
 
-				// Chromium's sample collects garbage first; elsewhere the growth also holds the runs' uncollected garbage,
-				// which stays bounded while kept parents would grow with every run.
+				// Chromium's sample collects garbage first; elsewhere the growth also holds the runs' garbage until the
+				// engine collects it and hands the memory back, which it does on its own time. Kept parents never leave.
 				if (memory !== null) {
 					expect(await sandboxHeapMb(memory)).toBeLessThan(heapBefore + CUT_HEAP_MARGIN_MB)
 				}
 
-				const rssGrowth = browserRssMb() - rssBefore
-
-				expect(rssGrowth, `kept parents would add ${String(Math.round(sample.retainedMb))} MB`).toBeLessThan(sample.retainedMb / 2)
+				await expect
+					.poll(() => browserRssMb() - rssBefore, {
+						message: `kept parents would add ${String(Math.round(sample.retainedMb))} MB`,
+						timeout: CUT_COLLECT_TIMEOUT_MS
+					})
+					.toBeLessThan(sample.retainedMb / 2)
 			} finally {
 				await memory?.dispose()
 			}

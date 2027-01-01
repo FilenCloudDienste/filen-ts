@@ -32,10 +32,12 @@ const BASE_URL = e2eBaseUrl()
 // orphaned lease cascades, because the next test to want the lock also hangs, also gets killed, and
 // orphans another.
 //
-// READ_SPECS therefore is not a performance tier — it is the set that CANNOT take the lock, and so can
-// neither be starved by it nor orphan one. Those get real concurrency and retries. Everything that
-// writes gets bounded concurrency and NO retries: a retried write re-runs its creates and uploads
-// against an account that is, by the very fact of the first failure, already contended.
+// READ_SPECS therefore is not a performance tier — it is the set that waits for no write, and so cannot be starved by
+// the lock. Selecting a row still takes it for a moment (the details panel looks the item's path up under it), so these
+// contexts settle their leases before they close as well (settleLeases, e2e/fixtures.ts). Those get real
+// concurrency and retries. Everything that writes gets bounded concurrency and NO retries: a retried write
+// re-runs its creates and uploads against an account that is, by the very fact of the first failure, already
+// contended.
 //
 // Most of this lane's newer members (archive-browse, archive-dialogs, downloads, drive-marquee,
 // preview-legacy-bframes, preview-legacy-media, preview-media, preview-media-formats, preview-slideshow, thumbnails) are here because they no longer

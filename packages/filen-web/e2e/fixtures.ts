@@ -76,11 +76,58 @@ export async function seedSession(page: Page, session: string, serve: (context: 
 	await page.exposeBinding(SESSION_BINDING, ({ context }) => (serve(context) ? session : null))
 }
 
-// Every write serialises on an account-wide lease the SDK takes with `POST …/v3/user/lock`
-// (resource `drive-write` / `notes-write` / `chats-write`) and releases fire-and-forget once the last
-// write in the page finishes. Watched through the wire rather than asked for: the SDK exposes no way to
-// enumerate or await held leases, and Playwright sees these requests even though the SDK runs in a
-// dedicated Worker.
+// Every write serialises on an account-wide lease of the SDK's (resource `drive-write` / `notes-write` / `chats-write`),
+// released fire-and-forget once the last write in the page finishes; so does an item's path, which the details panel
+// looks up. The SDK takes and releases leases over its socket, or over HTTP while the socket cannot carry them, so
+// watching the requests misses most: the page is asked instead, whose mirror holds a lease from its first acquire until
+// its release was answered (src/lib/sdk/owedLocks.ts).
+// Bounded, but generously: a lease nobody releases ages out on its own after the server's TTL of a minute, and the
+// next write on the account pays every second of that, so waiting here strictly dominates giving up early.
+const LEASE_RELEASE_TIMEOUT_MS = 40_000
+const LEASE_RELEASE_POLL_MS = 100
+const LEASE_ANSWER_TIMEOUT_MS = 2_000
+
+// The resources the page still owes a release for. None for a page without the app, one that is closing, and one whose
+// main thread never answers.
+async function owedLeases(page: Page): Promise<string[]> {
+	return Promise.race([
+		page
+			.evaluate(() => (window as unknown as { __filenE2E?: Partial<Window["__filenE2E"]> }).__filenE2E?.owedLockResources?.() ?? [])
+			.catch(() => []),
+		new Promise<string[]>(resolve => {
+			setTimeout(() => {
+				resolve([])
+			}, LEASE_ANSWER_TIMEOUT_MS)
+		})
+	])
+}
+
+// Waits until the page owes no lease. For every page before its context closes, and for a spec about to reload or
+// navigate away right after a write: leaving with a release in flight orphans the lease, and the next write anywhere on
+// the account, another job's included, waits for it to age out. A page that owes nothing waits for nothing.
+export async function settleLeases(page: Page): Promise<void> {
+	const deadline = Date.now() + LEASE_RELEASE_TIMEOUT_MS
+	let owed = await owedLeases(page)
+
+	while (owed.length > 0 && Date.now() < deadline) {
+		await new Promise(resolve => setTimeout(resolve, LEASE_RELEASE_POLL_MS))
+
+		owed = await owedLeases(page)
+	}
+
+	// It costs the next write on the account, so it may not pass unremarked.
+	if (owed.length > 0) {
+		console.warn(`lease not settled (${owed.join(", ")})`)
+	}
+}
+
+// Closes a page a spec opened itself only once its leases are released.
+export async function closeTrackedPage(page: Page): Promise<void> {
+	await settleLeases(page)
+	await page.close()
+}
+
+// The lock requests the SDK sends over HTTP (while its socket is down), for the failure diagnostics' timeline.
 const LOCK_PATH = "/v3/user/lock"
 
 interface LockRequestBody {
@@ -96,164 +143,6 @@ function readLockRequest(request: Request): LockRequestBody | null {
 	}
 
 	return request.postDataJSON() as LockRequestBody | null
-}
-
-// The answer is an envelope — `{status, message, code, data: {acquired, released, …}}` — so the flag
-// sits one level down. Reading it off the top level fails silently: every lease then looks unheld, and
-// the wait below returns on a page that is still holding one.
-interface LockResponseBody {
-	data?: {
-		acquired?: unknown
-	}
-}
-
-// Bounded, but generously: a lease nobody releases ages out on its own in ~70s (measured on this
-// account), and the next test's first write pays every second of that — so waiting here up to 40s
-// strictly dominates giving up at 10s, which is what the previous budget did.
-const LEASE_RELEASE_TIMEOUT_MS = 40_000
-const LEASE_RELEASE_POLL_MS = 100
-// Every lock round trip on this account answers in tens of milliseconds, so an acquire still
-// unanswered after this is one the CLIENT abandoned rather than one in flight. Observed live on the
-// hop to /trash: the SDK fires two acquires and drops both — Chromium reports one `net::ERR_ABORTED`
-// and the other no event at all — and the server grants one of them a lease that nothing ever
-// releases. Waiting on those can only burn the whole budget (no answer is coming, and the lease is not
-// ours to release), so they stop counting and are named in the warning instead.
-const LEASE_ACQUIRE_ANSWER_MS = 5_000
-
-// Every page's release wait, so closeTrackedPage can find the one the fixture attached.
-const leaseTrackers = new WeakMap<Page, () => Promise<void>>()
-
-// Closes a page a spec opened itself only once its leases are released: closing it with a release in
-// flight orphans the lease, and the next write anywhere on the account waits ~70s for it to age out.
-export async function closeTrackedPage(page: Page): Promise<void> {
-	await leaseTrackers.get(page)?.()
-	await page.close()
-}
-
-// For a spec about to reload or navigate away right after a write: the SDK releases the lease
-// fire-and-forget, and unloading the page with that release in flight orphans it the same way.
-export async function settleLeases(page: Page): Promise<void> {
-	await leaseTrackers.get(page)?.()
-}
-
-// Watches the write leases a page takes and registers a bounded wait for their releases. The
-// listeners attach on call, so a lease taken before that is invisible to it.
-export function trackLeaseReleases(page: Page): void {
-	// uuid -> resource for every lease acquired and not released again. The SDK mints a uuid per lease,
-	// not per page, and its writes serialise on the lock anyway, so this holds one entry at a time.
-	const heldLeases = new Map<string, string>()
-	// An acquire whose answer has not been read yet. Waited on like a held lease: the answer lands
-	// milliseconds after teardown starts and is usually `acquired: true`, so a wait that ignored these
-	// would return on exactly the lease it exists to wait for. `startedAt` is what tells one of those
-	// apart from an abandoned request that will never answer at all.
-	const pendingAcquires = new Map<Request, { uuid: string; resource: string; startedAt: number }>()
-	// uuids let go while their acquire was still undecided, so the late answer cannot re-mark them.
-	const releasedUuids = new Set<string>()
-	// A release the server has not answered yet. The request going out is NOT the end of the story: it
-	// is dispatched to the network service, and a context closed before the answer comes back cancels it
-	// with the lease still held.
-	const pendingReleases = new Map<Request, { uuid: string; resource: string }>()
-
-	// Guarded throughout: postDataJSON()/json() throw on a page that is closing, and a frame missed
-	// here may only ever cost the wait below, never the test.
-	page.on("request", request => {
-		try {
-			const body = readLockRequest(request)
-
-			if (body === null || typeof body.uuid !== "string") {
-				return
-			}
-
-			const uuid = body.uuid
-			const resource = typeof body.resource === "string" ? body.resource : "unknown"
-
-			if (body.type === "acquire") {
-				releasedUuids.delete(uuid)
-				pendingAcquires.set(request, { uuid, resource, startedAt: Date.now() })
-			}
-
-			if (body.type === "release") {
-				// The SDK never awaits this, so the wait below does it instead. Any acquire for this uuid
-				// still awaiting an answer is dropped with it, so a late one cannot re-mark a lease that
-				// has already been let go.
-				heldLeases.delete(uuid)
-				releasedUuids.add(uuid)
-				pendingReleases.set(request, { uuid, resource })
-
-				for (const [pending, acquire] of pendingAcquires) {
-					if (acquire.uuid === uuid) {
-						pendingAcquires.delete(pending)
-					}
-				}
-			}
-		} catch {
-			// see above
-		}
-	})
-
-	page.on("response", response => {
-		try {
-			pendingReleases.delete(response.request())
-
-			const acquire = pendingAcquires.get(response.request())
-
-			if (acquire === undefined) {
-				return
-			}
-
-			// Stays pending until the body has been read and acted on, not just until the headers land:
-			// reading it is I/O, and dropping it first opens a window where the lease is neither pending
-			// nor held and the wait below sees nothing to wait for.
-			void response
-				.json()
-				.then((body: LockResponseBody | null) => {
-					if (body?.data?.acquired === true && !releasedUuids.has(acquire.uuid)) {
-						heldLeases.set(acquire.uuid, acquire.resource)
-					}
-				})
-				.catch(() => undefined)
-				.finally(() => pendingAcquires.delete(response.request()))
-		} catch {
-			// see above
-		}
-	})
-
-	// A request that never answers (a page torn down mid-flight) would otherwise hold the wait open for
-	// its whole budget.
-	page.on("requestfailed", request => {
-		pendingAcquires.delete(request)
-		pendingReleases.delete(request)
-	})
-
-	// Hold the context open until the server has answered the release. Killing it with one still in
-	// flight leaves the lease to age out on its own, and the next test's first write waits that out:
-	// measured at 74,683ms against 544ms, and one such orphan cost a later create 49s even after the
-	// release request itself had gone out. A page that acquired nothing waits for nothing, so this is
-	// free on the read lane.
-	leaseTrackers.set(page, async () => {
-		const deadline = Date.now() + LEASE_RELEASE_TIMEOUT_MS
-		const answerable = () =>
-			[...pendingAcquires.values()].filter(({ startedAt }) => Date.now() - startedAt < LEASE_ACQUIRE_ANSWER_MS).length
-
-		while ((heldLeases.size > 0 || answerable() > 0 || pendingReleases.size > 0) && Date.now() < deadline) {
-			await new Promise(resolve => setTimeout(resolve, LEASE_RELEASE_POLL_MS))
-		}
-
-		// Named per bucket, because the three mean different things and the silent version of this
-		// reported only the first: a HELD lease means the release never went out, an UNANSWERED
-		// release that it went out and died in flight, and an ABANDONED acquire that the client threw
-		// a lock request away — which is the one that leaves a lease nobody can release. All three
-		// cost the next test's first write, so none of them may pass unremarked.
-		const stuck = [
-			...[...heldLeases.values()].map(resource => `held ${resource}`),
-			...[...pendingAcquires.values()].map(({ uuid, resource }) => `abandoned acquire ${resource} ${uuid}`),
-			...[...pendingReleases.values()].map(({ uuid, resource }) => `unanswered release ${resource} ${uuid}`)
-		]
-
-		if (stuck.length > 0) {
-			console.warn(`lease not settled at teardown (${stuck.join(", ")})`)
-		}
-	})
 }
 
 // What a failed test's page did, attached to its report: console errors (dedicated workers' included),
@@ -1093,23 +982,10 @@ export const test = base.extend<{
 
 			await seedSession(page, session)
 
-			// Second pages a spec opens itself take leases too, and a spec closing one mid-release orphans it
-			// the same way a closed context would (closeTrackedPage avoids that).
-			trackLeaseReleases(page)
-			context.on("page", trackLeaseReleases)
-
 			await use(session)
 
-			await Promise.all(
-				context
-					.pages()
-					.filter(open => !open.isClosed())
-					.flatMap(open => {
-						const waitForReleases = leaseTrackers.get(open)
-
-						return waitForReleases === undefined ? [] : [waitForReleases()]
-					})
-			)
+			// Second pages a spec opened itself take leases too (closeTrackedPage covers one it closes).
+			await Promise.all(context.pages().map(settleLeases))
 		},
 		{ auto: true }
 	]

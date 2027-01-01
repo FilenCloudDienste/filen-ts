@@ -8,6 +8,7 @@ import { kvKeysHolding, kvRowDigests } from "@/e2e-hooks/kvScan"
 import { comboFor, setUserCombo } from "@/lib/keymap/registry"
 import { runPreviewDisposers } from "@/lib/workers/previewDisposers"
 import { whenBootReady } from "@/lib/sdk/boot"
+import { owedLocks } from "@/lib/sdk/owedLocks"
 import { readThumbnailBlob } from "@/features/drive/lib/thumbCache"
 import { INFLIGHT_NOTE_CONTENT_KV_KEY, inflightContentSchema, notePreviewFor } from "@/features/notes/lib/sync.logic"
 import { latestInflightContent } from "@/features/notes/hooks/useNoteEditor.logic"
@@ -225,6 +226,9 @@ interface E2eHooks {
 	// Whether every drive listing a write patched is on disk, so a reload restores it as the write left it
 	// rather than as last read (features/drive/queries/drive.ts).
 	patchedListingsWritten: () => boolean
+	// The resource of every lock this page's client still owes the server a release for (lib/sdk/owedLocks.ts), however
+	// it was taken: the harness closes or reloads a page only once there is none.
+	owedLockResources: () => string[]
 	// `.filen/videos` as found (each file's text and version uuids), and putting it back that way afterwards — the
 	// Videos specs change the account's synced library and watch state. Restore from a freshly loaded page that has
 	// not opened Videos, or the app saves its own copy back over it.
@@ -595,6 +599,7 @@ export function installE2eHooks(): void {
 		pendingSdkCalls,
 		pendingWorkerCalls,
 		patchedListingsWritten,
+		owedLockResources: () => [...owedLocks().values()].map(lock => lock.resource),
 		videosSyncSnapshot: ready(videosSyncSnapshot),
 		videosSyncRestore: ready(videosSyncRestore),
 		videosSyncFileText: ready(videosSyncFileText),

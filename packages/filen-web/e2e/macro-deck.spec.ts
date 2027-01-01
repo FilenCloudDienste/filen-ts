@@ -82,7 +82,11 @@ async function openDeck(page: Page, listbox: Locator, name: string, shapes: read
 }
 
 async function enableMacros(page: Page): Promise<void> {
-	await banner(page).getByRole("button", { name: preview.previewOfficeMacroEnable }).click()
+	const enable = banner(page).getByRole("button", { name: preview.previewOfficeMacroEnable })
+
+	// Offered once the macros were inspected, which downloads their part of the stored deck first.
+	await expect(enable).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
+	await enable.click()
 
 	const dialog = page.getByRole("dialog").filter({ hasText: preview.previewOfficeMacroConsentBody })
 

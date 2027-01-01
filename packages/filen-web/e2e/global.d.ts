@@ -62,6 +62,7 @@ interface E2eHooks {
 	pendingSdkCalls: () => { method: string; ageMs: number }[]
 	pendingWorkerCalls: () => { method: string; ageMs: number }[]
 	patchedListingsWritten: () => boolean
+	owedLockResources: () => string[]
 	videosSyncSnapshot: () => Promise<VideosSyncSnapshot>
 	videosSyncRestore: (snapshot: VideosSyncSnapshot) => Promise<void>
 	videosSyncFileText: (name: string) => Promise<string | null>

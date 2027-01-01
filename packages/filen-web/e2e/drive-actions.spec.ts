@@ -15,6 +15,7 @@ import {
 } from "./helpers/listing"
 import { MOD_KEY } from "./helpers/modkey"
 import { menuItemName } from "./helpers/menu"
+import { attachStateAtFailure } from "./helpers/pageState"
 
 // One test at a time, not in parallel: the account is shared LIVE state, and the last test creates/
 // selects/trashes/restores real items by name — running it alongside this file's own other tests (which
@@ -339,9 +340,14 @@ test.describe("drive bulk actions", () => {
 			// replays that patch (queries/drive.ts's patchListing), so a stale read cannot resurrect it. A
 			// reload here unloads the page with the trash's lease release in flight, orphaning the lease and
 			// stalling the next write ~70s.
-			await expect(finalScratchRow).toHaveCount(0)
+			await expect(finalScratchRow).toHaveCount(0, { timeout: LIVE_WRITE_TIMEOUT_MS })
 
 			trashed = true
+		} catch (error) {
+			// The trash below leaves the page at the root listing.
+			await attachStateAtFailure(page, test.info())
+
+			throw error
 		} finally {
 			if (!trashed) {
 				await trashScratchDirectory(page, scratchName)

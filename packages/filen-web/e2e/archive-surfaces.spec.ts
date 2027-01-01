@@ -5,6 +5,7 @@ import { escapeRegExp, leadingNamePattern, namePattern, pickDestination, waitFor
 import { nestedZip, plainTreeZip } from "./helpers/archiveFixtures"
 import { trackCspViolations } from "./helpers/csp"
 import { expectJobCard, hideJobCards, stopAllJobs } from "./helpers/jobs"
+import { attachStateAtFailure } from "./helpers/pageState"
 import { observeEgest } from "./helpers/requests"
 import {
 	bootTo,
@@ -319,6 +320,11 @@ test.describe("archives on links, chats and shares", () => {
 			})
 
 			expect(cspViolations).toEqual([])
+		} catch (error) {
+			// The boot below leaves the link page.
+			await attachStateAtFailure(page, test.info())
+
+			throw error
 		} finally {
 			await bootTo(page).catch(() => undefined)
 			await stopAllJobs(page)
