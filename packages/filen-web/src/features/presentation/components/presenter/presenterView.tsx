@@ -13,6 +13,8 @@ import {
 	XIcon
 } from "lucide-react"
 import { EMU_PER_PX } from "@filen/office/core/drawingml"
+import type { NotesParagraph, SlideRef, SlideRender } from "@filen/office/core/presentation"
+import type { PresentationSessionApi } from "@filen/office/dom/presentation"
 import {
 	formatElapsed,
 	pauseTimer,
@@ -71,6 +73,8 @@ export interface PresenterViewProps {
 	readonly sameWindow?: { readonly onShowAudience: () => void }
 	// The audience window waits for a click to go full screen: Start tries it from here.
 	readonly start?: { readonly onStart: () => void; readonly hint: boolean }
+	// Whether the deck can be edited, so its notes may be newer than the drawn slides.
+	readonly editable: boolean
 }
 
 // A slide fitted to its box (the next slide's preview). The box is measured with its own window's ResizeObserver: an
@@ -121,6 +125,45 @@ function FitSlide({ deck, index, label, className }: { deck: PresentationDocumen
 			)}
 		</div>
 	)
+}
+
+interface SpeakerNotes {
+	readonly text: string
+	readonly paragraphs?: readonly NotesParagraph[]
+}
+
+// The slide's notes as they are now. A slide's render has them as of when it was drawn, and typing notes never draws it
+// again, so an editable deck's `session` is asked, once per slide: nothing is edited while a show runs. Until it
+// answers (or when it fails) the render's show.
+function useSpeakerNotes(
+	session: Pick<PresentationSessionApi, "review"> | undefined,
+	slide: SlideRef | undefined,
+	render: SlideRender | undefined
+): SpeakerNotes {
+	const [answer, setAnswer] = useState<{ readonly slide: SlideRef; readonly notes: SpeakerNotes } | null>(null)
+
+	useEffect(() => {
+		if (session === undefined || slide === undefined) return
+
+		let current = true
+
+		void session.review(slide, { comments: false }).then(
+			({ notesText, notesParagraphs }) => {
+				if (!current) return
+
+				setAnswer({ slide, notes: { text: notesText, ...(notesParagraphs === undefined ? {} : { paragraphs: notesParagraphs }) } })
+			},
+			() => undefined
+		)
+
+		return () => {
+			current = false
+		}
+	}, [session, slide])
+
+	if (answer !== null && answer.slide === slide) return answer.notes
+
+	return { text: render?.notesText ?? "", ...(render?.notes === undefined ? {} : { paragraphs: render.notes }) }
 }
 
 // The time presenting and the time of day, read once a second (only this part renders on the tick).
@@ -216,7 +259,8 @@ export function PresenterView({
 	onTimer,
 	sequence,
 	sameWindow,
-	start
+	start,
+	editable
 }: PresenterViewProps) {
 	const { t } = useTranslation("preview")
 	const rootRef = useRef<HTMLDivElement | null>(null)
@@ -225,7 +269,7 @@ export function PresenterView({
 	const slide = deck.slides[position.index]
 	const next = presenterNext(position, deck.slides, sequence)
 	const render = slide === undefined ? undefined : deck.renders.get(slide.ref)
-	const notes = render?.notesText ?? ""
+	const notes = useSpeakerNotes(editable ? deck.session : undefined, slide?.ref, render)
 	const total = deck.slides.length
 
 	// The keys go to the presenter view as soon as it shows, and again whenever its window gets focus with nothing
@@ -443,12 +487,12 @@ export function PresenterView({
 							style={{ fontSize: NOTES_SIZES[notesSize] }}
 							tabIndex={0}
 						>
-							{render?.notes !== undefined ? (
-								<NotesText paragraphs={render.notes} />
-							) : notes === "" ? (
+							{notes.paragraphs !== undefined ? (
+								<NotesText paragraphs={notes.paragraphs} />
+							) : notes.text === "" ? (
 								<span className="text-muted-foreground">{t("previewPptxPresenterNoNotes")}</span>
 							) : (
-								notes
+								notes.text
 							)}
 						</div>
 					</section>

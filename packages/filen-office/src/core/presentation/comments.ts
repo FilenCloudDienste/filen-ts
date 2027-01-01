@@ -3,6 +3,7 @@ import { escapeText } from "../xml/index"
 import { tooLarge } from "./refusal"
 import type { CommentModel } from "./edit/ops"
 import { xmlCarries } from "./edit/xmlText"
+import type { NotesParagraph } from "./output"
 import { PresentationError, type Author, type CommentRef, type Deck, type ShapeRef, type SlideNode, type SlideRef } from "./model"
 
 // The comments of a deck as the session holds them: per slide, its comments and replies in thread order (a root, then
@@ -91,6 +92,8 @@ export interface SlideReview {
 	readonly notesBox?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
 	// The notes as text, as SlideRender.notesText has them ("" without a notes slide), current after every notes edit.
 	readonly notesText: string
+	// The same with their formatting, as SlideRender.notes has them (absent when they hold no text).
+	readonly notesParagraphs?: readonly NotesParagraph[]
 	// What the deck's form can hold.
 	readonly can: { readonly reply: boolean; readonly resolve: boolean }
 }

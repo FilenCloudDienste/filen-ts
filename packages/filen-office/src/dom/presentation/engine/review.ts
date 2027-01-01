@@ -37,7 +37,7 @@ import type { DeckOp } from "../../../core/presentation/edit/ops"
 import { PresentationError, type Deck, type SlideNode, type SlideRef } from "../../../core/presentation/model"
 import { EMU_PER_PX } from "../../../core/drawingml/index"
 import { resolveShape } from "../../../core/presentation/inherit"
-import { notesTarget, notesText } from "../../../core/presentation/notes"
+import { notesParagraphs, notesTarget, notesText } from "../../../core/presentation/notes"
 import type { CallContext, EngineSession } from "../engine"
 import { dormantNotes } from "./dormantNotes"
 import { odpParts } from "./open/odp"
@@ -369,6 +369,7 @@ export async function review(context: CallContext, slide: SlideRef, options?: { 
 	const dormant = made === undefined ? dormantNotes(session, slide) : undefined
 	const notes = made ?? dormant?.notes
 	const box = made === undefined ? dormant?.box : notesBoxOf(deck, made)
+	const paragraphs = notesParagraphs(deck, node)
 
 	return {
 		slide,
@@ -377,6 +378,7 @@ export async function review(context: CallContext, slide: SlideRef, options?: { 
 		...(notes === undefined ? {} : { notes }),
 		...(box === undefined ? {} : { notesBox: box }),
 		notesText: notesText(deck, node),
+		...(paragraphs === undefined ? {} : { notesParagraphs: paragraphs }),
 		can: canOf(format)
 	}
 }

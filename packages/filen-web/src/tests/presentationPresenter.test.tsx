@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import type { ComponentProps, ReactNode } from "react"
-import { slideRef, type DeckOp, type NotesParagraph, type SlideRender } from "@filen/office/core/presentation"
+import { slideRef, type DeckOp, type NotesParagraph, type SlideRef, type SlideRender } from "@filen/office/core/presentation"
 import type { CommandResult, PresentationSessionApi } from "@filen/office/dom/presentation"
 import {
 	DEFAULT_SHOW_BINDINGS,
@@ -649,6 +649,33 @@ describe("presenter view", () => {
 	})
 })
 
+// A slide as the worker drew it, with nothing on it.
+function drawnSlide(id: number): SlideRender {
+	return {
+		ref: slideRef(id),
+		index: 0,
+		revision: 1,
+		hidden: false,
+		background: {
+			width: 0,
+			height: 0,
+			commands: new Uint8Array(0),
+			coords: new Float32Array(0),
+			itemCount: 0,
+			itemFloats: new Float32Array(0),
+			itemInts: new Int32Array(0),
+			paints: [],
+			strokes: [],
+			images: [],
+			texts: [],
+			shadows: []
+		},
+		layers: [],
+		notesText: "",
+		animated: false
+	}
+}
+
 describe("presenter notes", () => {
 	it("shows the speaker notes with their formatting, bullets and numbers", () => {
 		vi.spyOn(window, "open").mockReturnValue(null)
@@ -665,30 +692,7 @@ describe("presenter notes", () => {
 				runs: [{ text: "H" }, { text: "2", script: "sub" }, { text: "O" }]
 			}
 		]
-		const render10 = {
-			ref: slideRef(10),
-			index: 0,
-			revision: 1,
-			hidden: false,
-			background: {
-				width: 0,
-				height: 0,
-				commands: new Uint8Array(0),
-				coords: new Float32Array(0),
-				itemCount: 0,
-				itemFloats: new Float32Array(0),
-				itemInts: new Int32Array(0),
-				paints: [],
-				strokes: [],
-				images: [],
-				texts: [],
-				shadows: []
-			},
-			layers: [],
-			notesText: "Say this now\nH2O",
-			notes,
-			animated: false
-		} as unknown as SlideRender
+		const render10: SlideRender = { ...drawnSlide(10), notesText: "Say this now\nH2O", notes }
 		let session: PresenterSession | undefined
 
 		render(
@@ -720,6 +724,61 @@ describe("presenter notes", () => {
 		expect(numbered?.style.textAlign).toBe("center")
 		expect(numbered?.style.paddingInlineStart).toBe("3em")
 		expect(numbered?.style.textIndent).toBe("-1.5em")
+	})
+
+	// Notes typed since the slide was drawn never draw it again, so its render still has the notes from before.
+	it("shows an editable deck's notes as they are now, asked for once per slide", async () => {
+		vi.spyOn(window, "open").mockReturnValue(null)
+
+		const { controller, emit } = testController()
+		const review = vi.fn((slide: SlideRef) =>
+			Promise.resolve({
+				slide,
+				notesText: slide === slideRef(10) ? "Typed just now" : "",
+				...(slide === slideRef(10)
+					? { notesParagraphs: [{ level: 0, start: 0, first: 0, runs: [{ text: "Typed just now", b: true }] }] }
+					: {})
+			})
+		)
+		const drawn = (id: number) => ({ ...drawnSlide(id), notesText: "From before" })
+		let session: PresenterSession | undefined
+
+		render(
+			<Host
+				deck={{
+					...deckOf({ review } as unknown as PresentationSessionApi),
+					renders: new Map([
+						[slideRef(10), drawn(10)],
+						[slideRef(12), drawn(12)]
+					])
+				}}
+				onSession={value => {
+					session = value
+				}}
+			/>
+		)
+		await act(async () => {
+			session?.openPresenter()
+			session?.attach(controller)
+			emit({ type: "slide", index: 0, slide: slideRef(10), step: 0, steps: 0 })
+			await Promise.resolve()
+		})
+
+		const region = screen.getByRole("region", { name: "Speaker notes" })
+
+		await vi.waitFor(() => {
+			expect(region.textContent).toContain("Typed just now")
+		})
+		expect(region.textContent).not.toContain("From before")
+		expect(review.mock.calls.filter(([slide]) => slide === slideRef(10))).toEqual([[slideRef(10), { comments: false }]])
+
+		// Notes taken away since are gone here too.
+		act(() => {
+			emit({ type: "slide", index: 2, slide: slideRef(12), step: 0, steps: 0 })
+		})
+		await vi.waitFor(() => {
+			expect(region.textContent).toContain("No notes for this slide")
+		})
 	})
 })
 

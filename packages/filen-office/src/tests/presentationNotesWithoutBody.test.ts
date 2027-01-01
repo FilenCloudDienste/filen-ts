@@ -45,12 +45,19 @@ describe("notes on a notes page without a body placeholder", () => {
 			const slide = d.session.deck.slides[0] as SlideRef
 
 			await review(d.context, slide)
-			expect((await review(d.context, slide, { comments: false })).notes).toBeUndefined()
+			const before = await review(d.context, slide, { comments: false })
+
+			expect(before.notes).toBeUndefined()
+			expect(before.notesParagraphs).toBeUndefined()
 
 			const typed = await d.command({ family: "notes", kind: "setNotes", slide, body: lines("Added") })
 
 			expect(typed.ok).toBe(true)
-			expect((await review(d.context, slide, { comments: false })).notes).toBeDefined()
+			const now = await review(d.context, slide, { comments: false })
+
+			expect(now.notes).toBeDefined()
+			expect(now.notesText).toBe("Added")
+			expect(now.notesParagraphs?.map(paragraph => paragraph.runs.map(run => run.text).join(""))).toEqual(["Added"])
 			expect(notesText(d.session.deck, d.session.deck.nodes.get(slide) as never)).toBe("Added")
 
 			const saved = await d.save()

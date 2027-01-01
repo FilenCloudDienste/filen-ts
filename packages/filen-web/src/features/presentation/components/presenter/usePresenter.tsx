@@ -382,6 +382,7 @@ export function usePresenter({
 			onKeyDown={onKeyDown}
 			timer={timer}
 			onTimer={setTimer}
+			editable={editable}
 			{...(sameWindow
 				? {
 						sameWindow: {
