@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { FormulaEngine } from "../core/sheet/formula/formulaEngine"
 import { FormulaTable } from "../core/xlsx/model/formulas"
-import type { SheetCommand } from "../core/sheet/protocol"
+import type { SheetCommand, SheetRange } from "../core/sheet/protocol"
 import type { Slicing } from "../core/slicing"
 import { parts } from "./xlsxWriteFixtures"
 import { IMMEDIATE, type OpenedFixture, cells, changeOf, firstTile, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
@@ -78,6 +78,35 @@ function fullCalc(workbook: string): boolean {
 }
 
 describe("sheet session: structured references", () => {
+	// No engine is built yet: what the edit changes is calculated all the same, as after any other edit.
+	it("calculates what names a table again when changing its shape is the workbook's first edit", async () => {
+		const range = (endRow: number): SheetRange => ({ startRow: 0, startCol: 0, endRow, endCol: 1 })
+		const edits = [
+			[{ type: "table.resize", row: 0, col: 0, range: range(2) }, "3", "3"],
+			[{ type: "table.totals", row: 0, col: 0, show: true }, "6", "5"],
+			[{ type: "table.header", row: 0, col: 0, show: false }, "6", "3"]
+		] as const
+
+		for (const [edit, sum, rows] of edits) {
+			const first = FIXTURE.sheets[0] as (typeof FIXTURE.sheets)[number]
+			const { session, info } = await openFixture({
+				...FIXTURE,
+				sheets: [{ ...first, body: first.body.replace("</row>", '<c r="E1"><f>ROWS(Rates[#All])</f><v>4</v></c></row>') }]
+			})
+			const one = info.sheets[0]?.id ?? 0
+
+			changeOf(await session.command({ ...edit, sheet: one }))
+
+			const texts = tileTexts(await firstTile(session, one))
+			const sheet = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+			expect([texts.get("0,3"), texts.get("0,4")], edit.type).toEqual([sum, rows])
+			expect(sheet, edit.type).toContain(`<f>SUM(Rates[Amount])</f><v>${sum}</v>`)
+			expect(sheet, edit.type).toContain(`<f>ROWS(Rates[#All])</f><v>${rows}</v>`)
+			session.close()
+		}
+	})
+
 	it("calculates a table's column and a calculated column's row again after an edit, and keeps the references", async () => {
 		const { session, info } = await openFixture(FIXTURE)
 		const one = info.sheets[0]?.id ?? 0

@@ -930,6 +930,9 @@ export function tableTotals(
 
 		if (shown === command.show) return null
 
+		// An engine built from the cells as they stand calculates again what names the table (Rates[Amount]).
+		await document.engineBeforeRows(changes)
+
 		if (!command.show) {
 			const ref = found.info.ref
 			const totals = { ...ref, startRow: ref.endRow - found.info.totalsRows + 1 }
@@ -1039,6 +1042,9 @@ export function tableHeader(
 
 		if (shown === command.show) return null
 		if (await boundTable(document, found.info)) return { reason: "structureLocked", detail: "queryTable" }
+
+		// An engine built from the cells as they stand calculates again what names the table (Rates[Amount]).
+		await document.engineBeforeRows(changes)
 
 		let table = found
 
@@ -1328,6 +1334,9 @@ export function resizeTable(
 
 		if (sameRange(range, old)) return null
 		if (await boundTable(document, found.info)) return { reason: "structureLocked", detail: "queryTable" }
+		// An engine built from the cells as they stand calculates again what names the table (Rates[Amount]).
+		await document.engineBeforeRows(changes)
+
 		// Its header row stays where it is (Excel: "the headers must remain in the same row").
 		if (range.startRow !== old.startRow || !intersects(range, old)) return { reason: "structureLocked", detail: "tableResize" }
 		// A header row and a totals row keep a data row between them.
