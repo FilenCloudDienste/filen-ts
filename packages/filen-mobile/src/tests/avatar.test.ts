@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
-import { createElement } from "react"
-import { render } from "@testing-library/react"
+import { createElement, type ReactNode } from "react"
+import { act, cleanup, render } from "@testing-library/react"
 
 // ─── Hoisted cn spy ───────────────────────────────────────────────────────────
 //
@@ -15,12 +15,13 @@ const { cnSpy } = vi.hoisted(() => ({
 
 // ─── Module boundary mocks ────────────────────────────────────────────────────
 
-vi.mock("@filen/shared", () => ({
+vi.mock("@filen/shared", async importOriginal => ({
+	...(await importOriginal<typeof import("@filen/shared")>()),
 	cn: cnSpy
 }))
 
 vi.mock("@/components/ui/view", () => ({
-	default: () => null
+	default: ({ children }: { children?: ReactNode }) => children ?? null
 }))
 
 vi.mock("@/components/ui/image", () => ({
@@ -75,7 +76,8 @@ function dotCnCall(): (string | false | null | undefined)[] | undefined {
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
-const BASE_TIME = 1_700_000_000_000
+// A whole minute: the dot follows a clock that ticks once a minute.
+const BASE_TIME = 1_700_000_040_000
 
 beforeEach(() => {
 	vi.useFakeTimers()
@@ -84,6 +86,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+	cleanup()
 	vi.useRealTimers()
 })
 
@@ -183,5 +186,19 @@ describe("Avatar presence dot — lastActive threshold logic", () => {
 
 		expect(callArgs).toBeDefined()
 		expect(callArgs).toContain("bg-gray-500")
+	})
+
+	it("goes grey by itself once the last activity is five minutes ago", () => {
+		renderAvatar(BASE_TIME)
+		expect(dotCnCall()).toContain("bg-green-500")
+
+		cnSpy.mockClear()
+		act(() => {
+			vi.advanceTimersByTime(FIVE_MINUTES_MS + 60_000)
+		})
+
+		const shown = cnSpy.mock.calls.filter(call => typeof call[0] === "string" && call[0].startsWith("size-3")).at(-1)
+
+		expect(shown).toContain("bg-gray-500")
 	})
 })
