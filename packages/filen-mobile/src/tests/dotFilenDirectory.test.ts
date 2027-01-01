@@ -1,6 +1,7 @@
 import { vi, describe, it, expect, beforeEach } from "vitest"
 
-const { mockSdkClient } = vi.hoisted(() => ({
+const { kv, mockSdkClient } = vi.hoisted(() => ({
+	kv: new Map<string, unknown>(),
 	mockSdkClient: {
 		findDirUuid: vi.fn(),
 		getDir: vi.fn(),
@@ -13,6 +14,15 @@ const { mockSdkClient } = vi.hoisted(() => ({
 vi.mock("@/lib/auth", () => ({
 	default: {
 		getSdkClients: vi.fn(async () => ({ authedSdkClient: mockSdkClient }))
+	}
+}))
+
+vi.mock("@/lib/sqlite", () => ({
+	default: {
+		kvAsync: {
+			get: vi.fn(async (key: string) => kv.get(key) ?? null),
+			set: vi.fn(async (key: string, value: unknown) => kv.set(key, value))
+		}
 	}
 }))
 
@@ -37,7 +47,9 @@ vi.mock("@filen/sdk-rs", () => {
 })
 
 import { ensureDotFilenSubdirectory, clearDotFilenDirectoryMemo } from "@/lib/dotFilenDirectory"
-import { getKnownDotFilenUuid, isKnownDotFilenDir } from "@/lib/dotFilenKnown"
+import { forgetKnownDotFilenDirs, getKnownDotFilenUuid, isKnownDotFilenDir } from "@/lib/dotFilenKnown"
+import { restoreKnownDotFilenDirs } from "@/lib/dotFilenKnownStorage"
+import sqlite from "@/lib/sqlite"
 import { useSocketStore } from "@/stores/useSocket.store"
 import events from "@/lib/events"
 
@@ -302,13 +314,16 @@ describe("ensureDotFilenSubdirectory canonical names", () => {
 })
 
 describe("known .filen directories", () => {
-	beforeEach(() => {
+	beforeEach(async () => {
+		kv.clear()
+
 		// Known directories outlive the memo by design; earlier tests' resolves are forgotten as a logout would.
 		events.emit("logout")
 		clearDotFilenDirectoryMemo()
 		useSocketStore.setState({ state: "disconnected", connectedAt: 0 })
 		resetClient()
 		serveExisting()
+		await restoreKnownDotFilenDirs()
 	})
 
 	it("remembers what a resolve learned past a memo clear, and forgets it on logout", async () => {
@@ -324,5 +339,42 @@ describe("known .filen directories", () => {
 
 		expect(getKnownDotFilenUuid()).toBeNull()
 		expect(isKnownDotFilenDir(playlists.uuid)).toBe(false)
+	})
+
+	it("knows them again after a restart", async () => {
+		await ensureDotFilenSubdirectory("playlists")
+		await ensureDotFilenSubdirectory("chat-uploads")
+
+		forgetKnownDotFilenDirs()
+		await restoreKnownDotFilenDirs()
+
+		expect(getKnownDotFilenUuid()).toBe(dotFilen.uuid)
+		expect(isKnownDotFilenDir(playlists.uuid)).toBe(true)
+		expect(isKnownDotFilenDir(chats.uuid)).toBe(true)
+	})
+
+	it("saves only what is new", async () => {
+		await ensureDotFilenSubdirectory("playlists")
+		vi.mocked(sqlite.kvAsync.set).mockClear()
+		clearDotFilenDirectoryMemo()
+		await ensureDotFilenSubdirectory("playlists")
+
+		expect(sqlite.kvAsync.set).not.toHaveBeenCalled()
+	})
+
+	it("keeps what this session resolved over what was saved", async () => {
+		await ensureDotFilenSubdirectory("playlists")
+		kv.set([...kv.keys()][0] ?? "", { dotFilen: "older", subdirectories: ["older-playlists"] })
+		await restoreKnownDotFilenDirs()
+
+		expect(getKnownDotFilenUuid()).toBe(dotFilen.uuid)
+		expect(isKnownDotFilenDir("older-playlists")).toBe(false)
+	})
+
+	it("starts without them when the row can't be read", async () => {
+		vi.mocked(sqlite.kvAsync.get).mockRejectedValueOnce(new Error("corrupt"))
+
+		await expect(restoreKnownDotFilenDirs()).resolves.toBeUndefined()
+		expect(getKnownDotFilenUuid()).toBeNull()
 	})
 })

@@ -42,7 +42,7 @@ const {
 		mockAuth,
 		mockCache,
 		mockSecureStore: { init: vi.fn() },
-		mockSqlite: { init: vi.fn(), kvAsync: { removeByPrefixRange: vi.fn() } },
+		mockSqlite: { init: vi.fn(), kvAsync: { get: vi.fn(), removeByPrefixRange: vi.fn() } },
 		mockRestoreQueries: vi.fn(),
 		mockStartReconnectListener: vi.fn(),
 		mockSweepTmpDir: vi.fn(),
@@ -140,6 +140,7 @@ vi.mock("@/lib/i18n", () => ({ initI18n: mockInitI18n, t: (key: string) => key }
 vi.mock("@/lib/theme", () => ({ initTheme: mockInitTheme }))
 
 import setup from "@/lib/setup"
+import { getKnownDotFilenUuid, isKnownDotFilenDir } from "@/lib/dotFilenKnown"
 import { offerLeftoverCaptures } from "@/features/drive/driveUpload"
 import { sweepLegacyAppData } from "@/lib/legacyAppDataSweep"
 import logger from "@/lib/logger"
@@ -162,6 +163,7 @@ beforeEach(() => {
 	mockAuth.setSdkClients.mockResolvedValue(undefined)
 	mockSecureStore.init.mockResolvedValue(undefined)
 	mockSqlite.init.mockResolvedValue(undefined)
+	mockSqlite.kvAsync.get.mockResolvedValue(null)
 	mockSqlite.kvAsync.removeByPrefixRange.mockResolvedValue(undefined)
 	mockRestoreQueries.mockResolvedValue(undefined)
 	mockForegroundService.init.mockResolvedValue(undefined)
@@ -349,6 +351,19 @@ describe("setup.setup", () => {
 		await setup.setup()
 
 		expect(mockSqlite.kvAsync.removeByPrefixRange).toHaveBeenCalledTimes(2)
+	})
+
+	it("knows the .filen directories of earlier sessions before it resolves, when signed in", async () => {
+		await setup.setup()
+
+		expect(getKnownDotFilenUuid()).toBeNull()
+
+		mockAuth.isAuthed.mockResolvedValue({ isAuthed: true, stringifiedClient: STRINGIFIED_CLIENT })
+		mockSqlite.kvAsync.get.mockResolvedValue({ dotFilen: "dot-filen-uuid", subdirectories: ["playlists-uuid"] })
+
+		await setup.setup()
+
+		expect(isKnownDotFilenDir("playlists-uuid")).toBe(true)
 	})
 
 	// thumbnails.restore() rebuilds the disk-derived availability Set. It reads only filenames (uuids),

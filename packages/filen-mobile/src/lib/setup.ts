@@ -19,6 +19,7 @@ import { Platform } from "react-native"
 import { CACHE_MAX_SIZE_BYTES } from "@/lib/cacheEviction"
 import logger from "@/lib/logger"
 import { connectFileKindVerdictStorage } from "@/lib/fileKindVerdictStorage"
+import { restoreKnownDotFilenDirs } from "@/lib/dotFilenKnownStorage"
 import { sweepOrphanedPicks } from "@/lib/tmp"
 import { sweepLegacyAppData } from "@/lib/legacyAppDataSweep"
 
@@ -169,6 +170,7 @@ const setup = {
 					secureStore.init(),
 					timed("sqlite.init", () => sqlite.init()),
 					restoreQueries(),
+					stringifiedClient ? restoreKnownDotFilenDirs() : Promise.resolve(),
 					timed("initI18n", () => initI18n()),
 					initTheme()
 				])
