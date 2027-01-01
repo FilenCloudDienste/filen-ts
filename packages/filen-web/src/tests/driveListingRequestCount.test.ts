@@ -543,6 +543,26 @@ describe("drive listing patches that land during a read", () => {
 		expect(reads()).toBe(1)
 	})
 
+	// A trash made here has left every cached listing by the time its echo lands, and the trash opened right after it is
+	// still on its first read.
+	it("a first read of the trash keeps the row whose trash event lands while it runs", async () => {
+		const pending = Promise.withResolvers<NormalDirsAndFiles>()
+
+		listDirectory.mockImplementationOnce(() => pending.promise)
+		mountFlat("trash")
+		fire({ type: "fileTrash", uuid: testUuid("echoed"), stableUUID: testUuid("stable-echoed"), newUUID: undefined })
+		fire({ type: "folderTrash", parent: nextDir(), uuid: testUuid("echoed-dir") })
+		pending.resolve({
+			dirs: [mockDir("echoed-dir", nextDir())],
+			files: [named(mockFile("echoed", nextDir()), "echoed.pdf")]
+		})
+		await drain()
+
+		expect(
+			queryClient.getQueryData<DriveItem[]>(driveListingQueryKey({ variant: "trash", uuid: null }))?.map(item => item.data.uuid)
+		).toEqual([testUuid("echoed-dir"), testUuid("echoed")])
+	})
+
 	it("a rename by uuid alone reaches a first read's rows", async () => {
 		const dir = nextDir()
 		const pending = Promise.withResolvers<NormalDirsAndFiles>()

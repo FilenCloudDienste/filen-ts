@@ -1864,17 +1864,18 @@ describe("drive socket handlers — open-preview reconcile signals", () => {
 		).toEqual([{ type: "folderMeta", uuid: testUuid("dir"), meta: { type: "decoded", data: { name: "Renamed" } } }])
 	})
 
-	it("the authSuccess ending a drop emits a resync signal; one with no drop before it emits nothing", () => {
+	// The first connect can come long after a file was opened: a version saved elsewhere before it was never announced.
+	it("every authSuccess emits a resync signal, the session's first one and one ending a drop", () => {
 		const events: PreviewReconcileEvent[] = []
 		const unsubscribe = subscribePreviewReconcile(event => events.push(event))
 
 		try {
 			handleDriveAuthSuccess()
-			expect(events).toEqual([])
+			expect(events).toEqual([{ type: "resync" }])
 
 			handleDriveReconnecting()
 			handleDriveAuthSuccess()
-			expect(events).toEqual([{ type: "resync" }])
+			expect(events).toEqual([{ type: "resync" }, { type: "resync" }])
 		} finally {
 			unsubscribe()
 		}

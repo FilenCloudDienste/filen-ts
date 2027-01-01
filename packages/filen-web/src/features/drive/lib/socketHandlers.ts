@@ -92,7 +92,8 @@ export function registerDriveSocketHandlers(): () => void {
 // reconnect, and the clipboard's items are looked up again before their next paste. The authSuccess that
 // ends a drop also re-reads the mounted listings, since what changed meanwhile never arrived. The first
 // authSuccess of a session re-reads nothing: a listing read before it doesn't count as current (drive.ts),
-// so its next mount or focus reads it again.
+// so its next mount or focus reads it again. An open preview has no such next read, so every authSuccess looks the
+// file on screen up: a version saved elsewhere before a slow first connect was never announced, as one saved during a drop.
 let sawReconnecting = false
 
 export function markDriveEventsMissed(): void {
@@ -111,14 +112,12 @@ export function handleDriveReconnecting(): void {
 }
 
 export function handleDriveAuthSuccess(): void {
-	if (!sawReconnecting) {
-		return
+	if (sawReconnecting) {
+		sawReconnecting = false
+
+		invalidateDriveListings()
 	}
 
-	sawReconnecting = false
-
-	invalidateDriveListings()
-	// An open preview may have missed a newer version of its file meanwhile.
 	emitPreviewResync()
 }
 
@@ -285,16 +284,13 @@ export function applyItemTrashed(uuid: string, kind: "file" | "directory"): void
 	// The echo of this client's own trash still queued carries the SDK's post-trash row already, and a
 	// re-delivered event finds the first one's row queued, so neither the lookup (which would land the queue)
 	// nor an insert is needed, and the trash keeps it.
-	const trashQueued = queuedTrashHolds(uuid)
-	const trashed = trashQueued ? undefined : findOwnedListingItem(uuid)
+	const trashed = queuedTrashHolds(uuid) ? undefined : findOwnedListingItem(uuid)
 
-	// The trash insert below replaces a same-uuid row itself, and leaves the listing untouched when it
-	// already holds this very row (the echo of this client's own trash), so the trash is not removed
-	// from first.
-	driveListingQueryUpdateGlobal(
-		{ type: "remove", uuid },
-		trashed === undefined && !trashQueued ? undefined : ({ variant }) => variant !== "trash"
-	)
+	// The trash never loses the row: the insert below replaces a same-uuid row itself, and leaves the listing untouched
+	// when it already holds this very row (the echo of this client's own trash). With no row known, a first read of the
+	// trash under way would otherwise drop the one it returns: a trash made here left every cached listing before its
+	// echo.
+	driveListingQueryUpdateGlobal({ type: "remove", uuid }, ({ variant }) => variant !== "trash")
 
 	if (trashed !== undefined) {
 		// A file row carries no colour an outdated listing could have missed.
