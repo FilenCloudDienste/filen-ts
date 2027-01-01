@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import "@/lib/i18n"
 import { SidebarDrawer, SidebarDrawerTrigger } from "@/features/shell/components/sidebarDrawer"
+import { SidePanelDrawer } from "@/components/sidePanel"
 
 afterEach(() => {
 	cleanup()
@@ -64,5 +65,52 @@ describe("SidebarDrawer", () => {
 
 		expect(popup.className.split(" ")).toEqual(expect.arrayContaining(["m-2", "mt-(--shell-row-pad-top)"]))
 		expect(popup.parentElement?.className).toContain("pt-(--window-inset-corner)")
+	})
+})
+
+// A mouse swipe captures the pointer as it starts, so the click that follows lands on the drawer: a row that is no
+// button or link could not be picked, and no text selected.
+describe("a mouse press on a drawer's content", () => {
+	afterEach(() => {
+		vi.restoreAllMocks()
+		Reflect.deleteProperty(document, "elementFromPoint")
+		Reflect.deleteProperty(Element.prototype, "setPointerCapture")
+	})
+
+	function pressOn(target: Element): { captured: () => boolean } {
+		const capture = vi.fn()
+
+		// Neither exists in jsdom.
+		document.elementFromPoint = () => target
+		Element.prototype.setPointerCapture = capture
+		fireEvent.pointerDown(target, { button: 0, buttons: 1, pointerId: 1, pointerType: "mouse", clientX: 20, clientY: 20 })
+
+		return { captured: () => capture.mock.calls.length > 0 }
+	}
+
+	it("is the content's own in the sidebar's drawer, and starts a swipe beside it", async () => {
+		render(shell(true, true))
+
+		const popup = await screen.findByRole("dialog", { name: "Drive" })
+
+		expect(pressOn(popup).captured()).toBe(true)
+		fireEvent.pointerUp(popup, { button: 0, pointerId: 1, pointerType: "mouse" })
+		expect(pressOn(screen.getByText("Drive panel", { selector: "p" })).captured()).toBe(false)
+	})
+
+	it("is the content's own in a side panel's drawer", async () => {
+		render(
+			<SidePanelDrawer
+				open={true}
+				onOpenChange={() => undefined}
+				label="Assistant"
+				initialFocus={() => true}
+				className="w-80"
+			>
+				<p>An answer</p>
+			</SidePanelDrawer>
+		)
+
+		expect(pressOn(await screen.findByText("An answer")).captured()).toBe(false)
 	})
 })

@@ -52,7 +52,8 @@ export function SidePanelDrawer({
 							className
 						)}
 					>
-						{children}
+						{/* A mouse press in the content is the content's, never a swipe, which would take the click or the selection. */}
+						<DrawerPrimitive.Content className="contents">{children}</DrawerPrimitive.Content>
 					</DrawerPrimitive.Popup>
 				</DrawerPrimitive.Viewport>
 			</DrawerPrimitive.Portal>

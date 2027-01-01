@@ -67,7 +67,8 @@ export function SidebarDrawer({
 						aria-label={label}
 						className="m-2 mt-(--shell-row-pad-top) flex max-w-[85vw] duration-100 outline-none data-open:animate-in data-open:slide-in-from-left data-closed:animate-out data-closed:slide-out-to-left"
 					>
-						{panel}
+						{/* A mouse press in the content is the content's, never a swipe, which would take the click. */}
+						<DrawerPrimitive.Content className="contents">{panel}</DrawerPrimitive.Content>
 					</DrawerPrimitive.Popup>
 				</DrawerPrimitive.Viewport>
 			</DrawerPrimitive.Portal>
