@@ -160,7 +160,7 @@ vi.mock("@/constants", () => ({
 // ---------------------------------------------------------------------------
 // Import the module under test AFTER all vi.mock calls.
 // ---------------------------------------------------------------------------
-import { getRealDriveItemParent } from "@/lib/sdkUnwrap"
+import { getRealDriveItemParent, unwrapFileMeta } from "@/lib/sdkUnwrap"
 import cache from "@/lib/cache"
 import type { DriveItem } from "@/types"
 import type { DrivePath } from "@/hooks/useDrivePath"
@@ -640,5 +640,21 @@ describe("getRealDriveItemParent", () => {
 
 			expect(result).toBeNull()
 		})
+	})
+})
+
+describe("unwrapFileMeta", () => {
+	// Videos without a recording date were uploaded with the start of the MP4 clock as theirs.
+	it("drops a creation date that only says there is none, and keeps any other", () => {
+		const unset = BigInt(Date.UTC(1904, 0, 1))
+		const createdOf = (created: bigint) =>
+			unwrapFileMeta({
+				uuid: "file-uuid",
+				favorited: false,
+				meta: { tag: "Decoded", inner: [{ name: "clip.mp4", created }] }
+			} as never).meta
+
+		expect(createdOf(unset)).toEqual({ name: "clip.mp4", created: undefined })
+		expect(createdOf(unset + 1000n)).toEqual({ name: "clip.mp4", created: unset + 1000n })
 	})
 })

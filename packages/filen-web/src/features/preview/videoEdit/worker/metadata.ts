@@ -20,6 +20,9 @@ const ATOM_OF_MDTA_KEY: ReadonlyMap<string, string> = new Map([
 	["com.apple.quicktime.software", "©swr"]
 ])
 
+// MP4 and QuickTime count their dates from here: the muxer refuses to write this one or an earlier.
+const MP4_EPOCH = Date.UTC(1904, 0, 1)
+
 export function editedTags(source: MetadataTags, options: { removeLocation: boolean; fallbackCreationTime: number | null }): MetadataTags {
 	const raw: NonNullable<MetadataTags["raw"]> = {}
 
@@ -36,7 +39,7 @@ export function editedTags(source: MetadataTags, options: { removeLocation: bool
 	}
 
 	const creationTime = source.creationTime ?? (options.fallbackCreationTime === null ? null : new Date(options.fallbackCreationTime))
-	const tags: MetadataTags = { raw, creationTime }
+	const tags: MetadataTags = { raw, creationTime: creationTime !== null && creationTime.getTime() > MP4_EPOCH ? creationTime : null }
 
 	if (source.title !== undefined) tags.title = source.title
 	if (source.description !== undefined) tags.description = source.description

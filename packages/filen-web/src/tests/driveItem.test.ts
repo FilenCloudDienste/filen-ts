@@ -59,6 +59,33 @@ describe("narrowItem", () => {
 		expect(item.data.color).toBe("default")
 	})
 
+	// Videos without a recording date were uploaded with the start of the MP4 clock as theirs.
+	it("drops a creation date that only says there is none, on own and shared files, and keeps any other", () => {
+		const dated = (created: number): File["meta"] => ({
+			type: "decoded",
+			data: {
+				name: "clip.mp4",
+				mime: "video/mp4",
+				created: BigInt(created),
+				modified: 1_700_000_000_000n,
+				size: 1_024n,
+				key: "key",
+				version: 2
+			}
+		})
+		const unset = Date.UTC(1904, 0, 1)
+		const createdOf = (item: DriveItem) => asDirectoryOrFile(item).data.decryptedMeta?.created
+
+		for (const narrow of [
+			(meta: File["meta"]) => narrowItem(mockFile({ meta })),
+			(meta: File["meta"]) => narrowItem({ ...mockFile({ meta }), sharingRole: receiverRole(2, "b@filen.io") }),
+			(meta: File["meta"]) => narrowItem(mockSharedFile({ meta }))
+		]) {
+			expect(createdOf(narrow(dated(unset)))).toBeUndefined()
+			expect(createdOf(narrow(dated(unset + 1000)))).toBe(BigInt(unset + 1000))
+		}
+	})
+
 	it("narrows a decoded file: populated decryptedMeta, undecryptable false, native size preserved", () => {
 		const item = narrowItem(mockFile())
 

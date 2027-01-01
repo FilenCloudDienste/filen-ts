@@ -25,3 +25,12 @@ export function estimateCaptureTimestamp(uploaded: number, created?: number | bi
 
 	return best === Number.POSITIVE_INFINITY ? uploaded : best
 }
+
+// The date an MP4 or QuickTime file's clock starts at, which is how one without a recording date says so. Clients long
+// stored it as the creation date of every such video they uploaded.
+const UNSET_VIDEO_DATE = Date.UTC(1904, 0, 1)
+
+// Whether a file's stored creation date (ms) only stands for none.
+export function isUnsetVideoDate(created: number | bigint | undefined): boolean {
+	return created !== undefined && Number(created) === UNSET_VIDEO_DATE
+}

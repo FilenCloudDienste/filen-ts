@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest"
-import { CAPTURE_TIMESTAMP_FLOOR, estimateCaptureTimestamp } from "@filen/shared"
+import { CAPTURE_TIMESTAMP_FLOOR, estimateCaptureTimestamp, isUnsetVideoDate } from "@filen/shared"
 
 describe("CAPTURE_TIMESTAMP_FLOOR", () => {
 	it("is exactly 1980-01-01 UTC", () => {
@@ -64,5 +64,16 @@ describe("estimateCaptureTimestamp", () => {
 		const qualifyingModified = 1_600_000_000_000n
 
 		expect(estimateCaptureTimestamp(UPLOADED, disqualifiedCreated, qualifyingModified)).toBe(Number(qualifyingModified))
+	})
+})
+
+describe("isUnsetVideoDate", () => {
+	it("holds for the start of the MP4 clock only", () => {
+		const unset = Date.UTC(1904, 0, 1)
+
+		expect([unset, BigInt(unset)].map(isUnsetVideoDate)).toEqual([true, true])
+		expect([undefined, 0, unset + 1000, Date.UTC(1904, 0, 2), Date.UTC(2024, 0, 1)].map(isUnsetVideoDate)).toEqual(
+			Array.from({ length: 5 }, () => false)
+		)
 	})
 })

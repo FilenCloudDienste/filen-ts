@@ -142,6 +142,7 @@ export const {
 	primaryChoice,
 	resolveNames,
 	isTrashParent,
+	isUnsetVideoDate,
 	isGoneOrTrashed,
 	isGoneListingErrorKind,
 	isListingDegraded,

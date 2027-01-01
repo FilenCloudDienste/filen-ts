@@ -24,7 +24,7 @@ import {
 } from "@filen/sdk-rs"
 import { FILE_PUBLIC_LINK_URL_PREFIX, DIRECTORY_PUBLIC_LINK_URL_PREFIX } from "@/constants"
 import type { DriveItem } from "@/types"
-import { isTrashParent as isTrashParentTag, type Prettify } from "@filen/shared"
+import { isTrashParent as isTrashParentTag, isUnsetVideoDate, type Prettify } from "@filen/shared"
 import cache from "@/lib/cache"
 import type { DrivePath } from "@/hooks/useDrivePath"
 
@@ -272,7 +272,8 @@ export function unwrapFileMeta(
 		}
 	}
 
-	const meta = file.meta.tag === FileMeta_Tags.Decoded ? file.meta.inner[0] : null
+	const decoded = file.meta.tag === FileMeta_Tags.Decoded ? file.meta.inner[0] : null
+	const meta = decoded !== null && isUnsetVideoDate(decoded.created) ? { ...decoded, created: undefined } : decoded
 
 	if (!("favorited" in file)) {
 		return {

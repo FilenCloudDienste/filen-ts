@@ -14,7 +14,7 @@ import type {
 	AnyFile,
 	LinkedFile
 } from "@filen/sdk-rs"
-import { type ExtraData, type ShareIdentity, shareIdentityFromRole, shareRoleKind } from "@filen/shared"
+import { type ExtraData, type ShareIdentity, isUnsetVideoDate, shareIdentityFromRole, shareRoleKind } from "@filen/shared"
 
 // The four shared arms carry a Dir|File-shaped `data` (the underlying item flattened out of its
 // SharedDir/SharedRootDir/SharedFile wrapper) PLUS the sharing metadata — so a consumer that only
@@ -94,6 +94,23 @@ export function narrowItem(raw: NarrowItemInput): DriveItem {
 	return narrowDir(raw)
 }
 
+// A file's own details, without a creation date that only says there is none.
+function decryptedFileMeta(meta: FileMeta): DecryptedFileMeta | null {
+	if (meta.type !== "decoded") {
+		return null
+	}
+
+	if (!isUnsetVideoDate(meta.data.created)) {
+		return meta.data
+	}
+
+	const dateless = { ...meta.data }
+
+	delete dateless.created
+
+	return dateless
+}
+
 // File-family discriminators (mirror filen-mobile's sdkUnwrap): a SharedFile is the only file shape
 // with no `favorited` field → sharedRootFile; a base File the fetcher spread a `sharingRole` onto is
 // a nested shared file → sharedFile; anything else is a plain file. The SDK already decrypted `meta`
@@ -101,7 +118,7 @@ export function narrowItem(raw: NarrowItemInput): DriveItem {
 // bigint field passes through untouched.
 function narrowFile(raw: NarrowableFileInput): DriveItem {
 	if (!("favorited" in raw)) {
-		const decryptedMeta = raw.meta.type === "decoded" ? raw.meta.data : null
+		const decryptedMeta = decryptedFileMeta(raw.meta)
 		// SharedFile lacks a normal item's `parent`/`favorited`; a shared-root file has no navigable
 		// normal parent and is never favorited through this arm, so those are synthesized inert
 		// (self-uuid parent, false flag) purely to keep the base File shape whole. `canMakeThumbnail`
@@ -133,7 +150,7 @@ function narrowFile(raw: NarrowableFileInput): DriveItem {
 		}
 	}
 
-	const decryptedMeta = raw.meta.type === "decoded" ? raw.meta.data : null
+	const decryptedMeta = decryptedFileMeta(raw.meta)
 	const role = raw.sharingRole
 
 	if (role !== undefined) {

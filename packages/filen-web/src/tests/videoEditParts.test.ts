@@ -290,6 +290,13 @@ describe("edited tags", () => {
 	it("names the fallback creation time, or none (never now)", () => {
 		expect(editedTags({}, { removeLocation: false, fallbackCreationTime: 7 }).creationTime?.getTime()).toBe(7)
 		expect(editedTags({}, { removeLocation: false, fallbackCreationTime: null }).creationTime).toBeNull()
+		// A date the muxer would refuse the whole video for.
+		for (const impossible of [Date.UTC(1904, 0, 1), Date.UTC(1601, 0, 1)]) {
+			expect(editedTags({}, { removeLocation: false, fallbackCreationTime: impossible }).creationTime).toBeNull()
+			expect(
+				editedTags({ creationTime: new Date(impossible) }, { removeLocation: false, fallbackCreationTime: 7 }).creationTime
+			).toBeNull()
+		}
 	})
 })
 
