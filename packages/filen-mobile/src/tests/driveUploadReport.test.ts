@@ -53,7 +53,8 @@ vi.mock("@/features/transfers/quota", () => ({
 // The real Semaphore, so the HEIC conversion bound is observable.
 vi.mock("@filen/shared", async () => ({
 	...(await import("@/tests/mocks/filenShared")),
-	Semaphore: (await vi.importActual<typeof import("@filen/shared")>("@filen/shared")).Semaphore
+	Semaphore: (await vi.importActual<typeof import("@filen/shared")>("@filen/shared")).Semaphore,
+	conflictCopyStamp: (await vi.importActual<typeof import("@filen/shared")>("@filen/shared")).conflictCopyStamp
 }))
 
 vi.mock("expo-crypto", async () => await import("@/tests/mocks/expoCrypto"))
@@ -1033,12 +1034,14 @@ describe("useDriveUpload captures", () => {
 		expect(names[11]).toMatch(/_12\.jpg$/)
 	})
 
-	it("a single page has no page number", async () => {
+	it("a single page has no page number, and the time is the phone's own", async () => {
+		vi.useFakeTimers({ toFake: ["Date"], now: new Date(2027, 0, 1, 19, 44, 5) })
 		scan(1)
 
 		await hook().scanDocument()
+		vi.useRealTimers()
 
-		expect((mockTransfersUpload.mock.calls[0]?.[0] as { name: string }).name).toMatch(/^scanned_document_name_[^_]+Z\.jpg$/)
+		expect((mockTransfersUpload.mock.calls[0]?.[0] as { name: string }).name).toBe("scanned_document_name_2027-01-01 19-44-05.jpg")
 	})
 
 	it("an uploaded capture is deleted without a question", async () => {

@@ -1,5 +1,5 @@
 import { type TFunction } from "i18next"
-import { run } from "@filen/shared"
+import { conflictCopyStamp, run } from "@filen/shared"
 import { type AnyNormalDir } from "@filen/sdk-rs"
 import * as FileSystem from "expo-file-system"
 import { ensureDirectory } from "@/lib/fsUtils"
@@ -180,9 +180,10 @@ export function useDriveUpload({
 			return
 		}
 
-		// One time for the whole scan, and the page number: the server keeps one file per name.
+		// One time for the whole scan, the phone's own, and the page number: the server keeps one file per name.
 		const now = Date.now()
-		const name = `${t("scanned_document_name")}_${new Date(now).toISOString().replace(/[:.]/g, "-")}`
+		const at = new Date(now)
+		const name = `${t("scanned_document_name")}_${conflictCopyStamp(at)}-${String(at.getSeconds()).padStart(2, "0")}`
 		const pageDigits = String(scans.length).length
 
 		await uploadCaptures({
