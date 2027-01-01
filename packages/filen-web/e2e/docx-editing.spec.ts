@@ -263,6 +263,8 @@ async function expectRibbonFits(page: Page): Promise<void> {
 async function showPages(page: Page): Promise<void> {
 	await ribbonTab(page, preview.previewOfficeRibbonTabView)
 	await (await ribbonButton(page, page, preview.previewDocxRibbonViews, preview.previewDocxMobileView)).click()
+	// Off the switch, whose tooltip would otherwise stay over the tabs.
+	await page.mouse.move(0, 0)
 }
 
 test("ribbon: fits a phone's width in page view, the overflow menu in reach", async ({ page }) => {
