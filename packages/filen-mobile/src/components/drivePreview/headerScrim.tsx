@@ -98,7 +98,7 @@ export function drivePreviewHeaderAppearance({ previewType, needsSniff, platform
 		previewType === "docx" ||
 		previewType === "pdf" ||
 		previewType === "video" ||
-		(platform === "android" && (previewType === "code" || previewType === "text" || previewType === "unknown"))
+		(platform === "android" && (previewType === "code" || previewType === "text"))
 	const needsScrim = drivePreviewHeaderNeedsScrim({
 		previewType,
 		solidHeader

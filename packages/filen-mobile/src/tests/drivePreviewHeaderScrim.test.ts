@@ -67,7 +67,7 @@ describe("drivePreviewHeaderAppearance", () => {
 	})
 
 	it("stays white over the black backdrop", () => {
-		for (const previewType of ["image", "svg", "rawImage", "audio"] as const) {
+		for (const previewType of ["image", "svg", "rawImage", "audio", "unknown"] as const) {
 			for (const platform of ["ios", "android"] as const) {
 				expect(appearance(platform, previewType)).toEqual({
 					solidHeader: false,
@@ -77,8 +77,6 @@ describe("drivePreviewHeaderAppearance", () => {
 				})
 			}
 		}
-
-		expect(appearance("ios", "unknown").themedTitle).toBe(false)
 	})
 
 	it("stays white on a code page still waiting for its content read, which shows the backdrop", () => {
@@ -88,7 +86,7 @@ describe("drivePreviewHeaderAppearance", () => {
 	})
 
 	it("keeps Android's icons white on their dark circle under a themed title", () => {
-		for (const previewType of ["text", "code", "unknown", "pdf", "docx", "video"] as const) {
+		for (const previewType of ["text", "code", "pdf", "docx", "video"] as const) {
 			expect(appearance("android", previewType)).toEqual({
 				solidHeader: true,
 				needsScrim: false,
@@ -110,18 +108,16 @@ describe("drivePreviewSystemBarStyle", () => {
 		drivePreviewSystemBarStyle({ previewType, needsSniff, platform, focused, locked })
 
 	it("lights both bars where the black backdrop is behind them", () => {
-		for (const previewType of ["image", "svg", "rawImage", "audio"] as const) {
+		for (const previewType of ["image", "svg", "rawImage", "audio", "unknown"] as const) {
 			expect(barStyle("ios", previewType)).toEqual({ statusBar: "light", navigationBar: "light" })
 			expect(barStyle("android", previewType)).toEqual({ statusBar: "light", navigationBar: "light" })
 		}
 
-		expect(barStyle("ios", "unknown").statusBar).toBe("light")
 		expect(barStyle("ios", "code", { needsSniff: true }).statusBar).toBe("light")
 	})
 
 	it("lights only the navigation bar under an opaque header over the backdrop", () => {
 		expect(barStyle("android", "video")).toEqual({ statusBar: undefined, navigationBar: "light" })
-		expect(barStyle("android", "unknown")).toEqual({ statusBar: undefined, navigationBar: "light" })
 		expect(barStyle("android", "code", { needsSniff: true })).toEqual({ statusBar: undefined, navigationBar: "light" })
 		expect(barStyle("ios", "video").statusBar).toBeUndefined()
 	})
