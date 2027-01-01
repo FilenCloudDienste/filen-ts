@@ -141,8 +141,9 @@ const PreviewImage = ({
 							position: "absolute",
 							left: (dimensions.width - sharpSize.width) / 2,
 							top: (dimensions.height - sharpSize.height) / 2,
-							// Not on the image: iOS sizes the decode from that view's frame, which includes its own transform.
-							transform: [{ scale: 1 / SHARP_LAYOUT_SCALE }]
+							// Not on the image: iOS sizes the decode from that view's frame, which includes its own transform. Not
+							// `scale`, which scales the depth too: under the zoom's own scale iOS then draws it as 3D, blurred.
+							transform: [{ scaleX: 1 / SHARP_LAYOUT_SCALE }, { scaleY: 1 / SHARP_LAYOUT_SCALE }]
 						}}
 					>
 						<Image

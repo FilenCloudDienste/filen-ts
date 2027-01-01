@@ -250,7 +250,7 @@ describe("PreviewImage", () => {
 			height: 1600,
 			left: -200,
 			top: -400,
-			transform: [{ scale: 0.5 }]
+			transform: [{ scaleX: 0.5 }, { scaleY: 0.5 }]
 		})
 		// Off, it drops Android's bitmap size guard.
 		expect(sharp().allowDownscaling).not.toBe(false)
