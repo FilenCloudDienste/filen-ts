@@ -80,6 +80,35 @@ export function tessdataUrl(commit: string, file: string): string {
 	return `https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/${commit}/${file}`
 }
 
+// The waits before a failed download is asked for again.
+const DOWNLOAD_RETRY_DELAYS_MS = [1_000, 5_000, 15_000] as const
+
+// GitHub's raw host answers 429 and 503 for a while when many builds ask at once, or drops the connection: those are
+// asked for again, a few times. Any other refusal fails at once.
+export async function downloadTessdata(commit: string, file: string): Promise<Uint8Array> {
+	for (let attempt = 0; ; attempt++) {
+		let failure: unknown
+		let passing = true
+
+		try {
+			const response = await fetch(tessdataUrl(commit, file))
+
+			if (response.ok) return new Uint8Array(await response.arrayBuffer())
+
+			failure = new Error(`tessdata ${file}: HTTP ${String(response.status)}`)
+			passing = response.status === 429 || response.status >= 500
+		} catch (error) {
+			failure = error
+		}
+
+		const delay = DOWNLOAD_RETRY_DELAYS_MS[attempt]
+
+		if (!passing || delay === undefined) throw failure
+
+		await new Promise(resolve => setTimeout(resolve, delay))
+	}
+}
+
 // A pinned file, downloaded once into the cache and checked against its pin; null pin = any content (the update).
 async function cached(commit: string, file: string, pin: TessdataFile | null): Promise<Uint8Array> {
 	const path = join(tessdataCache(commit), file)
@@ -91,11 +120,7 @@ async function cached(commit: string, file: string, pin: TessdataFile | null): P
 		if (matches(held)) return held
 	}
 
-	const response = await fetch(tessdataUrl(commit, file))
-
-	if (!response.ok) throw new Error(`tessdata ${file}: HTTP ${String(response.status)}`)
-
-	const bytes = new Uint8Array(await response.arrayBuffer())
+	const bytes = await downloadTessdata(commit, file)
 
 	if (!matches(bytes)) throw new Error(`tessdata ${file} does not match its pinned size and SHA-256`)
 

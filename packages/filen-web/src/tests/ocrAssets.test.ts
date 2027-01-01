@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { SUPPORTED_LANGUAGES } from "@filen/shared/languages"
 import { OCR_ENGINE_VARIANTS as OFFICE_VARIANTS } from "@filen/office/dom/pdfedit/ocr"
 import { OCR_LANGUAGES, OCR_LANGUAGE_OF_UI, defaultOcrLanguages } from "@/features/pdf/ocr/languages"
@@ -10,7 +10,7 @@ import { OCR_LANGUAGES, OCR_LANGUAGE_OF_UI, defaultOcrLanguages } from "@/featur
 // picks from exist, and the virtual module names them under hashed URLs in a build.
 
 const { OCR_ENGINE_VARIANTS, ocrAssets } = await import("../../vite/ocr-assets-plugin")
-const { readTessdataManifest } = await import("../../vite/ocr-tessdata")
+const { downloadTessdata, readTessdataManifest, tessdataUrl } = await import("../../vite/ocr-tessdata")
 
 const CORE_DIR = dirname(createRequire(import.meta.url).resolve("tesseract.js-core/package.json"))
 
@@ -99,5 +99,53 @@ describe("OCR assets", () => {
 		}
 
 		expect(await loaded("virtual:ocr-engine/unknown", false)).toBe("null")
+	})
+})
+
+// Every build without a cache downloads the models, so one busy answer or dropped connection must not fail it.
+describe("the model download", () => {
+	const COMMIT = "0".repeat(40)
+	const fetchMock = vi.fn<typeof fetch>()
+
+	async function download(): Promise<Uint8Array> {
+		vi.useFakeTimers()
+		vi.stubGlobal("fetch", fetchMock)
+
+		const result = downloadTessdata(COMMIT, "eng.traineddata")
+
+		// Handled before the timers run: a refusal may settle while they do.
+		result.catch(() => undefined)
+		await vi.runAllTimersAsync()
+
+		return result
+	}
+
+	afterEach(() => {
+		vi.useRealTimers()
+		vi.unstubAllGlobals()
+		fetchMock.mockReset()
+	})
+
+	it("asks again after a busy answer and a dropped connection", async () => {
+		fetchMock
+			.mockResolvedValueOnce(new Response(null, { status: 503 }))
+			.mockRejectedValueOnce(new TypeError("fetch failed"))
+			.mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3])))
+
+		expect([...(await download())]).toEqual([1, 2, 3])
+		expect(fetchMock.mock.calls).toEqual(Array.from({ length: 3 }, () => [tessdataUrl(COMMIT, "eng.traineddata")]))
+	})
+
+	it("fails with the last answer once the host stays busy, and at once for a missing file", async () => {
+		fetchMock.mockImplementation(() => Promise.resolve(new Response(null, { status: 503 })))
+
+		await expect(download()).rejects.toThrow("tessdata eng.traineddata: HTTP 503")
+		expect(fetchMock).toHaveBeenCalledTimes(4)
+
+		fetchMock.mockReset()
+		fetchMock.mockImplementation(() => Promise.resolve(new Response(null, { status: 404 })))
+
+		await expect(download()).rejects.toThrow("tessdata eng.traineddata: HTTP 404")
+		expect(fetchMock).toHaveBeenCalledTimes(1)
 	})
 })

@@ -688,6 +688,13 @@ jobs:
       - name: Install dependencies
         working-directory: packages/filen-web
         run: pnpm install --frozen-lockfile --filter @filen/web...
+      # The text recognition models the build serves are downloaded from GitHub's raw host, which refuses them on some
+      # nights, and verified against the manifest; a cache hit skips the download.
+      - name: Cache text recognition models
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: packages/filen-web/node_modules/.cache/filen-ocr-tessdata
+          key: ocr-tessdata-${{ hashFiles('packages/filen-web/vite/ocr-tessdata.json') }}
       - name: Check generated error kinds are up to date
         working-directory: packages/filen-web
         run: pnpm run gen:error-kinds && git diff --exit-code
@@ -851,6 +858,13 @@ jobs:
       - name: Install dependencies
         working-directory: packages/filen-web
         run: pnpm install --frozen-lockfile --filter @filen/web...
+      # The text recognition models the build serves are downloaded from GitHub's raw host, which refuses them on some
+      # nights, and verified against the manifest; a cache hit skips the download.
+      - name: Cache text recognition models
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: packages/filen-web/node_modules/.cache/filen-ocr-tessdata
+          key: ocr-tessdata-${{ hashFiles('packages/filen-web/vite/ocr-tessdata.json') }}
       # The runner image id (ubuntu24, ubuntu26, ...) belongs in the Playwright cache key below, but it
       # cannot be read there: ImageOS lives in the runner PROCESS's environment, and the `env` context
       # does not inherit those — `${{ env.ImageOS }}` would silently expand to nothing. Promoting it
