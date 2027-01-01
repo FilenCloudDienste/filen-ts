@@ -1,7 +1,8 @@
-import { createElement, useId, useState, type ReactNode } from "react"
+import { createElement, useEffect, useId, useState, type ReactNode } from "react"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import { useTranslation } from "react-i18next"
 import { XIcon, type LucideIcon } from "lucide-react"
+import { cn } from "@filen/shared"
 import { Kbd } from "@/lib/keymap/kbd"
 import { toastObstructionRef } from "@/lib/toastClearance"
 import { Button } from "@/components/ui/button"
@@ -11,6 +12,9 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/compon
 
 // Surfaces whose rows carry their own actions mount the floating bar only from two selected up.
 export const BULK_BAR_MIN_SELECTION = 2
+
+// The longest a second click still makes a double-click by default on every platform.
+const DOUBLE_CLICK_MS = 500
 
 // Bottom-anchored floating selection pill: clear + count on the left, the surface's actions on the right.
 // `countLabel` replaces the plain count with a surface's own line (the count and what it adds up to).
@@ -22,13 +26,29 @@ export function SelectionActionBar(props: {
 	children: ReactNode
 }) {
 	const { t } = useTranslation("common")
+	// It comes up on the first click of a double-click, possibly over the row clicked: until a second one can no longer
+	// follow, clicks go through to what is below it.
+	const [pressable, setPressable] = useState(false)
+
+	useEffect(() => {
+		const timer = setTimeout(() => {
+			setPressable(true)
+		}, DOUBLE_CLICK_MS)
+
+		return () => {
+			clearTimeout(timer)
+		}
+	}, [])
 
 	return (
 		<div
 			ref={toastObstructionRef}
 			role="toolbar"
 			aria-label={t("selectionActionsLabel")}
-			className="pointer-events-auto flex max-w-full flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border bg-popover px-3 py-2 text-popover-foreground shadow-lg"
+			className={cn(
+				"flex max-w-full flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border bg-popover px-3 py-2 text-popover-foreground shadow-lg",
+				pressable ? "pointer-events-auto" : "pointer-events-none"
+			)}
 		>
 			<div className="flex items-center gap-2">
 				<TooltipIconButton

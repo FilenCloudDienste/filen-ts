@@ -46,6 +46,40 @@ describe("SelectionActionBar", () => {
 
 		expect(screen.getByRole("button", { name: "Trash" }).parentElement?.classList.contains("flex-wrap")).toBe(true)
 	})
+
+	// The first click of a double-click selects, which brings the bar up over the lowest row: the second one is still that
+	// row's, not a button's that came between.
+	it("leaves the second click of the double-click that brought it up to the row below it", () => {
+		vi.useFakeTimers()
+
+		try {
+			render(
+				<TooltipProvider>
+					<SelectionActionBar
+						count={1}
+						onClear={vi.fn()}
+						clearKbdAction="drive.clearSelection"
+					>
+						{null}
+					</SelectionActionBar>
+				</TooltipProvider>
+			)
+
+			const bar = screen.getByRole("toolbar")
+
+			expect(bar.classList.contains("pointer-events-none")).toBe(true)
+			expect(bar.classList.contains("pointer-events-auto")).toBe(false)
+
+			act(() => {
+				vi.advanceTimersByTime(500)
+			})
+
+			expect(bar.classList.contains("pointer-events-auto")).toBe(true)
+			expect(bar.classList.contains("pointer-events-none")).toBe(false)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
 })
 
 describe("BulkActionButton", () => {
