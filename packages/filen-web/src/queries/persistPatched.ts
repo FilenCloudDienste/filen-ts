@@ -1,7 +1,7 @@
 import type { Query } from "@tanstack/react-query"
 import { queryClient } from "@/queries/client"
 import { persister } from "@/queries/persist"
-import { readSignOutPending } from "@/lib/signOutPending"
+import { signOutWritesHeld } from "@/lib/signOutPending"
 
 export interface PatchedQueryWriter {
 	// Writes the query once its patches pause.
@@ -42,7 +42,7 @@ export function createPatchedQueryWriter(idleMs: number): PatchedQueryWriter {
 	function writeIdle(): void {
 		timer = undefined
 
-		if (readSignOutPending()) {
+		if (signOutWritesHeld()) {
 			unwritten.clear()
 
 			return
@@ -81,7 +81,7 @@ export function createPatchedQueryWriter(idleMs: number): PatchedQueryWriter {
 
 		unwritten.clear()
 
-		if (readSignOutPending()) {
+		if (signOutWritesHeld()) {
 			return
 		}
 
@@ -113,7 +113,7 @@ export function createPatchedQueryWriter(idleMs: number): PatchedQueryWriter {
 		now: query => {
 			unwritten.delete(query)
 
-			if (!readSignOutPending()) {
+			if (!signOutWritesHeld()) {
 				write(query)
 			}
 		},

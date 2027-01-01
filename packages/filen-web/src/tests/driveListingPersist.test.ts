@@ -25,7 +25,7 @@ vi.mock("@/queries/persist", () => ({
 		}
 	}
 }))
-vi.mock("@/lib/signOutPending", () => ({ readSignOutPending: () => hooks.signOut }))
+vi.mock("@/lib/signOutPending", () => ({ signOutWritesHeld: () => hooks.signOut }))
 
 const { queryClient } = await import("@/queries/client")
 const { batchListingPatches, driveListingQueryKey, driveListingQueryUpdate, patchedListingsWritten } =

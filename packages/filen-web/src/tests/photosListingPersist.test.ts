@@ -35,7 +35,7 @@ vi.mock("@/queries/persist", () => ({
 		client.removeQueries({ queryKey })
 	}
 }))
-vi.mock("@/lib/signOutPending", () => ({ readSignOutPending: () => hooks.signOut }))
+vi.mock("@/lib/signOutPending", () => ({ signOutWritesHeld: () => hooks.signOut }))
 
 const { queryClient } = await import("@/queries/client")
 const { forgetPhotosListings, photosListingQueryOptions, photosListingQueryUpdate } = await import("@/features/photos/queries/photos")

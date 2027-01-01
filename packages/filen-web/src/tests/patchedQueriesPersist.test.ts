@@ -7,7 +7,7 @@ import { cachedQuery } from "@/queries/patch"
 // What the socket, or the user, changed in a chat, a note or a contact since it was last read must be there after a
 // restart without a connection: the persister itself writes a query only after a read.
 
-const hooks = vi.hoisted(() => ({ persisted: [] as { key: unknown; data: unknown }[], signOut: false }))
+const hooks = vi.hoisted(() => ({ persisted: [] as { key: unknown; data: unknown }[] }))
 
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: {} }))
 vi.mock("@/queries/client", async () => ({ queryClient: (await import("@/tests/testQueryClient")).createTestQueryClient() }))
@@ -21,10 +21,10 @@ vi.mock("@/queries/persist", () => ({
 		}
 	}
 }))
-vi.mock("@/lib/signOutPending", () => ({ readSignOutPending: () => hooks.signOut }))
 
 const { queryClient } = await import("@/queries/client")
 const { keepPatchesOnDisk } = await import("@/queries/persistPatched")
+const { signOutWritesHeld, writeSignOutPending } = await import("@/lib/signOutPending")
 const { ACCOUNT_QUERY_KEY } = await import("@/queries/account")
 const { PLAYLISTS_QUERY_KEY } = await import("@/features/audio/queries/playlists")
 const { chatMessagesQueryKey } = await import("@/features/chats/queries/chatMessages")
@@ -49,7 +49,6 @@ beforeAll(() => {
 beforeEach(() => {
 	vi.useFakeTimers()
 	hooks.persisted = []
-	hooks.signOut = false
 })
 
 afterEach(() => {
@@ -108,10 +107,15 @@ describe("keepPatchesOnDisk", () => {
 		expect(hooks.persisted).toEqual([])
 	})
 
-	it("writes nothing once a sign-out started", () => {
+	// Last: a page that saw a sign-out writes nothing until it reloads.
+	it("writes nothing once a sign-out started, its wipe finished and its flag cleared included", () => {
 		queryClient.setQueryData(MESSAGES, ["late"])
-		hooks.signOut = true
+		writeSignOutPending(true)
+		expect(signOutWritesHeld()).toBe(true)
+		writeSignOutPending(false)
 		vi.advanceTimersByTime(PAUSE_MS)
+		queryClient.setQueryData(MESSAGES, ["later"])
+		window.dispatchEvent(new Event("pagehide"))
 
 		expect(hooks.persisted).toEqual([])
 	})
