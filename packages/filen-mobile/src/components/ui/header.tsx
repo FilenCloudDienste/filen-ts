@@ -1,4 +1,5 @@
 import { useResolveClassNames, type ResolvedColor } from "@/hooks/useResolveClassNames"
+import { useCloseSearchOnBack } from "@/hooks/useCloseSearchOnBack"
 import { Stack } from "expo-router"
 import { View } from "@/components/ui/view"
 import { cn } from "@filen/shared"
@@ -231,6 +232,7 @@ export const Header = ({
 	const bgBackground = useResolveClassNames("bg-background")
 	const textForeground = useResolveClassNames("text-foreground")
 	const textMutedForeground = useResolveClassNames("text-muted-foreground")
+	const searchBar = useCloseSearchOnBack(search !== undefined)
 
 	const headerRightItems = (() => {
 		const items = typeof rightItems === "function" ? rightItems() : rightItems
@@ -279,12 +281,19 @@ export const Header = ({
 				headerTintColor: textForeground.color as string,
 				headerSearchBarOptions: search
 					? {
+							ref: searchBar.searchRef,
 							placement: "integratedButton",
 							placeholder: search.placeholder,
 							onChangeText: e => search.onChangeText(e.nativeEvent.text),
 							onCancelButtonPress: () => search.onChangeText(""),
-							onClose: () => search.onChangeText(""),
-							onOpen: () => search.onChangeText(""),
+							onClose: () => {
+								searchBar.onClose()
+								search.onChangeText("")
+							},
+							onOpen: () => {
+								searchBar.onOpen()
+								search.onChangeText("")
+							},
 							allowToolbarIntegration: false,
 							headerIconColor: textForeground.color,
 							textColor: textForeground.color,
