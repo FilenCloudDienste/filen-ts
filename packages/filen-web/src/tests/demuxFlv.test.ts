@@ -346,7 +346,8 @@ describe("FLV demuxer", () => {
 				String(low)
 			).toBeLessThan(1536 * 1024)
 		}
-	})
+		// Three files of 12 MB each.
+	}, 20_000)
 
 	it("cuts PCM and Flash ADPCM sound into packets", async () => {
 		// Audio-only FLVs: 10 tags of 1764 bytes of 16-bit stereo PCM at 44.1 kHz (10 ms each), or Flash ADPCM.
