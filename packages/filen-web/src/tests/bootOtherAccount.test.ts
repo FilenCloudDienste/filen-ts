@@ -71,6 +71,7 @@ vi.mock("@/lib/desktop", async importOriginal => ({
 vi.mock("@/lib/storage/capability", () => ({ isOpfsApiAvailable: () => true }))
 vi.mock("@/queries/client", () => ({ queryClient: {} }))
 vi.mock("@/queries/persist", () => ({ restorePersistedQueries: () => Promise.resolve(), purgePersistedQueries: () => Promise.resolve() }))
+vi.mock("@/queries/persistPatched", () => ({ keepPatchesOnDisk: () => undefined }))
 vi.mock("@/queries/driveRoot", () => ({ warmDriveRootUuid: () => Promise.resolve() }))
 vi.mock("@/features/shell/lib/wipeImageCaches", () => ({
 	wipeImageCaches: () => {

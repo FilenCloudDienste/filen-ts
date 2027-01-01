@@ -103,6 +103,7 @@ vi.mock("@/lib/sdk/session", async importOriginal => ({
 }))
 vi.mock("@/queries/client", () => ({ queryClient: {} }))
 vi.mock("@/queries/persist", () => ({ restorePersistedQueries: vi.fn(), purgePersistedQueries: () => Promise.resolve() }))
+vi.mock("@/queries/persistPatched", () => ({ keepPatchesOnDisk: () => undefined }))
 vi.mock("@/features/drive/lib/thumbCache", () => ({ wipeThumbnailStore }))
 vi.mock("@/features/publicLinks/lib/thumbCache", () => ({ wipeLinkThumbnailStore }))
 vi.mock("@/features/videos/lib/artStore", () => ({ wipeArtStore }))

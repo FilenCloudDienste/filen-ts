@@ -19,6 +19,7 @@ vi.mock("@/lib/storage/capability", () => ({ isOpfsApiAvailable: () => true }))
 vi.mock("@/lib/sdk/session", () => ({ persistSession: vi.fn(), resumeSession: () => Promise.resolve(false) }))
 vi.mock("@/queries/client", () => ({ queryClient: {} }))
 vi.mock("@/queries/persist", () => ({ restorePersistedQueries: vi.fn(), purgePersistedQueries: () => Promise.resolve() }))
+vi.mock("@/queries/persistPatched", () => ({ keepPatchesOnDisk: () => undefined }))
 
 import { bootSdk } from "@/lib/sdk/boot"
 import { useBootStore } from "@/stores/boot"

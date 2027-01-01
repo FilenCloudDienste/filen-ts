@@ -30,6 +30,7 @@ import { rereadPreloadedPreferences } from "@/lib/storage/preloadedPreference"
 import { useBootStore } from "@/stores/boot"
 import { queryClient } from "@/queries/client"
 import { restorePersistedQueries, purgePersistedQueries } from "@/queries/persist"
+import { keepPatchesOnDisk } from "@/queries/persistPatched"
 import { warmDriveRootUuid } from "@/queries/driveRoot"
 import { log } from "@/lib/log"
 import { advanceBootSplash } from "@/lib/bootSplash"
@@ -255,6 +256,7 @@ async function resumeAndOpen(injected = false, signedOut = false): Promise<boole
 		void sweepSignedOutSearchCaches()
 	}
 
+	keepPatchesOnDisk()
 	advanceBootSplash("session")
 	useBootStore.getState().setReady()
 

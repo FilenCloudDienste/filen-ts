@@ -26,6 +26,7 @@ vi.mock("@/lib/storage/capability", () => ({ isOpfsApiAvailable: () => true }))
 vi.mock("@/lib/sdk/session", () => ({ persistSession: vi.fn(), resumeSession: () => Promise.resolve(false) }))
 vi.mock("@/queries/client", () => ({ queryClient: {} }))
 vi.mock("@/queries/persist", () => ({ restorePersistedQueries: vi.fn(), purgePersistedQueries: () => Promise.resolve() }))
+vi.mock("@/queries/persistPatched", () => ({ keepPatchesOnDisk: () => undefined }))
 
 // Fresh modules per test: the prefs mirror keeps its one read for the page's life.
 let bootSdk: typeof import("@/lib/sdk/boot").bootSdk

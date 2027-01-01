@@ -132,8 +132,8 @@ export function noteContentQueryRead(note: Note): Promise<string> {
 
 // staleTime: Infinity stops focus/reconnect refetches from clobbering an open editor mid-session. A
 // mount forces a refetch ("always") unless the cached content is current per contentReads: this
-// query is PERSISTED per-query (queries/client.ts persister) and the sync loop's post-push cache write
-// does NOT re-persist to disk, so the first mount after a load must not trust the rehydrated value, and
+// query is PERSISTED per-query (queries/client.ts persister) and the note can have changed elsewhere
+// while the app was closed, so the first mount after a load must not trust the rehydrated value, and
 // neither may a mount after the socket could have missed a contentEdited. Otherwise `true` still
 // refetches content an invalidation marked stale. A note the user is editing has the query DISABLED (so
 // no mount refetch fires) and its in-progress edit stays protected. Explicit invalidation still owns

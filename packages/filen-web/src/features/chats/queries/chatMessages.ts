@@ -182,8 +182,8 @@ function mergeIntoThread(chat: Chat, page: readonly ChatMessage[], heldBefore: r
 	return kept
 }
 
-// The open thread was left: what it scrolled in is trimmed back to the cap, in memory and on disk (only a query's own
-// read persists by itself). Keeps the read time and any pending invalidation, so the trim doesn't pass for a fresh
+// The open thread was left: what it scrolled in is trimmed back to the cap, in memory and at once on disk (the page
+// may be left next). Keeps the read time and any pending invalidation, so the trim doesn't pass for a fresh
 // read, and leaves a read in flight alone. A restored older part still kept is left to the read the next mount then
 // makes.
 function releaseThread(chatUuid: string): void {
@@ -247,8 +247,8 @@ function watchThreadRelease(): void {
 // The bulk resync's per-chat read. Merge, never replace: this pulls only the newest page, and the open
 // thread may have older pages scrolled in (mergeNewestPage). The merge always lands, cancelling any mount
 // read it overlaps: that read's older snapshot would otherwise revert what this one reconciled. patchQuery
-// issues it again, and whichever lands last marks the thread. Not a query's own read, so a slice over the
-// cap that it cut is persisted here, or the row on disk would be restored whole at every boot.
+// issues it again, and whichever lands last marks the thread. A slice over the cap that it cut is persisted
+// at once, or the row on disk would be restored whole should the page be left first.
 export async function refreshNewestChatMessages(chat: Chat): Promise<void> {
 	const epoch = currentSocketEpoch()
 	const heldBefore = chatMessagesQueryGet(chat.uuid) ?? []

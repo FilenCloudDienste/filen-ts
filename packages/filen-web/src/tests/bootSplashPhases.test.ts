@@ -32,6 +32,7 @@ vi.mock("@/lib/storage/capability", () => ({ isOpfsApiAvailable }))
 vi.mock("@/lib/sdk/session", () => session)
 vi.mock("@/queries/client", () => ({ queryClient: {} }))
 vi.mock("@/queries/persist", () => ({ restorePersistedQueries: vi.fn(), purgePersistedQueries: () => Promise.resolve() }))
+vi.mock("@/queries/persistPatched", () => ({ keepPatchesOnDisk: () => undefined }))
 
 // whenBootReady() is one module-level promise settled once, so each test boots a fresh module graph: the gate starts
 // unsettled and the store read is the one that boot writes to.

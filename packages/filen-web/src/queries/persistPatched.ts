@@ -125,3 +125,66 @@ export function createPatchedQueryWriter(idleMs: number): PatchedQueryWriter {
 		}
 	}
 }
+
+// The families the socket or the user changes in place and that are shown without a connection, each with the start of
+// its keys. A list, never every query: some must leave nothing on this device (noDiskPersister), which a patch does not
+// know. Drive and photo listings write their own patches.
+const PATCHED_FAMILIES: readonly (readonly string[])[] = [
+	["account"],
+	["audio", "playlists"],
+	["chats", "list"],
+	["chats", "messages"],
+	["contactRequests"],
+	["contacts"],
+	["notes", "content"],
+	["notes", "list"],
+	["notes", "tags"]
+]
+
+// A socket burst or a note being typed patches every few hundred ms.
+const FAMILY_PERSIST_IDLE_MS = 2_000
+
+let keeping = false
+
+// Writes those families' patches to disk as well. Called once the cache is restored, so a restored row is not written
+// back.
+export function keepPatchesOnDisk(): void {
+	if (keeping) {
+		return
+	}
+
+	keeping = true
+
+	const cache = queryClient.getQueryCache()
+	const writer = createPatchedQueryWriter(FAMILY_PERSIST_IDLE_MS)
+	// What each query last held: a patch that changes nothing keeps the very same data (structural sharing).
+	const held = new WeakMap<Query, unknown>()
+	const inFamily = (query: Query): boolean =>
+		PATCHED_FAMILIES.some(family => family.every((part, index) => query.queryKey[index] === part))
+
+	for (const query of cache.getAll()) {
+		if (inFamily(query)) {
+			held.set(query, query.state.data)
+		}
+	}
+
+	cache.subscribe((event: { query: Query; action?: { type: string; manual?: boolean | undefined } }) => {
+		const { query, action } = event
+
+		if (action?.type !== "success" || !inFamily(query)) {
+			return
+		}
+
+		const { data } = query.state
+
+		if (held.get(query) === data) {
+			return
+		}
+
+		held.set(query, data)
+
+		if (action.manual === true) {
+			writer.later(query)
+		}
+	})
+}
