@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest"
-import type { MacroPageMessage, MacroProjectHost, MacroRunInit, MacroSandboxMessage } from "../../core/macros/bridge/protocol"
+import {
+	type MacroPageMessage,
+	type MacroProjectHost,
+	type MacroRunInit,
+	type MacroSandboxMessage,
+	macroReplyBytes
+} from "../../core/macros/bridge/protocol"
 import type { MacroRunResult, MacroVmLimits } from "../../core/macros/lang/vm"
 import { MACRO_RUN_LIMITS, MACRO_UTF16_UNIT_BYTES } from "../../core/macros/limits"
 import { MacroSandboxDriver } from "../../core/macros/sandbox/driver"
@@ -512,10 +518,22 @@ function initFor(host: MacroProjectHost): MacroRunInit {
 	}
 }
 
+type MacroCallMessage = Extract<MacroSandboxMessage, { readonly type: "call" }>
+
+function isReplyTo(message: unknown, seq: number): boolean {
+	const { type, seq: answered } = (message ?? {}) as { readonly type?: unknown; readonly seq?: unknown }
+
+	return type === "reply" && answered === seq
+}
+
 class Harness {
 	readonly posted: MacroSandboxMessage[] = []
 	readonly tasks: (() => void)[] = []
 	readonly driver: MacroSandboxDriver
+	// The call posted and not answered yet, whoever answers it: a hostile reply can carry its seq.
+	out: MacroCallMessage | undefined
+	// A call was posted while another was out.
+	overlapped = false
 	private seen = 0
 
 	constructor() {
@@ -523,6 +541,13 @@ class Harness {
 			{
 				post: message => {
 					this.posted.push(message)
+
+					if (message.type === "call") {
+						this.overlapped ||= this.out !== undefined
+						this.out = message
+					} else if (message.type === "done") {
+						this.out = undefined
+					}
 				},
 				schedule: fn => {
 					this.tasks.push(fn)
@@ -534,6 +559,10 @@ class Harness {
 	}
 
 	send(message: MacroPageMessage | unknown): void {
+		if (this.out !== undefined && isReplyTo(message, this.out.seq)) {
+			this.out = undefined
+		}
+
 		this.driver.receive(message)
 	}
 
@@ -618,6 +647,58 @@ function hostileMessage(random: Random, run: number): unknown {
 
 type Verdict = string | undefined
 
+// Drives the run just started to its result, answering its calls from the page. With `inject`, its message goes in at
+// its step, before the calls posted so far are read.
+function driveRun(h: Harness, page: Page, run: number, inject?: { readonly step: number; message(): unknown }): MacroRunResult | string {
+	for (let step = 0; step < 2_000_000; step++) {
+		if (step === inject?.step) {
+			h.send(inject.message())
+		}
+
+		const messages = h.drain()
+
+		if (h.overlapped) {
+			return "2 calls out at once"
+		}
+
+		for (const message of messages) {
+			if (message.type === "call" && !CALL_OPS.has(message.call.op)) {
+				return `call ${String(message.call.op)}`
+			} else if (message.type === "done" && message.run === run) {
+				return message.result
+			} else if (message.type === "loaded") {
+				return "a second listing"
+			}
+		}
+
+		const call = h.out
+
+		if (call !== undefined) {
+			let answer: unknown
+
+			try {
+				answer = page.answer(call)
+			} catch {
+				// The fake page does not serve this call: what a real page would refuse. The run must still end.
+				answer = { seq: call.seq, bytes: 64, reply: { outcome: "refused", reason: "not served" } }
+			}
+
+			h.send({ type: "reply", ...(answer as object) })
+			continue
+		}
+
+		const task = h.tasks.shift()
+
+		if (task === undefined) {
+			return "the run is stuck: nothing scheduled and no call out"
+		}
+
+		task()
+	}
+
+	return "the run did not end"
+}
+
 // Loads one mutated project and runs up to RUNS_PER_MUTANT of its runnable procedures to their ends, counting each
 // run's outcome (its termination reason, or how it ended) in `seen`. With `hostile`, a hostile page message goes in at
 // a random point of each run, and the run must still end with a result.
@@ -643,68 +724,14 @@ function runMutant(random: Random, hostile: boolean, seen: Map<string, number>):
 
 	for (const procedure of runnable.slice(0, RUNS_PER_MUTANT)) {
 		const run = nextRun++
-		const page = pageFor(project.host)
-		const inject = hostile ? random.below(40) : -1
-		let step = 0
-		let result: MacroRunResult | undefined
+		const step = hostile ? random.below(40) : -1
 
 		h.send({ type: "run", run, procedure: procedure.index, init: initFor(project.host) })
 
-		for (let guard = 0; guard < 2_000_000 && result === undefined; guard++, step++) {
-			if (step === inject) {
-				h.send(hostileMessage(random, run))
-			}
+		const result = driveRun(h, pageFor(project.host), run, { step, message: () => hostileMessage(random, run) })
 
-			const messages = h.drain()
-			const calls = messages.filter(m => m.type === "call")
-
-			if (calls.length > 1) {
-				return `${String(calls.length)} calls out at once`
-			}
-
-			for (const message of messages) {
-				if (message.type === "done" && message.run === run) {
-					result = message.result
-				} else if (message.type === "loaded") {
-					return "a second listing"
-				}
-			}
-
-			if (result !== undefined) {
-				break
-			}
-
-			const call = calls[0]
-
-			if (call !== undefined) {
-				if (!CALL_OPS.has(call.call.op)) {
-					return `call ${String(call.call.op)}`
-				}
-
-				let answer: unknown
-
-				try {
-					answer = page.answer(call)
-				} catch {
-					// The fake page does not serve this call: what a real page would refuse. The run must still end.
-					answer = { seq: call.seq, bytes: 64, reply: { outcome: "refused", reason: "not served" } }
-				}
-
-				h.send({ type: "reply", ...(answer as object) })
-				continue
-			}
-
-			const task = h.tasks.shift()
-
-			if (task === undefined) {
-				return "the run is stuck: nothing scheduled and no call out"
-			}
-
-			task()
-		}
-
-		if (result === undefined) {
-			return "the run did not end"
+		if (typeof result === "string") {
+			return result
 		}
 
 		const kind = result.termination ?? result.outcome
@@ -785,6 +812,20 @@ describe("macro execution fuzz", () => {
 			expect(loaded?.type).toBe("loaded")
 			expect(loaded?.type === "loaded" ? loaded.procedures.filter(p => p.notRunnable === undefined).length : 0).toBeGreaterThan(0)
 		}
+	})
+
+	it("counts a call a forged reply answered as answered, not as out beside the next one", () => {
+		const h = new Harness()
+		const source = lines("Public Sub Main()", '    MsgBox "first"', '    MsgBox "second"', "End Sub")
+
+		h.send({ type: "load", host: "excel", language: "vba", modules: [{ name: "Module1", kind: "standard", source, attributes: [] }] })
+		h.drain()
+		h.send({ type: "run", run: 1, procedure: 0, init: initFor("excel") })
+
+		const reply = { outcome: "ok", result: { button: 1 } }
+		const forged = { type: "reply", seq: h.out?.seq, bytes: macroReplyBytes(reply), reply }
+
+		expect(driveRun(h, pageFor("excel"), 1, { step: 0, message: () => forged })).toMatchObject({ outcome: "done" })
 	})
 
 	it(

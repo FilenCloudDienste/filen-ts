@@ -467,7 +467,8 @@ function runFormat(run: XElement): string {
 	return [
 		onOff(get("b")),
 		onOff(get("i")),
-		underline === undefined ? "" : (wAttribute(underline, "val") ?? "single"),
+		// A w:u without a kind (a colour alone) leaves the kind to the styles.
+		(underline === undefined ? undefined : wAttribute(underline, "val")) ?? "",
 		onOff(get("strike"))
 	].join("|")
 }

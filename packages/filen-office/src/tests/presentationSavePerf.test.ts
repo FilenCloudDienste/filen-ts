@@ -224,10 +224,15 @@ describe("presentation save memory", () => {
 				const base = await liveHeap()
 				const cpuStart = cpuMs()
 				let peak = 0
+				// The samples' full collections are this test's work, more of them the longer the save takes on the machine.
+				let collecting = 0
+				let samples = 0
 				const sampler = setInterval(() => {
-					void liveHeap().then(used => {
-						peak = Math.max(peak, used - base)
-					})
+					const before = cpuMs()
+
+					peak = Math.max(peak, liveHeapNow() - base)
+					collecting += cpuMs() - before
+					samples++
 				}, 50)
 				const { port1, port2 } = new MessageChannel()
 				// The upload side reads and drops every chunk (the SDK encrypts and sends it).
@@ -253,11 +258,11 @@ describe("presentation save memory", () => {
 
 				clearInterval(sampler)
 
-				const cpu = cpuMs() - cpuStart
+				const cpu = cpuMs() - cpuStart - collecting
 				expect(result).toMatchObject({ kind: "written", revision: 1 })
 				expect(uploaded).toBeGreaterThan(2000 * MiB)
 				console.info(
-					`save of ${String(Math.round(uploaded / MiB))} MiB: peak ${String(Math.round(peak / MiB))} MiB above the open model, ${String(Math.round(cpu))} ms CPU (collections included)`
+					`save of ${String(Math.round(uploaded / MiB))} MiB: peak ${String(Math.round(peak / MiB))} MiB above the open model, ${String(Math.round(cpu))} ms CPU, ${String(Math.round(collecting))} ms more in the collections of ${String(samples)} samples`
 				)
 				expect(peak).toBeLessThanOrEqual(MEMORY_BUDGET)
 				// Two CRC passes (where the bytes live and where they arrive) and one copy per byte, both sides of the port.

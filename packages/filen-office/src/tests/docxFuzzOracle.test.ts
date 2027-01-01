@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest"
 import { buildDocx, p } from "./docxSynthetic"
-import { freshPages, markerCounts, moveStarts, openPaged, savePaged, settle, shownPages } from "./fuzz/harness"
-import { droppedParts, repeatedIds, type PackageView } from "./fuzz/independentReader"
+import { editorSignatures, freshPages, markerCounts, moveStarts, openPaged, savePaged, settle, shownPages } from "./fuzz/harness"
+import {
+	bodyOf,
+	droppedParts,
+	paragraphSignature,
+	parseXml,
+	repeatedIds,
+	storyParagraphs,
+	type PackageView
+} from "./fuzz/independentReader"
 
 const encode = (xml: string): Uint8Array => new TextEncoder().encode(xml)
 const control = (id: string): string => `<w:sdt><w:sdtPr><w:id w:val="${id}"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt>`
@@ -15,6 +23,20 @@ describe("the paged fuzz's independent reader", () => {
 		expect(repeatedIds(encode(`<w:body>${textBox(control("7") + `<mc:Fallback>${control("7")}</mc:Fallback>`)}</w:body>`))).toEqual(
 			new Map()
 		)
+	})
+
+	it("reads a run's underline as the editor does, one giving a colour alone included", async () => {
+		const run = (u: string): string => `<w:p><w:r><w:rPr><w:b/>${u}</w:rPr><w:t>text</w:t></w:r></w:p>`
+		const document = run('<w:u w:color="0D0D0D"/>') + run('<w:u w:val="double" w:color="0D0D0D"/>') + run("")
+		const opened = await openPaged(buildDocx({ body: document }), "sync", undefined)
+
+		if ("refused" in opened) throw new Error(opened.refused)
+
+		const parsed = bodyOf(parseXml(encode(body(document))))
+		const read = parsed === undefined ? [] : storyParagraphs(parsed).map(paragraph => paragraphSignature(paragraph).fmt)
+
+		expect(read).toEqual(["1|||;", "1||double|;", "1|||;"].map(format => format.repeat(4)))
+		expect(read).toEqual(editorSignatures(opened.editor.body.session.state.doc).map(signature => signature.fmt))
 	})
 
 	it("counts ids repeated outside fallbacks", () => {
