@@ -117,7 +117,12 @@ test("a note, a comment thread and links: added, shown, followed, saved and read
 
 		await expect(noteField).toBeFocused()
 		await page.keyboard.type("Check the rent")
-		await dialog.getByRole("button", { name: preview.previewSheetNoteSave, exact: true }).click()
+		// The note's own Save: the document shows one too while a note is being written.
+		await dialog
+			.getByRole("dialog")
+			.filter({ has: page.getByRole("textbox", { name: preview.previewSheetNoteText }) })
+			.getByRole("button", { name: preview.previewSheetNoteSave, exact: true })
+			.click()
 		await expect(noteField).toHaveCount(0)
 
 		// A comment on A3, then a reply.
