@@ -67,6 +67,8 @@ const HeaderTitle = ({ chat }: { chat: TChat }) => {
 					className="text-foreground"
 					numberOfLines={1}
 					ellipsizeMode="middle"
+					// The header's height is fixed, as its other titles are: larger, the name would cover the avatar above it.
+					maxFontSizeMultiplier={1.2}
 				>
 					{title}
 				</Text>
