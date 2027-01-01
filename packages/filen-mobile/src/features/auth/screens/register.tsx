@@ -225,21 +225,25 @@ const Register = () => {
 					{password.length > 0 && confirmPassword.length > 0 && !passwordsMatch && (
 						<Text className="text-red-500 text-xs px-1">{t("passwords_do_not_match")}</Text>
 					)}
+					{/* Faded on a view around the pressable, whose press feedback sets its own opacity. */}
 					<View className="px-4 pb-2 pt-2 gap-3 bg-transparent">
-						<PressableOpacity
-							onPress={handleRegister}
-							enabled={canSubmit}
-							className={cn("bg-primary rounded-2xl py-3 items-center justify-center", !canSubmit && "opacity-50")}
-						>
-							<Text className="text-primary-foreground text-base font-semibold">{t("create_account")}</Text>
-						</PressableOpacity>
-						<PressableOpacity
-							onPress={handleResendConfirmation}
-							enabled={isOnline}
-							className={cn(!isOnline && "opacity-50 pointer-events-none")}
-						>
-							<Text className="text-primary text-sm text-center">{t("resend_confirmation_email")}</Text>
-						</PressableOpacity>
+						<View className={cn("bg-transparent", !canSubmit && "opacity-50")}>
+							<PressableOpacity
+								onPress={handleRegister}
+								enabled={canSubmit}
+								className="bg-primary rounded-2xl py-3 items-center justify-center"
+							>
+								<Text className="text-primary-foreground text-base font-semibold">{t("create_account")}</Text>
+							</PressableOpacity>
+						</View>
+						<View className={cn("bg-transparent", !isOnline && "opacity-50 pointer-events-none")}>
+							<PressableOpacity
+								onPress={handleResendConfirmation}
+								enabled={isOnline}
+							>
+								<Text className="text-primary text-sm text-center">{t("resend_confirmation_email")}</Text>
+							</PressableOpacity>
+						</View>
 					</View>
 					<PressableOpacity onPress={dismiss}>
 						<Text className="text-muted-foreground text-sm text-center">

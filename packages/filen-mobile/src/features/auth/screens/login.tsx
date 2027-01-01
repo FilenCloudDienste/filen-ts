@@ -230,21 +230,25 @@ const Login = () => {
 							onSubmitEditing={handleLogin}
 						/>
 					</View>
+					{/* Faded on a view around the pressable, whose press feedback sets its own opacity. */}
 					<View className="px-4 pb-2 pt-2 gap-3">
-						<PressableOpacity
-							onPress={handleLogin}
-							enabled={canSubmit}
-							className={cn("bg-primary rounded-2xl py-3 items-center justify-center", !canSubmit && "opacity-50")}
-						>
-							<Text className="text-primary-foreground text-base font-semibold">{t("sign_in")}</Text>
-						</PressableOpacity>
-						<PressableOpacity
-							onPress={handleForgotPassword}
-							enabled={isOnline}
-							className={cn(!isOnline && "opacity-50 pointer-events-none")}
-						>
-							<Text className="text-primary text-sm text-center">{t("forgot_password")}</Text>
-						</PressableOpacity>
+						<View className={cn("bg-transparent", !canSubmit && "opacity-50")}>
+							<PressableOpacity
+								onPress={handleLogin}
+								enabled={canSubmit}
+								className="bg-primary rounded-2xl py-3 items-center justify-center"
+							>
+								<Text className="text-primary-foreground text-base font-semibold">{t("sign_in")}</Text>
+							</PressableOpacity>
+						</View>
+						<View className={cn("bg-transparent", !isOnline && "opacity-50 pointer-events-none")}>
+							<PressableOpacity
+								onPress={handleForgotPassword}
+								enabled={isOnline}
+							>
+								<Text className="text-primary text-sm text-center">{t("forgot_password")}</Text>
+							</PressableOpacity>
+						</View>
 					</View>
 					<PressableOpacity onPress={openRegister}>
 						<Text className="text-muted-foreground text-sm text-center">
