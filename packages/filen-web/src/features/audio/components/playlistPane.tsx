@@ -235,7 +235,7 @@ export function PlaylistPane({ playlist }: { playlist: Playlist }) {
 							<tr aria-rowindex={1}>
 								<th
 									scope="col"
-									className="w-10 border-b border-border py-2 text-center font-normal"
+									className="w-8 border-b border-border py-2 text-center font-normal sm:w-10"
 								>
 									{t("trackColumnNumber")}
 								</th>
@@ -253,7 +253,8 @@ export function PlaylistPane({ playlist }: { playlist: Playlist }) {
 								</th>
 								<th
 									scope="col"
-									className="w-16 border-b border-border px-2 py-2 text-right font-normal"
+									// On a phone the title needs the room of this one, the cover and the remove button (the row's menu has it).
+									className="hidden w-16 border-b border-border px-2 py-2 text-right font-normal sm:table-cell"
 								>
 									{t("trackColumnDuration")}
 								</th>
@@ -265,7 +266,7 @@ export function PlaylistPane({ playlist }: { playlist: Playlist }) {
 								</th>
 								<th
 									scope="col"
-									className="w-18 border-b border-border"
+									className="w-10 border-b border-border sm:w-18"
 								>
 									<span className="sr-only">{t("trackColumnActions")}</span>
 								</th>
@@ -604,7 +605,7 @@ function TrackRow({ playlist, file, index, playing, dragOver, removing, disabled
 						startPlaylist(playlist, index)
 					}}
 				>
-					<span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-md bg-muted text-muted-foreground">
+					<span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-md bg-muted text-muted-foreground max-sm:hidden">
 						{coverUrl ? (
 							<img
 								src={coverUrl}
@@ -645,7 +646,7 @@ function TrackRow({ playlist, file, index, playing, dragOver, removing, disabled
 					</span>
 				)}
 			</td>
-			<td className={cn(cellClass, "px-2 text-right text-xs text-muted-foreground tabular-nums")}>
+			<td className={cn(cellClass, "hidden px-2 text-right text-xs text-muted-foreground tabular-nums sm:table-cell")}>
 				{pending ? (
 					<Skeleton className="ml-auto h-3 w-8" />
 				) : record?.durationSec !== null && record?.durationSec !== undefined ? (
@@ -688,6 +689,16 @@ function TrackRow({ playlist, file, index, playing, dragOver, removing, disabled
 							<ListEndIcon />
 							{t("addToQueue")}
 						</DropdownMenuItem>
+						<DropdownMenuItem
+							className="sm:hidden"
+							disabled={disabled || removing}
+							onClick={() => {
+								void handleRemove()
+							}}
+						>
+							<XIcon />
+							{t("removeFromPlaylist")}
+						</DropdownMenuItem>
 					</DropdownMenuContent>
 				</DropdownMenu>
 				<LazyTooltip label={t("removeFromPlaylist")}>
@@ -696,7 +707,7 @@ function TrackRow({ playlist, file, index, playing, dragOver, removing, disabled
 						size="icon-xs"
 						aria-label={t("removeFromPlaylist")}
 						disabled={disabled || removing}
-						className={cn(REVEAL_CLASS.trow, "transition-opacity", removing && "opacity-100")}
+						className={cn(REVEAL_CLASS.trow, "transition-opacity max-sm:hidden", removing && "opacity-100")}
 						onClick={() => {
 							void handleRemove()
 						}}
