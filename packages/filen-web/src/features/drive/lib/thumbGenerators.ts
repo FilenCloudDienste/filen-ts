@@ -454,18 +454,26 @@ function waitForVideoEvent(video: HTMLVideoElement, event: "loadedmetadata" | "l
 
 const VIDEO_GENERATE_TIMEOUT_MS = 15_000
 
-// Mean luma of the element's current frame, from a tiny draw of it; a missing context counts as bright,
-// which keeps the first frame.
-function currentFrameLuma(video: HTMLVideoElement): number {
+// Whether the element's current frame is black, from a tiny draw of it; a missing context counts as bright, which keeps
+// the first frame. Throws when the draw leaves nothing at all: for some frames (seen on 4K HEVC) Chromium reports
+// `seeked` and a full readyState yet draws no picture, now or later, and a blank thumbnail would be kept as the file's.
+// The frame's own keyframe read still finds it.
+function currentFrameIsDark(video: HTMLVideoElement): boolean {
 	const ctx = new OffscreenCanvas(SAMPLE_WIDTH, SAMPLE_HEIGHT).getContext("2d", { willReadFrequently: true })
 
 	if (ctx === null) {
-		return Number.POSITIVE_INFINITY
+		return false
 	}
 
 	ctx.drawImage(video, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT)
 
-	return meanLuma(ctx.getImageData(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT).data)
+	const { data } = ctx.getImageData(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT)
+
+	if (data.every((value, index) => index % 4 !== 3 || value === 0)) {
+		throw new VideoUndecodableError("the element draws no picture", false)
+	}
+
+	return isDark(meanLuma(data))
 }
 
 // One frame of the video `openSource` resolves to, drawn into a thumbnail. Both arms share it: the
@@ -545,15 +553,20 @@ async function videoThumb(
 
 			await waitFor("seeked")
 
-			if (retry !== null && isDark(currentFrameLuma(video))) {
+			if (currentFrameIsDark(video) && retry !== null) {
 				video.currentTime = retry
 
 				await waitFor("seeked")
+				currentFrameIsDark(video)
 			}
-		} else if (video.readyState < video.HAVE_CURRENT_DATA) {
-			video.preload = "auto"
+		} else {
+			if (video.readyState < video.HAVE_CURRENT_DATA) {
+				video.preload = "auto"
 
-			await waitFor("loadeddata")
+				await waitFor("loadeddata")
+			}
+
+			currentFrameIsDark(video)
 		}
 
 		const { width, height } = fitWithin(video.videoWidth, video.videoHeight, THUMB_MAX_DIM)

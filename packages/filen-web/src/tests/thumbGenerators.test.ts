@@ -1598,7 +1598,13 @@ function stubVideoDom(
 				drawImage: (video: FakeVideo) => {
 					this.drawnAt = video.currentTime
 				},
-				getImageData: () => ({ data: new Uint8ClampedArray(this.width * this.height * 4).fill(lumaAt(this.drawnAt)) })
+				// A frame is opaque; NaN stands for one the element draws nothing of.
+				getImageData: () => {
+					const luma = lumaAt(this.drawnAt)
+					const data = new Uint8ClampedArray(this.width * this.height * 4)
+
+					return { data: Number.isNaN(luma) ? data : data.fill(luma).map((value, index) => (index % 4 === 3 ? 255 : value)) }
+				}
 			}
 		}
 
@@ -1786,6 +1792,17 @@ describe("generateVideoThumb — element failures", () => {
 
 		await expect(generateVideoThumb(videoItem(), live())).resolves.toEqual({ type: "bytes", bytes: FRAME_BYTES })
 		expect(frameGenerateMock).toHaveBeenCalledTimes(1)
+	})
+
+	it("reads the keyframe when the element draws nothing of a frame it reports as there", async () => {
+		// The first frame, and the one looked at because the first was black.
+		for (const blankAt of [1, 5]) {
+			frameGenerateMock.mockClear()
+			stubVideoDom(time => (time === blankAt ? Number.NaN : 4), [])
+
+			await expect(generateVideoThumb(videoItem(), live())).resolves.toEqual({ type: "bytes", bytes: FRAME_BYTES })
+			expect(frameGenerateMock).toHaveBeenCalledTimes(1)
+		}
 	})
 
 	it("skips the element on a retry of a file it could not decode", async () => {
