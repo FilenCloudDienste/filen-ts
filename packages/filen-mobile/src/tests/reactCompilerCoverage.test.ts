@@ -1,5 +1,4 @@
 import { vi, describe, it, expect, beforeEach } from "vitest"
-import { compileFunction } from "node:vm"
 import { type TFunction } from "i18next"
 import { type FetchStatus } from "@tanstack/react-query"
 import { type DrivePath } from "@/hooks/useDrivePath"
@@ -24,30 +23,10 @@ vi.mock("@filen/sdk-rs", () => ({ PasswordState: {}, AnyLinkedDir: {} }))
 import { resolveDriveHeaderTitle, resolveDriveSearchScopeName } from "@/features/drive/utils"
 import { isDriveItemInSelection } from "@/features/drive/store/useDrive.store"
 import { driveRowKey } from "@/features/drive/driveSharer"
-import { compileWithReactCompiler, compilerFailures, memoDependencies, requireFromBabelPreset } from "@/tests/compileWithReactCompiler"
+import { compileWithReactCompiler, compilerFailures, memoDependencies, runCompiled } from "@/tests/compileWithReactCompiler"
 
 function withDefault<T>(value: T): { __esModule: true; default: T } {
 	return { __esModule: true, default: value }
-}
-
-// The compiled output is CommonJS: run it with its require answered from the stubs.
-function runCompiled<T>(code: string, modules: Record<string, unknown>, label: string): T {
-	const module = { exports: {} as T }
-	const load = (id: string): unknown => {
-		if (id in modules) {
-			return modules[id]
-		}
-
-		if (id.startsWith("@babel/runtime/")) {
-			return requireFromBabelPreset(id)
-		}
-
-		throw new Error(`The compiled ${label} imports ${id}, which this test doesn't stub`)
-	}
-
-	compileFunction(code, ["require", "module", "exports"])(load, module, module.exports)
-
-	return module.exports
 }
 
 describe("React Compiler coverage of the drive hot path", () => {

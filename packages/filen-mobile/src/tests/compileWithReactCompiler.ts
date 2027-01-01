@@ -1,4 +1,5 @@
 import { createRequire } from "node:module"
+import { compileFunction } from "node:vm"
 import path from "node:path"
 
 // Compiles a source file the way Metro does, collecting the React Compiler's events. The compiler silently skips what
@@ -86,4 +87,24 @@ export function memoDependencies(code: string, binding: RegExp): string[] | null
 	const guard = new RegExp(`if\\(([^{}]*)\\)\\{${temporary}=`).exec(code)?.[1]
 
 	return guard ? Array.from(guard.matchAll(/\$\[\d+\]!==([\w.]+)/g), match => match[1] ?? "") : null
+}
+
+// The compiled output is CommonJS: run it with its require answered from the stubs.
+export function runCompiled<T>(code: string, modules: Record<string, unknown>, label: string): T {
+	const module = { exports: {} as T }
+	const load = (id: string): unknown => {
+		if (id in modules) {
+			return modules[id]
+		}
+
+		if (id.startsWith("@babel/runtime/")) {
+			return requireFromBabelPreset(id)
+		}
+
+		throw new Error(`The compiled ${label} imports ${id}, which this test doesn't stub`)
+	}
+
+	compileFunction(code, ["require", "module", "exports"])(load, module, module.exports)
+
+	return module.exports
 }

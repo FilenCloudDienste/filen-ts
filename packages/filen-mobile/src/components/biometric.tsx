@@ -32,6 +32,7 @@ import useAppLockoutStore from "@/stores/useAppLockout.store"
 import { ROOT_OVERLAY_CLASSES } from "@/components/rootOverlay"
 import Ionicons from "@expo/vector-icons/Ionicons"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
+import { useIsBefore } from "@/hooks/useIsBefore"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import Svg, { Circle } from "react-native-svg"
 
@@ -884,8 +885,6 @@ function Biometric() {
 		authenticatedRef.current = authenticated
 	}, [authenticated])
 
-	const [, setLockTick] = useState<number>(0)
-
 	const memoryLockedUntil = useAppLockoutStore(state => state.lockedUntil)
 	const memoryLockedMultiplier = useAppLockoutStore(state => state.lockedMultiplier)
 	const { lockedUntil, lockSeconds } = effectiveLockout(biometric, {
@@ -893,25 +892,9 @@ function Biometric() {
 		lockedMultiplier: memoryLockedMultiplier
 	})
 	const show = biometric.enabled && !authenticated
-	const locked = biometric.enabled && new Date().getTime() < lockedUntil
-
-	// Self-owned clock timer so the <Locked> → unlock transition is driven by the wall clock, not by the
-	// (fallible) secureStore write that emits secureStoreChange. `locked` is recomputed from Date.now() on
-	// every render, so this one-shot timeout forces a re-render at expiry that drops us out of <Locked>
-	// regardless of whether the persisted lockedUntil:0 reset actually landed on disk.
-	useEffect(() => {
-		if (!locked) {
-			return
-		}
-
-		const id = setTimeout(() => {
-			setLockTick(t => t + 1)
-		}, remainingMs(Date.now(), lockedUntil) + 50)
-
-		return () => {
-			clearTimeout(id)
-		}
-	}, [locked, lockedUntil])
+	// Driven by the wall clock, not by the (fallible) secureStore write of the countdown's end: it opens whether or not
+	// the lockedUntil:0 reset landed on disk, and while the in-memory lockout still holds the old value.
+	const locked = useIsBefore(lockedUntil)
 
 	useEffect(() => {
 		useAppStore.getState().setBiometricUnlocked(!show)
