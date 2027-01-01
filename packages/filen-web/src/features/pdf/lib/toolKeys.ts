@@ -86,7 +86,68 @@ export function inPdfPanelField(target: EventTarget | null, surface: Element): b
 	)
 }
 
+const PDF_PAGES_SELECTOR = ".fo-pdf-scroller"
+
+// Whether `target` may have the focus without taking it from something the user went to: it is on nothing, or on what
+// holds `target` (the page column, the preview overlay).
+export function pdfFocusFree(target: Element): boolean {
+	const active = target.ownerDocument.activeElement
+
+	return active === null || active.contains(target)
+}
+
+// Gives `target` (else the pages `node` is on or beside) the focus once `node` is gone, where it is free. Asked while
+// `node` still stands: in the same task the overlay would take a focus lost to nothing, and its Escape closes the file.
+function focusAfter(node: Element, target?: HTMLElement | null): void {
+	const pages =
+		node.closest<HTMLElement>(PDF_PAGES_SELECTOR) ??
+		node.parentElement?.closest("[data-preview-surface]")?.querySelector<HTMLElement>(PDF_PAGES_SELECTOR)
+
+	queueMicrotask(() => {
+		if (node.isConnected) return
+
+		const next = target?.isConnected === true ? target : pages
+
+		if (next?.isConnected === true && pdfFocusFree(next)) next.focus({ preventScroll: true })
+	})
+}
+
+// A ref (or layout effect) of what comes and goes on a page: removed with the focus in it, the pages get the focus.
+export function pagesTakeFocus(node: Element | null): (() => void) | undefined {
+	return node === null
+		? undefined
+		: () => {
+				if (node.contains(node.ownerDocument.activeElement)) focusAfter(node)
+			}
+}
+
+// The ref of a text field a tool opens on its page: closed with the focus in it, that page takes the next placement's
+// keys again.
+export function toolPageTakesFocus(field: Element | null): (() => void) | undefined {
+	return field === null
+		? undefined
+		: () => {
+				if (!field.contains(field.ownerDocument.activeElement)) return
+
+				focusAfter(
+					field,
+					field.closest<HTMLElement>('[role="application"]') ??
+						field.parentElement?.querySelector<HTMLElement>(':scope > [role="application"]')
+				)
+			}
+}
+
+// The ref of a panel beside the pages: closed, the pages get the focus, also where its Close button took none (Safari
+// focuses no pressed button).
+export function pagesFocusAfterPanel(panel: Element | null): (() => void) | undefined {
+	return panel === null
+		? undefined
+		: () => {
+				focusAfter(panel)
+			}
+}
+
 // Gives the pages in `surface` the focus: the viewer's keys act there.
 export function focusPdfPages(surface: Element): void {
-	surface.querySelector<HTMLElement>(".fo-pdf-scroller")?.focus({ preventScroll: true })
+	surface.querySelector<HTMLElement>(PDF_PAGES_SELECTOR)?.focus({ preventScroll: true })
 }

@@ -16,6 +16,7 @@ import { PDF_TEXT_FONT_KEYS } from "@/features/pdf/annotations/annotationPopover
 import { useOfficeSettings } from "@/features/office/lib/officeSettings"
 import { SignatureDialog } from "@/features/pdf/fillSign/signatureDialog"
 import { loadFillTextFace } from "@/features/pdf/fillSign/signatureRender"
+import { toolPageTakesFocus } from "@/features/pdf/lib/toolKeys"
 import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
 import {
 	fillSignChoice,
@@ -209,6 +210,7 @@ export function FillSignOverlay({ mode, context, page, viewport, editing }: Fill
 			)}
 			{editor === null ? null : (
 				<textarea
+					ref={toolPageTakesFocus}
 					aria-label={t("previewPdfFillTextLabel")}
 					// The box was placed by the user's own gesture: typing starts at once.
 					autoFocus

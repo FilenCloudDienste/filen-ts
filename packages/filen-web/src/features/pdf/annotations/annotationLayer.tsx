@@ -1,4 +1,13 @@
-import { useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react"
+import {
+	useEffect,
+	useEffectEvent,
+	useId,
+	useLayoutEffect,
+	useRef,
+	useState,
+	useSyncExternalStore,
+	type PointerEvent as ReactPointerEvent
+} from "react"
 import { useTranslation } from "react-i18next"
 import {
 	CALLOUT_BORDER,
@@ -99,6 +108,7 @@ import { editShown } from "@/features/pdf/annotations/shownEdit"
 import { changeText, fitTextBox, grownRect, loadTextBoxFace, textBoxLook } from "@/features/pdf/annotations/textBoxFit"
 import { usePageRotate } from "@/features/pdf/annotations/usePageRotate"
 import { textFontStack } from "@/features/pdf/fillSign/fillSign.logic"
+import { pagesTakeFocus, pdfFocusFree } from "@/features/pdf/lib/toolKeys"
 import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
 import type { PdfToolContext, PdfToolOverlayProps } from "@/features/pdf/tools/registry"
 import "@filen/office/css/pdfedit.css"
@@ -753,6 +763,23 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 		})
 	}, [])
 
+	// --- Focus ---
+
+	// The selected annotation while its button is there (not under another tool, nor while its page is read again).
+	const focusable = mode === "select" && annotations.some(info => info.id === selected?.id) ? selected?.id : undefined
+
+	// Selected other than by a press on it (placed, or shown again after a change), the annotation has the focus, so the
+	// selection's keys and its Escape reach it; not while the user is at a field or control elsewhere.
+	useLayoutEffect(() => {
+		if (focusable === undefined) return
+
+		const target = rootRef.current?.querySelector<HTMLElement>(`[data-annotation="${String(focusable)}"]`)
+
+		if (target != null && pdfFocusFree(target)) target.focus({ preventScroll: true })
+	}, [focusable])
+
+	useLayoutEffect(() => pagesTakeFocus(rootRef.current), [])
+
 	// --- Keyboard placement (Enter on the focused page or the page in view, arrows, Alt+arrows, Enter, Escape) ---
 
 	const polyStepKey = (key: ToolKey, target: { readonly page: number; readonly box: PdfRect }): boolean => {
@@ -1048,6 +1075,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 							// (then the selection's keys and its popover apply).
 							<div
 								key={info.id}
+								ref={pagesTakeFocus}
 								role="button"
 								tabIndex={0}
 								aria-label={labelOf(info)}
@@ -1122,6 +1150,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 				) : null}
 				{editing === null ? null : (
 					<span
+						ref={pagesTakeFocus}
 						className="contents"
 						onPointerDown={event => {
 							// The editor's own presses never reach the tool.
@@ -1161,6 +1190,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 			</div>
 			{popoverBox === null || selected === null ? null : (
 				<div
+					ref={pagesTakeFocus}
 					className="absolute z-10 w-max"
 					data-pdf-annotation-popover=""
 					style={{ left: popoverBox.left, top: popoverBox.top + popoverBox.height + POPOVER_GAP_PX, pointerEvents: "auto" }}

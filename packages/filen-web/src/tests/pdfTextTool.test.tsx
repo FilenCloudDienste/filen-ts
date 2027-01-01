@@ -171,6 +171,26 @@ describe("text tools from the keyboard", () => {
 			expect(screen.getByRole("textbox", { name: "previewPdfTextEditField" })).toBeTruthy()
 		})
 	})
+
+	// The preview overlay would take a focus lost to nothing, and its Escape closes the file.
+	it("gives the page the focus back when the editor closes", async () => {
+		setup("add", () => Promise.resolve({ kind: "none" }))
+
+		const page = screen.getByRole("application", { name: 'previewPdfTextAddOnPage {"page":3}' })
+
+		fireEvent.keyDown(page, { key: "Enter" })
+		fireEvent.keyDown(page, { key: "Enter" })
+
+		const field = await screen.findByRole("textbox", { name: "previewPdfTextEditField" })
+
+		expect(document.activeElement).toBe(field)
+		fireEvent.keyDown(field, { key: "Escape" })
+
+		await waitFor(() => {
+			expect(screen.queryByRole("textbox", { name: "previewPdfTextEditField" })).toBeNull()
+			expect(document.activeElement).toBe(page)
+		})
+	})
 })
 
 describe("applying a text edit", () => {

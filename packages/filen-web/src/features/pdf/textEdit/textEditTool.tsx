@@ -6,6 +6,7 @@ import { PdfEngineError, TEXT_EDIT_UNSAFE, type PdfTile } from "@filen/office/do
 import { fitTextEdit, type TextFitOutcome } from "@filen/office/dom/pdfedit/textEdit/fit"
 import { newTextFrame, type TextEditTarget } from "@filen/office/dom/pdfedit/textEdit/target"
 import { placementPosition, useKeyboardPlacement, type PdfEditSessionModel } from "@filen/office/react/pdfedit"
+import { toolPageTakesFocus } from "@/features/pdf/lib/toolKeys"
 import { PdfTextEditor } from "@/features/pdf/textEdit/pdfTextEditor"
 import { PdfTextEditNotice, type PdfTextEditNoticeKind } from "@/features/pdf/textEdit/pdfTextEditNotice"
 import {
@@ -498,6 +499,7 @@ function TextOverlay({ context, page, viewport, editing, mode }: PdfToolOverlayP
 			)}
 			{mine === null ? null : (
 				<div
+					ref={toolPageTakesFocus}
 					className="absolute top-0 left-0"
 					style={{ transform: displayTransform(viewport), transformOrigin: "0 0" }}
 					onPointerDown={event => {

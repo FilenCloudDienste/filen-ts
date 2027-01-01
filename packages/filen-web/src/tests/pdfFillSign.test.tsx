@@ -865,6 +865,23 @@ describe("Fill & Sign placement", () => {
 		)
 	})
 
+	// The preview overlay would take a focus lost to nothing, and its Escape closes the file.
+	it.each(["Enter", "Escape"])("gives the page the focus back once %s closed the text box", async key => {
+		const { surface } = renderOverlay({ kind: "text" })
+
+		fireEvent.click(surface, { clientX: 300, clientY: 200 })
+
+		const editor = await screen.findByRole("textbox", { name: "Text to add" })
+
+		expect(document.activeElement).toBe(editor)
+		fireEvent.change(editor, { target: { value: "Signed" } })
+		fireEvent.keyDown(editor, { key })
+
+		await waitFor(() => {
+			expect(document.activeElement).toBe(surface)
+		})
+	})
+
 	it("leaves an input method its Enter and Escape", async () => {
 		const { dispatch, surface } = renderOverlay({ kind: "text" })
 
