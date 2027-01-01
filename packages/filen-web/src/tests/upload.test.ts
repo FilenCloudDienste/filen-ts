@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient, QueryObserver } from "@tanstack/react-query"
-import type { Dir, File as SdkFile, UuidStr } from "@filen/sdk-rs"
+import type { Dir, DirSizeResponse, File as SdkFile, UuidStr } from "@filen/sdk-rs"
 import type { UploadName } from "@filen/shared"
 import { fakeUploadNames } from "@/tests/support/uploadNames"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
@@ -13,15 +13,16 @@ import { applyProgressBatch } from "@/features/transfers/lib/progressChannel"
 // persister, unresolvable/unwanted under node vitest — mock both down to what this module actually
 // calls, mirroring drive/actions.test.ts's mock boundary. `sonner` is mocked to assert the summary
 // toast's call args without a mounted <Toaster/>.
-const { uploadFile, cancelTransfer, getUserInfo, setProgressSink, uploadNames } = vi.hoisted(() => ({
+const { uploadFile, cancelTransfer, getUserInfo, setProgressSink, uploadNames, getDirSize } = vi.hoisted(() => ({
 	uploadFile: vi.fn<(parentUuid: string | null, transferId: string, file: File, runId?: string) => Promise<SdkFile>>(),
 	cancelTransfer: vi.fn(),
 	getUserInfo: vi.fn(),
 	setProgressSink: vi.fn<(sink: (bytesById: Record<string, number>) => void) => Promise<void>>(),
-	uploadNames: vi.fn<(names: string[]) => Promise<UploadName[]>>()
+	uploadNames: vi.fn<(names: string[]) => Promise<UploadName[]>>(),
+	getDirSize: vi.fn<(dir: unknown) => Promise<DirSizeResponse>>()
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { uploadFile, cancelTransfer, getUserInfo, setProgressSink, uploadNames } }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { uploadFile, cancelTransfer, getUserInfo, setProgressSink, uploadNames, getDirSize } }))
 
 // A bare, unconfigured QueryClient stands in for the real singleton — driveListingQueryUpdate only
 // needs genuine setQueryData/getQueryData cache mechanics, never the production client's OPFS-backed
@@ -852,15 +853,14 @@ describe("invalidateUploadedDirectorySizes", () => {
 		return narrowItem(dir)
 	}
 
-	// A cached size entry whose query function counts its fetches, the way useDriveDirectorySizes leaves
-	// one: fetched once, with no observer, by default long enough ago that the server computes it again.
-	async function cacheSize(uuid: string, age = DIRECTORY_SIZE_STALE_TIME): Promise<ReturnType<typeof vi.fn>> {
-		const fetchSize = vi.fn(() => Promise.resolve({ size: 1n, files: 1n, dirs: 0n }))
-
-		await queryClient.query({ queryKey: directorySizeQueryKey(uuid), queryFn: fetchSize, staleTime: Infinity })
+	// A cached size entry as one restored from disk: no observer and no function to read with, by default from long
+	// enough ago that the server computes it again.
+	function cacheSize(uuid: string, age = DIRECTORY_SIZE_STALE_TIME): void {
 		queryClient.setQueryData(directorySizeQueryKey(uuid), { size: 1n, files: 1n, dirs: 0n }, { updatedAt: Date.now() - age })
+	}
 
-		return fetchSize
+	function cachedSize(uuid: string): bigint | undefined {
+		return queryClient.getQueryData<DirSizeResponse>(directorySizeQueryKey(uuid))?.size
 	}
 
 	function isInvalidated(uuid: string): boolean | undefined {
@@ -870,6 +870,7 @@ describe("invalidateUploadedDirectorySizes", () => {
 	beforeEach(() => {
 		queryClient.clear()
 		queryClient.setQueryData(ACCOUNT_QUERY_KEY, { storageUsed: 0n, maxStorage: 1n << 40n })
+		getDirSize.mockReset().mockResolvedValue({ size: 2n, files: 2n, dirs: 0n })
 	})
 
 	it("stales the target and every ancestor a cached listing names, refetching only a row on screen", async () => {
@@ -893,23 +894,20 @@ describe("invalidateUploadedDirectorySizes", () => {
 			staleTime: Infinity
 		}).subscribe(() => undefined)
 
-		const targetFetch = await cacheSize(target)
-		const parentFetch = await cacheSize(parent)
-		const grandFetch = await cacheSize(grand)
-		const unrelatedFetch = await cacheSize(unrelated)
+		for (const uuid of [target, parent, grand, unrelated]) {
+			cacheSize(uuid)
+		}
 
 		invalidateUploadedDirectorySizes(target)
 
 		await vi.waitFor(() => {
-			expect(targetFetch).toHaveBeenCalledTimes(2)
+			expect(cachedSize(target)).toBe(2n)
 		})
 
+		expect(getDirSize).toHaveBeenCalledTimes(1)
 		expect(isInvalidated(parent)).toBe(true)
 		expect(isInvalidated(grand)).toBe(true)
-		expect(parentFetch).toHaveBeenCalledTimes(1)
-		expect(grandFetch).toHaveBeenCalledTimes(1)
 		expect(isInvalidated(unrelated)).toBe(false)
-		expect(unrelatedFetch).toHaveBeenCalledTimes(1)
 
 		unsubscribe()
 	})
@@ -927,12 +925,12 @@ describe("invalidateUploadedDirectorySizes", () => {
 		}).subscribe(() => undefined)
 
 		// Prefetched the moment the create patched it in, a long upload before.
-		const createdFetch = await cacheSize(created)
+		cacheSize(created)
 
 		invalidateUploadedDirectorySizes(null, [created])
 
 		await vi.waitFor(() => {
-			expect(createdFetch).toHaveBeenCalledTimes(2)
+			expect(cachedSize(created)).toBe(2n)
 		})
 
 		unsubscribe()
@@ -951,15 +949,15 @@ describe("invalidateUploadedDirectorySizes", () => {
 			staleTime: Infinity
 		}).subscribe(() => undefined)
 
-		const shownFetch = await cacheSize(shown, DIRECTORY_SIZE_STALE_TIME - 60_000)
-		const hiddenFetch = await cacheSize(hidden, 0)
+		cacheSize(shown, DIRECTORY_SIZE_STALE_TIME - 60_000)
+		cacheSize(hidden, 0)
+
 		const readAt = queryClient.getQueryState(directorySizeQueryKey(shown))?.dataUpdatedAt
 
 		invalidateUploadedDirectorySizes(null, [shown, hidden])
 		await new Promise(resolve => setTimeout(resolve, 0))
 
-		expect(shownFetch).toHaveBeenCalledTimes(1)
-		expect(hiddenFetch).toHaveBeenCalledTimes(1)
+		expect(getDirSize).not.toHaveBeenCalled()
 		expect(isInvalidated(shown)).toBe(false)
 		expect(isInvalidated(hidden)).toBe(false)
 		expect(queryClient.getQueryState(directorySizeQueryKey(shown))?.dataUpdatedAt).toBe(readAt)
@@ -969,15 +967,15 @@ describe("invalidateUploadedDirectorySizes", () => {
 
 	it("is wired into defaultUploadDeps and runs once per startUploads batch", async () => {
 		const target = testUuid("target")
-		const targetFetch = await cacheSize(target)
 
+		cacheSize(target)
 		uploadFile.mockImplementation(() => Promise.resolve(mockSdkFile()))
 
 		await startUploads([mockBrowserFile("a.txt"), mockBrowserFile("b.txt")], target)
 
 		expect(defaultUploadDeps.invalidateDirectorySizes).toBe(invalidateUploadedDirectorySizes)
 		expect(isInvalidated(target)).toBe(true)
-		expect(targetFetch).toHaveBeenCalledTimes(1)
+		expect(getDirSize).not.toHaveBeenCalled()
 	})
 })
 

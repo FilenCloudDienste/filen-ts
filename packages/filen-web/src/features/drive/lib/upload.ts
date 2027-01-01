@@ -11,14 +11,17 @@ import { openProgressChannel } from "@/features/transfers/lib/progressChannel"
 import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import { queryClient } from "@/queries/client"
 import { cachedQueriesWithPrefix } from "@/queries/patch"
-import { asDirectoryOrFile, narrowItem, type DriveItem } from "@/features/drive/lib/item"
+import { queryNow } from "@/queries/queryNow"
+import { asDirectoryOrFile, isDirectoryItem, narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import {
 	DIRECTORY_SIZE_STALE_TIME,
 	DRIVE_LISTING_KEY_PREFIX,
 	directorySizeQueryKey,
+	directorySizeQueryOptions,
 	findCachedListingItem,
 	normalizeParentUuid,
-	queueListingCreate
+	queueListingCreate,
+	type DirectorySizeItem
 } from "@/features/drive/queries/drive"
 import { accountQueryGet, fetchAccountFresh, markAccountStale } from "@/queries/account"
 import { openStorageFull } from "@/features/shell/store/useReminderStore"
@@ -362,24 +365,21 @@ export function invalidateUploadedDirectorySizes(parentUuid: string | null, crea
 		return
 	}
 
-	const displayed = new Set<string>()
+	const displayed = new Map<string, DirectorySizeItem>()
 
 	for (const query of cachedQueriesWithPrefix(DRIVE_LISTING_KEY_PREFIX).filter(query => query.isActive())) {
 		for (const item of queryClient.getQueryData<DriveItem[]>(query.queryKey) ?? []) {
-			if (targets.delete(item.data.uuid)) {
-				displayed.add(item.data.uuid)
+			if (isDirectoryItem(item) && targets.has(item.data.uuid)) {
+				displayed.set(item.data.uuid, item)
 			}
 		}
 	}
 
-	// One pass over the query cache per refetch type, however many directories the batch touched.
-	for (const [uuids, refetchType] of [
-		[displayed, "all"],
-		[targets, "active"]
-	] as const) {
-		if (uuids.size > 0) {
-			void queryClient.invalidateQueries({ predicate: query => isDirectorySizeKeyIn(query.queryKey, uuids), refetchType })
-		}
+	void queryClient.invalidateQueries({ predicate: query => isDirectorySizeKeyIn(query.queryKey, targets), refetchType: "active" })
+
+	// Read through the row: an entry restored from disk has no function of its own to read with.
+	for (const item of displayed.values()) {
+		void queryNow(directorySizeQueryOptions(item)).catch(() => undefined)
 	}
 }
 
