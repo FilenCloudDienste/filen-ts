@@ -102,15 +102,15 @@ export class CellLog {
 		return this.rows.length * ENTRY_BYTES
 	}
 
-	// Records a cell before it is first written.
-	touch(sheet: SheetId, row: number, col: number, state: () => CellState, direct: boolean): void {
+	// Records a cell before it is first written; false when the log holds it already.
+	touch(sheet: SheetId, row: number, col: number, state: () => CellState, direct: boolean): boolean {
 		const key = logKey(sheet, row, col)
 		const index = this.keys.get(key)
 
 		if (index !== undefined) {
 			if (direct) this.direct[index] = true
 
-			return
+			return false
 		}
 
 		this.keys.set(key, this.rows.length)
@@ -119,6 +119,8 @@ export class CellLog {
 		this.cols.push(col)
 		this.direct.push(direct)
 		this.before.push(state())
+
+		return true
 	}
 
 	// Where a cell is in the log, or -1.

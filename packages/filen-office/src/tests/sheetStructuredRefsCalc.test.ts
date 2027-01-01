@@ -581,6 +581,63 @@ describe("sheet session: INDIRECT of tables", () => {
 		session.close()
 	})
 
+	// No engine yet as the edit changes the table: the results its build shows are in no undo step.
+	it("is back once the workbook's first edit, a table made smaller or a plain range, is undone", async () => {
+		for (const edit of [
+			{ type: "table.resize", row: 0, col: 0, range: { startRow: 0, startCol: 0, endRow: 2, endCol: 1 } },
+			{ type: "table.toRange", row: 1, col: 0 }
+		] as const) {
+			const { session, info } = await openFixture(INDIRECT)
+			const [one = 0, two = 0] = info.sheets.map(sheet => sheet.id)
+			const shown = async (): Promise<(string | undefined)[]> => {
+				const texts = tileTexts(await firstTile(session, two))
+
+				return [1, 2, 3, 4, 5, 6].map(col => texts.get(`0,${String(col)}`))
+			}
+
+			changeOf(await session.command({ ...edit, sheet: one }))
+			await vi.waitFor(async () => expect((await shown())[0]).not.toBe("6"))
+
+			const edited = await shown()
+
+			for (let round = 0; round < 2; round++) {
+				changeOf(await session.undo())
+				expect(await shown(), edit.type).toEqual(["6", "18", "6", "4", "12", "none"])
+				changeOf(await session.redo())
+				expect(await shown(), edit.type).toEqual(edited)
+			}
+
+			session.close()
+		}
+	})
+
+	it("is back on a deleted sheet as the deletion took it, after the edit before it is undone and redone too", async () => {
+		const [first, second] = INDIRECT.sheets
+		const { session, info } = await openFixture({
+			...INDIRECT,
+			sheets: [
+				{
+					...first,
+					body: (first?.body ?? "").replace("</row>", '<c r="E1"><f>SUM(INDIRECT("Rates[Amount]"))</f><v>6</v></c></row>')
+				},
+				second
+			] as typeof INDIRECT.sheets
+		})
+		const one = info.sheets[0]?.id ?? 0
+		const total = async (): Promise<string | undefined> => tileTexts(await firstTile(session, one)).get("0,4")
+
+		await session.intent()
+		await session.layout(one)
+		changeOf(await session.command({ type: "axis.delete", sheet: one, axis: "rows", at: 2, count: 1 }))
+		expect(await total()).toBe("4")
+		changeOf(await session.command({ type: "sheet.delete", sheet: one }))
+
+		for (const step of ["undo", "undo", "redo", "redo", "undo"] as const) changeOf(await session[step]())
+
+		expect(await total()).toBe("4")
+		session.close()
+	})
+
 	it("reads a table made after the formula naming it, its undo and redo", async () => {
 		const { session, one, two } = await opened()
 		const total = async (): Promise<string | undefined> => tileTexts(await firstTile(session, two)).get("4,0")

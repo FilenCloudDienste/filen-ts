@@ -147,8 +147,8 @@ import { loadPivotRecords, pivotSnapshotAt } from "../pivot/directory"
 import { CALLS_PIVOT } from "../../sheet/formula/functions/pivotData"
 import { tableName, tablePart } from "../refs/tables"
 import { resolveStructured, tableColumnNames, type SheetTable } from "../../ods/convert/structured"
-import { ENGINE_SLICE } from "./format"
-import { ABSENT, cellKeyOf, cellState, emptyState, type CellLog, type CellState, type ShownResult, type SpillMarks } from "./history"
+import { ENGINE_SLICE, reportLogged } from "./format"
+import { ABSENT, CellLog, cellKeyOf, cellState, emptyState, type CellState, type ShownResult, type SpillMarks } from "./history"
 import { arrayRefs, legacyArrayAt, legacyArraysIn, rangeFinder, type LegacyArray } from "./legacyArrays"
 import { namedRanges, type NamedRanges } from "./nameRanges"
 import {
@@ -2813,6 +2813,7 @@ export class XlsxDocument {
 	// again (loadTables) and what each held result reads is worked out again when next needed. `shifted`: cells moved
 	// without the rest of their rows or columns, which the engine is given again rather than moves.
 	structureChanged(shifted = false): void {
+		this.changedUnder ??= { engine: this.engine }
 		this.tables = null
 		this.cellsShifted ||= shifted
 		this.structuredCache = null
@@ -2942,6 +2943,8 @@ export class XlsxDocument {
 	private readsTables = false
 	// Tables that changed shape since the engine was given the formulas naming them, as before and as after.
 	private reshaped: XlsxTableRange[] = []
+	// The engine as the structure first changed since settle last ran (undefined: it did not).
+	private changedUnder: { readonly engine: FormulaEngine | null } | undefined = undefined
 	// Whether cells moved alone (structureChanged) since the tables were last read.
 	private cellsShifted = false
 	// Whether a table changed shape or place since settle last had INDIRECT read them again.
@@ -3024,30 +3027,51 @@ export class XlsxDocument {
 	}
 
 	// After an edit, its undo or redo: the tables an edit changed read again under a live engine, and what named them as
-	// they were calculated again, INDIRECT after the formulas whose structured references did.
-	async settle(changes: SheetChangeSink): Promise<void> {
-		await this.settleStructured(changes)
+	// they were calculated again, INDIRECT after the formulas whose structured references did. What that stores is a step
+	// of its own; `restored`, the steps undone or redone gave the cells their results back, and nothing is stored.
+	async settle(changes: SheetChangeSink, restored: boolean): Promise<SheetEditStep | null> {
+		const changedUnder = this.changedUnder
 
-		if (!this.tablesChanged || this.closed) return
+		this.changedUnder = undefined
 
-		this.tablesChanged = false
+		if (this.tables === null && this.engine !== null && this.resolvedTables !== null) await this.loadTables()
 
-		const engine = this.engine
+		const log = restored ? null : new CellLog()
 
-		if (engine !== null)
-			this.apply(
-				this.guarded(() => engine.tablesChanged()),
-				null,
-				changes
-			)
+		await this.settleStructured(log, changes)
+
+		if (this.tablesChanged && !this.closed) {
+			this.tablesChanged = false
+
+			const engine = this.engine
+			const results = engine === null ? [] : this.guarded(() => engine.tablesChanged())
+
+			if (log === null) this.restoredResults(results)
+			else this.apply(results, log, changes)
+		}
+
+		if (log === null) return null
+
+		// An edit changed the structure without this engine: none calculated what reads the tables again, or one built
+		// since shows results no log has.
+		const unsettled = changedUnder !== undefined && (this.engine === null || this.engine !== changedUnder.engine)
+
+		if (log.size === 0 && !unsettled) return null
+
+		log.seal((sheet, row, col) => this.state(sheet, row, col))
+
+		const restore = async (which: "before" | "after", sink: SheetChangeSink): Promise<void> => {
+			await this.restoreLogSliced(log, which, this.hostClock())
+			reportLogged(log, sink, "content")
+		}
+
+		return { bytes: log.bytes, unsettled, undo: sink => restore("before", sink), redo: sink => restore("after", sink) }
 	}
 
 	// The formulas whose structured references named tables an edit changed given to the engine again, in parts of
 	// ENGINE_SLICE cells with evaluation held between them when the host slices. A table that only moved is left: the
-	// engine moved what read it.
-	private async settleStructured(changes: SheetChangeSink): Promise<void> {
-		if (this.tables === null && this.engine !== null && this.resolvedTables !== null) await this.loadTables()
-
+	// engine moved what read it. What is calculated is stored, logged first; without a log it is not (settle).
+	private async settleStructured(log: CellLog | null, changes: SheetChangeSink): Promise<void> {
 		if (this.reshaped.length === 0 && this.staleCells.size === 0) return
 
 		const reshaped = this.reshaped
@@ -3119,7 +3143,10 @@ export class XlsxDocument {
 		if (this.engine !== engine || this.closed) return
 
 		if (clock === undefined) {
-			for (const [sheet, list] of given) this.recalculate(sheet, list, null, changes)
+			for (const [sheet, list] of given) {
+				if (log === null) this.restoredResults(this.recalculated(sheet, list))
+				else this.recalculate(sheet, list, log, changes)
+			}
 
 			return
 		}
@@ -3127,7 +3154,11 @@ export class XlsxDocument {
 		let first = true
 
 		for (const [sheet, list] of given) {
-			await this.applyRecalculatedSliced(sheet, list, first ? results : [], null, changes, clock)
+			const now = first ? results : []
+
+			if (log === null) this.restoredResults([...now, ...this.staleAlone(() => cellAreas(sheet, list), now)])
+			else await this.applyRecalculatedSliced(sheet, list, now, log, changes, clock)
+
 			first = false
 		}
 	}

@@ -3,6 +3,7 @@ import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { CORPUS_DIR } from "./corpusDir"
 import { parts } from "./xlsxWriteFixtures"
+import type { SheetCommand, SheetId } from "../core/sheet/protocol"
 import { cells, firstTile, openFixture, savedBytes, tileEntry, tileTexts, changeOf } from "./sheetSessionFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
 
@@ -561,6 +562,152 @@ describe("sheet session: a stored result past 15 digits", () => {
 		}
 
 		expect(cellXml(undone["xl/worksheets/sheet1.xml"] ?? "", "A1")).toContain(`<v>${STORED}</v>`)
+		session.close()
+	})
+})
+
+// A file's results its formulas no longer give (calculated by another program, or on another day).
+describe("sheet session: a table's total stored otherwise than calculated", () => {
+	const TABLE = {
+		sheets: [
+			{
+				name: "One",
+				body:
+					'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>V</t></is></c></row><row r="2"><c r="A2"><f>1+1</f><v>5</v></c></row>' +
+					'<row r="3"><c r="A3"><f>1+1</f><v>6</v></c></row><row r="4"><c r="A4"><v>7</v></c></row><row r="5"><c r="A5"><f>SUBTOTAL(109,[V])</f><v>18</v></c></row></sheetData>' +
+					'<tableParts count="1"><tablePart r:id="rId1"/></tableParts>',
+				rels: relationship("rId1", "table", "../tables/table1.xml")
+			}
+		],
+		parts: {
+			"xl/tables/table1.xml": {
+				type: TYPES.table,
+				text: '<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="A1:A5" totalsRowCount="1"><tableColumns count="1"><tableColumn id="1" name="V" totalsRowFunction="sum"/></tableColumns></table>'
+			}
+		}
+	}
+	const total = async (session: Awaited<ReturnType<typeof openFixture>>["session"], sheet: number, row: number) =>
+		tileEntry(await firstTile(session, sheet), row, 0)?.text
+
+	// The engine does not grow a range for a row put back at its end: the formulas naming the table are given to it again.
+	it("is back once its last row's deletion is undone, and as the deletion left it once redone", async () => {
+		const { session, info } = await openFixture(TABLE)
+		const one = info.sheets[0]?.id ?? 0
+
+		changeOf(await session.command({ type: "axis.delete", sheet: one, axis: "rows", at: 3, count: 1 }))
+
+		const deleted = await total(session, one, 3)
+
+		changeOf(await session.undo())
+		expect(await total(session, one, 4)).toBe("18")
+
+		changeOf(await session.redo())
+		expect(await total(session, one, 3)).toBe(deleted)
+
+		changeOf(await session.undo())
+		expect(cellXml((await saved(session)).sheet, "A5")).toContain("<v>18</v>")
+		session.close()
+	})
+
+	it("is back once a group of edits with the deletion among them is undone or rolled back", async () => {
+		const { session, info } = await openFixture(TABLE)
+		const one = info.sheets[0]?.id ?? 0
+
+		for (const end of ["commit", "rollback"] as const) {
+			await session.group("begin")
+			changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[9, 3, "1"]]) }))
+			changeOf(await session.command({ type: "axis.delete", sheet: one, axis: "rows", at: 3, count: 1 }))
+			await session.group(end)
+
+			if (end === "commit") changeOf(await session.undo())
+
+			expect(await total(session, one, 4)).toBe("18")
+		}
+
+		session.close()
+	})
+})
+
+// Some steps store on undo and redo what the engine gives then: in a group too it reads the tables as they are by then.
+describe("sheet session: a group of edits with a table resized among them", () => {
+	const TABLE = {
+		sheets: [
+			{
+				name: "One",
+				body:
+					'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>V</t></is></c><c r="C1"><f>SUBTOTAL(109,T[V])</f><v>18</v></c><c r="D1"><f>SUM(T[V])</f><v>18</v></c></row>' +
+					'<row r="2"><c r="A2"><v>5</v></c></row><row r="3"><c r="A3"><v>6</v></c></row><row r="4"><c r="A4"><v>7</v></c></row></sheetData>' +
+					'<tableParts count="1"><tablePart r:id="rId1"/></tableParts>',
+				rels: relationship("rId1", "table", "../tables/table1.xml")
+			}
+		],
+		parts: {
+			"xl/tables/table1.xml": {
+				type: TYPES.table,
+				text: '<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="A1:A4"><tableColumns count="1"><tableColumn id="1" name="V"/></tableColumns></table>'
+			}
+		}
+	}
+	const resize = (sheet: SheetId): SheetCommand => ({
+		type: "table.resize",
+		sheet,
+		row: 0,
+		col: 0,
+		range: { startRow: 0, startCol: 0, endRow: 2, endCol: 0 }
+	})
+	const hide = (sheet: SheetId): SheetCommand => ({
+		type: "axis.hide",
+		sheet,
+		axis: "rows",
+		spans: [{ start: 20, end: 20 }],
+		hidden: true
+	})
+	const manual = (): SheetCommand => ({ type: "calc.mode", mode: "manual" })
+	const auto = (): SheetCommand => ({ type: "calc.mode", mode: "auto" })
+	const displayed = (): SheetCommand => ({ type: "calc.precision", displayed: true })
+
+	it.each([
+		["rows hidden before", [hide, resize]],
+		["rows hidden after", [resize, hide]],
+		["calculation manual for it", [manual, resize, auto]],
+		["calculation manual since", [manual, resize]],
+		["precision as displayed before", [displayed, resize]],
+		["precision as displayed after", [resize, displayed]]
+	])("is undone, redone, saved and rolled back whole: %s", async (_name, edits) => {
+		const { session, info } = await openFixture(TABLE)
+		const sheet = info.sheets[0]?.id ?? 0
+		const totals = async (): Promise<(string | undefined)[]> => {
+			const texts = tileTexts(await firstTile(session, sheet))
+
+			return [texts.get("0,2"), texts.get("0,3")]
+		}
+		const group = async (end: "commit" | "rollback"): Promise<void> => {
+			await session.group("begin")
+
+			for (const edit of edits) changeOf(await session.command(edit(sheet)))
+
+			await session.group(end)
+		}
+
+		await session.intent()
+		await group("rollback")
+		expect(await totals()).toEqual(["18", "18"])
+		await group("commit")
+
+		const edited = await totals()
+
+		for (let round = 0; round < 2; round++) {
+			changeOf(await session.undo())
+			expect(await totals()).toEqual(["18", "18"])
+			changeOf(await session.redo())
+			expect(await totals()).toEqual(edited)
+		}
+
+		// What manual calculation holds back is calculated as the file is saved.
+		expect(cellXml((await saved(session)).sheet, "C1")).toContain("<v>11</v>")
+		changeOf(await session.undo())
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[20, 5, "1"]]) }))
+		expect(cellXml((await saved(session)).sheet, "C1")).toContain("<v>18</v>")
 		session.close()
 	})
 })

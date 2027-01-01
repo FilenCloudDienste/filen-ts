@@ -293,7 +293,8 @@ export async function deleteSheet(
 	const active = sheets[activeBefore]
 	const shownAfter = active === entry ? nextVisible(sheets, index) : activeBefore
 	const nextActive = sheets[shownAfter]
-	const results = document.shownResults.get(sheet)
+	// The results shown on it as it goes: a redo's may be others than the edit's.
+	let results = document.shownResults.get(sheet)
 	const log = new CellLog()
 	const merges = entry.model?.sections.filter(section => section.name === "mergeCells") ?? []
 	let unselect: () => void = () => undefined
@@ -308,6 +309,7 @@ export async function deleteSheet(
 
 		changeLog.removeRelationship(workbook.workbookPart, entry.relationshipId)
 		changeLog.workbookSection("sheets")
+		results = document.shownResults.get(sheet)
 		document.shownResults.delete(sheet)
 		setActive(document, nextActive === undefined ? 0 : sheets.indexOf(nextActive))
 		unselect = active === entry ? selectTab(document, undefined, nextActive) : () => undefined

@@ -174,8 +174,10 @@ export interface SheetSessionDocument {
 	// What undo steps keep beside the sheets, since last asked: evicts older steps, never refuses an edit.
 	heldBytes?(): SheetHeldBytes
 	// After an edit, its undo or redo: what its results derive from is brought up to date (formulas reading tables the
-	// edit resized or whose columns it changed calculated again), reporting what that changed.
-	settle?(changes: SheetChangeSink): void | Promise<void>
+	// edit resized or whose columns it changed calculated again), reporting what that changed. After an edit, the results
+	// it stored are a step of their own, null for none. `restored`: undone or redone steps hold every result already, so
+	// none is stored.
+	settle?(changes: SheetChangeSink, restored: boolean): Promise<SheetEditStep | null>
 	// The circular references, when they changed since last asked (null otherwise): asked after each change.
 	circularReferences?(): { readonly cells: readonly SheetCell[]; readonly introduced: boolean } | null
 }
@@ -559,6 +561,27 @@ interface HistoryEntry {
 	unowned: number
 }
 
+// An edit's step with what settling after it stored: undone first, redone last.
+function withSettled(step: SheetEditStep, settled: SheetEditStep | null): SheetEditStep {
+	if (settled === null) return step
+
+	return {
+		bytes: step.bytes + settled.bytes,
+		...(step.replaced !== undefined && { replaced: step.replaced }),
+		...(settled.unsettled === true && { unsettled: true }),
+		undo: async sink => {
+			await settled.undo(sink)
+			await step.undo(sink)
+		},
+		redo: async sink => {
+			await step.redo(sink)
+			await settled.redo(sink)
+		}
+	}
+}
+
+const UNSETTLED: SheetEditStep = { bytes: 0, unsettled: true, undo: () => undefined, redo: () => undefined }
+
 // Excel keeps 100 steps; the byte budget bounds what they retain.
 export const SESSION_HISTORY_STEPS = 100
 export const SESSION_HISTORY_BYTES = 64 * 1024 * 1024
@@ -585,6 +608,7 @@ class StepHistory {
 	private weight = 0
 	private readonly budget: number
 	private readonly heldBytes: () => SheetHeldBytes
+	private readonly settleRestored: (step: SheetEditStep, changes: SheetChangeSink) => Promise<void>
 	// Sheet data only the kept steps hold that no entry counts: a write made outside an edit replaced it, or the edit that
 	// replaced it was undone while an older step still holds it. The next step takes it over.
 	private unowned = 0
@@ -596,9 +620,15 @@ class StepHistory {
 	saved = 0
 	private next = 1
 
-	constructor(budget: number, heldBytes: () => SheetHeldBytes) {
+	// `settleRestored`: settles after one step of a group undone or redone, as it was settled after the edit.
+	constructor(
+		budget: number,
+		heldBytes: () => SheetHeldBytes,
+		settleRestored: (step: SheetEditStep, changes: SheetChangeSink) => Promise<void>
+	) {
 		this.budget = budget
 		this.heldBytes = heldBytes
+		this.settleRestored = settleRestored
 	}
 
 	// While a group is open nothing is undone or redone.
@@ -698,7 +728,10 @@ class StepHistory {
 				bytes: group.bytes,
 				undo: sink => this.unwind(group, sink),
 				redo: async sink => {
-					for (const step of group.steps) await step.redo(sink)
+					for (const step of group.steps) {
+						await step.redo(sink)
+						await this.settleRestored(step, sink)
+					}
 				}
 			},
 			before: group.before,
@@ -711,12 +744,17 @@ class StepHistory {
 		return group
 	}
 
-	// Undoes a group's steps, last first. What an undo brings back is settled before the step that made it is undone.
+	// Undoes a group's steps, last first. What an undo brings back is settled before the step that made it is undone, and
+	// so is what its results derive from: some steps store what the engine gives as they are undone.
 	async unwind(group: OpenGroup, sink: SheetChangeSink): Promise<void> {
 		for (let k = group.steps.length - 1; k >= 0; k--) {
 			const held = group.held[k] ?? 0
+			const step = group.steps[k]
 
-			await group.steps[k]?.undo(sink)
+			if (step === undefined) continue
+
+			await step.undo(sink)
+			await this.settleRestored(step, sink)
 
 			if (held > 0 || this.unowned > 0) this.release(held)
 		}
@@ -879,7 +917,11 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 		this.loadSlicing = options.slicing ?? (turns && { sliceMs: LOAD_SLICE_MS, now: turns.now, pause: turns.pause })
 		this.yielding = turns === undefined ? undefined : { slicing: turns, waiting: () => this.queued > 1 }
-		this.history = new StepHistory(hooks.historyBytes ?? SESSION_HISTORY_BYTES, () => document.heldBytes?.() ?? NOTHING_HELD)
+		this.history = new StepHistory(
+			hooks.historyBytes ?? SESSION_HISTORY_BYTES,
+			() => document.heldBytes?.() ?? NOTHING_HELD,
+			(step, changes) => this.settleRestored(step, changes)
+		)
 		this.legacyMacroFacts = options.legacyMacroFacts
 		this.legacyLosses = options.legacyLosses
 		this.writability = document.initialWritability()
@@ -1576,6 +1618,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			): ReturnType<NonNullable<ReturnType<SheetRegistry<D>["command"]>>["run"]>
 		}
 		const collector = new ChangeCollector()
+		let edit: SheetEditStep | null = null
 
 		await this.settleFor(handler.info)
 
@@ -1617,10 +1660,10 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 				return this.refused(GROUP_OVERFLOW)
 			}
 
-			this.history.record(step)
+			edit = step
 		}
 
-		await this.document.settle?.(collector)
+		await this.recordSettled(edit, collector)
 		this.rebuildLater()
 
 		return { ok: true, change: this.change(collector), ...(run?.replaced !== undefined && { replaced: run.replaced }) }
@@ -1644,6 +1687,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		}
 		const collector = new ChangeCollector()
 		const steps: SheetEditStep[] = []
+		let edit: SheetEditStep | null = null
 		// A refused group changed nothing the client holds: what the sheets done report as they are put back goes nowhere.
 		const putBack = async (): Promise<void> => {
 			const discarded = new ChangeCollector()
@@ -1721,13 +1765,34 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 				return this.refused(GROUP_OVERFLOW)
 			}
 
-			this.history.record(step)
+			edit = step
 		}
 
-		await this.document.settle?.(collector)
+		await this.recordSettled(edit, collector)
 		this.rebuildLater()
 
 		return { ok: true, change: this.change(collector) }
+	}
+
+	// Settles after an edit and records its step (null for none) with what that stored.
+	private async recordSettled(step: SheetEditStep | null, changes: SheetChangeSink): Promise<void> {
+		let settled: SheetEditStep | null = null
+
+		try {
+			settled = (await this.document.settle?.(changes, false)) ?? null
+		} catch (error) {
+			// What it stored before it failed is in no step.
+			settled = UNSETTLED
+
+			throw error
+		} finally {
+			if (step !== null) this.history.record(withSettled(step, settled))
+		}
+	}
+
+	// Settles after a step undone or redone.
+	private async settleRestored(step: SheetEditStep, changes: SheetChangeSink): Promise<void> {
+		await this.document.settle?.(changes, step.unsettled !== true)
 	}
 
 	private placeObjects(command: SheetCommand | null, changes: SheetChangeSink): void {
@@ -1784,7 +1849,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			this.document.revisit?.(false)
 			await entry.step.undo(collector)
 			this.history.undone()
-			await this.document.settle?.(collector)
+			await this.settleRestored(entry.step, collector)
 			this.rebuildLater()
 
 			return { ok: true, change: this.change(collector) }
@@ -1805,7 +1870,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			this.document.revisit?.(false)
 			await entry.step.redo(collector)
 			this.history.redone()
-			await this.document.settle?.(collector)
+			await this.settleRestored(entry.step, collector)
 			this.rebuildLater()
 
 			return { ok: true, change: this.change(collector) }
@@ -1848,7 +1913,6 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			await history.unwind(group, collector)
 			history.rolledBack(group)
-			await this.document.settle?.(collector)
 			this.rebuildLater()
 			collector.state()
 

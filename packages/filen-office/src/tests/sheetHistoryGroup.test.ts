@@ -1,18 +1,21 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { parseCsvFile } from "../core/sheet/csv/csvView"
 import type { SheetCommandResult, SheetDocState, SheetGroupResult } from "../core/sheet/protocol"
 import { sheetRegistry } from "../core/sheet/registry"
-import { RenderStyleTable, SheetSession, sessionFeature } from "../core/sheet/session"
+import { RenderStyleTable, SheetSession, sessionFeature, type SheetSessionDocument } from "../core/sheet/session"
 import { TEXT_SHEET, TextSheetDocument, textFeature } from "../core/sheet/text"
 import { BASIC, IMMEDIATE, buildFixture, cells, changeOf, firstTile, openFixture, tileTexts, workerPair } from "./sheetSessionFixtures"
 
 // History groups: from "begin", every edit joins one undo step, made at "commit" or undone at "rollback"; undo and redo
 // wait for the group to close, and an edit that would take the group past the history budget is refused and undone.
 
-async function open(historyBytes?: number): Promise<SheetSession<TextSheetDocument>> {
+async function open(historyBytes?: number, settle?: SheetSessionDocument["settle"]): Promise<SheetSession<TextSheetDocument>> {
 	const bytes = new TextEncoder().encode("a,b\r\n")
 	const parsed = parseCsvFile(bytes, false)
 	const document = new TextSheetDocument(bytes, parsed.rows, parsed.format, "csv", undefined, parsed.complete)
+
+	if (settle !== undefined) Object.assign(document, { settle })
+
 	const session = new SheetSession(
 		document,
 		new RenderStyleTable(),
@@ -56,6 +59,23 @@ async function row(session: SheetSession<TextSheetDocument>): Promise<string[]> 
 
 	return [texts.get("0,0") ?? "", texts.get("0,1") ?? "", texts.get("0,2") ?? ""]
 }
+
+describe("settling after undone and redone steps", () => {
+	it("stores what it calculates for an edit whose own settling failed, and nothing for the others", async () => {
+		const settle = vi.fn<NonNullable<SheetSessionDocument["settle"]>>(() => Promise.resolve(null))
+		const session = await open(undefined, settle)
+
+		stateOf(await edit(session, 0, "x"))
+		settle.mockRejectedValueOnce(new Error("settling failed"))
+		await expect(edit(session, 1, "y")).rejects.toThrow("settling failed")
+		expect(await row(session)).toEqual(["x", "y", ""])
+
+		for (const step of ["undo", "undo", "redo", "redo"] as const) stateOf(await session[step]())
+
+		// The failed edit undone, the other undone and redone, the failed one redone.
+		expect(settle.mock.calls.slice(2).map(([, restored]) => restored)).toEqual([false, true, true, false])
+	})
+})
 
 describe("sheet history groups", () => {
 	it("commits the group's edits as one undo step", async () => {

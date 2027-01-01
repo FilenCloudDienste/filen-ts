@@ -88,6 +88,9 @@ export interface SheetEditStep {
 	readonly bytes: number
 	// The cells a replace changed (SheetCommandResult.replaced).
 	readonly replaced?: number
+	// Settling after the edit (SheetSessionDocument.settle) left results uncalculated that the step therefore lacks:
+	// settling after its undo or redo stores what it calculates.
+	readonly unsettled?: boolean
 	undo(changes: SheetChangeSink): void | Promise<void>
 	redo(changes: SheetChangeSink): void | Promise<void>
 }

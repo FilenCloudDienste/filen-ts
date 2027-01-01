@@ -40,7 +40,7 @@ import type { RecalculatedCell } from "../../sheet/formula/index"
 import { ENGINE_SLICE, StyleLimitError, appendXf, cellStep, clearFormats, reportLogged, typedXf } from "./format"
 import { joinedRuns, paragraphRuns } from "./formatRuns"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
-import { ABSENT, CellLog, type CellState } from "./history"
+import { ABSENT, CellLog, cellKeyOf, type CellState } from "./history"
 import { typedSpills } from "./spill"
 import { ArrayResults, arrayRefs, legacyArrayAt } from "./legacyArrays"
 import { namedRanges } from "./nameRanges"
@@ -1585,7 +1585,8 @@ export async function writeLogged(
 	const clock = slicing === undefined ? undefined : sliceClock(slicing)
 	const store = (document.model(sheet)?.store ?? null) as SheetStore | null
 	const before = document.statesBefore(sheet)
-	const writes: { row: number; col: number; state: CellState }[] = []
+	let writes: { row: number; col: number; state: CellState }[] = []
+	let held = false
 
 	for (let i = 0; i < states.length; i++) {
 		const row = rows[i] ?? 0
@@ -1597,14 +1598,17 @@ export async function writeLogged(
 			unshare(document, sheet, row, col, log)
 
 		// (Read also for a cell the log holds already, one a cut emptied and pastes over: it is written over all the same.)
-		const held = before(row, col)
+		const state = before(row, col)
 
-		log.touch(sheet, row, col, () => held, true)
+		if (!log.touch(sheet, row, col, () => state, true)) held = true
+
 		writes.push({ row, col, state: states[i] as CellState })
 
 		if ((i & SLICE_MASK) === SLICE_MASK) await due(clock)
 	}
 
+	// A cell given more than once takes its last content: the store's batches name each cell once.
+	if (held) writes = [...new Map(writes.map(write => [cellKeyOf(write.row, write.col), write])).values()]
 	if (store !== null) for (const write of writes) write.state = unsharedState(store, write.row, write.col, write.state)
 
 	await document.writeCellsSliced(sheet, writes, false, clock)

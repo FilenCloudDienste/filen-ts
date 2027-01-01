@@ -122,6 +122,37 @@ describe("sheet fuzz regressions", () => {
 		expect(after).toBe(xml)
 	})
 
+	it("counts a text once when an edit names its cell twice, so its undo saves the source", async () => {
+		const bytes = buildFixture({
+			sheets: [
+				{ name: "Sheet1", body: '<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>0</v></c></row></sheetData>' }
+			],
+			sharedStrings: `<sst xmlns="${SML}" count="2" uniqueCount="1"><si><t>text</t></si></sst>`
+		})
+		const { session } = await open("", bytes)
+		const sheet = session.document.worksheets()[0]?.id ?? 0
+
+		ok(
+			await session.command({
+				type: "cells.set",
+				sheet,
+				cells: { rows: Uint32Array.of(0, 0), cols: Uint16Array.of(0, 0), inputs: ["37087", ""] }
+			})
+		)
+		expect(entry((await session.tiles(sheet, Uint32Array.of(0, 0))).tiles[0] as SheetTile, 0, 0)).toBe("absent")
+		ok(await session.undo())
+
+		const saved = await session.save()
+
+		session.close()
+
+		if (!saved.ok) throw new Error(saved.message)
+
+		expect(new TextDecoder().decode(unzipSync(saved.bytes)["xl/sharedStrings.xml"])).toBe(
+			new TextDecoder().decode(unzipSync(bytes)["xl/sharedStrings.xml"])
+		)
+	})
+
 	it("adds no bookViews to a prefixed workbook without one when a sheet added and activated is undone", async () => {
 		const xml = `<x:workbook xmlns:x="${SML}"><x:sheets><x:sheet name="Sheet1" sheetId="1" r:id="rId1" xmlns:r="${R}" /></x:sheets></x:workbook>`
 		const after = await workbookAfterUndo(withWorkbook(xml), async session => {
