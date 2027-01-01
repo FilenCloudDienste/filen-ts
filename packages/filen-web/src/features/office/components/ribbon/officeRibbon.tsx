@@ -825,6 +825,7 @@ function inRibbonLayer(root: HTMLElement | null, target: EventTarget | null): bo
 }
 
 // The collapsed ribbon's peek, under the tab row. Rendered inside the Portal, so only an open peek follows the padding.
+// On the layer of the preview's dialog, whose sibling the portal makes it: any lower and the document covers it.
 function RibbonPeekPositioner({ anchor, children }: Pick<PopoverPrimitive.Positioner.Props, "anchor" | "children">) {
 	const padding = usePopupCollisionPadding()
 
@@ -835,7 +836,9 @@ function RibbonPeekPositioner({ anchor, children }: Pick<PopoverPrimitive.Positi
 			align="start"
 			sideOffset={0}
 			collisionPadding={padding}
-			className="isolate z-40 w-(--anchor-width)"
+			// As wide as the tab row: the padding would move it aside.
+			collisionAvoidance={{ align: "none" }}
+			className="isolate z-50 w-(--anchor-width)"
 		>
 			{children}
 		</PopoverPrimitive.Positioner>

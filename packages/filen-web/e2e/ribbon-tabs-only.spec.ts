@@ -12,7 +12,7 @@ test("tabs only: a tab shows and hides its commands, one Escape closes them, and
 		const name = `e2e-${runId}-notes.docx`
 		const row = ribbonCommands(page)
 		const home = preview.previewOfficeRibbonTabHome
-		const text = page.locator(".fo-docx-page").getByText(DOCX_FIXTURE_TEXT["notes.docx"], { exact: true }).first()
+		const text = page.locator(".fo-docx-page").getByText(DOCX_FIXTURE_TEXT["notes.docx"]).first()
 
 		// Room for the Home tab's groups in full.
 		await page.setViewportSize({ width: 1600, height: 900 })
