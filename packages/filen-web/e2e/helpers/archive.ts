@@ -127,7 +127,8 @@ export async function openSubmenu(page: Page, name: string): Promise<void> {
 	await expect(trigger).toBeVisible()
 	await trigger.focus()
 	await page.keyboard.press("ArrowRight")
-	await expect(trigger).toHaveAttribute("aria-expanded", "true")
+	// Not aria-expanded: on macOS the menu leaves it off a submenu opened from the keyboard, for VoiceOver.
+	await expect(trigger).toHaveAttribute("data-popup-open")
 }
 
 // Walks a directory tree submenu ("Copy" or "Extract to") down `path` from the drive root and runs
