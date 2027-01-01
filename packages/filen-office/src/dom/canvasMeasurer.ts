@@ -97,3 +97,26 @@ export function offscreenMeasurer(scope: unknown): TextMeasurer {
 function isContext(value: unknown): value is CanvasContextLike {
 	return typeof value === "object" && value !== null && "measureText" in value && typeof value.measureText === "function"
 }
+
+// A <canvas> 2D context of the window, for realms without OffscreenCanvas.
+function elementMeasurer(scope: unknown): TextMeasurer {
+	const document: unknown = typeof scope === "object" && scope !== null ? Reflect.get(scope, "document") : undefined
+	const create: unknown = typeof document === "object" && document !== null ? Reflect.get(document, "createElement") : undefined
+
+	if (typeof create !== "function") throw new Error("No canvas to measure text with")
+
+	const canvas: unknown = Reflect.apply(create, document, ["canvas"])
+	const getContext: unknown = typeof canvas === "object" && canvas !== null ? Reflect.get(canvas, "getContext") : undefined
+	const context: unknown = typeof getContext === "function" ? Reflect.apply(getContext, canvas, ["2d"]) : undefined
+
+	if (typeof context !== "object" || context === null || typeof Reflect.get(context, "measureText") !== "function") {
+		throw new Error("No 2D canvas context to measure text with")
+	}
+
+	return canvasMeasurer(context as CanvasContextLike)
+}
+
+// A measurer of `scope`, a worker's `self` or a window.
+export function realmMeasurer(scope: unknown): TextMeasurer {
+	return canMeasureOffscreen(scope) ? offscreenMeasurer(scope) : elementMeasurer(scope)
+}

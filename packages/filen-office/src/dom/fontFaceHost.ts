@@ -1,4 +1,6 @@
+import { symbolTable } from "@filen/shared/symbolFonts"
 import type { FontFaceDescriptor, FontHost } from "../core/fonts/index"
+import { realmMeasurer } from "./canvasMeasurer"
 import { clearTimer, setTimer } from "./platform"
 
 // FontHost over the CSS Font Loading API, for a window (`{ FontFace, fonts: document.fonts }`) or a worker
@@ -81,6 +83,26 @@ async function load(fontFace: FontFaceLike, timeoutMs: number | undefined): Prom
 	}
 }
 
+// Codes of a symbol font as documents store its characters, and one no symbol font has: that draws the missing glyph.
+const SYMBOL_CODES = ["\uf0b7", "\uf0a7", "\uf0a8", "\uf061"]
+const NO_CODE = "\ue000"
+
+// Whether the symbol font shown as `family` draws the codes documents store. The Symbol of Apple's systems has its
+// characters at their Unicode places alone, and a box for each of the codes.
+function drawsCodes(family: string): boolean {
+	const texts = [NO_CODE, ...SYMBOL_CODES]
+	const widths = new Float64Array(texts.length)
+
+	try {
+		realmMeasurer(globalThis).measure(`100px "${family}"`, true, texts, texts.length, widths)
+	} catch {
+		// Nothing to measure with here.
+		return true
+	}
+
+	return widths.some(width => width !== widths[0])
+}
+
 // Listeners per FontFaceSet for the faces hosts add to it. A face added already loaded starts no load, so its set
 // fires no "loadingdone": a copy of the set elsewhere (the presenter's popup) follows it through these.
 const addedListeners = new WeakMap<object, Set<(face: object) => void>>()
@@ -108,7 +130,13 @@ export function fontFaceHost(scope: FontFaceScope): FontHost {
 	// Families removed while one of their faces was still loading: that face must not be added after.
 	const removed = new Set<string>()
 
-	const add = async (face: FontFaceDescriptor, source: string | ArrayBuffer, timeoutMs?: number): Promise<boolean> => {
+	// `shows`: asked of the face once it is there; false takes it out again.
+	const add = async (
+		face: FontFaceDescriptor,
+		source: string | ArrayBuffer,
+		timeoutMs?: number,
+		shows?: () => boolean
+	): Promise<boolean> => {
 		let fontFace: FontFaceLike
 
 		try {
@@ -122,6 +150,12 @@ export function fontFaceHost(scope: FontFaceScope): FontHost {
 
 		scope.fonts.add(fontFace)
 
+		if (shows?.() === false) {
+			scope.fonts.delete(fontFace)
+
+			return false
+		}
+
 		for (const listener of addedListeners.get(scope.fonts) ?? []) listener(fontFace)
 
 		const list = faces.get(face.family)
@@ -134,7 +168,13 @@ export function fontFaceHost(scope: FontFaceScope): FontHost {
 
 	return {
 		addBytes: (face, data) => add(face, arrayBufferOf(data)),
-		addLocal: (face, name) => add(face, localSource(name), LOCAL_FONT_TIMEOUT_MS),
+		addLocal: (face, name) =>
+			add(
+				face,
+				localSource(name),
+				LOCAL_FONT_TIMEOUT_MS,
+				symbolTable(name) === undefined ? undefined : () => drawsCodes(face.family)
+			),
 		remove(family) {
 			for (const face of faces.get(family) ?? []) scope.fonts.delete(face)
 

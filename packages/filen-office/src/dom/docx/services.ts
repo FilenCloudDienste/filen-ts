@@ -1,6 +1,6 @@
 import type { FontAssets } from "../../core/fonts/index"
-import { HyphenationLibrary, type TextMeasurer } from "../../core/text/index"
-import { canMeasureOffscreen, canvasMeasurer, offscreenMeasurer, type CanvasContextLike } from "../canvasMeasurer"
+import { HyphenationLibrary } from "../../core/text/index"
+import { offscreenMeasurer, realmMeasurer } from "../canvasMeasurer"
 import { fontFaceHost, type FontFaceScope } from "../fontFaceHost"
 import { openOdtAsDocx } from "../../core/odt/index"
 import type { DocxEngineServices } from "./engine"
@@ -140,24 +140,6 @@ export function workerServices(scope: unknown, fonts: FontLocation, hyphenation?
 	}
 }
 
-// A <canvas> 2D context of the window, for realms without OffscreenCanvas.
-function elementMeasurer(scope: unknown): TextMeasurer {
-	const document: unknown = typeof scope === "object" && scope !== null ? Reflect.get(scope, "document") : undefined
-	const create: unknown = typeof document === "object" && document !== null ? Reflect.get(document, "createElement") : undefined
-
-	if (typeof create !== "function") throw new Error("No canvas to measure text with")
-
-	const canvas: unknown = Reflect.apply(create, document, ["canvas"])
-	const getContext: unknown = typeof canvas === "object" && canvas !== null ? Reflect.get(canvas, "getContext") : undefined
-	const context: unknown = typeof getContext === "function" ? Reflect.apply(getContext, canvas, ["2d"]) : undefined
-
-	if (typeof context !== "object" || context === null || typeof Reflect.get(context, "measureText") !== "function") {
-		throw new Error("No 2D canvas context to measure text with")
-	}
-
-	return canvasMeasurer(context as CanvasContextLike)
-}
-
 // Services for an engine on the page's own thread (an Expo DOM component, where workers are not
 // assumed): faces go straight into the page's FontFaceSet, so nothing is replayed; layout yields often to
 // keep input responsive. `assets` reads the bundled fonts (on mobile from the app bundle, as bytes); `hyphenation`
@@ -178,7 +160,7 @@ export function windowServices(scope: unknown, assets: FontAssets, hyphenation?:
 		rendererRealm: true,
 		fontAssets: assets,
 		...(hyphenation === undefined ? {} : { hyphenation }),
-		measurer: canMeasureOffscreen(scope) ? offscreenMeasurer(scope) : elementMeasurer(scope),
+		measurer: realmMeasurer(scope),
 		yield: macrotaskYield(),
 		sliceMs: 6
 	}
