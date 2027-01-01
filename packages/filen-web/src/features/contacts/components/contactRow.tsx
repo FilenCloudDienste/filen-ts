@@ -238,6 +238,8 @@ export function ContactActions({ contact, onMessage, onRemove, onBlock, disabled
 			<Button
 				variant="ghost"
 				size="sm"
+				// On a phone it would leave the name no room; the menu lists it as well.
+				className="max-sm:hidden"
 				disabled={disabled}
 				title={title}
 				tabIndex={tabIndex}
