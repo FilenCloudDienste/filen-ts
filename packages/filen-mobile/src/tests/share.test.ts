@@ -72,7 +72,7 @@ vi.mock("@filen/shared", () => ({
 }))
 
 import { Platform, Share } from "react-native"
-import { shareTmpFile, shareUrl, SHARE_SETTLE_GRACE_MS } from "@/lib/share"
+import { shareTmpFile, shareUrl, SHARED_FILE_KEPT_MS, SHARE_SETTLE_GRACE_MS } from "@/lib/share"
 import logger from "@/lib/logger"
 
 describe("shareTmpFile", () => {
@@ -117,6 +117,8 @@ describe("shareTmpFile", () => {
 	})
 
 	it("runs cleanup after a successful share", async () => {
+		Platform.OS = "ios"
+
 		const cleanup = vi.fn()
 
 		await shareTmpFile({ uri: "file:///tmp/a.txt", name: "a.txt", cleanup })
@@ -221,9 +223,11 @@ describe("shareTmpFile — settle watchdog (dropped activity result)", () => {
 		const result = await promise
 
 		expect(result.success).toBe(true)
-		expect(cleanup).toHaveBeenCalledTimes(1)
 		expect(appStateHandlers.size).toBe(0)
 		expect(logger.warn).toHaveBeenCalled()
+
+		await vi.advanceTimersByTimeAsync(SHARED_FILE_KEPT_MS)
+		expect(cleanup).toHaveBeenCalledTimes(1)
 	})
 
 	it("re-arms instead of firing while the user is still away in the share target", async () => {
@@ -239,7 +243,7 @@ describe("shareTmpFile — settle watchdog (dropped activity result)", () => {
 		// the pending timer must be disarmed, not fire mid-share.
 		await vi.advanceTimersByTimeAsync(SHARE_SETTLE_GRACE_MS / 2)
 		emitAppState("background")
-		await vi.advanceTimersByTimeAsync(SHARE_SETTLE_GRACE_MS * 2)
+		await vi.advanceTimersByTimeAsync(SHARE_SETTLE_GRACE_MS + SHARED_FILE_KEPT_MS)
 
 		expect(cleanup).not.toHaveBeenCalled()
 
@@ -250,6 +254,59 @@ describe("shareTmpFile — settle watchdog (dropped activity result)", () => {
 		const result = await promise
 
 		expect(result.success).toBe(true)
+
+		await vi.advanceTimersByTimeAsync(SHARED_FILE_KEPT_MS)
+		expect(cleanup).toHaveBeenCalledTimes(1)
+	})
+
+	// The chooser answers as soon as the app is in front again: at once when the target is this app.
+	it("leaves a target time to read the file", async () => {
+		mockShareAsync.mockReset().mockResolvedValue(undefined)
+
+		const cleanup = vi.fn()
+		const promise = shareTmpFile({ uri: "file:///tmp/note.md", name: "note.md", cleanup })
+
+		await vi.advanceTimersByTimeAsync(100)
+		expect((await promise).success).toBe(true)
+
+		await vi.advanceTimersByTimeAsync(SHARED_FILE_KEPT_MS - 1)
+		expect(cleanup).not.toHaveBeenCalled()
+
+		await vi.advanceTimersByTimeAsync(1)
+		expect(cleanup).toHaveBeenCalledTimes(1)
+	})
+
+	it("keeps a file shared again, whose first share is over", async () => {
+		mockShareAsync.mockReset().mockResolvedValue(undefined)
+
+		const first = vi.fn()
+		const second = vi.fn()
+		const share = async (cleanup: () => void) => {
+			const promise = shareTmpFile({ uri: "file:///tmp/note.md", name: "note.md", cleanup })
+
+			await vi.advanceTimersByTimeAsync(100)
+			await promise
+		}
+
+		await share(first)
+		await vi.advanceTimersByTimeAsync(SHARED_FILE_KEPT_MS - 1000)
+		await share(second)
+		await vi.advanceTimersByTimeAsync(SHARED_FILE_KEPT_MS - 1)
+		expect(first).not.toHaveBeenCalled()
+		expect(second).not.toHaveBeenCalled()
+
+		await vi.advanceTimersByTimeAsync(1)
+		expect(second).toHaveBeenCalledTimes(1)
+	})
+
+	it("removes the file at once when it could not be shared", async () => {
+		mockShareAsync.mockReset().mockRejectedValue(new Error("no activity"))
+
+		const cleanup = vi.fn()
+		const promise = shareTmpFile({ uri: "file:///tmp/note.md", name: "note.md", cleanup })
+
+		await vi.advanceTimersByTimeAsync(100)
+		expect((await promise).success).toBe(false)
 		expect(cleanup).toHaveBeenCalledTimes(1)
 	})
 

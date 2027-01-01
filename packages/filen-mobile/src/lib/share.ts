@@ -13,6 +13,14 @@ import logger from "@/lib/logger"
 // post-active grace is enough to tell the two apart.
 export const SHARE_SETTLE_GRACE_MS = 1500
 
+// Android only: how long a shared file stays once its share settled. The chooser answers when the app is in front
+// again, not when the target has read the file: at once if the target is this app (an exported note saved to the
+// drive), or one that returns and reads on in the background.
+export const SHARED_FILE_KEPT_MS = 60_000
+
+// The removals still to come, by file: an export shared again has the same name.
+const removals = new Map<string, ReturnType<typeof setTimeout>>()
+
 /**
  * shareAsync, on Android raced against a foreground-return watchdog so a dropped activity
  * result can never hang the wrapper. Watchdog settles by RESOLVING — the module's own "result
@@ -105,8 +113,8 @@ function shareAsyncWithSettleWatchdog(uri: string, options: Sharing.SharingOptio
  * shared it with the same flush-delay + delete-after-share dance.
  *
  * The brief delay guarantees the file is fully flushed to disk before the share sheet
- * reads it. `cleanup` is deferred so it always runs — whether the share succeeds, fails
- * or the user cancels. Silent: returns the run() Result so the calling screen owns the
+ * reads it. `cleanup` always runs — whether the share succeeds, fails or the user cancels; on
+ * Android only once a target had time to read the file (SHARED_FILE_KEPT_MS). Silent: returns the run() Result so the calling screen owns the
  * error UX (logging / alerts).
  */
 export async function shareTmpFile({
@@ -120,9 +128,10 @@ export async function shareTmpFile({
 	mimeType?: string
 	cleanup: () => void
 }) {
-	return await run(async defer => {
-		defer(cleanup)
+	clearTimeout(removals.get(uri))
+	removals.delete(uri)
 
+	const result = await run(async () => {
 		// Small delay to ensure file is fully written before sharing
 		await new Promise<void>(resolve => setTimeout(resolve, 100))
 
@@ -139,6 +148,23 @@ export async function shareTmpFile({
 			})
 		)
 	})
+	const clean = () => {
+		removals.delete(uri)
+
+		try {
+			cleanup()
+		} catch (e) {
+			logger.warn("share", "removing a shared file failed", { uri, error: e })
+		}
+	}
+
+	if (result.success && Platform.OS === "android") {
+		removals.set(uri, setTimeout(clean, SHARED_FILE_KEPT_MS))
+	} else {
+		clean()
+	}
+
+	return result
 }
 
 /**
