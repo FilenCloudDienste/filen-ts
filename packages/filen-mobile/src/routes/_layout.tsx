@@ -40,6 +40,7 @@ import PassedOverNotice from "@/features/audio/components/passedOverNotice"
 import ForegroundService from "@/features/transfers/components/foregroundService"
 import TransferLifecycle from "@/features/transfers/components/transferLifecycle"
 import Biometric from "@/components/biometric"
+import UnlockedContent from "@/components/unlockedContent"
 import PrivacyScreen from "@/components/privacyScreen"
 import AccountReminders from "@/components/accountReminders"
 import OfflineBanner from "@/components/offlineBanner"
@@ -186,7 +187,7 @@ const RootLayout = () => {
 								  * of every consumer's effects; the overlay's z-index paints it on top. */}
 								{isAuthed && <Biometric />}
 								<ActionSheetProvider>
-									<View className="flex-1 bg-background">
+									<UnlockedContent>
 										{/* Offline banner for the UNAUTHED surface (login / register / public link) —
 										  * self-gates on !isAuthed; authed users get the floating-bar offline slot
 										  * instead. Without it, the isOnline-gated "sign in" / "register" buttons
@@ -261,7 +262,7 @@ const RootLayout = () => {
 											</Fragment>
 										)}
 										<FullScreenLoadingModal />
-									</View>
+									</UnlockedContent>
 								</ActionSheetProvider>
 							</QueryClientProvider>
 						</NotifierWrapper>
