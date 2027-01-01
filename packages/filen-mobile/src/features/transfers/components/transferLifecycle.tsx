@@ -23,7 +23,7 @@ const TransferLifecycle = () => {
 			let presentationEndCheck: ReturnType<typeof setTimeout> | null = null
 			// The app was left and nobody has been told yet what that stopped.
 			let noticeDue = false
-			const toaster = createUnlockedToaster(message => alerts.normal(message))
+			const toaster = createUnlockedToaster(message => alerts.notice(message))
 
 			const leave = () => {
 				noticeDue = true

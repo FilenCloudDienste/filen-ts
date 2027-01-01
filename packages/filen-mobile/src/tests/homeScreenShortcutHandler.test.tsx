@@ -28,7 +28,7 @@ vi.mock("expo-router/react-navigation", () => ({
 }))
 vi.mock("@/lib/auth", () => ({ useStringifiedClient: () => m.client }))
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
-vi.mock("@/lib/alerts", () => ({ default: { normal: m.toast, error: vi.fn() } }))
+vi.mock("@/lib/alerts", () => ({ default: { notice: m.toast, error: vi.fn() } }))
 vi.mock("@/lib/i18n", () => ({ t: (key: string) => key }))
 vi.mock("@/lib/secureStore", () => ({ useSecureStore: vi.fn() }))
 vi.mock("@/lib/unlockedForeground", () => ({

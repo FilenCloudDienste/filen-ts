@@ -318,7 +318,7 @@ describe("buildSelectionMenuButtons — bulkAddToQueue batching", () => {
 
 		await buttons.find((b: MenuButton) => b.id === "bulkAddToQueue")?.onPress?.()
 
-		expect(alerts.normal).toHaveBeenCalledWith("cannot_decrypt_toast")
+		expect(alerts.notice).toHaveBeenCalledWith("cannot_decrypt_toast")
 	})
 })
 
@@ -534,7 +534,7 @@ describe("buildPlaylistMenuButtons", () => {
 				item: file.item
 			}))
 		)
-		expect(alerts.normal).toHaveBeenCalledWith("cannot_decrypt_toast")
+		expect(alerts.notice).toHaveBeenCalledWith("cannot_decrypt_toast")
 		// Queue was empty before the add.
 		expect(audio.play).toHaveBeenCalledOnce()
 	})

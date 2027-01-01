@@ -517,7 +517,7 @@ function Advanced() {
 		}
 
 		if (result.data === "no-logs") {
-			alerts.normal(t("export_logs_none"))
+			alerts.notice(t("export_logs_none"))
 
 			return
 		}
@@ -876,7 +876,7 @@ function Advanced() {
 								subTitle: t("clean_temporary_files_description"),
 								onPress: () => {
 									if (transfersOrSyncsActive()) {
-										alerts.normal(t("clean_temporary_files_unavailable"))
+										alerts.notice(t("clean_temporary_files_unavailable"))
 
 										return
 									}

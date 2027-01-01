@@ -116,7 +116,7 @@ export function buildTrackButtons({ t, track, playlist }: { t: TFunction; track:
 					})
 
 					if (!added) {
-						alerts.normal(t("cannot_decrypt_toast"))
+						alerts.notice(t("cannot_decrypt_toast"))
 					}
 
 					if (queueLengthBefore === 0) {
@@ -230,7 +230,7 @@ export function Track({ track, playlist, reorderDisabled }: { track: PlaylistTra
 					}
 
 					if (undecryptable) {
-						alerts.normal(t("cannot_decrypt_toast"))
+						alerts.notice(t("cannot_decrypt_toast"))
 
 						return
 					}

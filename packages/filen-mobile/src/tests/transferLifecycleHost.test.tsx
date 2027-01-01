@@ -28,7 +28,7 @@ vi.mock("@/features/transfers/transfers", () => ({ default: { cancelForegroundTr
 vi.mock("@/features/transfers/foregroundService", () => ({ default: { isRunning: () => h.fgsRunning.value } }))
 
 vi.mock("@/features/drive/persistQueuedCreates", () => ({ default: h.persistQueuedCreates }))
-vi.mock("@/lib/alerts", () => ({ default: { normal: h.notice } }))
+vi.mock("@/lib/alerts", () => ({ default: { notice: h.notice } }))
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 vi.mock("@/stores/useApp.store", async () => {
 	const { create } = await import("zustand")

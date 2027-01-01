@@ -16,7 +16,7 @@ export function openLinkedFilePreview(file: LinkedFile): void {
 	}
 
 	if (driveItem.data.decryptedMeta === null) {
-		alerts.normal(i18nT("cannot_decrypt_toast"))
+		alerts.notice(i18nT("cannot_decrypt_toast"))
 
 		return
 	}

@@ -10,5 +10,6 @@ import { vi } from "vitest"
 
 export default {
 	error: vi.fn(),
-	normal: vi.fn()
+	normal: vi.fn(),
+	notice: vi.fn()
 }

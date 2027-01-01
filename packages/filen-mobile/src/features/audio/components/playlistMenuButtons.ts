@@ -127,7 +127,7 @@ export function buildSelectionMenuButtons({
 			})
 
 			if (droppedUndecryptable) {
-				alerts.normal(t("cannot_decrypt_toast"))
+				alerts.notice(t("cannot_decrypt_toast"))
 			}
 
 			if (queueWasEmpty && audio.getQueue().length > 0) {
@@ -253,7 +253,7 @@ export async function replaceQueueAndPlay({
 	})
 
 	if (droppedUndecryptable) {
-		alerts.normal(t("cannot_decrypt_toast"))
+		alerts.notice(t("cannot_decrypt_toast"))
 	}
 
 	startPlayback()
@@ -333,7 +333,7 @@ export function playlistPlaybackButtons({ t, playlist }: { t: TFunction; playlis
 					)
 
 					if (addedResults.some(added => !added)) {
-						alerts.normal(t("cannot_decrypt_toast"))
+						alerts.notice(t("cannot_decrypt_toast"))
 					}
 
 					if (queueLengthBefore === 0) {

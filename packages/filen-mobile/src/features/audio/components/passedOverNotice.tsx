@@ -32,7 +32,7 @@ const PassedOverNotice = () => {
 
 			pendingRef.current = null
 
-			alerts.normal(noticeText(t, pending))
+			alerts.notice(noticeText(t, pending))
 		}
 
 		show()

@@ -1,6 +1,7 @@
 import { vi, describe, it, expect, beforeEach } from "vitest"
 
-const { mockShowNotification, mockErrorToMessage, mockIsTlsVerificationError } = vi.hoisted(() => ({
+const { mockToast, mockShowNotification, mockErrorToMessage, mockIsTlsVerificationError } = vi.hoisted(() => ({
+	mockToast: vi.fn(),
 	mockShowNotification: vi.fn(),
 	mockErrorToMessage: vi.fn(),
 	mockIsTlsVerificationError: vi.fn()
@@ -18,9 +19,7 @@ vi.mock("react-native-notifier", () => ({
 }))
 
 vi.mock("burnt", () => ({
-	default: {
-		toast: vi.fn()
-	}
+	toast: mockToast
 }))
 
 vi.mock("react-native-safe-area-context", () => ({
@@ -117,5 +116,17 @@ describe("Alerts.error", () => {
 			queue: true
 		})
 		expect(mockErrorToMessage).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("Alerts.normal and Alerts.notice", () => {
+	it("ticks only what succeeded", () => {
+		alerts.normal("Password changed")
+		alerts.notice("Transfers stopped")
+
+		expect(mockToast.mock.calls.map(([options]: { title: string; preset: string }[]) => [options?.title, options?.preset])).toEqual([
+			["Password changed", "done"],
+			["Transfers stopped", "none"]
+		])
 	})
 })

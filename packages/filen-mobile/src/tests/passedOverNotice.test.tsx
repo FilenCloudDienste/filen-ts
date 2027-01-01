@@ -24,12 +24,12 @@ const passOver = (names: string[], stopped: boolean) =>
 		events.emit("audioTracksPassedOver", { tracks: names.map(track), stopped })
 	})
 
-const shown = () => vi.mocked(alerts.normal).mock.calls.map(call => call[0])
+const shown = () => vi.mocked(alerts.notice).mock.calls.map(call => call[0])
 
 describe("PassedOverNotice", () => {
 	beforeEach(() => {
 		app.unlockedForeground = true
-		vi.mocked(alerts.normal).mockClear()
+		vi.mocked(alerts.notice).mockClear()
 	})
 
 	afterEach(cleanup)

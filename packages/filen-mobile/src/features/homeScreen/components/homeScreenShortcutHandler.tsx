@@ -54,7 +54,7 @@ const HomeScreenShortcutHandler = () => {
 			// does not raise that question: whatever came between it and the answer (another tap, a lock) could leave
 			// the user without the item after discarding their edits. It is dropped, and says why.
 			if (!isAtTabs(useAppStore.getState().pathname) && hasUnsavedEdits()) {
-				alerts.normal(t("home_screen_unsaved_edits"))
+				alerts.notice(t("home_screen_unsaved_edits"))
 
 				return false
 			}

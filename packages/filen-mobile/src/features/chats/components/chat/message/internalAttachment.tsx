@@ -32,7 +32,7 @@ export const InternalAttachment = ({ data, maxWidth, fromSelf }: { data: Interna
 			onPress={async () => {
 				if (data.type === "directory") {
 					if (data.info.root.inner.meta.tag !== DirMeta_Tags.Decoded) {
-						alerts.normal(i18nT("cannot_decrypt_toast"))
+						alerts.notice(i18nT("cannot_decrypt_toast"))
 
 						return
 					}
@@ -56,7 +56,7 @@ export const InternalAttachment = ({ data, maxWidth, fromSelf }: { data: Interna
 				}
 
 				if (data.file.name.tag !== MaybeEncryptedUniffi_Tags.Decrypted) {
-					alerts.normal(i18nT("cannot_decrypt_toast"))
+					alerts.notice(i18nT("cannot_decrypt_toast"))
 
 					return
 				}

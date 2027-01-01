@@ -28,6 +28,17 @@ const NotifierErrorContainer = ({ children }: { children: React.ReactNode }) => 
 	)
 }
 
+function toast(title: string, preset: "done" | "none"): void {
+	Burnt.toast({
+		title,
+		duration: 3,
+		preset,
+		shouldDismissByDrag: true,
+		from: "bottom",
+		haptic: "none"
+	})
+}
+
 // Plain object namespace (no instance state) — toast/error-banner helpers. Kept as a
 // single exported object so the ~73 `alerts.error(...)` / `alerts.normal(...)` call sites
 // stay unchanged; the former `class Alerts` added no value (zero fields, zero `this`).
@@ -67,14 +78,11 @@ export const alerts = {
 		})
 	},
 	normal(title: string): void {
-		Burnt.toast({
-			title,
-			duration: 3,
-			preset: "done",
-			shouldDismissByDrag: true,
-			from: "bottom",
-			haptic: "none"
-		})
+		toast(title, "done")
+	},
+	// For what did not succeed or only informs: no tick, which on iOS also leaves the text more room.
+	notice(title: string): void {
+		toast(title, "none")
 	}
 }
 
