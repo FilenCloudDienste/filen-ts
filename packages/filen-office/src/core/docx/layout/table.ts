@@ -2250,7 +2250,8 @@ export class TableLayout {
 	}
 
 	// Every paragraph of the row's cells is kept with the next (w:keepNext): the row stays on the page of the row
-	// after it, as Word keeps rows selected and set to keep with the next together.
+	// after it, as Word keeps rows selected and set to keep with the next together. A text box in a cell is a story of
+	// its own: its paragraphs say nothing about the row.
 	private keptWithNext(info: RowInfo): boolean {
 		if (info.keep !== undefined) return info.keep
 
@@ -2262,6 +2263,12 @@ export class TableLayout {
 			const part = slot.part
 
 			for (let item = slot.item + 1; item < part.end(slot.item); item++) {
+				if (part.kinds[item] === Item.Textbox) {
+					item = part.end(item) - 1
+
+					continue
+				}
+
 				if (part.kinds[item] !== Item.Paragraph) continue
 
 				keep = this.paragraphProps(slot, item)?.keepNext === true

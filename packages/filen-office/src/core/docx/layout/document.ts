@@ -1185,8 +1185,11 @@ class Paginator {
 			this.pageMissedFonts = true
 		}
 
-		this.contentBottom = Math.max(this.contentBottom, flow.y)
-		this.columnBottom = Math.max(this.columnBottom, flow.y)
+		// Suspended, the column is not done: a keep-with-next chain under way may still move out of it.
+		if (status !== FlowStatus.SUSPEND) {
+			this.contentBottom = Math.max(this.contentBottom, flow.y)
+			this.columnBottom = Math.max(this.columnBottom, flow.y)
+		}
 
 		if (this.relayAboveNotes()) return Step.PROGRESS
 

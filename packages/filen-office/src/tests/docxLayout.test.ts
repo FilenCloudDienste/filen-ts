@@ -493,6 +493,17 @@ describe("sections", () => {
 		expect(graphics(result, 0, PageGraphic.COLUMN_SEPARATOR)[0]?.height).toBeCloseTo(10 * LINE, 1)
 	})
 
+	it("ends the separator with the columns' text when a slice ends inside a chain that moves to the next column", async () => {
+		const columns = SECTION.replace("</w:sectPr>", '<w:cols w:num="2" w:sep="1" w:space="720"/></w:sectPr>')
+		const kept = Array.from({ length: 40 }, (_, k) => p(`kept ${k + 1}`, "<w:keepNext/>")).join("")
+		const bytes = buildDocx({ body: lines(30) + kept + p("end") + columns })
+		const height = async (sliceMs: number): Promise<number | undefined> =>
+			graphics(await layOut(bytes, { sliceMs }), 0, PageGraphic.COLUMN_SEPARATOR)[0]?.height
+
+		expect(await height(Infinity)).toBeCloseTo(41 * LINE, 0)
+		expect(await height(0)).toBe(await height(Infinity))
+	})
+
 	it("fills each column in turn at a continuous section break under w:noColumnBalance", async () => {
 		const columns =
 			'<w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:cols w:num="2" w:space="720" w:sep="1"/></w:sectPr></w:pPr></w:p>'

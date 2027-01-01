@@ -120,6 +120,21 @@ describe("table rows kept with the next", () => {
 		expect(find(result, 0, "k1")?.top).toBe(find(result, 0, "line 52")?.bottom)
 	})
 
+	it("keeps a row with the next whatever the paragraphs of a text box in it say", async () => {
+		const box =
+			'<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">' +
+			'<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>' +
+			'<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="457200"/><wp:wrapNone/>' +
+			'<wp:docPr id="1" name="Box"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">' +
+			`<wps:wsp><wps:txbx><w:txbxContent>${p("boxed")}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>` +
+			"</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"
+		const boxed = `<w:tr><w:tc><w:p><w:pPr>${KEEP}</w:pPr>${box}<w:r><w:t>k0</w:t></w:r></w:p></w:tc>${cell("", "", KEEP)}</w:tr>`
+		const result = await layout(lines(52) + table(boxed + rows(3, 4), [2880, 2880]))
+
+		expect(find(result, 0, "k0")).toBeUndefined()
+		expect(find(result, 1, "k0")?.top).toBe(96)
+	})
+
 	it("keeps a table whose rows are all kept with the next with the paragraph after it", async () => {
 		const result = await layout(lines(52) + table(rows(4, 4), [2880, 2880]) + p("after"))
 
