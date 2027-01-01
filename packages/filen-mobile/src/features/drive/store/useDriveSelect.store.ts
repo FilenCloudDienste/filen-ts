@@ -4,7 +4,8 @@ import type { DriveItem } from "@/types"
 // The items a picker session acts on (moved, copied, or excluded from a pick) and its selection, kept
 // here rather than in the route params: each screen the session pushes would otherwise re-serialize
 // them, keys included. One session spans every /driveSelect screen it pushes, so the selection
-// accumulated on parent screens survives subfolder pushes and is dropped with the session.
+// accumulated on parent screens survives subfolder pushes and is dropped with the session (a pick of one
+// directory drops it at each push, see driveSelect.tsx).
 export type DriveSelectSession = {
 	items: DriveItem[]
 	itemUuids: ReadonlySet<string>

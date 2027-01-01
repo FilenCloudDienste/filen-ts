@@ -1,5 +1,5 @@
 import Drive from "@/features/drive/components"
-import { Fragment } from "react"
+import { Fragment, useEffect } from "react"
 import DriveSelectToolbar from "@/components/driveSelectToolbar"
 import cache from "@/lib/cache"
 import events from "@/lib/events"
@@ -23,6 +23,19 @@ const DriveSelectListener = () => {
 			useDriveSelectStore.getState().closeSession(current.selectOptions.id)
 		}
 	})
+
+	const options = drivePath.selectOptions
+	// Where one directory is picked, a tick made on the screen below would win over the directory shown, unseen.
+	const droppedSelectionOf =
+		options?.intention === "select" && options.type === "single" && options.directories && drivePath.uuid !== cache.rootUuid
+			? options.id
+			: null
+
+	useEffect(() => {
+		if (droppedSelectionOf !== null) {
+			useDriveSelectStore.getState().setSelectedItems(droppedSelectionOf, [])
+		}
+	}, [droppedSelectionOf])
 
 	return null
 }

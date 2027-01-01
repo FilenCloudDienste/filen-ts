@@ -18,6 +18,7 @@ vi.mock("@/lib/auth", () => ({
 	default: { getSdkClients: async () => ({ authedSdkClient: { root: () => ({ uuid: "root-uuid" }) } }) }
 }))
 vi.mock("@/features/drive/driveSelectResolve", () => ({ resolveSelectedDriveItemToAnyNormalDir: h.resolve }))
+vi.mock("@/lib/sdkUnwrap", () => ({ normalParentUuidOf: (of: { data: { parent?: string } }) => of.data.parent ?? "root-uuid" }))
 vi.mock("@/lib/events", () => ({
 	default: {
 		subscribe: (_name: string, listener: (data: unknown) => void) => {
@@ -168,6 +169,15 @@ describe("selectDriveDirectory", () => {
 		})
 		expect(useDriveSelectStore.getState().sessions["session-1"]?.items).toEqual([])
 		expect(useDriveSelectStore.getState().sessions["session-1"]?.selectedItems).toEqual([item])
+	})
+
+	// The first screen shows the drive root.
+	it("preselects nothing that the first screen does not show", async () => {
+		void selectDriveDirectory([{ type: "directory", data: { uuid: "deep", parent: "elsewhere" } } as unknown as DriveItem])
+
+		await opened()
+
+		expect(useDriveSelectStore.getState().sessions["session-1"]?.selectedItems).toEqual([])
 	})
 
 	it("resolves the first pick to its directory", async () => {

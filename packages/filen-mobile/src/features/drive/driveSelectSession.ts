@@ -10,6 +10,7 @@ import { serializeSelectOptions } from "@/features/drive/driveSelectParams"
 import type { CopyDestination } from "@/features/copy/copyAdapter"
 import { copyDestinationOf } from "@/features/drive/copyDestination"
 import { resolveSelectedDriveItemToAnyNormalDir } from "@/features/drive/driveSelectResolve"
+import { normalParentUuidOf } from "@/lib/sdkUnwrap"
 
 // Opens a picker session over `options.items` and pushes its first screen at the drive root. The items
 // stay in the session store until that root screen unmounts; the route carries only the session id.
@@ -37,6 +38,8 @@ async function awaitDriveSelect<R>(options: Omit<SelectOptions, "id" | "itemUuid
 				rootUuid,
 				options: {
 					...options,
+					// The first screen shows the drive root: a tick elsewhere would count unseen.
+					initiallySelected: options.initiallySelected?.filter(item => normalParentUuidOf(item) === rootUuid),
 					id
 				}
 			})
