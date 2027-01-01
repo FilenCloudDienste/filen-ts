@@ -32,9 +32,13 @@ export function useRovingItemRefs(): RovingItemRefs {
 	function focusItem(index: number, options?: { onlyFromPage?: boolean }): void {
 		focusRequestRef.current = index
 
+		// A layer opened while the move waits (F2 right after an arrow key) has taken the focus for its own field.
+		const overlayOpen = isAnyOverlayOpen()
+
 		const attemptFocus = (attemptsLeft: number) => {
 			if (
 				focusRequestRef.current !== index ||
+				(!overlayOpen && isAnyOverlayOpen()) ||
 				(options?.onlyFromPage === true && (document.activeElement !== document.body || isAnyOverlayOpen()))
 			) {
 				return

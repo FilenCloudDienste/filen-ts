@@ -81,6 +81,7 @@ describe("useRovingItemRefs", () => {
 
 		dialog.setAttribute("role", "dialog")
 		dialog.setAttribute("data-open", "")
+		dialog.setAttribute("data-open", "")
 		result.current.registerRef(0, tile())
 		result.current.focusItem(0, { onlyFromPage: true })
 		document.body.appendChild(dialog)
@@ -131,5 +132,28 @@ describe("useRovingItemRefs", () => {
 
 		expect(document.activeElement).toBe(newer)
 		expect(frames).toHaveLength(0)
+	})
+
+	it("leaves the focus to a dialog opened before the move, but moves within one open all along", () => {
+		const { result } = renderHook(() => useRovingItemRefs())
+		const el = tile()
+		const dialog = document.createElement("div")
+		const field = document.createElement("input")
+
+		dialog.setAttribute("role", "dialog")
+		dialog.setAttribute("data-open", "")
+		dialog.append(field)
+		result.current.registerRef(4, el)
+		result.current.focusItem(4)
+		document.body.append(dialog)
+		field.focus()
+		flushFrame()
+
+		expect(document.activeElement).toBe(field)
+
+		result.current.focusItem(4)
+		flushFrame()
+
+		expect(document.activeElement).toBe(el)
 	})
 })
