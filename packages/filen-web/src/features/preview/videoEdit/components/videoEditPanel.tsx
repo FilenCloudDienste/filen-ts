@@ -1,4 +1,4 @@
-import { type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react"
+import { useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import {
 	AudioLinesIcon,
@@ -185,6 +185,8 @@ export function VideoEditPanel(props: VideoEditPanelProps) {
 	const colourOff = unavailable.has("adjust")
 	const selectedText = recipe.text.find(text => text.id === props.selectedText) ?? null
 	const unavailableText = t("previewVideoEditFeatureUnavailable")
+	// Add text was pressed: the field of the text it adds takes the focus once shown.
+	const textAdded = useRef(false)
 
 	const handleTabKey = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
 		const index = VIDEO_EDIT_TABS.findIndex(tab => tab.id === props.tab)
@@ -641,7 +643,10 @@ export function VideoEditPanel(props: VideoEditPanelProps) {
 							variant="secondary"
 							className="self-start"
 							disabled={unavailable.has("text")}
-							onClick={props.onAddText}
+							onClick={() => {
+								textAdded.current = true
+								props.onAddText()
+							}}
 						>
 							<PlusIcon data-icon="inline-start" />
 							{t("previewVideoEditAddText")}
@@ -670,6 +675,15 @@ export function VideoEditPanel(props: VideoEditPanelProps) {
 								<label className="flex flex-col gap-1">
 									<span className="text-xs text-muted-foreground">{t("previewVideoEditTextField")}</span>
 									<Input
+										// Another text, another field: one just added takes the focus.
+										key={selectedText.id}
+										ref={field => {
+											if (field === null || !textAdded.current) return
+
+											textAdded.current = false
+											field.focus()
+											field.select()
+										}}
 										value={selectedText.text}
 										className="h-8 leading-5"
 										onChange={event => {
