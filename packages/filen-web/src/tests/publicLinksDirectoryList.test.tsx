@@ -174,7 +174,7 @@ describe("DirectoryBrowser — the list", () => {
 
 	// The bar floats over the card's bottom centre, as drive's does: the list keeps its size, and only the bar takes
 	// pointer events over it.
-	it("floats the selection bar over the list's card, out of the page's flow", () => {
+	it("floats the selection bar over the list's card, out of the page's flow", async () => {
 		renderBrowser()
 
 		const frame = screen.getByRole("listbox").parentElement
@@ -187,8 +187,11 @@ describe("DirectoryBrowser — the list", () => {
 		expect(barFrame?.parentElement).toBe(frame)
 		expect(frame?.className.split(" ")).toContain("relative")
 		expect(barFrame?.className.split(" ")).toEqual(expect.arrayContaining(["absolute", "bottom-0", "pointer-events-none"]))
-		expect(bar.className.split(" ")).toContain("pointer-events-auto")
 		expect(screen.getByRole("listbox").parentElement).toBe(frame)
+		// Once the click that brought it up can no longer become a double-click.
+		await waitFor(() => {
+			expect(bar.className.split(" ")).toContain("pointer-events-auto")
+		})
 	})
 
 	it("pads the list's end by the floating bar's height while it shows, observing it only then", () => {
