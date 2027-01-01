@@ -3,7 +3,18 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import os from "node:os"
 import path from "node:path"
 import { assertDisposableMachine } from "./e2e/context.ts"
-import { asarVersion, errorMessage, fail, powershellText, processTable, psQuote, run, runBounded } from "./support.ts"
+import {
+	asarVersion,
+	errorMessage,
+	fail,
+	leftoverInstallers,
+	powershellText,
+	processRows,
+	processTable,
+	psQuote,
+	run,
+	runBounded
+} from "./support.ts"
 
 // One install format on the runner it is tested on: how a user installs it, where its files and userData land, how
 // it is launched and how its running main process is found. Names and locations are the frozen 3.x ones,
@@ -256,6 +267,7 @@ function windows(arch: Arch): Target {
 	const executable = path.join(installDir, "Filen.exe")
 	const appData = process.env["APPDATA"] ?? path.join(home, "AppData", "Roaming")
 	const localAppData = process.env["LOCALAPPDATA"] ?? path.join(home, "AppData", "Local")
+	const updaterCache = path.join(localAppData, UPDATER_CACHE)
 	// The per-machine uninstall entry; a per-user one would mean the installer ignored perMachine.
 	const uninstallEntry = (root: "HKLM" | "HKCU") =>
 		powershellText(
@@ -290,6 +302,19 @@ function windows(arch: Arch): Target {
 
 				return Number(line.split(" ")[0])
 			})
+	// An update that did not finish leaves its installer and the old version's uninstaller running, which hold the install
+	// directory open: no uninstall and no later install could replace it.
+	const updateInstallers = async (): Promise<number[]> => {
+		const rows = await processRows()
+
+		if (typeof rows === "string") {
+			console.log(rows)
+
+			return []
+		}
+
+		return leftoverInstallers(rows, installDir, updaterCache)
+	}
 	const mainProcesses = async (): Promise<AppProcess[]> =>
 		windowsMainProcesses(await powershellText("Filen.exe processes", WINDOWS_MAIN_PROCESS_QUERY))
 	// Right after the uninstall another process (a scanner, the indexer) may still hold a handle in the install: rmSync
@@ -323,7 +348,7 @@ function windows(arch: Arch): Target {
 		updateFile: `Filen_win_${arch}.exe`,
 		executable,
 		userData: path.join(appData, "@filen", "desktop"),
-		updaterCache: path.join(localAppData, UPDATER_CACHE),
+		updaterCache,
 		async install(artifact) {
 			// Silent, from the already elevated runner shell: the per-machine install a user confirms through UAC.
 			const status = await bounded(`the installer ${path.basename(artifact)}`, artifact, ["/S"], INSTALLER_TIMEOUT_MS)
@@ -337,7 +362,7 @@ function windows(arch: Arch): Target {
 			// The rclone 3.0.47's network drive leaves running from <appData>/@filen/network-drive, which N keeps.
 			await bounded("taskkill rclone", "taskkill.exe", ["/F", "/T", "/IM", "filen_rclone_win32_*"], TASKKILL_TIMEOUT_MS)
 
-			for (const pid of await installProcesses()) {
+			for (const pid of [...(await updateInstallers()), ...(await installProcesses())]) {
 				await bounded(`taskkill ${String(pid)}`, "taskkill.exe", ["/F", "/T", "/PID", String(pid)], TASKKILL_TIMEOUT_MS)
 			}
 
@@ -375,11 +400,7 @@ function windows(arch: Arch): Target {
 
 			await removeInstallDir()
 			// All of <appData>/@filen, as on macOS and Linux: N leaves 3.0.47's network-drive, s3 and webdav directories.
-			remove(
-				path.join(appData, "@filen"),
-				path.join(localAppData, "@filendesktop-updater"),
-				path.join(localAppData, "@filen", "desktop-updater")
-			)
+			remove(path.join(appData, "@filen"), updaterCache, path.join(localAppData, "@filen", "desktop-updater"))
 		},
 		launch(env, args = [], output) {
 			return detached(executable, args, env, output)

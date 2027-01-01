@@ -54,7 +54,7 @@ import { chooserRetries, MAC_CHOOSER_TIMEOUT_MS, PANEL_WAIT_S } from "../../scri
 import { CHOOSER_BUDGET_MS, type DesktopOs } from "../../scripts/ci/e2e/os.ts"
 import { underReminder } from "../../scripts/ci/e2e/app.ts"
 import { chooseThrough } from "../../scripts/ci/e2e/extraPair.ts"
-import { activityTrail, planProblem, quitInstance } from "../../scripts/ci/e2e/chains/common.ts"
+import { activityTrail, planProblem, quitInstance, unaskedEnd } from "../../scripts/ci/e2e/chains/common.ts"
 import type { Exit } from "../../scripts/ci/e2e/launch.ts"
 import { TEST_FEED_ENV, TEST_UPDATE_INSTALL_ENV, updateLaunchEnv, type UpdateHooks } from "../../scripts/ci/e2e/update.ts"
 import { taskDialogButtonId } from "../../scripts/ci/e2e/windows.ts"
@@ -374,6 +374,19 @@ describe("e2e quit of the launched instance", () => {
 	})
 	const attach = () => undefined
 	const output = () => ""
+
+	it("tells how an instance nobody quit ended, with its crash report, and nothing of one that runs or exited with 0", async () => {
+		const os = { crashReport: (_executable: string, pid: number) => Promise.resolve(`Filen.exe.${String(pid)}.dmp: 9 bytes`) }
+		const crashed = launched(4242, { code: 0xc000041d, signal: null }, true)
+
+		expect(await unaskedEnd(os, target([]), crashed.launched)).toBe("exit code 3221226525 (0xC000041D); Filen.exe.4242.dmp: 9 bytes")
+		expect(await unaskedEnd({ crashReport: () => Promise.resolve(null) }, target([]), crashed.launched)).toBe(
+			"exit code 3221226525 (0xC000041D); no crash report"
+		)
+		expect(await unaskedEnd(os, target([]), launched(4242, { code: 0, signal: null }, true).launched)).toBeNull()
+		expect(await unaskedEnd(os, target([4242]), launched(4242, { code: 1, signal: null }).launched)).toBeNull()
+		expect(await unaskedEnd(os, target([]), null)).toBeNull()
+	})
 
 	it("fails when a launched child that is no main process (an AppImage runtime, a wrapper) exits non-zero", async () => {
 		const app = target([4250])

@@ -61,7 +61,9 @@ export async function chooseThrough(
 	if (early !== null) {
 		await chain.os.screenDump(`${evidence}-answered-early.png`)
 		fail(
-			`chooseLocalDirectory answered while the chooser still waited for its dialog: ${"chosen" in early ? json(early.chosen) : errorMessage(early.error)}`
+			"chosen" in early
+				? `chooseLocalDirectory answered while the chooser still waited for its dialog: ${json(early.chosen)}`
+				: `chooseLocalDirectory failed before the chooser was done: ${errorMessage(early.error)}`
 		)
 	}
 

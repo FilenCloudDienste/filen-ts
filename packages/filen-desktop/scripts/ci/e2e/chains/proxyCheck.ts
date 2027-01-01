@@ -243,22 +243,52 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 		await findings.check("P14 a local edit uploads within 60 s of N's drive-write", () => upload("proxy-up", 64 * KIB, EDIT_MS))
 
 		await findings.check("P14 the drive reads a file through the proxy", async () => {
-			const root = chain.os.driveRoot((await chain.mountsOverview()).drive) ?? fail("the drive reports no location")
+			// N's pairs can settle before its drive is mounted, and its overview names the drive's location from the start.
+			const asked = Date.now()
+			let last = "not read"
+			const drive = await waitFor(
+				"the drive to run",
+				START_MS,
+				async () => {
+					const now = (await chain.mountsOverview()).drive
+
+					last = now.state
+
+					return now.state === "running" ? now : null
+				},
+				POLL_MS
+			).catch((error: unknown) => fail(`${errorMessage(error)}; its state last: ${last}`))
+			const running = Date.now()
+			const root = chain.os.driveRoot(drive) ?? fail("the drive reports no location")
 			const file = path.join(root, ...options.driveFile.path.split("/"))
-			// A FUSE mount made under the block's group admits that group only, so the read runs in it too.
-			const read =
-				target.platform === "linux" && block.via !== null
-					? await runBounded(block.via[0] ?? "sudo", [...block.via.slice(1), "sha256sum", file], EDIT_MS)
-					: null
-			const digest = read === null ? await chain.os.sha256Through(file, EDIT_MS) : (read.stdout.split(" ")[0] ?? "")
+			const readFile = async (): Promise<{ digest: string; stderr: string }> => {
+				if (target.platform !== "linux" || block.via === null) {
+					return { digest: await chain.os.sha256Through(file, EDIT_MS), stderr: "" }
+				}
+
+				// A FUSE mount made under the block's group admits that group only, so the read runs in it too.
+				const read = await runBounded(block.via[0] ?? "sudo", [...block.via.slice(1), "sha256sum", file], EDIT_MS)
+
+				return { digest: read.stdout.split(" ")[0] ?? "", stderr: read.stderr.trim() }
+			}
+			// A read that did not end: whether the drive still answers and the same read ends now, for the evidence.
+			const began = Date.now()
+			const { digest, stderr } = await readFile().catch(async (error: unknown) => {
+				const type = await chain.os.driveMounted(root).catch(errorMessage)
+				const state = await chain.mountsOverview().then(overview => overview.drive.state, errorMessage)
+				const again = Date.now()
+				const second = await readFile().then(read => read.digest || read.stderr, errorMessage)
+
+				return fail(
+					`${errorMessage(error)}; the read began ${seconds(running, began)} after the drive ran (waited ${seconds(asked, running)} for it), which is ${state} with ${type ?? "nothing"} mounted; read again: ${second} after ${seconds(again, Date.now())}`
+				)
+			})
 
 			if (digest !== options.driveFile.sha256) {
-				fail(
-					`${options.driveFile.path} through the drive hashes ${digest || "nothing"} (${read === null ? "" : read.stderr.trim()})`
-				)
+				fail(`${options.driveFile.path} through the drive hashes ${digest || "nothing"} (${stderr})`)
 			}
 
-			return `${options.driveFile.path} reads back byte for byte`
+			return `${options.driveFile.path} reads back byte for byte; waited ${seconds(asked, running)} for the drive to run`
 		})
 
 		// Heard (the cache's websocket) or not: what the SDK's websocket did is read from main.log, since the launch.
@@ -600,11 +630,11 @@ export function sdkSocket(log: string): SdkSocket {
 }
 
 // Whether `reset`, an SDK tunnel (no User-Agent) reset in a reply, was followed within `withinMs` by the SDK's retry:
-// another SDK tunnel to `host` that opened after the reset, or one already open that received bytes after it (a pooled
-// connection).
+// another SDK tunnel to `host` that opened after the reset, or one already open whose first bytes since the reset came in
+// time (a pooled connection; what it carries later does not count).
 export function listingRetried(
 	reset: Pick<Tunnel, "id" | "userAgent" | "closedAt">,
-	tunnels: readonly Pick<Tunnel, "id" | "host" | "userAgent" | "openedAt" | "lastDownAt" | "closedAt">[],
+	tunnels: readonly Pick<Tunnel, "id" | "host" | "userAgent" | "openedAt" | "resumedAt">[],
 	host: string,
 	withinMs: number
 ): boolean {
@@ -620,7 +650,7 @@ export function listingRetried(
 			tunnel.host === host &&
 			tunnel.userAgent === null &&
 			((tunnel.openedAt >= at && tunnel.openedAt <= at + withinMs) ||
-				(tunnel.openedAt < at && tunnel.lastDownAt !== null && tunnel.lastDownAt > at && tunnel.lastDownAt <= at + withinMs))
+				(tunnel.openedAt < at && tunnel.resumedAt !== null && tunnel.resumedAt <= at + withinMs))
 	)
 }
 

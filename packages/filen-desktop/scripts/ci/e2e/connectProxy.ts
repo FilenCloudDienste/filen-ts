@@ -21,8 +21,9 @@ export interface Tunnel {
 	// Bytes relayed client -> server and server -> client.
 	up: number
 	down: number
-	// When the last bytes came down; null before any.
-	lastDownAt: number | null
+	// When bytes first came down since a fault last reset a tunnel (any of the proxy's), or since this one opened; null
+	// before any.
+	resumedAt: number | null
 	closedAt: number | null
 	// Why it closed: "closed", "error: ...", or the fault that reset it.
 	end: string | null
@@ -126,6 +127,10 @@ export async function startConnectProxy(log: (line: string) => void = line => co
 			entry.tunnel.end = why
 		}
 
+		for (const tunnel of tunnels) {
+			tunnel.resumedAt = null
+		}
+
 		entry.client.resetAndDestroy()
 		entry.server.resetAndDestroy()
 	}
@@ -136,7 +141,7 @@ export async function startConnectProxy(log: (line: string) => void = line => co
 		entry.tunnel[direction] += chunk.length
 
 		if (direction === "down") {
-			entry.tunnel.lastDownAt = Date.now()
+			entry.tunnel.resumedAt ??= Date.now()
 		}
 
 		if (!destination.write(chunk)) {
@@ -267,7 +272,7 @@ export async function startConnectProxy(log: (line: string) => void = line => co
 			openedAt: Date.now(),
 			up: 0,
 			down: 0,
-			lastDownAt: null,
+			resumedAt: null,
 			closedAt: null,
 			end: null
 		}

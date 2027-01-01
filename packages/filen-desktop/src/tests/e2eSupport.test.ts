@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest"
 import {
 	encodePowerShell,
+	leftoverInstallers,
 	onTimeout,
 	powershellErrorText,
 	type ProcessRow,
 	processTree,
 	psQuote,
+	stuckUninstallerCheck,
 	waitFor
 } from "../../scripts/ci/support.ts"
 
@@ -53,6 +55,67 @@ describe("onTimeout", () => {
 		}
 
 		await expect(waitFor("a file", 1000, probe).catch(onTimeout(false))).rejects.toThrow("EACCES")
+	})
+})
+
+describe("an update stuck in the old version's uninstaller", () => {
+	const installDir = "C:\\Program Files\\Filen"
+	const cache = "C:\\Users\\runner\\AppData\\Local\\@filendesktop-updater"
+	const row = (pid: number, ppid: number, created: string, name: string, cmd: string): ProcessRow => ({
+		pid,
+		ppid,
+		created,
+		cpu: 1,
+		name,
+		cmd
+	})
+	const installer = row(
+		200,
+		100,
+		"2026-01-01T10:00:00.0000000Z",
+		"Filen_win_arm64.exe",
+		`"${cache}\\pending\\Filen_win_arm64.exe" --updated /S --force-run `
+	)
+	const uninstaller = row(
+		300,
+		200,
+		"2026-01-01T10:00:10.0000000Z",
+		"old-uninstaller.exe",
+		`"C:\\Temp\\nsm1.tmp\\old-uninstaller.exe" /S /KEEP_APP_DATA /allusers --updated _?=${installDir}`
+	)
+	const check = row(
+		400,
+		300,
+		"2026-01-01T10:00:16.0000000Z",
+		"powershell.exe",
+		`"powershell.exe" -NoProfile -NonInteractive -C "if ((Get-CimInstance -ClassName Win32_Process | ? {$_.Path.StartsWith('${installDir}')}).Count -gt 0) { exit 0 } else { exit 1 }"`
+	)
+	const others = [
+		// The harness's own PowerShell names the cache and the install in its command line too.
+		row(1, 0, "2026-01-01T09:00:00.0000000Z", "powershell.exe", `powershell.exe -C "... '${cache}' ... '${installDir}'"`),
+		row(2, 0, "2026-01-01T09:00:00.0000000Z", "explorer.exe", "explorer.exe"),
+		row(3, 0, "2026-01-01T09:00:00.0000000Z", "Filen_win_arm64.exe", "D:\\release\\Filen_win_arm64.exe /S")
+	]
+	const at = (seconds: number) => Date.parse("2026-01-01T10:00:16.0000000Z") + seconds * 1000
+
+	it("finds the installer and the uninstaller an update left running, and nobody else", () => {
+		expect(leftoverInstallers([...others, installer, uninstaller, check], installDir, cache)).toEqual([200, 300])
+		// The installer ended, its uninstaller went on.
+		expect(leftoverInstallers([...others, uninstaller, check], installDir, cache)).toEqual([300])
+		expect(leftoverInstallers(others, installDir, cache)).toEqual([])
+	})
+
+	it("finds the uninstaller's process check once it ran for so long, and no other PowerShell", () => {
+		const rows = [...others, installer, uninstaller, check]
+
+		expect(stuckUninstallerCheck(rows, 120_000, at(121))).toEqual(check)
+		expect(stuckUninstallerCheck(rows, 120_000, at(119))).toBeNull()
+		// The new version's installer bounds its own check.
+		expect(stuckUninstallerCheck([...others, installer, { ...check, ppid: 200 }], 120_000, at(600))).toBeNull()
+		// The uninstaller's pid was reused after the check started.
+		expect(
+			stuckUninstallerCheck([...others, { ...uninstaller, created: "2026-01-01T10:05:00.0000000Z" }, check], 120_000, at(600))
+		).toBeNull()
 	})
 })
 

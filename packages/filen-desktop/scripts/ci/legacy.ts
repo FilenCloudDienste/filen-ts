@@ -141,6 +141,20 @@ export function macUpdateExits(version: string): boolean {
 	return parts !== null && first !== null && last !== null && compareParts(parts, first) >= 0 && compareParts(parts, last) <= 0
 }
 
+// The first release whose Windows uninstaller bounds its "is the app running" check (a PowerShell listing of the
+// processes): an older one waits for it as long as it runs, and an update runs the installed version's uninstaller.
+export const UNINSTALLER_CHECK_BOUNDED_SINCE = "4.0.3"
+
+export const UNINSTALLER_CHECK_ISSUE = `the uninstaller of releases before ${UNINSTALLER_CHECK_BOUNDED_SINCE} waits without a limit for its PowerShell check whether the app runs; when that never returns, neither does the update`
+
+// Whether `version`'s uninstaller can wait for its process check for good.
+export function uninstallerCheckUnbounded(version: string): boolean {
+	const parts = versionParts(version)
+	const since = versionParts(UNINSTALLER_CHECK_BOUNDED_SINCE)
+
+	return parts !== null && since !== null && compareParts(parts, since) < 0
+}
+
 // The update scenarios that start from an old release, by name (scripts/ci/e2e.ts --scenario).
 export const PINS = { legacy: LEGACY_PIN, older: OLDER_PIN } as const
 

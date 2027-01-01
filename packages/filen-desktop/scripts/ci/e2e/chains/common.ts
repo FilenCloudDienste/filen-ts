@@ -43,7 +43,16 @@ import { redactor } from "../redact.ts"
 import { type SignIn, signInMode } from "../seed.ts"
 import { type Credentials, harnessSession, type HarnessRemote, mask, secretsOf, takeCredentials } from "../session.ts"
 import { filesHolding, localSnapshot, type Snapshot } from "../snapshot.ts"
-import { noUpdateFeed, runUpdate, START_TIMEOUT_MS, tail, TEST_FEED_ENV, type UpdateHooks, type UpdateOptions } from "../update.ts"
+import {
+	describeExit,
+	noUpdateFeed,
+	runUpdate,
+	START_TIMEOUT_MS,
+	tail,
+	TEST_FEED_ENV,
+	type UpdateHooks,
+	type UpdateOptions
+} from "../update.ts"
 import { logMark, logSince } from "../updateFaults.ts"
 
 // What the deep chains share: the account (credentials, the handed session, the redacted findings), the run's local and
@@ -488,6 +497,25 @@ export interface QuitPrompt {
 	// Presses Quit on the prompt of a window of `pids`; says what it pressed, or rejects when there was none.
 	answer(pids: readonly number[]): Promise<string>
 	note(text: string): void
+}
+
+// How the instance a chain started ended when nobody asked it to (a crash, which a page's call only meets as a closed
+// page): its exit and the first line of its crash report. Null while it runs, and for an exit with 0.
+export async function unaskedEnd(
+	os: Pick<DesktopOs, "crashReport">,
+	target: Pick<Target, "executable">,
+	launched: Launched | null
+): Promise<string | null> {
+	const exit = launched === null ? null : await exitWithin(launched, 0)
+
+	if (exit === null || (exit.code === 0 && exit.signal === null)) {
+		return null
+	}
+
+	const pid = launched?.child.pid
+	const report = pid === undefined ? null : await os.crashReport(target.executable, pid).catch(errorMessage)
+
+	return `${describeExit(exit)}; ${report?.split("\n")[0] ?? "no crash report"}`
 }
 
 // Quits the instance a chain started: asks its main processes to quit gracefully (DesktopOs.requestQuit) and fails on
@@ -1104,6 +1132,13 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 			const beforeReset = async (): Promise<void> => {
 				findings.attach(`${name}-main.log`, tail(userData("logs", "main.log"), 1000))
 				findings.attach(`${name}-output.log`, tail(appOutput, 3000))
+
+				const end = await unaskedEnd(os, target, chain.launched)
+
+				if (end !== null) {
+					findings.info("the app ended without being asked to", end)
+				}
+
 				await os.screenDump(path.join(artifacts, `${name}-last-screen.png`))
 				await chain.renderer?.browser.close().catch(() => undefined)
 			}

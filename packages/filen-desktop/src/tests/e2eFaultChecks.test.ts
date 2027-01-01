@@ -260,7 +260,6 @@ describe("e2e CONNECT proxy", () => {
 		expect(await exchange(sdk, 40_000)).toBe("reset")
 		expect(fault.fired).toBe(1)
 		expect(via.tunnels()[1]?.end).toMatch(/^reset in a reply at \d+ bytes down \(resetInReply\)$/)
-		expect(via.tunnels()[1]?.lastDownAt).toBeTypeOf("number")
 
 		// Only `tunnels` of them.
 		const next = await tunnel(via, port)
@@ -280,6 +279,32 @@ describe("e2e CONNECT proxy", () => {
 		expect(await exchange(browser, 10)).toBe("complete")
 		expect(await exchange(browser, 40_000)).toBe("reset")
 		expect(fault.fired).toBe(1)
+	})
+
+	it("keeps when a pooled tunnel first resumed after a reset, whatever it carries later", async () => {
+		const port = await replyServer()
+		const via = await proxy()
+
+		via.arm({ kind: "resetInReply", host: "127.0.0.1", minReplyBytes: 16 * 1024, tunnels: 1, sdkOnly: true })
+
+		const pooled = await tunnel(via, port)
+		const sdk = await tunnel(via, port)
+
+		expect(await exchange(pooled, 10)).toBe("complete")
+		expect(await exchange(sdk, 10)).toBe("complete")
+
+		expect(await exchange(sdk, 40_000)).toBe("reset")
+		// What it carried before the reset does not count.
+		expect(via.tunnels()[0]?.resumedAt).toBeNull()
+
+		expect(await exchange(pooled, 40_000)).toBe("complete")
+
+		const resumedAt = via.tunnels()[0]?.resumedAt
+
+		expect(resumedAt).toBeTypeOf("number")
+		await new Promise(resolve => setTimeout(resolve, 20))
+		expect(await exchange(pooled, 10)).toBe("complete")
+		expect(via.tunnels()[0]?.resumedAt).toBe(resumedAt)
 	})
 
 	it("matches a fault's host exactly, or by prefix when it ends in a dot", () => {
@@ -441,26 +466,29 @@ describe("e2e CONNECT proxy", () => {
 		const tunnel = (
 			id: number,
 			openedAt: number,
-			extra: { userAgent?: string | null; host?: string; lastDownAt?: number | null } = {}
+			extra: { userAgent?: string | null; host?: string; resumedAt?: number | null } = {}
 		) => ({
 			id,
 			host: extra.host ?? gateway,
 			userAgent: extra.userAgent ?? null,
 			openedAt,
-			lastDownAt: extra.lastDownAt ?? null,
+			resumedAt: extra.resumedAt ?? null,
 			closedAt: null
 		})
-		const resetTunnel = { ...tunnel(5, 1000, { lastDownAt: 9_999 }), closedAt: 10_000 }
+		const resetTunnel = { ...tunnel(5, 1000), closedAt: 10_000 }
 
 		// A new SDK tunnel, or a pooled one that received bytes after the reset.
 		expect(listingRetried(reset, [resetTunnel, tunnel(6, 11_000)], gateway, 10_000)).toBe(true)
-		expect(listingRetried(reset, [resetTunnel, tunnel(4, 500, { lastDownAt: 12_000 })], gateway, 10_000)).toBe(true)
+		expect(listingRetried(reset, [resetTunnel, tunnel(4, 500, { resumedAt: 12_000 })], gateway, 10_000)).toBe(true)
+		// A pooled one that resumed before the reset tunnel's close was seen.
+		expect(listingRetried(reset, [resetTunnel, tunnel(4, 500, { resumedAt: 9_999 })], gateway, 10_000)).toBe(true)
 		// Only the reset tunnel itself, too late, another client's, another host's, or a pooled one idle since.
 		expect(listingRetried(reset, [resetTunnel], gateway, 10_000)).toBe(false)
 		expect(listingRetried(reset, [resetTunnel, tunnel(6, 25_000)], gateway, 10_000)).toBe(false)
 		expect(listingRetried(reset, [resetTunnel, tunnel(6, 11_000, { userAgent: "Mozilla/5.0" })], gateway, 10_000)).toBe(false)
 		expect(listingRetried(reset, [resetTunnel, tunnel(6, 11_000, { host: "ingest.filen.io" })], gateway, 10_000)).toBe(false)
-		expect(listingRetried(reset, [resetTunnel, tunnel(4, 500, { lastDownAt: 9_000 })], gateway, 10_000)).toBe(false)
+		expect(listingRetried(reset, [resetTunnel, tunnel(4, 500)], gateway, 10_000)).toBe(false)
+		expect(listingRetried(reset, [resetTunnel, tunnel(4, 500, { resumedAt: 25_000 })], gateway, 10_000)).toBe(false)
 		// A reset of a tunnel with a User-Agent is not the SDK's.
 		expect(listingRetried({ ...reset, userAgent: "Mozilla/5.0" }, [tunnel(6, 11_000)], gateway, 10_000)).toBe(false)
 	})

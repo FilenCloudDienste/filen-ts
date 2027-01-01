@@ -7,7 +7,16 @@ import { fileURLToPath } from "node:url"
 import { hashFile, parseFeed } from "../../feed.ts"
 import { DESKTOP_FEED_URL } from "../../../../filen-releases/src/layout.ts"
 import { nativeArchOf } from "../../nativeArch.ts"
-import { LEGACY_E2E_BANNER, LEGACY_PIN, MAC_UPDATE_EXIT_ISSUE, macUpdateExits, pinFor, type LegacyPin } from "../legacy.ts"
+import {
+	LEGACY_E2E_BANNER,
+	LEGACY_PIN,
+	MAC_UPDATE_EXIT_ISSUE,
+	macUpdateExits,
+	pinFor,
+	UNINSTALLER_CHECK_ISSUE,
+	uninstallerCheckUnbounded,
+	type LegacyPin
+} from "../legacy.ts"
 import {
 	downloadPinned,
 	errorMessage,
@@ -17,7 +26,9 @@ import {
 	seconds,
 	section,
 	serveFeed,
+	processRows,
 	startXvfb,
+	stuckUninstallerCheck,
 	waitFor,
 	type FeedFaultPlan,
 	type FeedServer,
@@ -95,7 +106,8 @@ export const INSTALL_START_TIMEOUT_MS = 5 * 60 * 1000
 export const GONE_GRACE_MS = 60 * 1000
 const EXIT_TIMEOUT_MS = 2 * 60 * 1000
 const ALIVE_MS = 20 * 1000
-// Windows: an installer running this long with N not started has its process tree printed once; the wait goes on.
+// Windows: an installer running this long with N not started has its process tree printed once, and a check its old
+// uninstaller is stuck in ended (endStuckCheck); the wait goes on.
 const INSTALLER_TREE_AFTER_MS = 5 * 60 * 1000
 
 export interface UpdateOptions {
@@ -983,6 +995,32 @@ export async function runUpdate({
 
 			return { running: false, installers: installers?.length ?? null, installed }
 		}
+		// A released uninstaller that waits for its process check for good (UNINSTALLER_CHECK_ISSUE), which on a user's
+		// machine holds the update until it is ended by hand or a reboot: recorded as known, and the check ended, which the uninstaller takes as "not running"
+		// (a killed PowerShell exits with 1), so the rest of the update is still tested.
+		const endStuckCheck = async (): Promise<void> => {
+			if (!uninstallerCheckUnbounded(fromVersion)) {
+				return
+			}
+
+			const rows = await processRows()
+			const stuck = typeof rows === "string" ? null : stuckUninstallerCheck(rows, INSTALLER_TREE_AFTER_MS / 2, Date.now())
+
+			if (stuck === null) {
+				return
+			}
+
+			const check = `${fromVersion}'s uninstaller gets past its process check`
+			const detail = `its PowerShell ${String(stuck.pid)}, started ${stuck.created ?? "?"}, had not returned (${stuck.cpu.toFixed(0)} s of CPU); ended`
+
+			target.kill([stuck.pid])
+
+			if (hooks?.findings === undefined) {
+				console.log(`KNOWN  ${check}: ${UNINSTALLER_CHECK_ISSUE}: ${detail}`)
+			} else {
+				await hooks.findings.known(check, UNINSTALLER_CHECK_ISSUE, () => fail(detail))
+			}
+		}
 		let idleSince: number | null = null
 
 		await waitFor(
@@ -1011,6 +1049,7 @@ export async function runUpdate({
 					console.log(
 						`an installer has run for ${seconds(installersSince, Date.now())} and ${nextVersion} has not started; its processes:\n${await installerTree([...installersSeen.values()])}`
 					)
+					await endStuckCheck()
 				}
 
 				idleSince = idle.idleSince

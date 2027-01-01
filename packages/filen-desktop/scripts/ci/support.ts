@@ -828,6 +828,53 @@ export async function processRows(): Promise<ProcessRow[] | string> {
 	}
 }
 
+// The process that started `row`: the one its parent pid names, unless that started later than it (Windows reuses the
+// pid of a parent that ended).
+function parentOf(row: ProcessRow, byPid: ReadonlyMap<number, ProcessRow>): ProcessRow | null {
+	const parent = byPid.get(row.ppid)
+
+	if (parent === undefined || parent.pid === row.pid) {
+		return null
+	}
+
+	return parent.created !== null && row.created !== null && Date.parse(parent.created) > Date.parse(row.created) ? null : parent
+}
+
+// The installers an update left running: started from the updater's cache, or the old version's uninstaller an
+// installer runs on `installDir` (from its temp directory, named by the `_?=` it ends with). Each holds the install.
+export function leftoverInstallers(rows: readonly ProcessRow[], installDir: string, updaterCache: string): number[] {
+	const cached = `${updaterCache}\\`.toLowerCase()
+	const uninstalls = `_?=${installDir}`.toLowerCase()
+
+	return rows
+		.filter(row => {
+			const cmd = row.cmd.trim().toLowerCase()
+
+			return cmd.replace(/^"/, "").startsWith(cached) || cmd.endsWith(uninstalls)
+		})
+		.map(row => row.pid)
+}
+
+// The old version's uninstaller an installer runs (electron-builder copies it there under this name).
+const OLD_UNINSTALLER = "old-uninstaller.exe"
+
+// The old version's uninstaller waiting on its "is the app running" check, a PowerShell that lists Win32_Process, for
+// `afterMs` or longer; null when none does.
+export function stuckUninstallerCheck(rows: readonly ProcessRow[], afterMs: number, now: number): ProcessRow | null {
+	const byPid = new Map(rows.map(row => [row.pid, row]))
+
+	return (
+		rows.find(
+			row =>
+				row.name.toLowerCase() === "powershell.exe" &&
+				row.cmd.includes("Win32_Process") &&
+				row.created !== null &&
+				now - Date.parse(row.created) >= afterMs &&
+				parentOf(row, byPid)?.name.toLowerCase() === OLD_UNINSTALLER
+		) ?? null
+	)
+}
+
 // What a command line prints at most.
 const TREE_COMMAND_CHARS = 2000
 
@@ -838,19 +885,10 @@ const TREE_COMMAND_CHARS = 2000
 // as gone.
 export function processTree(rows: readonly ProcessRow[], roots: readonly TreeRoot[]): string {
 	const byPid = new Map(rows.map(row => [row.pid, row]))
-	const parentOf = (row: ProcessRow): ProcessRow | null => {
-		const parent = byPid.get(row.ppid)
-
-		if (parent === undefined || parent.pid === row.pid) {
-			return null
-		}
-
-		return parent.created !== null && row.created !== null && Date.parse(parent.created) > Date.parse(row.created) ? null : parent
-	}
 	const children = new Map<number, ProcessRow[]>()
 
 	for (const row of rows) {
-		const parent = parentOf(row)
+		const parent = parentOf(row, byPid)
 
 		if (parent !== null) {
 			children.set(parent.pid, [...(children.get(parent.pid) ?? []), row])
@@ -866,7 +904,7 @@ export function processTree(rows: readonly ProcessRow[], roots: readonly TreeRoo
 	const belowRoot = (row: ProcessRow): boolean => {
 		const seen = new Set([row.pid])
 
-		for (let parent = parentOf(row); parent !== null && !seen.has(parent.pid); parent = parentOf(parent)) {
+		for (let parent = parentOf(row, byPid); parent !== null && !seen.has(parent.pid); parent = parentOf(parent, byPid)) {
 			if (rootSet.has(parent.pid)) {
 				return true
 			}

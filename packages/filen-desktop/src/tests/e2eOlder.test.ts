@@ -47,7 +47,8 @@ import {
 	MAC_UPDATE_EXIT_RANGE,
 	macUpdateExits,
 	OLDER_PIN,
-	pinFor
+	pinFor,
+	uninstallerCheckUnbounded
 } from "../../scripts/ci/legacy.ts"
 import { wizardStep } from "../../scripts/ci/e2e/windows.ts"
 import { MAX_LOGINS_PER_RUN, plan, type PlanInput } from "../../scripts/ci/e2ePlan.ts"
@@ -147,6 +148,15 @@ describe("3.0.47 pin", () => {
 		)
 		expect(macUpdateExits(OLDER_PIN.version)).toBe(true)
 		expect(macUpdateExits(LEGACY_PIN.version)).toBe(false)
+	})
+
+	it("counts every release before 4.0.3 as one whose uninstaller may wait for its process check for good", () => {
+		expect(["3.0.47", "3.0.55", "4.0.1", "4.0.2", " 4.0.2 "].map(uninstallerCheckUnbounded)).toEqual(
+			Array.from({ length: 5 }, () => true)
+		)
+		expect(["4.0.3", "4.0.10", "4.1.0", "5.0.0", "4.0.2-beta.1", "", "x"].map(uninstallerCheckUnbounded)).toEqual(
+			Array.from({ length: 7 }, () => false)
+		)
 	})
 
 	it("drops only 3.0.47's chain for an account whose auth version it cannot sign in to, failing nothing", () => {
