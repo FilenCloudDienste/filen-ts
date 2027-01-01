@@ -58,14 +58,14 @@ export const AUDIO_CACHE_PARENT_DIRECTORY = new FileSystem.Directory(
 	FileSystem.Paths.join(SHARED_BASE_DIRECTORY_URI, "audioCache", `v${AUDIO_CACHE_VERSION}`)
 )
 
-// v3: DEFAULT_WIDTH bumped 128 → 256 (thumbnails.ts). v4: image thumbnails moved off the manipulator
-// (256 wide, quality 0.9 lossy WebP) onto the SDK (contain 256×512, LOSSLESS WebP). v5: the SDK box
-// grew to 384×768 and the encode went lossy again now that the SDK takes a quality (thumbnailsSdk.ts)
-// — each of those is a different artefact written to the same `<uuid>.webp` name. readExistingThumbnail serves any non-zero file
-// unconditionally, so without repointing the directory every existing install would keep serving its
-// old output forever. The parent holds one directory per version and is swept (thumbnailsVersionSweep.ts)
-// so a bump reclaims the superseded tree instead of leaking it — nothing else ever reads it, and every
-// user-facing reclaim path (clear, cache size, stray-file cleanup) roots at the CURRENT version only.
+// A bump deletes every thumbnail on the device (thumbnailsVersionSweep.ts), and each one is then made again by
+// downloading from its original, which on a slow connection leaves the photos grid empty for a long time. So bump it ONLY when
+// the files already there must not be shown: wrong pictures, or a name or format the app no longer reads. A better size
+// or quality is no reason: what is there stays (readExistingThumbnail serves any non-zero file), new files get the new
+// output, and clearing the thumbnail cache in the settings renews the rest. Until v5 every change of the output bumped
+// it (v3: 256 wide, v4: made by the SDK, v5: 384×768 lossy).
+// The parent holds one directory per version and is swept, so a bump reclaims the superseded tree: nothing else reads
+// it, and every user-facing reclaim path (clear, cache size, stray-file cleanup) roots at the CURRENT version only.
 export const THUMBNAILS_VERSION = 5
 export const THUMBNAILS_PARENT_DIRECTORY = new FileSystem.Directory(FileSystem.Paths.join(SHARED_BASE_DIRECTORY_URI, "thumbnails"))
 export const THUMBNAILS_DIRECTORY = new FileSystem.Directory(

@@ -328,15 +328,11 @@ type ThumbnailsInternals = {
 const internals = thumbnails as unknown as ThumbnailsInternals
 
 describe("Thumbnails", () => {
-	// Tripwire for the on-disk format invariant (see thumbnails.ts): what the cached `<uuid>.webp`
-	// holds is versioned by THUMBNAILS_VERSION, because readExistingThumbnail serves any non-zero file
-	// unconditionally — an install whose directory is not repointed keeps its old output forever. Bump
-	// THUMBNAILS_VERSION in storageRoots.ts on ANY output change, then update this fingerprint.
-	// (128→256 once shipped without the bump, leaving installs on stale 128px thumbnails; v4 is the
-	// move of every image thumbnail from the manipulator to the SDK's lossless contain box, after
-	// which DEFAULT_WIDTH/DEFAULT_QUALITY describe the video frame alone; v5 grew the SDK box to
-	// 384×768 and made its encode lossy.)
-	it("keeps the thumbnail format fingerprint in sync with THUMBNAILS_VERSION", () => {
+	// Tripwire for a change of what the cached `<uuid>.webp` holds. readExistingThumbnail serves any non-zero file, so the
+	// files already on a device stay as they are, next to new ones with the new output. That is right for a better size or
+	// quality: update the fingerprint and leave THUMBNAILS_VERSION alone, as a bump deletes every thumbnail and downloads
+	// each original again. Bump it (storageRoots.ts) only when the old files must not be shown.
+	it("makes thumbnails of the size and quality this version was decided for", () => {
 		expect(`w${DEFAULT_WIDTH}:q${DEFAULT_QUALITY}:v${VERSION}`).toBe("w384:q0.8:v5")
 		expect(`${THUMBNAIL_MAX_WIDTH}x${THUMBNAIL_MAX_HEIGHT}@q${THUMBNAIL_LOSSY_QUALITY}`).toBe("384x768@q80")
 	})

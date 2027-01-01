@@ -59,7 +59,8 @@ export const MAX_FAILURES = 3
 // debug breadcrumb (production keeps warn/error only).
 const SLOW_RESTORE_WARN_MS = 250
 
-// Critical: When changing anything related to storage index/store/persistence/width/height/quality format, bump THUMBNAILS_VERSION in storageRoots.ts to invalidate old caches and prevent potential issues from stale or incompatible data.
+// THUMBNAILS_VERSION (storageRoots.ts) says when a change here may bump it: only when the files already on the device
+// must not be shown, never for a better size or quality.
 export const VERSION = THUMBNAILS_VERSION
 const DIRECTORY = THUMBNAILS_DIRECTORY
 
