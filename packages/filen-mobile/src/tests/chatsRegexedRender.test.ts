@@ -70,12 +70,17 @@ vi.mock("@/components/ui/image", async () => {
 	}
 })
 
-vi.mock("@/components/ui/pressables", async () => {
+// The text a line's parts nest in, and each part with a look or a press of its own.
+vi.mock("@/components/ui/flowText", async () => {
 	const { createElement: h } = await import("react")
 
 	return {
-		PressableScale: (props: { children?: unknown; onPress?: () => void; className?: string }) =>
-			h("button", { type: "button", className: props.className, onClick: props.onPress }, props.children as never)
+		default: (props: { children?: unknown; onPress?: () => void; className?: string; style?: unknown }) =>
+			h(
+				props.onPress ? "button" : "span",
+				{ className: props.className, style: props.style as never, onClick: props.onPress },
+				props.children as never
+			)
 	}
 })
 
@@ -96,11 +101,6 @@ function mockMessage(text: string | undefined): ChatMessageWithInflightId {
 	return { inflightId: "inflight-1", chat: "chat-1", inner: { uuid: "msg-1", message: text } } as unknown as ChatMessageWithInflightId
 }
 
-// Mentions render as plain text, so find the one text run that starts with "@".
-function mentionText(container: HTMLElement): string | null | undefined {
-	return [...container.querySelectorAll("span")].find(span => span.textContent.startsWith("@"))?.textContent
-}
-
 describe("Regexed — segment mapping", () => {
 	it("renders null for an undefined/empty message", () => {
 		const { container } = render(createElement(Regexed, { chat: mockChat(), message: mockMessage(undefined), fromSelf: false }))
@@ -115,7 +115,7 @@ describe("Regexed — segment mapping", () => {
 			createElement(Regexed, { chat, message: mockMessage("hey @alice@example.com nice"), fromSelf: false })
 		)
 
-		expect(mentionText(container)).toBe("@Alice")
+		expect(container.textContent).toBe("hey @Alice nice")
 		expect(container.querySelector("button")).toBeNull()
 	})
 
@@ -124,14 +124,13 @@ describe("Regexed — segment mapping", () => {
 			createElement(Regexed, { chat: mockChat(), message: mockMessage("hey @gone@example.com nice"), fromSelf: false })
 		)
 
-		expect(mentionText(container)).toBe("@gone@example.com")
-		expect(container.textContent).not.toContain("unknown")
+		expect(container.textContent).toBe("hey @gone@example.com nice")
 	})
 
 	it("renders @everyone via the translation key", () => {
 		const { container } = render(createElement(Regexed, { chat: mockChat(), message: mockMessage("@everyone hi"), fromSelf: false }))
 
-		expect(mentionText(container)).toBe("@everyone")
+		expect(container.textContent).toBe("@everyone hi")
 	})
 
 	it("renders a code fence as its extracted (fence-stripped) code, not linkified", () => {
@@ -143,16 +142,32 @@ describe("Regexed — segment mapping", () => {
 		expect(container.querySelector("button")).toBeNull()
 	})
 
-	it.each([true, false])("renders inline code as text in the row, readable on its bubble (fromSelf: %s)", fromSelf => {
+	it.each([true, false])("renders inline code within its line, marked on its bubble (fromSelf: %s)", fromSelf => {
 		const { container } = render(createElement(Regexed, { chat: mockChat(), message: mockMessage("run `npm test` now"), fromSelf }))
-		const code = [...container.querySelectorAll("span")].find(span => span.textContent === "npm test")
-		const classes = code?.className.split(" ") ?? []
+		const code = [...container.querySelectorAll("span span")].find(span => span.textContent.trim() === "npm test")
 
-		expect(container.textContent).toBe("run npm test now")
-		expect(classes).toEqual(
-			expect.arrayContaining(fromSelf ? ["text-white", "bg-blue-600"] : ["text-foreground", "bg-background-tertiary"])
+		expect(container.textContent.replace(/\s+/gu, " ")).toBe("run npm test now")
+		expect(code?.className).toBe(fromSelf ? "bg-blue-600" : "bg-background-tertiary")
+		expect(code?.parentElement?.className.split(" ")).toContain(fromSelf ? "text-white" : "text-foreground")
+	})
+
+	// Side by side as boxes of their own, the last part could wrap to a line the bubble had no room for, and was cut off.
+	it("renders everything on a line in one text, whatever it is made of", () => {
+		const { container } = render(
+			createElement(Regexed, {
+				chat: mockChat(),
+				message: mockMessage("see `a` and https://example.com @everyone :joy: :gigachad: end\nsecond line"),
+				fromSelf: false
+			})
 		)
-		expect(classes).not.toContain("basis-full")
+		const lines = [...(container.firstElementChild?.children ?? [])].filter(child => child.tagName === "SPAN")
+
+		expect(lines.map(line => line.textContent.replace(/\s+/gu, " "))).toEqual([
+			"see a and https://example.com @everyone 😂 end",
+			"second line"
+		])
+		expect(lines[0]?.querySelector("button")?.textContent).toBe("https://example.com")
+		expect(lines[0]?.querySelectorAll("img")).toHaveLength(1)
 	})
 
 	it("renders a link and a mention inside inline code as plain text", () => {
@@ -160,7 +175,7 @@ describe("Regexed — segment mapping", () => {
 			createElement(Regexed, { chat: mockChat(), message: mockMessage("`https://example.com @everyone`"), fromSelf: false })
 		)
 
-		expect([...container.querySelectorAll("span")].map(span => span.textContent)).toEqual(["https://example.com @everyone"])
+		expect(container.querySelector("span span")?.textContent.trim()).toBe("https://example.com @everyone")
 		expect(container.querySelector("button")).toBeNull()
 	})
 
@@ -229,7 +244,7 @@ describe("Regexed — segment mapping", () => {
 			createElement(Regexed, { chat: mockChat(), message: mockMessage("so funny :joy:"), fromSelf: false })
 		)
 
-		const glyph = [...container.querySelectorAll("span")].find(span => span.textContent === "😂")
+		const glyph = [...container.querySelectorAll<HTMLElement>("span span")].find(span => span.textContent === "😂")
 
 		expect(container.textContent).toBe("so funny 😂")
 		expect(glyph?.style.fontSize).toBe("20px")
@@ -241,7 +256,7 @@ describe("Regexed — segment mapping", () => {
 			createElement(Regexed, { chat: mockChat(), message: mockMessage(":thumbsup::skin-tone-2:"), fromSelf: false })
 		)
 
-		const glyph = container.querySelector("span")
+		const glyph = container.querySelector("span span") as HTMLElement | null
 
 		expect(glyph?.textContent).toBe("👍🏻")
 		expect(glyph?.style.fontSize).toBe("32px")
@@ -265,11 +280,14 @@ describe("Regexed — segment mapping", () => {
 	// run followed by a separate mention, not one unstyled blob.
 	it("splits a no-separator www.-prefixed run + mention into inert text + a separate mention", () => {
 		const { container } = render(
-			createElement(Regexed, { chat: mockChat(), message: mockMessage("www.example.com@user@host.com"), fromSelf: false })
+			createElement(Regexed, {
+				chat: mockChat([{ email: "user@host.com", nickName: "Uma" }]),
+				message: mockMessage("www.example.com@user@host.com"),
+				fromSelf: false
+			})
 		)
 
-		const spans = [...container.querySelectorAll("span")].map(span => span.textContent)
-		expect(spans).toEqual(["www.example.com", "@user@host.com"])
+		expect(container.textContent).toBe("www.example.com@Uma")
 		expect(container.querySelector("button")).toBeNull()
 	})
 })
