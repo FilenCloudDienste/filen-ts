@@ -192,6 +192,31 @@ describe("the form fill panel", () => {
 		])
 	})
 
+	it("puts the cursor in the details once the page is read, not when the user went elsewhere or for another page", async () => {
+		const elsewhere = document.createElement("button")
+
+		document.body.append(elsewhere)
+
+		for (const left of [false, true]) {
+			const { showPage, unmount } = mount()
+
+			if (left) elsewhere.focus()
+
+			const details = await screen.findByRole("textbox", { name: previewPdfForms.previewPdfFormFillDetails })
+
+			expect(document.activeElement).toBe(left ? elsewhere : details)
+
+			details.blur()
+			showPage(1)
+			await screen.findByRole("textbox", { name: previewPdfForms.previewPdfFormFillDetails })
+			expect(document.activeElement).toBe(left ? elsewhere : document.body)
+			elsewhere.blur()
+			unmount()
+		}
+
+		elsewhere.remove()
+	})
+
 	it("never fills a value the details do not hold", async () => {
 		modelLines = "1: John Smith\n2: Berlin\n"
 

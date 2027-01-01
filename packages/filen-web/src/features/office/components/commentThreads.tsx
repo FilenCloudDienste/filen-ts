@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react"
+import { useEffect, useId, useRef, useState, type ReactNode, type RefCallback } from "react"
 import { useTranslation } from "react-i18next"
 import { defaultRangeExtractor } from "@tanstack/virtual-core"
 import { useVirtualList } from "@/lib/virtualList"
@@ -88,6 +88,8 @@ export interface CommentThreadsProps<C extends ThreadComment> {
 	// The thread shown whole, and whether the field starting a thread is shown.
 	readonly thread: string | undefined
 	readonly composing: boolean
+	// The pane's element, while it is open.
+	readonly paneRef?: RefCallback<HTMLElement>
 	readonly onOpenThread: (thread: string | undefined) => void
 	readonly onClose: () => void
 	// The New button (none: no button).
@@ -565,6 +567,7 @@ export function CommentThreads<C extends ThreadComment>({
 	phone,
 	thread,
 	composing,
+	paneRef,
 	onOpenThread,
 	onClose,
 	onNew,
@@ -673,6 +676,7 @@ export function CommentThreads<C extends ThreadComment>({
 
 	return (
 		<section
+			ref={paneRef}
 			data-preview-surface
 			data-office-pane
 			data-comments-pane=""

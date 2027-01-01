@@ -129,6 +129,8 @@ export function FindRedactPanel({
 			</header>
 			<ItemsField
 				id={`${id}-term`}
+				// What is typed once the panel opens is a word to find, never the pages' single-letter keys.
+				autoFocus
 				label={t("previewPdfFindRedactTermLabel")}
 				placeholder={t("previewPdfFindRedactTermPlaceholder")}
 				typed={typed}
@@ -257,6 +259,7 @@ export function FindRedactPanel({
 // `onSubmitEmpty` when nothing is typed.
 function ItemsField({
 	id,
+	autoFocus,
 	label,
 	placeholder,
 	hint,
@@ -269,6 +272,7 @@ function ItemsField({
 	onSubmitEmpty
 }: {
 	id: string
+	autoFocus?: boolean
 	label: string
 	placeholder: string
 	hint?: string
@@ -296,6 +300,7 @@ function ItemsField({
 			<div className="flex gap-2">
 				<Input
 					id={id}
+					autoFocus={autoFocus}
 					value={typed}
 					placeholder={placeholder}
 					autoComplete="off"

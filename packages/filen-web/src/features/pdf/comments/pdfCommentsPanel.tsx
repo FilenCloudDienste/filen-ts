@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next"
 import type { PdfAnnotationRef, PdfCommentThread, PdfReviewState } from "@filen/office/core/pdfedit/annotations"
 import { CommentThreads, type CommentThreadActions, type CommentThreadLabels } from "@/features/office/components/commentThreads"
 import { pdfThreads, threadOfRef, type PdfThreadComment } from "@/features/pdf/comments/pdfCommentsPanel.logic"
+import { pagesFocusAfterPanel } from "@/features/pdf/lib/toolKeys"
 import { PdfSidePanel } from "@/features/pdf/tools/pdfSidePanel"
 
 // The PDF Comments panel: the document's annotation threads (notes on any annotation, sticky notes, their replies and
@@ -130,6 +131,7 @@ export function PdfCommentsPanel({
 			phone={phone}
 			thread={thread}
 			composing={composing === true}
+			paneRef={pagesFocusAfterPanel}
 			onOpenThread={id => {
 				setThread(id)
 

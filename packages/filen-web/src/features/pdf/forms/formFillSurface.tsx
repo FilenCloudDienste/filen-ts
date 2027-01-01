@@ -80,6 +80,10 @@ export function FormFillPanel({ context, document }: PdfToolPanelProps) {
 	// What the page's fields are read from: the editor's widgets of the page once it has them, else pdf.js's page.
 	const source: object = widgets ?? document
 	const view = read?.key === source && read.page === page ? read.view : null
+	// What had the focus as the panel opened: the details field takes it over when it first shows, unless the user went
+	// elsewhere while the page was read.
+	const [opener] = useState(() => globalThis.document.activeElement)
+	const detailsShown = useRef(false)
 
 	// Another page in view: what was matched for the last one is over.
 	const [shownPage, setShownPage] = useState(page)
@@ -279,6 +283,13 @@ export function FormFillPanel({ context, document }: PdfToolPanelProps) {
 								{t("previewPdfFormFillDetails")}
 							</label>
 							<textarea
+								ref={field => {
+									if (field === null || detailsShown.current) return
+
+									detailsShown.current = true
+
+									if (globalThis.document.activeElement === opener) field.focus({ preventScroll: true })
+								}}
 								id={detailsId}
 								aria-describedby={hintId}
 								value={details}
