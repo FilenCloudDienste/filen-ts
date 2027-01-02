@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { Compartment, EditorState, StateEffect, type Extension, type Transaction } from "@codemirror/state"
-import { EditorView, runScopeHandlers } from "@codemirror/view"
+import { Decoration, EditorView, runScopeHandlers, WidgetType } from "@codemirror/view"
 import { CodeEditor } from "../react/code/index"
 import { codeLanguageExtensions, codeLanguageForExtension, isCodeLanguageId, CODE_LANGUAGES } from "../core/code/index"
 import {
@@ -215,6 +215,47 @@ describe("code editor extensions", () => {
 		view.dispatch({ effects: lines.reconfigure(codeLineNumbers) })
 		expect(view.dom.querySelector(".cm-lineNumbers")).not.toBeNull()
 		view.destroy()
+	})
+
+	// The first measure also learns the line height: its estimate for a line must not take the place of the height it read.
+	it("keeps the line numbers beside their lines around a tall widget", async () => {
+		class Picture extends WidgetType {
+			toDOM(): HTMLElement {
+				return document.createElement("img")
+			}
+		}
+
+		const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+			if (this.classList.contains("cm-content")) return new DOMRect(0, 0, 800, 240)
+			if (this.classList.contains("cm-line")) return new DOMRect(0, 0, 800, this.querySelector("img") === null ? 20 : 200)
+
+			return new DOMRect(0, 0, 0, 0)
+		})
+		const view = new EditorView({
+			doc: "a\ntall\nb",
+			extensions: [
+				codeEditorSetup(),
+				EditorView.lineWrapping,
+				EditorView.decorations.of(Decoration.set(Decoration.replace({ widget: new Picture() }).range(2, 6)))
+			],
+			parent: container
+		})
+
+		await vi.waitFor(() => {
+			expect(view.defaultLineHeight).toBe(20)
+		})
+
+		const numbers = [...view.dom.querySelectorAll<HTMLElement>(".cm-lineNumbers .cm-gutterElement")]
+
+		expect(
+			numbers.filter(number => number.style.visibility !== "hidden").map(number => [number.textContent, number.style.height])
+		).toEqual([
+			["1", "20px"],
+			["2", "200px"],
+			["3", "20px"]
+		])
+		view.destroy()
+		box.mockRestore()
 	})
 
 	it("is read-only and not editable when locked", () => {
