@@ -285,12 +285,16 @@ test("a PDF stamp takes a TIFF's and a QOI's picture from Filen, and is never of
 		await expect(picker).toHaveCount(0, { timeout: ENGINE_TIMEOUT_MS })
 		await expect(stamps).toHaveCount(2, { timeout: ENGINE_TIMEOUT_MS })
 
-		// Left unsaved.
+		// Left unsaved. The stamp just placed is selected: the first Escape lets go of it, the next asks to close.
+		const selected = dialog.locator('[data-annotation-type="Stamp"][aria-pressed="true"]')
+		const unsaved = page.getByRole("alertdialog", { name: preview.previewUnsavedChangesTitle })
+
+		await expect(selected).toHaveCount(1)
 		await page.keyboard.press("Escape")
-		await page
-			.getByRole("alertdialog", { name: preview.previewUnsavedChangesTitle })
-			.getByRole("button", { name: /Discard/u })
-			.click()
+		await expect(selected).toHaveCount(0)
+		await expect(unsaved).toHaveCount(0)
+		await page.keyboard.press("Escape")
+		await unsaved.getByRole("button", { name: /Discard/u }).click()
 		await expect(page.getByRole("dialog")).toHaveCount(0)
 	})
 
