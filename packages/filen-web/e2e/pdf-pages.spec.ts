@@ -110,12 +110,12 @@ test("organises pages with the keyboard alone and saves them", async ({ page }) 
 		await expect(page.getByRole("region", { name: "Notifications" }).getByText(preview.previewPdfPagesLastPage)).toBeVisible()
 		await expect(options).toHaveCount(1)
 
-		// Undo brings the pages back.
+		// Undo brings the pages back and keeps the focus on them: on the preview itself, Delete trashes the file.
 		await dialog.getByRole("button", { name: preview.previewPdfUndo }).click()
 		await expect(options).toHaveCount(3)
+		await expect(options.first()).toBeFocused()
 
 		// Deleting a page that is not the last keeps the focus on the pages, so the next key reaches them too.
-		await options.first().focus()
 		await page.keyboard.press("Delete")
 		await expect(live).toHaveText("Page 1 deleted")
 		await expect(options).toHaveCount(2)

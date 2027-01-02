@@ -129,6 +129,18 @@ describe("page rail", () => {
 		expect(document.activeElement?.getAttribute("data-fo-index")).toBe("0")
 	})
 
+	// An undo brings pages back under new keys: the focused page's option goes, though there are more pages than before.
+	it("keeps the focus in the rail when an undo numbers the pages anew", () => {
+		renderRail({ count: 1, itemKey: () => "left" })
+		act(() => host.querySelector<HTMLElement>("[data-fo-index='0']")?.focus())
+
+		const before = document.activeElement
+
+		renderRail({ count: 3, itemKey: index => `back${String(index)}` })
+		expect(before?.isConnected).toBe(false)
+		expect(document.activeElement?.getAttribute("data-fo-index")).toBe("0")
+	})
+
 	it("leaves the focus alone when pages go while it is elsewhere", () => {
 		const outside = document.createElement("button")
 

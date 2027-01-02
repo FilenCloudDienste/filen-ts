@@ -277,10 +277,9 @@ export function PageRail({
 	const edgeScroll = useRef<{ frame: number; speed: number }>({ frame: 0, speed: 0 })
 	// Where a drag or a marquee last had the pointer: held still, it fires no move while the content scrolls under it.
 	const pointer = useRef({ clientX: 0, clientY: 0 })
-	// Roving focus: whether the focus is in the rail (it stays so when its focused item is removed, which moves the
-	// focus to the body without saying where), and the count it was last laid out with.
-	const focusWithin = useRef(false)
-	const laidOutCount = useRef(count)
+	// Roving focus: what in the rail has the focus. It stays noted when its item is removed, which moves the focus to the
+	// body without saying where.
+	const focused = useRef<Element | null>(null)
 	const ids = useId()
 	const grid = layout === "grid" && vertical
 	const cell = grid ? thumbWidth + Math.max(0, cellChrome ?? 0) + gap : 0
@@ -380,16 +379,13 @@ export function PageRail({
 			else container.scrollLeft = target
 		}
 
-		const removed = count < laidOutCount.current
-
-		laidOutCount.current = count
-
 		if (!roving) return
 
 		const active = container.ownerDocument.activeElement
 		const option = container.ownerDocument.getElementById(`${ids}-item-${String(selectedIndex)}`)
-		// Items removed with the focus on one of them (Delete): the focus went to the body, and comes back to the current.
-		const lost = removed && focusWithin.current && (active === null || active === container.ownerDocument.body)
+		// The focused item was removed (Delete) or has another key (pages numbered anew by an undo): the focus went to the
+		// body, where the next Delete is the host's own, and comes back to the current.
+		const lost = focused.current?.isConnected === false && (active === null || active === container.ownerDocument.body)
 
 		if (option !== null && active !== option && (lost || (active !== null && container.contains(active))))
 			option.focus({ preventScroll: true })
@@ -747,12 +743,12 @@ export function PageRail({
 			aria-activedescendant={roving || count === 0 ? undefined : optionId(selectedIndex)}
 			tabIndex={roving && count > 0 ? -1 : 0}
 			onKeyDown={onKeyDown}
-			onFocus={() => {
-				focusWithin.current = true
+			onFocus={event => {
+				focused.current = event.target
 			}}
 			onBlur={event => {
 				// Focus moving to another element outside; a removed item's blur (no next element) keeps it.
-				if (event.relatedTarget !== null && !event.currentTarget.contains(event.relatedTarget)) focusWithin.current = false
+				if (event.relatedTarget !== null && !event.currentTarget.contains(event.relatedTarget)) focused.current = null
 			}}
 			onPointerDown={onPointerDown}
 			onPointerMove={onPointerMove}
