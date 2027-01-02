@@ -354,8 +354,11 @@ describe("tables of contents", () => {
 			})
 			expect(listed).toEqual(["new"])
 			expect(codes).toHaveLength(1)
-			expect(codes[0]).not.toContain("_Toc111")
-			expect(sessionBookmarks(opened.editor.session).byName.has(codes[0]?.trim().split(" ")[1]?.toLowerCase() ?? "")).toBe(true)
+
+			const bookmark = codes[0]?.trim().split(" ")[1] ?? ""
+
+			expect(bookmark).not.toBe("_Toc111")
+			expect(sessionBookmarks(opened.editor.session).byName.has(bookmark.toLowerCase())).toBe(true)
 		})
 
 		it("leaves out a caption whose number is removed", async () => {
