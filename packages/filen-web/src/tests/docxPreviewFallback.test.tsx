@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { render as renderUi, screen, waitFor } from "@testing-library/react"
 import type { ReactElement } from "react"
 import { createTestQueryClient, queryClientWrapper } from "@/tests/testQueryClient"
@@ -77,6 +77,13 @@ beforeEach(() => {
 
 afterEach(() => {
 	rendered.mockClear()
+})
+
+// docx-preview lays tabs out 500 ms after a render, without a way to cancel it: past the last test, the page would be gone.
+afterAll(async () => {
+	await new Promise(resolve => {
+		setTimeout(resolve, 600)
+	})
 })
 
 describe("DocxPreviewFallback isolation", () => {
