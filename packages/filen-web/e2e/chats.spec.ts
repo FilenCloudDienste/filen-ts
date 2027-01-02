@@ -413,10 +413,11 @@ test.describe("chats", () => {
 		// to a terminal state (empty copy OR at least one conversation row) — never a permanent spinner. Runs
 		// BEFORE the setup test below creates the shared chat, so this still exercises the true zero-state;
 		// the .or() keeps it resilient either way (mirrors share.spec.ts's own account-state-agnostic style).
+		// The list's first load from the server, so the boot's budget, as notes.spec.ts gives its list.
 		const sidebar = page.getByRole("complementary")
 		const emptyState = sidebar.getByText("No conversations yet", { exact: true })
 
-		await expect(emptyState.or(sidebar.getByRole("link").first())).toBeVisible()
+		await expect(emptyState.or(sidebar.getByRole("link").first())).toBeVisible({ timeout: BOOT_SETTLE_TIMEOUT_MS })
 	})
 
 	test("the index route shows the select prompt (no remembered conversation)", async ({ page }) => {
