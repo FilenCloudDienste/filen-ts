@@ -5,11 +5,12 @@ import { DocxEditorSession, replaceAll } from "@filen/office/core/docx/edit"
 import { originOf } from "../core/docx/edit/origin"
 import { tableMap } from "../core/docx/edit/tables/map"
 import { PropsStore } from "../core/docx/props/index"
-import { key, memory, openEditor, placeCaret, selectAll, spreadPosition } from "../bench/editHarness"
+import { key, openEditor, placeCaret, selectAll, spreadPosition } from "../bench/editHarness"
 import { find, findAll, wordPart } from "./docxFixtures"
 import { openSpec } from "./docxEditFixtures"
 import { buildDocx, p } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
+import { liveHeap } from "./liveHeap"
 import { expectCollected } from "./retained"
 
 // What a long editing session keeps: property containers that differ only in tracked-change stamps are drawn
@@ -219,8 +220,7 @@ describe("snapshots", () => {
 		key(editor, "type")
 		editor.snapshot()
 		await editor.whenSettled()
-		await new Promise(resolve => setTimeout(resolve, 0))
-		memory()
+		await liveHeap()
 
 		expectCollected(formatted)
 		opened.close()
@@ -278,8 +278,7 @@ describe("formatting lookups", () => {
 			return new WeakRef(color)
 		})()
 
-		await new Promise(resolve => setTimeout(resolve, 0))
-		memory()
+		await liveHeap()
 		expectCollected(ref)
 		session.dispose()
 	})

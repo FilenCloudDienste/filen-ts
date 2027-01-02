@@ -1,18 +1,12 @@
-import { setFlagsFromString } from "node:v8"
-import { runInNewContext } from "node:vm"
 import { EditorState, TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { buildDocx } from "./docxSynthetic"
+import { liveHeap } from "./liveHeap"
 import { pagedEditor } from "./pagedFixtures"
 
-setFlagsFromString("--expose-gc")
-
-const gc = runInNewContext("gc") as () => void
-
-function arrayBuffersMb(): number {
-	gc()
-	gc()
+async function arrayBuffersMb(): Promise<number> {
+	await liveHeap()
 
 	return process.memoryUsage().arrayBuffers / 1048576
 }
@@ -63,7 +57,7 @@ describe("saves of a long session", () => {
 		await edit(1)
 		await save()
 
-		const before = arrayBuffersMb()
+		const before = await arrayBuffersMb()
 
 		for (let k = 2; k < 12; k++) {
 			await edit(k)
@@ -71,7 +65,7 @@ describe("saves of a long session", () => {
 		}
 
 		// Ten saves more: what the last of them read back, not a whole table's markup per save.
-		expect(arrayBuffersMb() - before).toBeLessThan(1)
+		expect((await arrayBuffersMb()) - before).toBeLessThan(1)
 		editor.dispose()
 	})
 })

@@ -1,5 +1,3 @@
-import { setFlagsFromString } from "node:v8"
-import { runInNewContext } from "node:vm"
 import { strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it, vi } from "vitest"
 import { convertText } from "../core/convert/text/index"
@@ -11,6 +9,7 @@ import { bytesSource, ZipArchive } from "../core/opc/index"
 import { assertWellFormed, decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../core/xml/index"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { odtBytes } from "./odtFixtures"
+import { liveHeap } from "./liveHeap"
 import { snapshotIfRetained } from "./retained"
 import { buildZip, text } from "./zipBuilder"
 import { budget } from "./timing"
@@ -417,9 +416,6 @@ describe("byte-keyed caches on crafted keys", () => {
 
 describe("docx → odt memory", () => {
 	it("lets each lowered run of blocks go once written", { timeout: 60_000 }, async () => {
-		setFlagsFromString("--expose-gc")
-
-		const gc = runInNewContext("gc") as () => void
 		// The emitters are kept: what they hold stays reachable, what only the converter held does not.
 		const emitters = new Set<OdfEmitter>()
 		const seen = new Set<XmlDocument>()
@@ -449,10 +445,9 @@ describe("docx → odt memory", () => {
 
 		seen.clear()
 
-		for (let round = 0; round < 3; round++) {
-			gc()
-			await new Promise(resolve => setImmediate(resolve))
-		}
+		await liveHeap()
+		// The registry reports in a task of its own.
+		await new Promise(resolve => setImmediate(resolve))
 
 		// 3000 paragraphs are 47 runs of 64 blocks.
 		expect(emitters.size).toBeGreaterThan(0)
